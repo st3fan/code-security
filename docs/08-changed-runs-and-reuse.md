@@ -24,6 +24,8 @@ The Orders API still writes a customer note locally. Only the support role chang
 
 If the platform repository is unavailable, the local write can still be observed. Keep the old supporting citation visibly stale. Leave the prior human decision intact and record partial coverage.
 
+Issue the [same documents](12-standard-review-documents.md#when-work-is-incomplete) for a changed review. Identify the baseline, what triggered the review and what was left unchanged. Rebuild the register and recommendations from this run’s evidence. A reference to an earlier assessment must retain its original run ID.
+
 ## What survives a retry?
 
 A delivery retry may repeat part of the same run. A later scheduled scan asks a new question about the current source. Store enough information to distinguish those operations and explain which work the service actually performed.

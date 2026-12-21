@@ -97,6 +97,16 @@ Have two engineers label expected facts independently. Count correctly revisited
 
 **Release evidence** · Use the fixture as a regression check. Reserve unseen projects for evaluation. A scripted example can test storage and rendering, but only a model run can demonstrate independent discovery.
 
+### Which concerns reached the reviewer?
+
+In the [five NemoChonk Nano 95B reviews of oMLX Gateway](https://github.com/st3fan/local-ai-code-review-results/blob/f439f07cfd44ad30a5cf52201c30b7702f92ac2e/README.md#nemochonk-nano-95b-across-five-runs), the V1 run with a knowledge base covered 12 of 15 Claude Mythos 5.2 topics at least partially in individual observations. Including the supporting chapters raised that to 14. The architecture chapter explained a shared identity trade-off that never reached an observation.
+
+The original V1 run produced 12 observations and nine direct matches. V4 produced 22 observations, including 12 informational items, and eight direct matches. These manual comparisons cover one project with one run per configuration. They illustrate why counting observations alone tells us little about coverage.
+
+Use the same distinction on held-out cases. Score **formal coverage** from canonical report items. For **recognition coverage**, also credit a substantive explanation with supporting evidence in chapters 01–07. A technology name alone earns no credit. For each measure count the strongest match per expected concern once, as direct, partial or missed. Record the relevant item or section and why any recognized concern stopped at the register.
+
+Have reviewers distinguish justified exclusions from lost decisions. Report false positives and useful additional observations separately. Keep this evaluation outside the model input, the [run coverage calculation](06-agent-led-security-review.md#how-the-backend-determines-completion) and the validator. Agreement with a baseline cannot establish correctness.
+
 ## Does assistance save reviewer time?
 
 Measure the complete workflow separately from the model comparisons. A better answer can still cost more time if reviewers must reconstruct its assumptions. Track what engineers actually accept, override or hold.

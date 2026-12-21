@@ -6,6 +6,8 @@
 
 Version 1 supports public GitHub repositories selected by the project owner. The agent reviews the code with an optional threat model and relevant earlier findings. Every factual claim must [point to the reviewed code](02-projects-evidence-and-findings.md#code-evidence-for-every-claim).
 
+The [review documents](12-standard-review-documents.md) explain what the team can rely on, what remains uncertain and which decisions deserve attention. Engineering leads get a short executive summary. Maintainers get an ordered backlog with evidence and a way to check each change. The assessment and its limitations stay available even if the findings inbox is empty.
+
 ### The hosted application
 
 | Capability | Behaviour a reviewer can verify |

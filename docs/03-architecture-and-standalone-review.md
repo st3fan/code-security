@@ -173,13 +173,15 @@ flowchart TD
 
 The runtime emits progress events for unit starts, completions, gaps and usage. The CLI displays them in the terminal. The worker persists accepted changes in the run. Only a validated result can complete a unit.
 
+Both hosts use the runtime to assemble the [standard documents](12-standard-review-documents.md) from validated assessment notes, proposals, evidence, inventory and coverage. Only the worker can add hosted identities and decisions. Rendering the saved report requires no model, source checkout or network connection.
+
 ### What each host owns
 
 | Responsibility | Standalone CLI | Hosted worker |
 | :---- | :---- | :---- |
 | **Inputs** | Local Git snapshot or synthetic fixture. Optional context files. | Public repositories, pinned revisions and project history. |
 | **Execution** | One invocation with a local budget. Scripted inference or an explicit local provider. | Schedex delivery, retries, fair scheduling and shared model capacity. |
-| **Results** | Write a local report and proposed findings. Return a process status. | Finalize coverage, match identities and commit the history in MongoDB. |
+| **Results** | Write the report bundle and proposed findings. Return a process status. | Finalize coverage, match identities and commit the report and history in MongoDB. |
 
 **Dependency rule** · Neither the engine nor the runtime imports a host. The runtime depends on the domain and protocol packages. Only the hosts load implementations and connect external resources.
 
@@ -246,7 +248,13 @@ Write a fresh [versioned bundle](04-data-model.md#standalone-files-and-hosted-pr
 | `findings.json` | Validated proposals, cited claims and unrated observations using the [canonical types](04-data-model.md#one-set-of-pydantic-domain-models). |
 | `coverage.json` | Required and finished units by kind, plus every outstanding gap. |
 | `usage.json` | Model calls, tokens, source bytes, elapsed time and available cost. |
-| `report.md` | Human summary, code references, assumptions and incomplete work. |
+| `review.json` | [Review documents](04-data-model.md#review-documents), register, item and group links, recommendations and validation results. |
+| `report.md` | Start here for the outcome, summary and links to every document and detail page. |
+| `00-progress.md`, `observation-register.md` | Progress, handoff and the disposition of each recorded concern. |
+| `01-project-overview.md` through `13-validation.md` | All [13 numbered documents](12-standard-review-documents.md#what-a-reviewer-receives), including the recommendations and executive summary. |
+| `observations/`, `groups/` | One detail page per canonical item and per group, linked from their indexes. |
+
+Always write the versioned JSON. By default also write the Markdown files above. Selecting JSON alone omits only the rendered copies. Report a failed output check at the terminal and return a nonzero status. Keep the valid records for inspection.
 
 **Local ownership** · Keep results on the developer’s machine. The CLI cannot promote, dismiss, resolve or reopen findings. Its files do not enter hosted history or change a project baseline. Exclude credentials, raw conversations and source archives.
 

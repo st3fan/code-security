@@ -32,7 +32,7 @@ The service keeps review results local. G10 defines the [shared contract tests](
 | **G5 · Unrated observations** | **Decided for v1.** Queue supported concerns with unknown severity in [Needs Review](09-web-interface-and-api.md#needs-review). | **Verification pending.** Retry O-27 and race two decisions. Require one outcome. |
 | **G6 · Comparable coverage** | **Decided for v1.** Require [explicit verification](06-agent-led-security-review.md#how-the-agent-verifies-a-fix) in a later comparable full scan and [human confirmation](09-web-interface-and-api.md#confirming-a-verified-fix). | **Verification pending.** Reject R-92 and silence. R-94 enables human confirmation. |
 | **G7 · Supporting evidence** | **Decided for v1.** Link [each factual claim](02-projects-evidence-and-findings.md#code-evidence-for-every-claim) to current project code at a line, function, section or file. | **Verification pending.** Swap citations. Reject unsupported delivery. Keep only C1 current on R-92. |
-| **G8 · Review completion** | **Decided for v1.** The backend counts [required units](06-agent-led-security-review.md#how-the-backend-determines-completion) once. Pending human decisions do not delay completion. | **Verification pending.** Replay a result. Check [3 of 4 on R-92](09-web-interface-and-api.md#reading-coverage-from-the-api), full success, total failure and a legitimate skip. |
+| **G8 · Review completion** | **Decided for v1.** The backend counts [required units](06-agent-led-security-review.md#how-the-backend-determines-completion) once. Produce the [standard documents](12-standard-review-documents.md) independently of finding count. Pending human decisions do not delay completion. | **Verification pending.** Replay a result. Check [3 of 4 on R-92](09-web-interface-and-api.md#reading-coverage-from-the-api), full success, total failure and a legitimate skip. Test report completeness separately. |
 | **G9 · Public repositories** | **Decided for v1.** Require [public access](02-projects-evidence-and-findings.md#from-a-public-repository-to-a-citation) for both repository modes. No repository credentials. | **Verification pending.** Reject a mixed list. Change visibility before retry. Verify a gap and unchanged history. |
 
 ### G9 / A simpler boundary for v1
@@ -68,6 +68,19 @@ The service keeps review results local. G10 defines the [shared contract tests](
 
 **Offline checks passed** · All four Pydantic cases returned the expected JSON after a BSON round trip. The test rejected 54 altered cases. Live MongoDB and HTTP integration tests remain pending.
 
+### Report acceptance cases
+
+Add these offline tests for the [report records](04-data-model.md#review-documents). They are separate from the four existing contract fixtures and still need implementation.
+
+| Case | Expected result |
+| :---- | :---- |
+| **No observations** | Produce all 13 documents, progress, register and navigation. Explain the scope and controls. Empty indexes and recommendations agree with the summary. |
+| **Assurance only** | List one proposed regression test with a checkable outcome. The index and backlog each link to it. The summary shows zero new findings, zero new queue entries and one informational item. |
+| **One concern in two chapters** | Trace both sections to the same register entry. Keep a policy decision and its regression test as two items in one group. A duplicate mention adds no item. The test adds no finding. |
+| **Missing or inconsistent data** | Remove a chapter, break a group link and leave an entry pending in separate fixtures. Require a structure, integrity and completeness error respectively. Mark dependent checks unchecked when input is absent. |
+| **Partial R-92** | Reproduce the [summary and action for O-27](12-standard-review-documents.md#example-from-orders). Count U-3 once. Replay the run, then promote O-27 in the hosted fixture. The saved documents and original counts stay unchanged. |
+| **Safe rendering** | Generate Markdown from saved JSON offline. Verify every local link. Include untrusted titles and paths. Check that neither rendering nor opening the report initiates a request. |
+
 ## G11. Review history and backups
 
 **Decided for v1.** Keep the complete review history for the lifetime of each project. The infrastructure operator owns backups and restores. A reviewer must be able to explain an earlier decision even when the original commit is unavailable.
@@ -77,7 +90,7 @@ The service keeps review results local. G10 defines the [shared contract tests](
 | Record | Retention rule |
 | :---- | :---- |
 | **Project history** | Keep all configuration, schedule and threat model revisions. Keep engine versions for scans. Preserve all runs, including failures, partial reviews and skips. Retain scope, [inventory decisions](#g13-source-inventory-and-map-quality), unit outcomes, coverage and gaps. |
-| **Review history** | Keep claims, evidence references, assessments, held or refuted drafts, queue decisions, verifications and every finding event. Record model, prompt and policy versions. Resolving a finding never removes its history. |
+| **Review history** | Keep claims, evidence references, assessments, [review documents](12-standard-review-documents.md), held or refuted drafts, queue decisions, verifications and every finding event. Record model, prompt and policy versions. Resolving a finding never removes its history. |
 | **Operational data** | Keep retry state until work settles. Retain routine diagnostics for 30 days and request replay keys for 24 hours. Store review results separately so cleanup cannot erase a decision or its evidence. |
 | **Source and prompts** | Discard working copies after use. Keep repository IDs, commits, paths, lines and digests. Do not archive source trees or raw conversations. Flag unavailable source and preserve the original citation. |
 
@@ -269,7 +282,7 @@ Build the engine with the CLI first. Prove that the same inputs travel through b
 
 ### Match results across hosts
 
-Run the same controlled case through the CLI and worker. Compare selected paths, unit subjects, cited locations, proposal content and coverage. Ignore host timestamps and generated IDs. Only the worker may change hosted findings or append events.
+Run the same controlled case through the CLI and worker. Compare selected paths, unit subjects, cited locations, proposal content, coverage, register dispositions and recommended actions. Ignore host timestamps and generated IDs. Only the worker may change hosted findings or append events.
 
 ### Hosted regression test
 
@@ -293,6 +306,8 @@ Use a fixture reader, scripted inference and an in-memory event sink. Reconcile 
 
 Run the [Orders example](03-architecture-and-standalone-review.md#run-the-engine-from-the-command-line) with networking disabled. Inspect the [output files](03-architecture-and-standalone-review.md#local-inputs-and-report-files). Test the Git adapter separately with a controlled public checkout. Change a working file and verify that the pinned result still cites the committed text. Reject a private or unconfirmed source.
 
+Run the [report acceptance cases](#report-acceptance-cases) with local proposals. Check both the default Markdown output and JSON alone. Repeat the history and promotion checks during hosted integration.
+
 ### 04 / Replay a partial run
 
 Replay [R-92](09-web-interface-and-api.md#reading-coverage-from-the-api). Require three completed units, one gap for U-3, historical E2 and one pending proposal for O-27. No project record changes. Alter the expected input digest and require a reproducible mismatch without a live model call.
@@ -303,4 +318,4 @@ Compare two builds on the same [curated cases](03-architecture-and-standalone-re
 
 **Done when** · A second developer can reproduce the fixture results, explain the gap and evaluate an engine change using only the workspace, CLI and test data. A live evaluation also needs a configured local provider.
 
-[Previous 10](10-operations-and-evaluation.md) / [Design index](README.md)
+[Previous 10](10-operations-and-evaluation.md) / [Design index](README.md) / [Next 12](12-standard-review-documents.md)
