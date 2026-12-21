@@ -2,7 +2,7 @@
 
 ## Python toolchain
 
-Target **CPython 3.15** for development and CI. This replaces the Python 3.14 baseline in the [original design](docs/03-architecture-and-standalone-review.md#decisions-for-v1). Pin `3.15` in `.python-version` and declare `requires-python = ">=3.15"` in `pyproject.toml`.
+Target **CPython 3.15** for development and CI. Pin `3.15` in `.python-version` and declare `requires-python = ">=3.15"` in `pyproject.toml`.
 
 Use `uv` to manage Python, the project environment, dependencies and commands. Keep project metadata, dependency groups and tool settings in `pyproject.toml`. Add runtime dependencies with `uv add` and development tools with `uv add --dev`. Commit `uv.lock` and review dependency changes with the lockfile diff. Use `uv sync --locked` to reproduce the environment from a checkout.
 
@@ -10,15 +10,21 @@ Use `uv` to manage Python, the project environment, dependencies and commands. K
 
 Type all Python code, including private helpers, scripts, tests and fixtures. Annotate parameters and return values, including `-> None`, and declare types for fields and shared state. Use concrete type arguments for collections. Let `ty` infer local types when they are unambiguous. Prefer native syntax such as `list[str]`, `str | None` and `type` aliases.
 
-Validate untrusted input once at each boundary with Pydantic. Share [domain types](docs/04-data-model.md#one-set-of-pydantic-domain-models) across the Review Engine, stored JSON and API. Use immutable requests and discriminated unions for [review work and results](docs/03-architecture-and-standalone-review.md#the-review-engine-contract). Keep provider-specific types behind the engine interface.
+Validate untrusted input once at each boundary with Pydantic. Share [domain types](docs/04-data-model.md#one-set-of-pydantic-domain-models) across the Review Engine, MongoDB and JSON API. Use immutable requests and discriminated unions for [review work and results](docs/03-architecture-and-standalone-review.md#the-review-engine-contract). Keep provider-specific types behind the engine interface.
 
 Use `object` and narrow unknown values before use. Avoid `Any`, untyped dictionaries and casts that bypass validation. If an external library lacks usable types, isolate the exception in its adapter and explain any rule-specific suppression at the affected line. Do not disable checks across a package or exclude tests.
 
 ## Local application
 
-Run Code Security from a Git checkout. For the MVP, keep the project list and review schedule in Python. Run periodic reviews locally without a separate job service.
+Run Code Security from a Git checkout. Keep the MVP project list and schedule definitions in Python. Start MongoDB and Temporal with [Docker Compose](README.md#local-development). Run the Python worker separately from the API so reviews can continue when the UI is offline.
 
 Serve a read-only UI with FastAPI, Uvicorn and plain HTML, CSS and JavaScript. Bind to loopback only. Show projects, run history, progress, coverage gaps and observations with their evidence. Open each review at its executive summary. Link the recommendations, supporting chapters and checks even when the review has no findings. The MVP has no accounts, authentication, project administration or triage actions.
+
+## Workflows and scheduling
+
+Use [Temporal Schedules and Workflows](docs/05-scheduling-and-recovery.md) to trigger reviews, coordinate long-running work and recover after interruption. Use Pydantic AI's [TemporalDurability](https://ai.pydantic.dev/durable_execution/temporal/) in the worker. Keep Workflow code deterministic. Run model requests, tool calls, repository reads and database writes in Activities.
+
+Bound retries and timeouts. A worker can reuse recorded results on replay, but an interrupted Activity may run again. Make writes safe to repeat. Keep credentials out of workflow history and protect retained model messages like review data.
 
 ## Review Engine
 
@@ -30,9 +36,9 @@ Use Pydantic AI with a provider and model selected for each run. Local inference
 
 ## Review data
 
-Store each run in its own local directory under the project ID. Use versioned JSON validated with Pydantic as the source of truth. Keep completed runs immutable. The MVP needs no database.
+Use [MongoDB](docs/04-data-model.md#mongodb-persistence-and-concurrency) with async PyMongo from the first MVP. Store versioned BSON records and validate them with Pydantic. MongoDB owns review history. Temporal owns workflow execution. A reader must be able to open a completed report from MongoDB alone.
 
-Every full or changed review includes the [13 standard documents](docs/12-standard-review-documents.md), progress and an observation register. Store the [report records](docs/04-data-model.md#review-documents) alongside the run, inventory, observations and coverage. Generate the human-readable documents from these records. Keep the report within the run directory and outside the reviewed checkout.
+Every full or changed review includes the [13 standard documents](docs/12-standard-review-documents.md), progress and an observation register. Link the [report records](docs/04-data-model.md#review-documents) to the run, inventory, observations and coverage. Keep completed reports immutable. Generate human-readable views from these records. Files are optional exports or test fixtures.
 
 Adapt V4's output instructions to JSON. Keep IDs, ratings, evidence locations, register entries, group membership, duplicate links and reconciliation results structured. Narrative fields may contain Markdown. The UI must not parse Markdown or YAML to recover data. Render model text as untrusted content.
 
@@ -51,6 +57,6 @@ uv run --locked ty check --error-on-warning
 uv run --locked pytest
 ```
 
-Use typed, offline fixtures for routine tests so CI needs no model credentials. Test the engine without the web server and the read-only API with saved reports. Exercise [empty, partial and inconsistent reports](docs/11-decisions-and-delivery-plan.md#report-acceptance-cases) and verify that saved JSON can be read back without losing evidence or changing counts. Keep live model evaluations separate from deterministic tests.
+Use typed, offline fixtures for routine tests so CI needs no model credentials. Test the engine without a web server, MongoDB or Temporal. Exercise [empty, partial and inconsistent reports](docs/11-decisions-and-delivery-plan.md#report-acceptance-cases). In separate integration tests, verify the MongoDB-to-JSON round trip and [worker recovery](docs/05-scheduling-and-recovery.md#recovery-tests) with scripted inference. Keep live model evaluations separate from deterministic tests.
 
 Check JSON structure separately from cross-record integrity and review completeness. For example, a well-formed observation can reference a missing group, and a consistent report can still have unfinished work. The upstream V4 validator checks Markdown files, so it cannot validate these JSON records directly.

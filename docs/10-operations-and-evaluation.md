@@ -4,27 +4,30 @@
 
 ## Deployment and operations
 
-Deploy one image with two commands on the same host as MongoDB. Serve the optional frontend as static assets. Of the hosted processes, only the worker loads a [review engine](03-architecture-and-standalone-review.md#testing-and-replacing-the-engine) and contacts the trusted model provider. GitHub reads use public access.
+For [local development](../README.md#local-development), Compose runs the backing services only. MongoDB keeps review data in `mongo-data`. Temporal's development server uses SQLite in `temporal-data` for schedules and execution history. These are separate volumes. Neither is a backup. Keep both services local and use synthetic data for development.
+
+For the full hosted application, package the API and worker in one image with two commands. Serve the optional frontend as static assets. Only the worker loads a [review engine](03-architecture-and-standalone-review.md#testing-and-replacing-the-engine) and contacts the selected provider. GitHub reads use public access.
 
 | Service | Configuration and health |
 | :---- | :---- |
 | `api` | Publish [only on loopback](https://docs.docker.com/engine/network/port-publishing/) at `127.0.0.1:8080`. Check Host and Origin. Use public metadata to validate repository lists. Require a writable database and the expected schema. |
-| `worker` | Bind the pinned engine through the worker registry. Run three Schedex task slots with no public port. Set [model concurrency](11-decisions-and-delivery-plan.md#g12-scheduling-on-a-single-host) separately. Start with one request at a time. |
-| `mongo` | Use private networking, service credentials and persistent storage. Initialize the replica set, indexes and [Schedex schema](https://schedex.readthedocs.io/en/latest/mongodb.html). The [infrastructure operator](11-decisions-and-delivery-plan.md#g11-review-history-and-backups) backs up and restores both sets of collections together. |
+| `worker` | Poll the Temporal task queue without a public port. Verify engine and schema compatibility. Set [model concurrency](11-decisions-and-delivery-plan.md#g12-scheduling-on-a-single-host) separately. Start with one request at a time. |
+| `mongo` | Use private networking, service credentials and persistent storage. Initialize the replica set and application indexes. Check for a writable primary. |
+| `temporal` | Use a protected, persistent [Temporal deployment](https://docs.temporal.io/production-deployment). Check cluster health and namespace availability. Never expose the development server as a production service. |
 
 ### Worker configuration
 
-Use `WorkerPoolExecutor` with `PyMongoLeasingLockManager`. Enable automatic extension and `cancel_on_lock_expired`. Set the executor's polling interval to 15 seconds. Use `PyMongoEventReceiver` for change notifications and test recovery with notifications interrupted. Check that an idle worker still picks up a new job.
+At startup check the [dispatch Schedule](05-scheduling-and-recovery.md#scheduling-by-local-time), register compatible Workflows and Activities and start polling. On shutdown stop taking new work and allow bounded time for Activities to finish or checkpoint. Temporal handles redelivery. Verify that a replacement worker sees the original Workflow history.
 
-Pin named [verification profiles](11-decisions-and-delivery-plan.md#g14-optional-independent-verification) to local providers and models. Keep credentials on the host. Register cleanup and reconciliation with stable job IDs. Verify schemas at startup. Preserve review history. Backups belong to the operator.
+Pin named [verification profiles](11-decisions-and-delivery-plan.md#g14-optional-independent-verification) to approved providers and models. Keep credentials on the host. Schedule temporary data cleanup separately from reviews. Never expire review history with Workflow history.
 
 ### Signals worth collecting
 
 Track queue age, time waiting for the model, budget use, coverage, recoveries and failures. Keep diagnostics for 30 days. Exclude credentials, threat text, notes, prompts and raw responses.
 
-Alert on lost worker health, missed reconciliation, or a deadline or eligible run stalled for five minutes. Track capacity waits separately from stalled work. Exclude paused deadlines, FIFO waits and retry delays. Bound shutdown time.
+Alert on lost worker health, missed dispatch, or a deadline or eligible run stalled for five minutes. Track capacity waits separately from stalled work. Exclude paused deadlines, FIFO waits and retry delays. Bound shutdown time.
 
-**Capacity limit** · GitHub’s [unauthenticated REST limit](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#primary-rate-limit-for-unauthenticated-users) is 60 requests per hour per originating IP. Respect backoff. Report a gap if retries run out. Keep inference local with no external fallback.
+**Capacity limit** · GitHub’s [unauthenticated REST limit](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#primary-rate-limit-for-unauthenticated-users) is 60 requests per hour per originating IP. Respect backoff. Report a gap if retries run out. Use only the explicitly selected model provider.
 
 ## Release checks for a trusted host
 
@@ -41,7 +44,7 @@ Keep threat models, findings and reviewer notes local. Preserve the [complete re
 | **Coverage** | Omit a component from a [map fixture](11-decisions-and-delivery-plan.md#g13-source-inventory-and-map-quality). Require follow-up. Retry and check [unit totals](09-web-interface-and-api.md#reading-coverage-from-the-api). Reject duplicate completions and fixes on partial coverage. Keep the first scheduled full scan due after resume. |
 | **Boundary** | Verify [public access and scope](07-public-repositories-and-local-review-data.md#verifying-what-reaches-each-reader). Reject private or internal repositories and credentials in the request. Confirm that source text cannot change the review rules. |
 | **Ordering** | Delay the first task, deliver two manual scans in reverse and force a retry. Require strict project order while another project makes progress. |
-| **Restore** | The operator restores application and Schedex data together. Verify run order, deadlines, pending work and history at the backup point before resuming. |
+| **Restore** | Follow the [operator restore procedure](11-decisions-and-delivery-plan.md#g11-review-history-and-backups). Verify run order, deadlines, pending work and history before resuming. |
 | **Usability** | Run the [four views against HTTP](03-architecture-and-standalone-review.md#the-frontend-uses-only-http). Test keyboard navigation, narrow screens, focus, labels, conflicts and clipboard fallback. Verify the [independent builds](03-architecture-and-standalone-review.md#testing-and-replacing-the-engine). |
 
 ### Open-source packaging

@@ -25,6 +25,8 @@ Treat repository text as untrusted data. It cannot authorize a tool call, change
 
 Treat [review documents](12-standard-review-documents.md) as sensitive local results. Escape untrusted text, including titles and paths. Build links from validated IDs and approved source locations. Never render active content or load remote images. Keep credentials, raw conversations and private threat text out of exports. Cite relevant assumptions by revision and section.
 
+Protect MongoDB and [Temporal history](06-agent-led-security-review.md#durable-agent-execution) on the same trusted host. Workflow inputs, Activity results and failure details may reveal excerpts. Restrict the Temporal UI and backups accordingly. Selecting a hosted model explicitly for a run does not authorize remote workflow storage or a fallback provider.
+
 **Missing context** · An absent optional threat model or empty finding history is valid. If a required input becomes unavailable, identify the missing work and keep prior decisions intact.
 
 ## Verifying what reaches each reader

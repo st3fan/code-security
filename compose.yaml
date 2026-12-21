@@ -1,0 +1,43 @@
+services:
+  mongo:
+    image: mongo:8.0.40
+    command: [mongod, --replSet, rs0, --bind_ip_all]
+    ports:
+      - "127.0.0.1:27017:27017"
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      # Bootstrap only a fresh volume. Wait for election before accepting writes.
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --eval
+        - |
+          const hello = db.hello();
+          if (hello.isreplicaset) {
+            rs.initiate({_id: 'rs0', members: [{_id: 0, host: 'mongo:27017'}]});
+          }
+          quit(hello.setName === 'rs0' && hello.isWritablePrimary ? 0 : 1);
+      start_period: 30s
+      interval: 15s
+      timeout: 5s
+      retries: 4
+
+  temporal:
+    image: temporalio/temporal:1.11.0
+    command: [server, start-dev, --ip, 0.0.0.0, --db-filename, /home/temporal/state.db]
+    ports:
+      - "127.0.0.1:7233:7233"
+      - "127.0.0.1:8233:8233"
+    volumes:
+      - temporal-data:/home/temporal
+    healthcheck:
+      test: [CMD, temporal, operator, cluster, health]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+volumes:
+  mongo-data:
+  temporal-data:

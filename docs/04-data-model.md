@@ -125,13 +125,21 @@ A project with no model has a null active revision. A retirement writes a new re
 
 A run is one accepted request. A delivery, an attempt and a review unit have different lifetimes. The same run can receive a duplicate delivery, survive a process restart and complete across several attempts.
 
+### Scan document and Workflow result
+
+For a scan, the `runs` document is the scan document. Its `_id` is the application's `runId`, independent of Temporal's execution IDs. The scan Workflow takes a repository and validated scan configuration. It returns only a `ScanRef`, for example `{"runId":"R-92"}`. A caller can resolve this reference in MongoDB after the Workflow history expires.
+
+Keep the scan state, timestamps, pinned input references and links to generated documents on the scan. Do not embed results. Link each output as it becomes available, including progress, inventory, coverage, register and individual report documents. Use linked manifests for growing sets such as observations and evidence. Even a partial scan must link to every output it saved. A missing output is distinct from a linked, empty result.
+
+The API assembles the public values below from the scan and its linked records. Counters, findings and coverage in an API response do not require copies in the scan document.
+
 ### Public values and internal control
 
 | Value | Meaning |
 | :---- | :---- |
 | `RunSummary` | Global `id`, `projectId`, `kind`, `trigger`, `scope` and `state`. Require `requestedAt`. Start, finish, message and the two result counters can be null. Zero means the count is known. |
 | `Run` | Add `projectVersion`, nullable `threatModelRevision`, repository checks, verification setting, analyzers and coverage. A reassessment has assessment scope, no reviewer versions, null verification settings and null coverage. |
-| `RunControl` | Store the project sequence, attempt, plan revision and nullable heartbeat, retry time, engine pin, inventory and budget references. Scheduled runs also carry the schedule revision and first and last covered slots. |
+| `RunControl` | Store the project sequence, Temporal Workflow ID, execution generation, plan revision, engine pin, inventory and budget references. Scheduled runs also carry the schedule revision and first and last covered slots. Temporal tracks Activity attempts and heartbeats. |
 | `EnginePin` | Freeze the implementation ID, build, interface revision, prompt and policy versions, primary model and provider, profile revisions and optional checker profile at acceptance. Never switch builds within a run. |
 
 ### RunSummary for the partial review
@@ -148,7 +156,7 @@ A run is one accepted request. A delivery, an attempt and a review unit have dif
 
 Start `queued`, then enter `running` on the first valid claim. Retries preserve the sequence. A capacity wait consumes no attempt. A superseded scheduled request may go directly to `skipped`. Final states are `complete`, `partial`, `failed` and `skipped`.
 
-**One writer** · Check the active attempt and plan revision before accepting a result. A late reply cannot alter a terminal run. A fresh review gets a new ID even if every commit is unchanged.
+**One writer** · Check the active execution generation and plan revision before accepting a result. A late reply cannot alter a terminal run. A fresh review gets a new ID even if every commit is unchanged.
 
 ## Frozen inputs and the source inventory
 
@@ -464,16 +472,23 @@ The replay harness checks sequence, unit and digest before using the sanitized r
 
 ## MongoDB persistence and concurrency
 
-Use one [async PyMongo client](https://www.mongodb.com/docs/languages/python/pymongo-driver/current/reference/migration/) per process and event loop. Run a replica set from the first hosted installation for [multi-document transactions](https://www.mongodb.com/docs/manual/core/transactions/) and change streams. A single member provides no redundancy.
+Use one [async PyMongo client](https://www.mongodb.com/docs/languages/python/pymongo-driver/current/reference/migration/) per process and event loop. Use a replica set from the first MVP for [multi-document transactions](https://www.mongodb.com/docs/manual/core/transactions/). The [development setup](../README.md#local-development) has one member and provides no redundancy. Temporal stores execution history separately.
+
+### Publishing a review
+
+Store each generated document separately and commit its [scan link](#scan-document-and-workflow-result) in the same MongoDB transaction. Write versioned `report_sections` by run, document key and section ID. Keep register entries, items, groups, recommendations and checks in `report_entries` by run, record kind and stable ID. Link to the same run's inventory, observations and evidence. Split large lists into records so the report never has to fit in a single BSON document.
+
+Validate the frozen set of records against the [13-document catalogue](12-standard-review-documents.md), including the register, citations, counts and gaps. Publish one `project_reviews` manifest with the ordered keys, schema version and exact record revisions. Commit the manifest and terminal run update together. A retry returns the matching committed result. Reject conflicting content for the same key. Never modify a published record.
+
+The read-only API loads that manifest and its referenced records, rebuilds the Pydantic report and returns JSON. It needs no files, workflow history or inference. Before publication, show progress and known gaps. Missing records are an integrity error, never an empty findings list.
 
 ### Collection ownership
 
 | Collection | Required invariant or query |
 | :---- | :---- |
-| `schedex_jobs`**,** `schedex_tasks` | Schedex manages schedules, execution state, attempts and leases. Use its schema initializer and public operations. Keep application indexes on application collections. |
 | `projects` | Store counters, deadline, active revision, pending run, `fullDue` and `nextScheduledFull`. Keep configuration and schedule revisions in `project_revisions`. |
 | `threat_models` | Unique project and revision. Preserve immutable Markdown and a revision with null content when retired. |
-| `runs` | Unique project sequence and scheduled slot. Keep claim, attempts, retry time, heartbeat, scope, [file list reference](11-decisions-and-delivery-plan.md#g15-file-selection-and-review-order), plan revision, coverage, [budget and usage](11-decisions-and-delivery-plan.md#g12-scheduling-on-a-single-host). Index unfinished runs in order. |
+| `runs` | Unique project sequence and scheduled slot. Keep state, execution generation, scope, plan revision and references to inputs, [budget](11-decisions-and-delivery-plan.md#g12-scheduling-on-a-single-host) and generated documents. Index unfinished runs in order. |
 | `project_reviews` | One immutable report per reviewed run. Reference growing sections and lists by run and document key. Pin the assessment and decision versions used for the summary. |
 | `observations`**,** `identities` | Link accepted sightings to a project identity. Deduplicate by run, unit and slot. Allow at most one [review item](#one-identity-across-repeated-observations) per identity. |
 | `findings`**,** `assessments` | Store [claims and evidence](02-projects-evidence-and-findings.md#code-evidence-for-every-claim) on immutable assessments. Index findings by project, status, severity rank, descending first-seen time and ID. |
@@ -499,6 +514,7 @@ Embed bounded settings, counts and claims with their owner. Reference growing in
 | **Project history** | `project_revisions` by projectId, version. `threat_models` by projectId, revision. Several project versions can share one schedule revision. |
 | `runs` | Unique projectId, sequence. For scheduled work only, also projectId, scheduleRevision, scheduledFor. Use the latest covered slot. A partial unique key on projectId applies only while running. |
 | **Inventory and units** | `inventory_files` by inventoryId, repositoryId, path. `review_units` by runId, unitId. For `review_records` and `observations` add the stable output slot. One unit may yield many proposals. |
+| **Report contents** | `report_sections` by runId, documentKey, sectionId. `report_entries` by runId, kind, entryId. |
 | **Review and findings** | `review_items` and `findings` each enforce one row per projectId, identityId. A review event uses itemId, version. A finding event uses findingId, event.version. |
 | **Results** | `fix_verifications` by projectId, findingId, runId. `project_reviews` by runId. `request_keys` by key, with an independent expiry index on expiresAt. |
 
@@ -510,7 +526,7 @@ Embed bounded settings, counts and claims with their owner. Reference growing in
 
 **Pending items.** Index by projectId, state, firstSeenAt descending and ID ascending. Resolve run-filtered revisits through observations keyed by projectId, runId and identityId.
 
-**Before release** · Verify plans at realistic history sizes. Test duplicates and races on a replica set. Keep Schedex indexes under its own schema initializer.
+**Before release** · Verify plans at realistic history sizes. Test duplicates and races on a replica set.
 
 ## What must survive a restart?
 
@@ -521,17 +537,17 @@ Return `202 Accepted` only after the service can recover the requested operation
 | Operation | Commit together |
 | :---- | :---- |
 | **Create or edit a project** | Save the immutable configuration, current pointer and replay result. Only scheduling or scope changes replace an existing schedule revision and deadline. Keep earlier revisions. |
-| **Accept a scan** | Freeze repositories, filters, policy, threat revision and the [engine build](03-architecture-and-standalone-review.md#testing-and-replacing-the-engine). Commit the sequence, run, job and replay response together. A scheduled scan can expand to full at first claim within that scope. Replays return the same ID. |
+| **Accept a scan** | Freeze repositories, filters, policy, threat revision and the [engine build](03-architecture-and-standalone-review.md#testing-and-replacing-the-engine). Commit the sequence, queued run and either the scheduled deadline advance or the manual replay response together. [Start the Workflow after commit](05-scheduling-and-recovery.md#from-a-deadline-to-a-scan). Replays return the same ID. |
 | **Change a finding** | Match the version. For a fix, recheck the verified run and finding together. Commit the decision, event, finding and replay response atomically. |
 | **Promote or dismiss** | Check the pending version. Save the decision, event and replay result. Promotion also creates and links a rated finding in the same transaction. |
 | **Publish a threat model** | Save the revision, update the project pointer and version, and queue reassessment. The next scan revisits affected work. |
-| **Finish a scan** | Verify attempt and plan revision. Commit [coverage](06-agent-led-security-review.md#how-the-backend-determines-completion), unit outcomes, results, report reference and queue changes together. Clear only the matching scheduled ID. |
+| **Finish a scan** | Verify execution generation and plan revision. Commit final [coverage](06-agent-led-security-review.md#how-the-backend-determines-completion), terminal state, report manifest and queue changes together. Clear only the matching scheduled ID. |
 
 ### Resume from the last durable step
 
 Record the commits and snapshot of prior finding versions at the start of execution. On retry restore these inputs and the threat revision pinned at acceptance. If a required version is unavailable, record a gap. Never silently use a newer version.
 
-**Apply results once.** Persist the [unit result](#work-units-coverage-and-resource-use) and any new required checks together. Keep unit IDs stable across retries. A crashed attempt cannot erase an obligation or count the same answer twice. Only the active attempt can finalize the run.
+**Apply results once.** Persist the [unit result](#work-units-coverage-and-resource-use) and any new required checks together. Keep unit IDs stable across retries. A crashed attempt cannot erase an obligation or count the same answer twice. Only the active execution generation can finalize the run.
 
 **Recovery test** · Queue a manual scan with the worker stopped. Restart both processes, replay the request, then interrupt the worker after pinning. Advance the fixture branch. Verify one run, the original commit and a single observation after recovery.
 

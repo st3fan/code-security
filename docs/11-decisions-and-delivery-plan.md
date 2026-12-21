@@ -10,14 +10,14 @@ All 16 design questions are settled. G3 excludes external scan results from v1. 
 
 | ID and boundary | Decision for v1 | Acceptance check |
 | :---- | :---- | :---- |
-| **G1 · Dispatch** | **Decided.** Use Schedex with at-least-once delivery. MongoDB owns run state. Fence writes by attempt and reconcile every five minutes. | **Verification pending.** Run the [two-worker fault tests](05-scheduling-and-recovery.md#verifying-the-schedex-handoff) on a real replica set. Lose and duplicate tasks. Require one durable outcome, unchanged retry limits and a valid next deadline. |
+| **G1 · Dispatch** | **Decided.** Temporal schedules and runs reviews. MongoDB owns accepted runs and published reports. Check execution generation on writes. | **Verification pending.** Run the [two-worker fault tests](05-scheduling-and-recovery.md#recovery-tests) on a real replica set. Require one durable outcome, unchanged retry limits and a valid next deadline. |
 | **G2 · Ordering** | **Decided.** Strict FIFO per project. Retries hold their place. Projects can run in parallel. A failed or partial full scan keeps full coverage due. | **Verification pending.** Test [ordered claims](05-scheduling-and-recovery.md#which-run-is-allowed-to-write) through delayed delivery, retries and pause. Keep both manual IDs. After resume or scope change, require the next scheduled full scan even after manual success. |
 | **G3 · External results** | **Outside v1.** No external scanners, imported reports or vulnerability feeds. | No v1 work remains. Scheduled and manual reviews follow [the same source path](02-projects-evidence-and-findings.md#from-a-public-repository-to-a-citation). |
 | **G4 · Review inputs** | **Decided.** Allow read-only source, the optional project threat model and relevant earlier findings. Require current source citations. | **Verification pending.** Run the [input tests](07-public-repositories-and-local-review-data.md#verifying-what-reaches-each-reader) and compare [first and repeat reviews](10-operations-and-evaluation.md#first-reviews-and-repeat-reviews). Reject cross-project data and execution. A required model call cannot be skipped. |
 
 ### G1 and G2 / One recovery and ordering test
 
-Accept scheduled run 41, then manual runs 42 and 43. Deliver 43 and 42 first. Neither may start. Recover 41 under a new task ID and force a retry. Let a second project run during backoff. Verify that 41 keeps its budget and commits once, then 42 and 43 start in sequence. Record run, task, attempt and event IDs.
+Accept scheduled run 41, then manual runs 42 and 43. Attempt to start 43 and 42 first. Neither may claim the project. Replace the worker during an Activity retry for 41. Let a second project run during backoff. Verify that 41 keeps its budget and commits once, then 42 and 43 start in sequence. Record the application run ID, Workflow ID, Activity ID and attempt.
 
 **API scope · G16** · The [19 operations](#g16-the-v1-api-contract) cover the four browser views and local automation. The contract review and the remaining live checks are summarized together.
 
@@ -72,6 +72,8 @@ The service keeps review results local. G10 defines the [shared contract tests](
 
 Add these offline tests for the [report records](04-data-model.md#review-documents). They are separate from the four existing contract fixtures and still need implementation.
 
+For integration, publish each valid case to MongoDB, stop the worker and Temporal, and read the report through a fresh API process without a report directory. Compare the JSON to the original typed values: schema version, all 13 document keys, register links, evidence paths and lines, group membership, gaps and counts. Repeat publication after a lost acknowledgment. Require identical content and one manifest. Reject a conflicting second write.
+
 | Case | Expected result |
 | :---- | :---- |
 | **No observations** | Produce all 13 documents, progress, register and navigation. Explain the scope and controls. Empty indexes and recommendations agree with the summary. |
@@ -92,11 +94,11 @@ Add these offline tests for the [report records](04-data-model.md#review-documen
 | **Project history** | Keep all configuration, schedule and threat model revisions. Keep engine versions for scans. Preserve all runs, including failures, partial reviews and skips. Retain scope, [inventory decisions](#g13-source-inventory-and-map-quality), unit outcomes, coverage and gaps. |
 | **Review history** | Keep claims, evidence references, assessments, [review documents](12-standard-review-documents.md), held or refuted drafts, queue decisions, verifications and every finding event. Record model, prompt and policy versions. Resolving a finding never removes its history. |
 | **Operational data** | Keep retry state until work settles. Retain routine diagnostics for 30 days and request replay keys for 24 hours. Store review results separately so cleanup cannot erase a decision or its evidence. |
-| **Source and prompts** | Discard working copies after use. Keep repository IDs, commits, paths, lines and digests. Do not archive source trees or raw conversations. Flag unavailable source and preserve the original citation. |
+| **Source and prompts** | Discard working copies after use. Keep repository IDs, commits, paths, lines and digests. Do not archive source trees or raw conversations in reports. Protect [Activity payloads](06-agent-led-security-review.md#durable-agent-execution) and limit closed Workflow retention independently. |
 
 ### What the infrastructure operator owns
 
-The operator schedules, protects, monitors and restores [MongoDB backups](https://www.mongodb.com/docs/manual/core/backups/). Capture application and Schedex collections at one consistent point. The application provides no backup job or backup API.
+The operator protects [MongoDB backups](https://www.mongodb.com/docs/manual/core/backups/) and Temporal persistence separately. For a coordinated backup, pause dispatch, stop accepting writes and drain workers before taking snapshots. Restore with workers stopped. Compare open Workflows with unfinished MongoDB runs before resuming. Resolve mismatched generations and missing starts using the [recovery rules](05-scheduling-and-recovery.md#which-run-is-allowed-to-write). Never reissue a completed review to rebuild history. The application provides no backup API.
 
 ### Suggested operator targets and acceptance tests
 
@@ -108,7 +110,7 @@ The operator schedules, protects, monitors and restores [MongoDB backups](https:
 
 ## G12. Scheduling on a single host
 
-**Decided for v1.** Deploy on one host. Start with one worker, three Schedex task slots and one model request at a time. Make the model limit configurable across the installation. All reviews share it. Each review has its own resource budget.
+**Decided for v1.** Deploy on one host. Start with one Temporal worker and one model request at a time. Make the model limit configurable across the installation. All reviews share it. Each review has its own resource budget.
 
 ### How the worker shares capacity
 
@@ -264,19 +266,19 @@ Keep project reports and dismissed observations in the project history. Defer de
 
 ### What still needs a live test
 
-Exercise all 19 operations over HTTP. Run the [two-worker recovery tests](05-scheduling-and-recovery.md#verifying-the-schedex-handoff) on MongoDB with Schedex, restore a backup and measure fairness under load. Use the [curated projects](#g13-source-inventory-and-map-quality) and [paired evaluation](10-operations-and-evaluation.md#does-the-second-pass-earn-its-cost) to measure map quality and the effect of a second reader.
+Exercise all 19 operations over HTTP. Run the [two-worker recovery tests](05-scheduling-and-recovery.md#recovery-tests) with MongoDB and Temporal, restore a backup and measure fairness under load. Use the [curated projects](#g13-source-inventory-and-map-quality) and [paired evaluation](10-operations-and-evaluation.md#does-the-second-pass-earn-its-cost) to measure map quality and the effect of a second reader.
 
 **Release decision** · The design questions are settled. Use the [release checks](10-operations-and-evaluation.md#release-checks-for-a-trusted-host) and pilot results to decide whether the implementation is ready.
 
 ## Delivery sequence
 
-Build the engine with the CLI first. Prove that the same inputs travel through both hosts before adding scheduled operation and the web interface.
+The standalone harness supports engine development. The first application milestone includes [both local services](../README.md#local-development), scheduled reviews and the read-only report UI. The later stages add full v1 features.
 
 | Stage | Deliverable | Exit test |
 | :---- | :---- | :---- |
 | **1 · Standalone** | Deliver canonical types, [engine contract](03-architecture-and-standalone-review.md#the-review-engine-contract), runtime, CLI, fixtures and the reference engine. | Pass the [first five issues](#first-milestone-and-acceptance-tests) without backend services. Compare two builds. Separate live model results from fixture tests. |
-| **2 · Hosted backend** | Bind the runtime to MongoDB, the HTTP API and Schedex. Use a fake engine for recovery tests. | Pass [G10 round trips](#g10-canonical-models-and-shared-fixtures) and the [G1 and G2 tests](#v1-decisions-and-release-checks). Interrupt two workers. Preserve FIFO, leases, attempts and deadlines. |
-| **3 · Integration** | Exercise G4 with a local model. Change the threat model and repeat. Add scheduling, pause, resume, rechecks and the review queue. | Verify all 19 operations, both G5 actions, [G6 confirmation](09-web-interface-and-api.md#confirming-a-verified-fix), clock changes and [engine rollback](03-architecture-and-standalone-review.md#testing-and-replacing-the-engine). |
+| **2 · Local MVP** | Schedule fixed projects with Temporal. Run the engine, save reviews in MongoDB and serve them through the read-only API and UI. | Pass the [report round trips](#report-acceptance-cases) and scheduled [recovery tests](05-scheduling-and-recovery.md#recovery-tests) with scripted inference. Open a saved review without Temporal. |
+| **3 · Integration** | Exercise G4 with a local model. Change the threat model and repeat. Add manual runs, pause, resume, rechecks and the review queue. | Verify all 19 operations, [G1 and G2 ordering](#v1-decisions-and-release-checks), both G5 actions, [G6 confirmation](09-web-interface-and-api.md#confirming-a-verified-fix), clock changes and [engine rollback](03-architecture-and-standalone-review.md#testing-and-replacing-the-engine). |
 | **4 · Frontend** | Deliver four views. Test mock HTTP, then the real API. Run the reviewer pilot. | Measure [map quality](#g13-source-inventory-and-map-quality), [fairness](#g12-scheduling-on-a-single-host), [checker value](10-operations-and-evaluation.md#does-the-second-pass-earn-its-cost), reviewer time and cost. Report gaps after budget exhaustion. |
 | **5 · Release** | Ship migrations, instructions, license inventory and a demonstration. | Install on a clean host, perform an [operator restore](#g11-review-history-and-backups) and meet the [release checks](10-operations-and-evaluation.md#release-checks-for-a-trusted-host). |
 
@@ -292,7 +294,7 @@ Accept a scan with build A. Change the default to B before a retry. The retry us
 
 ## First milestone and acceptance tests
 
-An engineer can edit the review engine, run it against controlled local inputs and evaluate the change without Docker, FastAPI, Schedex, MongoDB or frontend setup. These are the first five implementation issues.
+An engineer can edit the review engine, run it against controlled local inputs and evaluate the change without Docker, FastAPI, Temporal, MongoDB or frontend setup. These are the first five implementation issues.
 
 ### 01 / Package the shared contracts
 

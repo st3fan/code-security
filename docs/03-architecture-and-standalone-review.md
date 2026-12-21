@@ -6,16 +6,16 @@
 
 One Python workspace supports [standalone development](#run-the-engine-from-the-command-line) and hosted operation. The CLI and worker load the same engine and runtime. The browser talks only to the API. A trusted local provider may run on a separate machine.
 
-**First milestone** · Run the engine, replay an example and compare builds using the [standalone tests](11-decisions-and-delivery-plan.md#first-milestone-and-acceptance-tests). The first hosted milestone then exercises the [dispatch test](05-scheduling-and-recovery.md#verifying-the-schedex-handoff) with [Schedex 0.5.0](https://pypi.org/project/schedex/) and a MongoDB replica set.
+**First milestone** · Use [standalone tests](11-decisions-and-delivery-plan.md#first-milestone-and-acceptance-tests) to develop the engine offline. The first application uses [local Temporal and MongoDB](../README.md#local-development) for scheduled reviews and a read-only report UI. Manual commands and triage below belong to full v1.
 
 ### Decisions for v1
 
 | Concern | Choice | Why it fits |
 | :---- | :---- | :---- |
-| **Runtime** | Python 3.14, [uv](https://docs.astral.sh/uv/concepts/projects/sync/) | A shared type system for HTTP, stored documents and model output. Commit the lockfile and build from it. |
+| **Runtime** | Python 3.15, [uv](https://docs.astral.sh/uv/concepts/projects/sync/) | A shared type system for HTTP, stored documents and model output. Commit the lockfile and build from it. |
 | **Web and API** | HTML, CSS, JavaScript, FastAPI and Uvicorn | Four views use the [same JSON API](#the-frontend-uses-only-http) as local clients. Ship static assets alongside the API. |
-| **Storage** | MongoDB, async PyMongo | Commit the run and job together on a replica set. The run record is authoritative across retries. |
-| **Scheduling** | Schedex, async PyMongo | Schedex schedules and delivers tasks and manages leases. The application deduplicates effects and reconciles stalled runs every five minutes. |
+| **Storage** | MongoDB, async PyMongo | A replica set supports atomic publication of the report reference and run outcome. |
+| **Scheduling** | Temporal, [Python SDK](https://github.com/temporalio/sdk-python) | Schedules trigger dispatch. Workflows resume after worker restarts. Activities isolate I/O and retryable operations. |
 | **Review engine** | Pydantic AI and Pydantic Evals | Implement the [Python interface](#the-review-engine-contract) in a separate package. Evaluate alternatives with the same inputs and limits. |
 | **Delivery** | uv, pytest, Docker Compose | Install the CLI independently. Package the hosted application in one image and test it on a replica set. |
 
@@ -27,36 +27,17 @@ A fresh review requires inference. Scripted responses and replay test behaviour.
 
 ## Hosted component boundaries
 
-The hosted backend owns each run. The worker calls the same [review runtime](#one-runtime-for-two-hosts) as the standalone CLI. Both backend processes use one image and share MongoDB.
+The worker calls the same [review runtime](#one-runtime-for-two-hosts) as the standalone CLI. The local MVP has two independent paths: the API reads reports from MongoDB, while the worker polls Temporal and saves review results in MongoDB.
 
-![The API serves clients while the worker connects the review engine to public GitHub and the local model.](images/hosted-components.png)
-
-<details>
-<summary>Mermaid source</summary>
-
-```mermaid
-flowchart TD
-    F["Frontend and clients"] -->|HTTP /v1| A["FastAPI"]
-    A -->|State and jobs| D["MongoDB"]
-    A -->|Metadata| G["Public GitHub"]
-    subgraph W["Backend worker"]
-        H["Worker host"] -->|Typed request| E["Review engine"]
-        E -->|Typed result| H
-    end
-    H <-->|Jobs and results| D
-    H -->|Pinned source| G
-    H -->|Inference| M["Local model"]
-```
-
-</details>
+![The browser reads MongoDB reports through FastAPI. The worker polls Temporal, reads public GitHub, calls the configured model and stores results.](images/hosted-components.svg)
 
 ### Frontend and API
 
-Serve the [browser files](#the-frontend-uses-only-http) and `/v1` on the same origin. Uvicorn runs FastAPI. An API command can validate public repository metadata, save a run and enqueue a job. It returns the run ID without loading an engine. The API works with the frontend absent.
+Serve the [browser files](#the-frontend-uses-only-http) and `/v1` on the same origin. Uvicorn runs FastAPI. The MVP reads validated report records without loading an engine or connecting to Temporal. The API works with the frontend absent.
 
 ### Backend worker
 
-The Schedex [worker pool](https://schedex.readthedocs.io/en/latest/executor.html) leases jobs. The worker pins source, supplies budgets and calls the shared runtime to plan and validate work. It matches findings, finalizes coverage and commits history. Keep lease renewal asynchronous.
+The Python worker registers [Workflows and Activities](05-scheduling-and-recovery.md). It pins source, supplies budgets and calls the shared runtime to plan and validate work. It matches findings, finalizes coverage and commits history. Worker replacement leaves recorded agent steps intact.
 
 ### Review engine
 
@@ -76,14 +57,14 @@ Keep `backend/`, `frontend/` and `engines/` separate. Package the domain, engine
 | `codesec.application` | Own transactions, plan revisions, accepted results and finding decisions. Invoke the shared runtime for validation and coverage. |
 | `codesec.domain` | Own canonical Pydantic types and pure rules for matching, transitions, deadlines and coverage. Keep infrastructure imports out. |
 | `codesec.storage` | Map domain types to versioned BSON. Manage indexes, migrations, conditional writes and transaction retries. |
-| `codesec.jobs` | Adapt Schedex delivery, lease renewal and retry handling to backend commands. |
+| `codesec.jobs` | Register the Temporal Schedule, Workflows and Activities. Keep database and provider clients outside Workflow code. |
 | `codesec.adapters` | Handle GitHub metadata, snapshots, scoped reads and metered model calls. |
 | `codesec.review_contract` | Publish the internal protocol and request and result types as a small package. Depend only on the domain package, Pydantic and the standard library. |
 
 ### Trace a manual command
 
 1. **Accept.** Post to `/v1/projects/orders/runs` with JSON and an `Idempotency-Key`. Fingerprint the method, path and canonical JSON.
-2. **Commit.** Check for replay. Pin project, threat and engine revisions. Allocate the project sequence, insert R-93, enqueue `scan_project` as `scan:R-93` and save the response atomically.
+2. **Commit.** Check for replay. Pin project, threat and engine revisions. Allocate the project sequence, insert queued run R-93 and save the response atomically. [Dispatch](05-scheduling-and-recovery.md#from-a-deadline-to-a-scan) starts `review:R-93` after commit when it reaches the front of the queue.
 3. **Reply.** Return `202 Accepted` with a summary and `Location: /v1/runs/R-93`. Pin commits and prior findings at first execution. Preserve them on retries.
 4. **Replay.** Return the original response for identical requests within 24 hours. Changed input with the same key yields `409`. A concurrent duplicate can receive `409 in_progress`.
 
@@ -171,7 +152,7 @@ flowchart TD
 
 `codesec.review_runtime` builds the sorted inventory, reconciles the proposed map, validates unit answers against actual reads and calculates coverage. Both hosts use the same rules for exclusions, missing evidence, limits and duplicate results.
 
-The runtime emits progress events for unit starts, completions, gaps and usage. The CLI displays them in the terminal. The worker persists accepted changes in the run. Only a validated result can complete a unit.
+The runtime emits progress events for unit starts, completions, gaps and usage. The CLI displays them in the terminal. The worker saves progress separately and links it from the [scan document](04-data-model.md#scan-document-and-workflow-result). Only a validated result can complete a unit.
 
 Both hosts use the runtime to assemble the [standard documents](12-standard-review-documents.md) from validated assessment notes, proposals, evidence, inventory and coverage. Only the worker can add hosted identities and decisions. Rendering the saved report requires no model, source checkout or network connection.
 
@@ -180,14 +161,14 @@ Both hosts use the runtime to assemble the [standard documents](12-standard-revi
 | Responsibility | Standalone CLI | Hosted worker |
 | :---- | :---- | :---- |
 | **Inputs** | Local Git snapshot or synthetic fixture. Optional context files. | Public repositories, pinned revisions and project history. |
-| **Execution** | One invocation with a local budget. Scripted inference or an explicit local provider. | Schedex delivery, retries, fair scheduling and shared model capacity. |
+| **Execution** | One invocation with a local budget. Scripted inference or an explicit local provider. | Temporal Workflows, Activity retries, fair scheduling and shared model capacity. |
 | **Results** | Write the report bundle and proposed findings. Return a process status. | Finalize coverage, match identities and commit the report and history in MongoDB. |
 
 **Dependency rule** · Neither the engine nor the runtime imports a host. The runtime depends on the domain and protocol packages. Only the hosts load implementations and connect external resources.
 
 ## Run the engine from the command line
 
-The proposed CLI runs the installed engine without starting a server or calling the hosted API. From the development workspace, pass a local checkout path to `test`. The Orders example uses bundled fixture data instead.
+The proposed CLI runs the installed engine without starting a server or calling the hosted API. It produces standalone exports for development. The application never reads these files to populate review history. From the development workspace, pass a local checkout path to `test`. The Orders example uses bundled fixture data instead.
 
 ### Test, replay and evaluate
 
@@ -297,7 +278,7 @@ Worker and CLI startup code load the installed engine through the same registry.
 | Test target | What to run | Failure condition |
 | :---- | :---- | :---- |
 | **Imports** | Install the contract with the domain package. Install the reference engine in a separate environment without the backend. | The contract imports an engine, or the engine imports FastAPI, job handlers, storage or application code. |
-| **Engine alone** | Supply fixture source and scripted inference. Test the map, all unit kinds, empty results, missing input and cancellation. Disable network access. | A test needs a live model, GitHub, MongoDB, Schedex or an API server. |
+| **Engine alone** | Supply fixture source and scripted inference. Test the map, all unit kinds, empty results, missing input and cancellation. Disable network access. | A test needs a live model, GitHub, MongoDB, Temporal or an API server. |
 | **Backend alone** | Inject a deterministic fake engine. Simulate invalid citations, wrong unit IDs, a timeout, duplicate replies and a late result after cancellation. | Invalid work changes history, earns coverage, bypasses a limit or marks a finding fixed. |
 | **Replacement** | Run the [Orders cases](11-decisions-and-delivery-plan.md#g10-canonical-models-and-shared-fixtures) through the host with two compatible implementations using controlled inputs. | Replacing the engine requires a change to the frontend, HTTP routes, job handlers or storage layout. |
 

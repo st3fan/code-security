@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 300" width="760" height="300" font-family="system-ui, sans-serif" text-anchor="middle">
+  <title>Local review and reporting paths</title>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0L10 5L0 10Z" fill="#00695e"/>
+    </marker>
+  </defs>
+  <rect width="760" height="300" rx="12" fill="#f2f6f5"/>
+  <g fill="white" stroke="#a0c4c0">
+    <rect x="22" y="22" width="174" height="50" rx="7"/>
+    <rect x="293" y="22" width="174" height="50" rx="7"/>
+    <rect x="564" y="22" width="174" height="50" rx="7"/>
+    <rect x="22" y="150" width="174" height="50" rx="7"/>
+    <rect x="564" y="150" width="174" height="50" rx="7"/>
+    <rect x="564" y="228" width="174" height="50" rx="7"/>
+    <rect x="293" y="150" width="174" height="128" rx="7" fill="#00695e"/>
+  </g>
+  <g font-size="16" font-weight="600" fill="#102d3d">
+    <text x="109" y="53">Review UI</text><text x="380" y="53">FastAPI</text><text x="651" y="53">MongoDB</text>
+    <text x="109" y="181">Temporal</text><text x="651" y="181">Public GitHub</text><text x="651" y="259">Selected model</text>
+    <text x="380" y="191" fill="white">Python worker</text><text x="380" y="245" fill="white">Review Engine</text>
+  </g>
+  <g fill="none" stroke="#00695e" stroke-width="1.6" marker-end="url(#arrow)">
+    <path d="M196 47H292"/><path d="M467 47H563"/><path d="M293 175H197"/>
+    <path d="M380 150V112H651V73"/><path d="M467 175H563"/><path d="M467 253H563"/>
+  </g>
+  <g font-size="13" fill="#214353">
+    <text x="244" y="38">HTTP</text><text x="515" y="38">Read</text><text x="244" y="166">Poll</text>
+    <text x="515" y="102">Save progress and reports</text><text x="515" y="166">Read</text><text x="515" y="244">Infer</text>
+  </g>
+</svg>

@@ -10,6 +10,8 @@ The [review documents](12-standard-review-documents.md) explain what the team ca
 
 ### The hosted application
 
+The [local MVP](../TECHNOLOGY.md#local-application) starts with fixed projects, Temporal scheduling and read-only access to MongoDB reports. The full v1 design below adds manual requests, configuration and human decisions.
+
 | Capability | Behaviour a reviewer can verify |
 | :---- | :---- |
 | **Configure** | Choose public primary and supporting repositories. Set a daily slot and a weekly full day. Add a local threat model if available. |
@@ -62,7 +64,7 @@ The [frontend](03-architecture-and-standalone-review.md#the-frontend-uses-only-h
 
 | Earlier assumption | Decision for the consolidated design |
 | :---- | :---- |
-| **Go application and custom leases** | Use Python 3.14, FastAPI, Pydantic AI, Schedex and MongoDB. The example project uses Go. G1 requires [recovery testing](05-scheduling-and-recovery.md#verifying-the-schedex-handoff). |
+| **Go application and custom leases** | Use Python 3.15, FastAPI, Pydantic AI, Temporal and MongoDB. The example project uses Go. G1 requires [recovery testing](05-scheduling-and-recovery.md#recovery-tests). |
 | **Private repository access** | Both repository modes require [public visibility](02-projects-evidence-and-findings.md#from-a-public-repository-to-a-citation). No GitHub App, installation token or repository secrets. The local API has no accounts, roles or authentication. |
 | **Broad administration in the UI** | Use Findings, Needs Review and Runs, plus a finding detail page. Promote, dismiss, resolve and reopen from the browser. Manage projects through the 19-operation API. |
 | **All overlapping requests merge** | Process scans and reassessments in strict FIFO order per project. Keep distinct manual requests. Only missed scheduled slots combine. Retries keep their place. Other projects can run concurrently. |

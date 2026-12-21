@@ -2,6 +2,8 @@
 
 [Design index](README.md) / Code Security v1.20
 
+The [MVP](../TECHNOLOGY.md#local-application) opens each review at its executive summary. FastAPI serves progress, coverage, evidence and [published documents](04-data-model.md#publishing-a-review) from MongoDB. No Temporal connection or report directory is needed to read them. The inbox and write operations below belong to full v1.
+
 ## Findings inbox
 
 Start on Open findings. Use the [HTTP client](03-architecture-and-standalone-review.md#the-frontend-uses-only-http) for all four views. The project selector applies to Findings, [Needs Review](#needs-review) and Runs. Show the unfiltered pending count on the badge.
