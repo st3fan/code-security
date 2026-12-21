@@ -34,7 +34,7 @@ A delivery retry may repeat part of the same run. A later scheduled scan asks a 
 
 1. **Match the inputs.** Recheck visibility and repository ID. Match the [file list](11-decisions-and-delivery-plan.md#g15-file-selection-and-review-order), configuration, policy, schema, `packetDigest` and [engine identity and build](03-architecture-and-standalone-review.md#testing-and-replacing-the-engine). Keep [profiles](11-decisions-and-delivery-plan.md#g14-optional-independent-verification), providers and models fixed. Never reuse results across runs.
 2. **Check the result.** Reuse only a saved, validated result for that exact step. Reject output with missing citations or an incomplete required check. A timeout cannot stand in for a completed reading.
-3. **Commit once.** Verify the active attempt and unit ID. A replay can reuse a validated result for the same inputs. It cannot increment the completed count again, add an observation, refresh a date or append another decision.
+3. **Commit once.** Verify the [active execution generation](05-scheduling-and-recovery.md#which-run-is-allowed-to-write) and unit ID. A replay can reuse a validated result for the same inputs. It cannot increment the completed count again, add an observation, refresh a date or append another decision.
 
 ### Keep the review snapshot stable
 

@@ -8,7 +8,9 @@ One run owns one set. In a project with several repositories, identify each repo
 
 ## What a reviewer receives
 
-The [standalone report](03-architecture-and-standalone-review.md#local-inputs-and-report-files) opens at `report.md`. It serves as the review README. Link to progress, the register, all 13 documents and each observation and group. Show the run ID, scope, outcome and any reporting errors before the links. The [local MVP](../TECHNOLOGY.md#review-data) presents the same contents from validated JSON.
+The [local MVP](../TECHNOLOGY.md#review-data) opens the executive summary using [versioned MongoDB records](04-data-model.md#publishing-a-review) served as JSON. Link to progress, the register, all 13 documents and each observation and group. Show the run ID, scope, outcome and any reporting errors before the links.
+
+The filenames below describe the optional [standalone export](03-architecture-and-standalone-review.md#local-inputs-and-report-files), which opens at `report.md`. Use the names without `.md` as document keys in the application. No Markdown files are required to store or display a review.
 
 Keep `00-progress.md` and `observation-register.md` alongside the numbered documents. Progress identifies the commits, provider, model, prompt revision, optional context and its availability, current stage, completed work, blockers and next step. The register tracks concerns as they arise. Neither belongs in the finding count.
 

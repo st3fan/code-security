@@ -268,11 +268,17 @@ On repeat scans, update the pending item in place. A later supported rating can 
 
 ## How the worker calls the engine
 
-The worker invokes the [shared runtime](03-architecture-and-standalone-review.md#one-runtime-for-two-hosts). The default engine uses one Pydantic AI reader. A project can opt into a fresh checker for [selected claims](#when-a-second-reading-is-required). Prompts and conversations stay inside the engine.
+The worker invokes the [shared runtime](03-architecture-and-standalone-review.md#one-runtime-for-two-hosts). The default engine uses one Pydantic AI reader. A project can opt into a fresh checker for [selected claims](#when-a-second-reading-is-required).
 
-### Reuse the Schedex handlers
+### Durable agent execution
 
-| Existing handler | Responsibility |
+Configure the worker's Pydantic AI `Agent` with [TemporalDurability](https://ai.pydantic.dev/durable_execution/temporal/). Declare the agents on `PydanticAIWorkflow` and register `PydanticAIPlugin` on the Temporal client. Run the agent loop in Workflow code. Model requests and supported tools run as Activities so a worker can replay completed steps individually. The offline CLI uses the same engine without the durability capability.
+
+Use stable agent and model identifiers. Replay representative histories before changing Workflow code and keep compatible workers for in-flight runs. Bound each conversation to a review unit. Pass IDs for bulk data and checkpoint accepted units in MongoDB. For large reviews, use Continue-As-New between units before approaching history limits. Carry the same application run ID, pinned inputs and remaining budget forward.
+
+Activity arguments and results can persist in Temporal history, including model messages and tool output. Minimize excerpts, bound payloads and restrict access to history, the Temporal UI and backups. Resolve provider credentials inside Activities. Never pass them through the Workflow. Do not copy raw conversations to the review report or diagnostics.
+
+| Work | Responsibility |
 | :---- | :---- |
 | `scan_project` | Pin inputs. Use the runtime to reconcile the proposed map and validate component results and rechecks. Save units, check [fix evidence](#how-the-agent-verifies-a-fix) and finalize coverage. |
 | `review_finding` | Call `review_unit` for an independent check with the pinned profile and fresh context. Withhold earlier verdicts. An `EvidenceCheck` cannot confirm a repair. |
@@ -280,7 +286,7 @@ The worker invokes the [shared runtime](03-architecture-and-standalone-review.md
 
 ### Keep review steps durable
 
-Store the engine ID, build, interface revision, model, prompt and policy versions, input digest, evidence, threat revision, earlier finding versions and usage with the run and its units. Keep this [history](11-decisions-and-delivery-plan.md#g11-review-history-and-backups) after jobs expire. Only the backend changes plans and coverage.
+Store the engine ID, build, interface revision, model, prompt and policy versions, input digest, evidence, threat revision, earlier finding versions and usage with the run and its units. Keep this [history](11-decisions-and-delivery-plan.md#g11-review-history-and-backups) in MongoDB after Temporal history expires. Only the backend changes plans and coverage.
 
 ### Bound each conversation
 
@@ -333,7 +339,7 @@ Give the engineering team one answer at project level, even when there are no ne
 
 **Review coverage** counts completed units by kind. The [run detail](09-web-interface-and-api.md#reading-coverage-from-the-api) lists each gap and reason. The missing code blocks U-3. A pending human decision about O-27 has no effect on coverage.
 
-Store the summary and [standard documents](12-standard-review-documents.md#example-from-orders) by run in `project_reviews`. The [Runs view](09-web-interface-and-api.md#runs-and-coverage) keeps `newFindings` and `newObservations` separate. Neither counter includes register rows, groups or assurance work. Later decisions change the pending total and leave the documents and historical counts intact.
+Link the summary and [standard documents](12-standard-review-documents.md#example-from-orders) through the [published manifest](04-data-model.md#publishing-a-review) in `project_reviews`. The [Runs view](09-web-interface-and-api.md#runs-and-coverage) keeps `newFindings` and `newObservations` separate. Neither counter includes register rows, groups or assurance work. Later decisions change the pending total and leave the documents and historical counts intact.
 
 ## How the agent verifies a fix
 
