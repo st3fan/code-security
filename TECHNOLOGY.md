@@ -4,7 +4,7 @@
 
 Run Code Security from a Git checkout with Python 3.14, type annotations and uv. Commit the lockfile. For the MVP, keep the project list and review schedule in Python. Run periodic reviews locally without a separate job service.
 
-Serve a read-only UI with FastAPI, Uvicorn and plain HTML, CSS and JavaScript. Bind to loopback only. Show projects, run history, progress, coverage gaps and observations with their evidence. The MVP has no accounts, authentication, project administration or triage actions.
+Serve a read-only UI with FastAPI, Uvicorn and plain HTML, CSS and JavaScript. Bind to loopback only. Show projects, run history, progress, coverage gaps and observations with their evidence. Open each review at its executive summary. Link the recommendations, supporting chapters and checks even when the review has no findings. The MVP has no accounts, authentication, project administration or triage actions.
 
 ## Review Engine
 
@@ -18,9 +18,13 @@ Use Pydantic AI with a provider and model selected for each run. Local inference
 
 Store each run in its own local directory under the project ID. Use versioned JSON validated with Pydantic as the source of truth. Keep completed runs immutable. The MVP needs no database.
 
+Every full or changed review includes the [13 standard documents](docs/12-standard-review-documents.md), progress and an observation register. Store the [report records](docs/04-data-model.md#review-documents) alongside the run, inventory, observations and coverage. Generate the human-readable documents from these records. Keep the report within the run directory and outside the reviewed checkout.
+
 Adapt V4's output instructions to JSON. Keep IDs, ratings, evidence locations, register entries, group membership, duplicate links and reconciliation results structured. Narrative fields may contain Markdown. The UI must not parse Markdown or YAML to recover data. Render model text as untrusted content.
 
 Record the reviewed commit, prompt revision, provider, model, knowledge base availability, progress and incomplete work. Preserve the distinction between observations and groups. Count each canonical observation once and keep severity, confidence, engineering value and effort separate.
+
+Capture concerns while assessing each area. Link each to an observation or explain the exclusion. Group related work in a second pass before deriving recommendations and summary counts. Keep assurance improvements visible even when no direct security impact is established.
 
 ## Testing and quality
 

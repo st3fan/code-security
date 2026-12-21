@@ -33,6 +33,8 @@ The engine proposes a map of responsibilities and links. The backend checks it a
 
 The backend hands out files in the planned order. The agent compares earlier claims with current code, explains what changed and cites the evidence for each fact. The threat model guides impact assessment.
 
+Capture [assessment notes](04-data-model.md#review-documents) as each component is read. Record working controls, limitations and open decisions even when there is no proposal. Link substantive concerns to the register while their evidence is available. The seven assessment chapters organize the results. They leave room for project-specific areas.
+
 ### 3 Check selected claims when enabled
 
 When the [project policy](#when-a-second-reading-is-required) requires it, start a fresh reading of the exact claim, current references and labelled assumptions. Withhold earlier verdicts and the draft rating. This step uses the same review budget.
@@ -40,6 +42,8 @@ When the [project policy](#when-a-second-reading-is-required) requires it, start
 ### 4 The backend reconciles and records
 
 The backend checks citations, context and required verdicts. It matches stable identities, publishes supported findings and routes eligible unrated observations to [Needs Review](#when-an-observation-needs-a-severity). It retains unsupported drafts and earlier decisions.
+
+Then [reconcile the register and group related work](12-standard-review-documents.md#from-a-chapter-to-a-decision) across components. Prepare recommendations and the executive summary from the reconciled set. This reporting step runs with either verification setting and adds no review unit. A newly identified security concern must go through the same evidence and routing checks as any other proposal.
 
 ## A project map built from code
 
@@ -329,7 +333,7 @@ Give the engineering team one answer at project level, even when there are no ne
 
 **Review coverage** counts completed units by kind. The [run detail](09-web-interface-and-api.md#reading-coverage-from-the-api) lists each gap and reason. The missing code blocks U-3. A pending human decision about O-27 has no effect on coverage.
 
-Store the summary by run in `project_reviews`. The [Runs view](09-web-interface-and-api.md#runs-and-coverage) keeps `newFindings` and `newObservations` separate. Later decisions change the pending total and leave both historical counts intact.
+Store the summary and [standard documents](12-standard-review-documents.md#example-from-orders) by run in `project_reviews`. The [Runs view](09-web-interface-and-api.md#runs-and-coverage) keeps `newFindings` and `newObservations` separate. Neither counter includes register rows, groups or assurance work. Later decisions change the pending total and leave the documents and historical counts intact.
 
 ## How the agent verifies a fix
 

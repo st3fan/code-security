@@ -43,6 +43,12 @@ In `/projects/orders/runs?run=R-92`, `run` selects a row. Fetch `GET /v1/runs/R-
 
 Stop polling on a terminal result. The observation link filters the current queue by run. A later human decision leaves R-92 at three of four units.
 
+### Reading a review
+
+In the [read-only MVP](../TECHNOLOGY.md#local-application), open a run at its executive summary. Keep scope, incomplete work and validation warnings visible while navigating the [review documents](12-standard-review-documents.md). Let a maintainer follow an action to its group, individual observation, chapter and source. Show informational improvements separately from concerns awaiting a severity.
+
+The full v1 hosted browser uses only [the 19 API operations](11-decisions-and-delivery-plan.md#g16-the-v1-api-contract). Its Runs view shows the existing coverage and result counts. Keep the full documents in local project history and render them on the trusted host. Do not serve the results directory as static frontend files.
+
 ## Resolve and reopen
 
 On the finding detail page, show one inline form at a time beside the evidence. Require a note to resolve or reopen. Preserve the original resolution in history. Unrated observations have [their own actions](#needs-review).

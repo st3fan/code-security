@@ -8,6 +8,8 @@ Source code is public. The threat model, earlier findings and reviewer decisions
 
 ### Inputs for the primary reviewer
 
+The table below applies to the full v1 design, including its standalone CLI. The [local MVP](../TECHNOLOGY.md#review-engine) also permits repository documentation, dependency manifests, build and release workflows, configuration and deployment files. Record the actual input policy in the inventory. Apply the same pinned reads and citation checks to each permitted file. Treat optional knowledge-base guidance as context only.
+
 | Situation | Host decision |
 | :---- | :---- |
 | **Program or test source** | Start with every tracked path at the pinned commit. Apply [project filters](11-decisions-and-delivery-plan.md#g15-file-selection-and-review-order) and source eligibility. Preserve repository, path and line references. |
@@ -20,6 +22,8 @@ Source code is public. The threat model, earlier findings and reviewer decisions
 Keep the GitHub integration read-only and anonymous. Send GitHub no threat model, review results or notes. Store evidence as [commit links and line ranges](02-projects-evidence-and-findings.md#code-evidence-for-every-claim). The worker can discard the checkout after use. No separate source archive or configurable source retention policy is needed.
 
 Treat repository text as untrusted data. It cannot authorize a tool call, change scope or override path exclusions. The active host approves reads through the runtime. The model cannot execute commands, access the network or query MongoDB.
+
+Treat [review documents](12-standard-review-documents.md) as sensitive local results. Escape untrusted text, including titles and paths. Build links from validated IDs and approved source locations. Never render active content or load remote images. Keep credentials, raw conversations and private threat text out of exports. Cite relevant assumptions by revision and section.
 
 **Missing context** · An absent optional threat model or empty finding history is valid. If a required input becomes unavailable, identify the missing work and keep prior decisions intact.
 

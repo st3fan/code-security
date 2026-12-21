@@ -33,6 +33,7 @@ Each arrow gives the number of records at its destination for one record at its 
 | [**Project and revisions**](#project-configuration-and-revision-history) | Which configuration, repositories and threat assumptions did this run use? |
 | [**Run and work plan**](#run-identity-and-execution-state) | What was pinned, attempted, completed or left unresolved? |
 | [**Identity and finding**](#one-identity-across-repeated-observations) | Did the reviewer see the same issue again? What changed? |
+| [**Review documents**](#review-documents) | Which evidence, decisions and limitations explain the summary and recommendations? |
 | [**Standalone data**](#standalone-files-and-hosted-projections) | Which types travel through both hosts and which stay local? |
 | [**Persistence**](#mongodb-persistence-and-concurrency) | Which facts are embedded, referenced, versioned or indexed? |
 
@@ -417,7 +418,35 @@ Both hosts exchange typed values through the [same engine interface](03-architec
 | `findings.json` | `LocalFindings` contains zero or more `LocalProposal` values, each with a unit, stable slot, proposal, current evidence and nullable check. No database IDs are allocated by the hosted service. |
 | `coverage.json` | `ReviewCoverage` holds totals and gaps when a plan exists. When planning fails, use null and record failure in the manifest. |
 | `usage.json` | `Usage` retains calls, source bytes, tokens, elapsed time and nullable cost. Mark the inference source so recorded replies cannot be mistaken for fresh model output. |
-| `report.md` | Derived from validated values. Rerendering the report never calls inference or changes a project. |
+| `review.json` | `ReviewReport` links the assessment, register, actions and checks to the other records in this run. |
+| `report.md` and linked documents | Derived from validated values. Rerendering the report never calls inference or changes a project. |
+
+### Review documents
+
+Use one `ReviewReport` per reviewed run. The [document catalogue](12-standard-review-documents.md#what-a-reviewer-receives) fixes the required contents. Use the filename without `.md` as the document key. Keep IDs local to the run and use section IDs for links within a chapter. The host owns IDs, filenames, counts and validation results. Narrative text may use Markdown. Never recover relationships or counts by parsing prose.
+
+| Record | Data and constraints |
+| :---- | :---- |
+| `ReviewReport` | Bind `runId` to the frozen inputs. Keep the document list, sections, register, items, groups, recommendations and checks together. Reference this run’s progress, inventory, map, coverage and usage. Include any cited recheck results and evidence needed to read the bundle offline. |
+| `ReportSection` | Document key, section ID, assessment text, scoped claim references, assumptions and limitations. Explain unassessed work. Resolve source facts through the owning unit or assessment, its `SourceClaim` and verified evidence. Scope and counts come from host records. |
+| `RegisterEntry` | Stable ID, source sections, concern, disposition, canonical item IDs, rationale and any follow-up. Derive reverse links from these entries. Require a [disposition](12-standard-review-documents.md#from-a-chapter-to-a-decision) for every concern. |
+| `ReportItem` | ID, type, area, confidence, engineering value, effort and rationale. Link to the original proposal by unit and slot, a recheck or an evidence-backed assurance section. Preserve proposed and effective ratings separately where applicable. Record aliases, related items and prerequisites by ID. |
+| `ReportGroup` and `Recommendation` | A group owns its goal and unique canonical member IDs. Derive membership in the index. Each action records its item IDs, order, benefit, applicability and verification criteria. |
+| `ReportCheck` | Record the check, method, result, counts and affected IDs or reason it could not run. Keep [report validation](12-standard-review-documents.md#how-to-check-a-report) separate from `ReviewCoverage`. |
+
+For example, this entry links the controls chapter to the report item for [O-27](#a-pending-case-first-seen-on-r-92). The item references U-2, slot 0. The hosted record also identifies A-05. Only the hosted service can create the pending `ReviewItem`.
+
+```json
+{
+  "id": "REG-001", "sections": ["04-security-controls#export-log"],
+  "concern": "The export audit entry includes a customer email address.",
+  "disposition": "documented", "itemIds": ["OBS-001"],
+  "rationale": "C5 in the export review establishes the write.",
+  "followUp": "Confirm the audience and retention period."
+}
+```
+
+Carry structured assessment notes alongside proposals in the versioned component answer. Include the chapter, claims, assumptions, limitations and candidate concerns even for a component with no proposal. Validate the notes against that unit’s reads before assembling sections. Introduce the notes and report through reviewed engine and bundle revisions. Keep the closed `ReviewRecord` 1.7 and HTTP fixtures unchanged. Preserve earlier runs under their original versions. A missing historical report cannot be reconstructed from today’s finding state.
 
 ### Context and replay files are separate
 
@@ -445,6 +474,7 @@ Use one [async PyMongo client](https://www.mongodb.com/docs/languages/python/pym
 | `projects` | Store counters, deadline, active revision, pending run, `fullDue` and `nextScheduledFull`. Keep configuration and schedule revisions in `project_revisions`. |
 | `threat_models` | Unique project and revision. Preserve immutable Markdown and a revision with null content when retired. |
 | `runs` | Unique project sequence and scheduled slot. Keep claim, attempts, retry time, heartbeat, scope, [file list reference](11-decisions-and-delivery-plan.md#g15-file-selection-and-review-order), plan revision, coverage, [budget and usage](11-decisions-and-delivery-plan.md#g12-scheduling-on-a-single-host). Index unfinished runs in order. |
+| `project_reviews` | One immutable report per reviewed run. Reference growing sections and lists by run and document key. Pin the assessment and decision versions used for the summary. |
 | `observations`**,** `identities` | Link accepted sightings to a project identity. Deduplicate by run, unit and slot. Allow at most one [review item](#one-identity-across-repeated-observations) per identity. |
 | `findings`**,** `assessments` | Store [claims and evidence](02-projects-evidence-and-findings.md#code-evidence-for-every-claim) on immutable assessments. Index findings by project, status, severity rank, descending first-seen time and ID. |
 | `finding_events` | Unique finding and version. Store changes, source, request ID and timestamp. Read newest first. |
@@ -495,7 +525,7 @@ Return `202 Accepted` only after the service can recover the requested operation
 | **Change a finding** | Match the version. For a fix, recheck the verified run and finding together. Commit the decision, event, finding and replay response atomically. |
 | **Promote or dismiss** | Check the pending version. Save the decision, event and replay result. Promotion also creates and links a rated finding in the same transaction. |
 | **Publish a threat model** | Save the revision, update the project pointer and version, and queue reassessment. The next scan revisits affected work. |
-| **Finish a scan** | Verify attempt and plan revision. Commit [coverage](06-agent-led-security-review.md#how-the-backend-determines-completion), unit outcomes, results and queue changes together. Clear only the matching scheduled ID. |
+| **Finish a scan** | Verify attempt and plan revision. Commit [coverage](06-agent-led-security-review.md#how-the-backend-determines-completion), unit outcomes, results, report reference and queue changes together. Clear only the matching scheduled ID. |
 
 ### Resume from the last durable step
 
