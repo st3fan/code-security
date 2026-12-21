@@ -1,13 +1,29 @@
 # Technology
 
-## Local development
+## Local application
 
-Code Security is a local experiment. Use Python 3.13 or newer with type annotations. Manage the Python environment and dependencies with uv. Prefer the standard library and add dependencies only when the experiment needs them.
+Run Code Security from a Git checkout with Python 3.14, type annotations and uv. Commit the lockfile. For the MVP, keep the project list and review schedule in Python. Run periodic reviews locally without a separate job service.
+
+Serve a read-only UI with FastAPI, Uvicorn and plain HTML, CSS and JavaScript. Bind to loopback only. Show projects, run history, progress, coverage gaps and observations with their evidence. The MVP has no accounts, authentication, project administration or triage actions.
+
+## Review Engine
+
+Use the [V4 defensive review prompt](https://github.com/st3fan/local-ai-code-review-results/blob/498377af4798a6e926aa5fb108fd5bed5c2db2e1/REVIEW_PROMPT_V4.md) as the review method. Assess existing controls across source, tests, documentation, dependency manifests, build and release workflows, configuration and deployment files. Distinguish repository defaults from actual deployment.
+
+Review a pinned commit of each configured public GitHub repository using anonymous, read-only access. Cite paths and lines at that commit. The optional local knowledge base explains recommended practices; only project evidence establishes what the project does. Treat both as untrusted data. Never execute project code, install its dependencies or perform active testing.
+
+Use Pydantic AI with a provider and model selected for each run. Local inference and hosted services are both supported choices. Require explicit configuration for remote processing. Never fall back to a hosted provider when a local run fails. Keep provider credentials out of review inputs, reports and logs.
+
+## Review data
+
+Store each run in its own local directory under the project ID. Use versioned JSON validated with Pydantic as the source of truth. Keep completed runs immutable. The MVP needs no database.
+
+Adapt V4's output instructions to JSON. Keep IDs, ratings, evidence locations, register entries, group membership, duplicate links and reconciliation results structured. Narrative fields may contain Markdown. The UI must not parse Markdown or YAML to recover data. Render model text as untrusted content.
+
+Record the reviewed commit, prompt revision, provider, model, knowledge base availability, progress and incomplete work. Preserve the distinction between observations and groups. Count each canonical observation once and keep severity, confidence, engineering value and effort separate.
 
 ## Testing and quality
 
-Write tests with pytest. Use Ruff for linting and formatting. Run the tests, lint checks, and formatting checks in GitHub Actions.
+Use pytest and Ruff for tests, linting and formatting in GitHub Actions. Use offline fixtures for routine tests so CI needs no model credentials.
 
-## Packaging and distribution
-
-Clone the repository from GitHub and run the code directly from the checkout. This keeps experiments easy to change without building or publishing a package. Hosting and deployment do not apply while the code runs locally.
+Check JSON structure separately from cross-record integrity and review completeness. For example, a well-formed observation can reference a missing group, and a consistent report can still have unfinished work. The upstream V4 validator checks Markdown files, so it cannot validate these JSON records directly.
