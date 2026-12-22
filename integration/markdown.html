@@ -3,7 +3,7 @@
 <title>Review Markdown checks</title>
 <main></main>
 <script type="module">
-  import { coverageGaps, inline, prose } from '../frontend/content.js';
+  import { coverageGaps, evidenceList, evidenceReferences, inline, prose } from '../frontend/content.js';
 
   const main = document.querySelector('main');
   const title = inline('**Check** [`config`](#history)');
@@ -64,8 +64,62 @@ Keep *both* values and **compare** them.
   check(!main.querySelector('a, img, iframe, script, [src], [href], [onerror]'), 'active content');
   check(prose(null) === null && prose('Plain text').textContent === 'Plain text', 'plain fields');
   check(prose('> '.repeat(2500) + 'End').textContent.endsWith('End'), 'deeply nested text');
+
+  const repository = { name: 'example/project', commit: 'a'.repeat(40) };
+  const scan = { runId: 'run-1', request: { repository } };
+  const spans = [
+    { id: 'one', path: 'src/one.py', start: 8, end: 8 },
+    { id: 'two', path: 'docs/é #%?.md', start: 12, end: 19 },
+    { id: 'three', path: 'uv.lock', start: 1, end: 990 },
+  ];
+  const source = {
+    scan: { runId: scan.runId }, request: scan.request,
+    evidence: spans.map((s, i) => ({ id: `E${i + 1}`, path: s.path, line: s.start, excerpt: 'not for display' })),
+    provenance: {
+      reads: { scope: { scan: { runId: scan.runId }, pin: { repository } }, spans },
+      citations: [
+        { id: 'E3', spanId: 'three', extent: 'file' },
+        { id: 'E1', spanId: 'one', extent: 'lines' },
+        { id: 'E2', spanId: 'two', extent: 'lines' },
+      ],
+    },
+  };
+  const refs = evidenceReferences(scan, source);
+  const list = evidenceList(refs, ['E3', 'E1', 'E2', 'E1']);
+  const base = `https://github.com/example/project/blob/${repository.commit}/`;
+  const urls = ['src/one.py?plain=1#L8', 'docs/%C3%A9%20%23%25%3F.md?plain=1#L12-L19', 'uv.lock'].map(p => base + p);
+  const links = [...list.querySelectorAll('a')];
+  check(links.length === 3 && links.every((a, i) => a.href === urls[i]), 'ordered, unique permalinks');
+  check(links[1].querySelector('span').textContent === 'docs/é #%?.md:12–19', 'literal path and inclusive range');
+  check(!list.textContent.includes('not for display') && !list.querySelector('pre'), 'no inline source');
+  check(!evidenceList(refs, []), 'empty evidence');
+
+  const summary = prose('**E2** and `E1`–`E3`. E10 XE1 E2x `E2.py` [E1](#history) ![E2](./unexpected-request)\n\n~~~\nE3\n~~~', 3, refs);
+  main.append(list, summary);
+  const mentions = [...summary.querySelectorAll('a')];
+  check(mentions.length === 3 && mentions.every((a, i) => a.href === urls[[1, 0, 2][i]]), 'only named summary IDs');
+  check(summary.querySelector('code a').textContent === 'E1' && !summary.querySelector('img'), 'Markdown citation');
+  check([...main.querySelectorAll('a')].every(a => a.target === '_blank' && a.relList.contains('noopener') &&
+    a.relList.contains('noreferrer') && a.getAttribute('aria-label').includes('GitHub')), 'private external navigation');
+
+  for (const change of [
+    s => delete s.provenance,
+    s => s.provenance.reads.scope.scan.runId = 'other',
+    s => s.provenance.reads.scope.pin.repository.commit = 'b'.repeat(40),
+    s => s.provenance.citations[1].spanId = 'missing',
+    s => s.provenance.reads.spans[0].end = 7,
+    s => s.evidence[0].path = 'other.py',
+    s => s.evidence[0].path = s.provenance.reads.spans[0].path = '../other.py',
+  ]) {
+    const copy = structuredClone(source);
+    change(copy);
+    const fallback = evidenceReferences(scan, copy);
+    const plain = evidenceList(fallback, ['E1']);
+    check(plain.textContent.includes(copy.evidence[0].path) && !plain.querySelector('a, pre') &&
+      !prose('E1', 3, fallback).querySelector('a'), `unverified location: ${change}`);
+  }
   window.addEventListener('load', () => {
-    check(!performance.getEntriesByType('resource').some(r => r.name.includes('unexpected-request')), 'network');
+    check(!performance.getEntriesByType('resource').some(r => /unexpected-request|github\.com/.test(r.name)), 'network');
     document.title = 'Passed';
   });
 </script>
