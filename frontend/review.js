@@ -251,12 +251,18 @@ function renderReport(report) {
 const active = scan => ['queued', 'running'].includes(scan.state);
 const urlFor = run => `?${new URLSearchParams({ project: projects.value, run })}`;
 
-function renderReview({ scan, report }) {
+function renderReview({ scan, report, execution }) {
+  const details = metadata(scan);
+  if (execution) {
+    const { model } = scan.request.config;
+    const attempts = `${execution.attempts.length} of ${execution.job.plan.budget.requests} attempts`;
+    details.append(el('span', '', icon('progress'), `${model} · ${attempts}`));
+  }
   const heading = el('div', 'heading', el('div', '', el('div', 'row', el('h1', '', 'Security review'),
-    chip(scan.state)), metadata(scan)));
+    chip(scan.state)), details));
   main.replaceChildren(heading);
   nav.replaceChildren();
-  fixture.hidden = scan.request.config.provider !== 'fixture';
+  fixture.hidden = scan.request.config.provider !== 'fixture' && !execution?.simulated;
   if (report) {
     const download = link(`/v1/runs/${scan.runId}`, icon('download'), 'Export JSON');
     download.download = `${scan.runId}.json`;
@@ -269,7 +275,8 @@ function renderReview({ scan, report }) {
       partial: 'Review interrupted before publication.', failed: 'The scan failed before publication.',
       skipped: 'The scan was skipped.', complete: 'This scan has no published report.',
     };
-    main.append(card(title(message[scan.state]), text(`Run ${scan.runId} · ${scan.documents.length} saved records`),
+    main.append(card(title(message[scan.state]), execution?.problem && text(execution.problem),
+      text(`Run ${scan.runId} · ${scan.documents.length} saved records`),
       active(scan) ? text('Checking for updates every 5 seconds.') : more('history', 'Run history')));
   }
   menu.hidden = !report;

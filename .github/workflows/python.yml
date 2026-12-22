@@ -26,4 +26,4 @@ jobs:
       - run: docker compose up -d --wait mongo
       - run: uv run --locked pytest integration/test_storage.py integration/test_api.py
       - run: docker compose up -d --wait temporal
-      - run: uv run --locked pytest integration/test_workflow.py
+      - run: uv run --locked pytest integration/test_workflow.py integration/test_hosted.py

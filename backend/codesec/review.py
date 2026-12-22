@@ -63,8 +63,16 @@ class ReviewInput(ScanValue):
     @model_validator(mode="after")
     def check_source(self) -> Self:
         config = self.request.config
-        if config.provider != "fixture" or config.model != "scripted":
-            raise ValueError("Expected fixture/scripted")
+        if (config.provider, config.model) == ("deepseek", "deepseek-flash"):
+            if (
+                self.provenance is None
+                or not self.evidence
+                or self.provenance.reads.scope.scan != self.scan
+                or self.provenance.reads.scope.pin.repository != self.request.repository
+            ):
+                raise ValueError("Hosted reviews need matching source reads")
+        elif config.provider != "fixture" or config.model != "scripted":
+            raise ValueError("Expected fixture/scripted or an approved hosted model")
         _unique(tuple(e.id for e in self.evidence))
         if not self.evidence and not self.missing:
             raise ValueError("Explain the missing evidence")

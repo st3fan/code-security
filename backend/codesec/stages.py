@@ -1,4 +1,4 @@
-"""V4 stages 1–5, adapted for structured proposals and scripted inference."""
+"""V4 stages 1–5, adapted for structured proposals."""
 
 from datetime import timedelta
 
@@ -8,6 +8,7 @@ from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
 from temporalio.common import RetryPolicy
 
+from codesec.deepseek import DeepSeekCall
 from codesec.domain import ScanValue
 from codesec.review import (
     Assessment,
@@ -27,7 +28,7 @@ from codesec.review import (
 )
 from codesec.scripted import MODELS
 
-type ScriptedModel = TestModel | FunctionModel
+type StageModel = TestModel | FunctionModel | DeepSeekCall
 
 agent = Agent(
     MODELS["assess"],
@@ -55,8 +56,16 @@ agent = Agent(
 
 
 async def _propose[T: ScanValue](
-    model: ScriptedModel, inputs: ScanValue, task: str, output: type[T]
+    model: StageModel,
+    inputs: ScanValue,
+    source: ReviewInput,
+    task: str,
+    output: type[T],
 ) -> T:
+    if source.request.config.provider != "fixture":
+        if not isinstance(model, DeepSeekCall):
+            raise TypeError("Hosted reviews cannot use scripted responses")
+        return await model.generate(agent, inputs, task, output)
     if not isinstance(model, (TestModel, FunctionModel)):
         raise TypeError("This runner requires an explicit scripted model")
     data = inputs.model_dump_json()
@@ -72,9 +81,10 @@ async def _propose[T: ScanValue](
     return result.output
 
 
-async def assess(source: ReviewInput, model: ScriptedModel) -> Assessment:
+async def assess(source: ReviewInput, model: StageModel) -> Assessment:
     draft = await _propose(
         model,
+        source,
         source,
         "Assess the supplied scope across chapters 01–07. Cite evidence IDs for each "
         "strength. Capture each concern, test gap or decision once, with every relevant "
@@ -91,10 +101,11 @@ async def assess(source: ReviewInput, model: ScriptedModel) -> Assessment:
     )
 
 
-async def observe(assessment: Assessment, model: ScriptedModel) -> Observations:
+async def observe(assessment: Assessment, model: StageModel) -> Observations:
     draft = await _propose(
         model,
         assessment,
+        assessment.source,
         "Read the sections and register together. Give each independently verifiable "
         "decision its own action, conditions and expected check. Link all contributing "
         "register IDs. Explain exclusions and what would settle them. A missing test "
@@ -111,10 +122,11 @@ async def observe(assessment: Assessment, model: ScriptedModel) -> Observations:
     )
 
 
-async def classify(observations: Observations, model: ScriptedModel) -> Classified:
+async def classify(observations: Observations, model: StageModel) -> Classified:
     draft = await _propose(
         model,
         observations,
+        observations.assessment.source,
         "Rate every observation independently using its cited evidence. Explain type, "
         "impact in the intended deployment, confidence, engineering value and effort. "
         "Use informational when no direct security impact is established.",
@@ -123,10 +135,11 @@ async def classify(observations: Observations, model: ScriptedModel) -> Classifi
     return Classified(observations=observations, ratings=draft.ratings)
 
 
-async def consolidate(classified: Classified, model: ScriptedModel) -> Consolidated:
+async def consolidate(classified: Classified, model: StageModel) -> Consolidated:
     proposal = await _propose(
         model,
         classified,
+        classified.observations.assessment.source,
         "Compare the entire classified set. Point equivalent decisions directly to the "
         "earliest one only when action, evidence and verification agree. Group related "
         "but distinct decisions by goal. Use canonical IDs for groups and relationships. "
@@ -136,10 +149,11 @@ async def consolidate(classified: Classified, model: ScriptedModel) -> Consolida
     return Consolidated(classified=classified, proposal=proposal)
 
 
-async def report(consolidated: Consolidated, model: ScriptedModel) -> ReportProposal:
+async def report(consolidated: Consolidated, model: StageModel) -> ReportProposal:
     draft = await _propose(
         model,
         canonical_set(consolidated),
+        consolidated.classified.observations.assessment.source,
         "Propose an ordered next step for each canonical observation. Explain benefits, "
         "prerequisites and priorities. Summarize scope, strengths, decisions and gaps for "
         "leadership, even with no actions. Leave counts and validation to the host.",
