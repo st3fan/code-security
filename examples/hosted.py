@@ -16,7 +16,7 @@ from codesec.hosted_workflow import HostedActivities, HostedScan
 from codesec.projects import HOSTED, Job
 from codesec.storage import MONGO_URI, Record
 
-QUEUE = "codesec-hosted-v4"
+QUEUE = "codesec-hosted-v4-strict"
 
 
 def worker(client: Client, steps: HostedSteps, queue: str = QUEUE) -> Worker:
