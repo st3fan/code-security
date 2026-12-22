@@ -7,20 +7,15 @@ from codesec.domain import (
     Repository,
     Scan,
     ScanConfig,
+    ScanDocument,
     ScanRequest,
-    ScanValue,
     link_document,
     transition,
 )
 
 
-class FixtureDocument(ScanValue):
-    ref: DocumentRef
-    entries: tuple[str, ...]
-
-
-def inventory(run_id: str, document_id: str, paths: tuple[str, ...]) -> FixtureDocument:
-    return FixtureDocument(
+def inventory(run_id: str, document_id: str, paths: tuple[str, ...]) -> ScanDocument:
+    return ScanDocument(
         ref=DocumentRef(
             run_id=run_id, key="02-source-inventory", document_id=document_id
         ),
@@ -28,10 +23,8 @@ def inventory(run_id: str, document_id: str, paths: tuple[str, ...]) -> FixtureD
     )
 
 
-def register(
-    run_id: str, document_id: str, concerns: tuple[str, ...]
-) -> FixtureDocument:
-    return FixtureDocument(
+def register(run_id: str, document_id: str, concerns: tuple[str, ...]) -> ScanDocument:
+    return ScanDocument(
         ref=DocumentRef(
             run_id=run_id, key="observation-register", document_id=document_id
         ),

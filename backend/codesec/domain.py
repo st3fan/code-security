@@ -48,6 +48,11 @@ class DocumentRef(ScanValue):
     document_id: Identifier
 
 
+class ScanDocument(ScanValue):
+    ref: DocumentRef
+    entries: tuple[str, ...]
+
+
 class Scan(ScanValue):
     run_id: Identifier
     kind: Literal["scan"] = "scan"
