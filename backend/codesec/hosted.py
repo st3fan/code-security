@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from functools import partial
 
 import httpx2
 from pydantic import ValidationError
@@ -11,6 +12,7 @@ from codesec.debug import save_captures
 from codesec.domain import ScanRef, ScanValue
 from codesec.inference import HostedCall
 from codesec.inventory import inventory
+from codesec.manual import approved
 from codesec.projects import (
     HOSTED,
     STAGES,
@@ -129,8 +131,11 @@ class HostedSteps:
         self.github = github
         self.provider = provider
 
+    async def _approved(self, ref: ScanRef, job: Job) -> bool:
+        return HOSTED.get(job.project) == job.plan or await approved(self.db, ref, job)
+
     async def run_stage(self, ref: ScanRef, job: Job, stage: Stage) -> None:
-        if HOSTED.get(job.project) != job.plan:
+        if not await self._approved(ref, job):
             raise ValueError("No matching hosted review approval")
         plan = job.plan
         plan.check_selection()
@@ -236,10 +241,16 @@ class HostedSteps:
             if plan.budget != "development" and slot >= plan.budget.requests:
                 raise ProviderFailure("Request budget exhausted")
             context = await read_approved(ref, plan, self.github)
-            if HOSTED.get(job.project) != plan:
+            if not await self._approved(ref, job):
                 raise ProviderFailure("Hosted review approval changed")
             plan.check_selection()
-            model = HostedCall(job, context, self.provider, correction=correction)
+            model = HostedCall(
+                job,
+                context,
+                self.provider,
+                approved=partial(self._approved, ref, job),
+                correction=correction,
+            )
             # Claim this exact slot before I/O, including on Activity redelivery.
             reserved = await runs.update_one(
                 {**key, f"attempts.{slot}": {"$exists": False}},
@@ -278,11 +289,10 @@ class HostedSteps:
 
     async def interrupt(self, ref: ScanRef, job: Job) -> None:
         state = await execution(self.db, ref)
-        if (
-            state is None
-            or state.job != job
-            or state.simulated != (self.provider is not None)
-        ):
+        if state is None:
+            if not await approved(self.db, ref, job):
+                return
+        elif state.job != job or state.simulated != (self.provider is not None):
             return
         await interrupt_scan(self.db, ref, job.plan.request, datetime.now(UTC))
 

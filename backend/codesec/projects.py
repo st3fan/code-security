@@ -242,13 +242,18 @@ async def execution(db: Database, ref: ScanRef) -> Execution | None:
     return Execution.model_validate(_payload(state)) if state else None
 
 
+CATALOG: dict[str, Pin] = {
+    "hello-web": HELLO_WEB,
+    "omlx-gateway": OMLX_GATEWAY,
+    "eero-mcp": EERO_MCP,
+    "soloid": SOLOID,
+    "webgoat": WEBGOAT,
+    "juice-shop": JUICE_SHOP,
+}
+
+
 def projects() -> dict[str, str]:
     return {
-        "hello-web": HELLO_WEB.repository.name,
-        "omlx-gateway": OMLX_GATEWAY.repository.name,
-        "eero-mcp": EERO_MCP.repository.name,
-        "soloid": SOLOID.repository.name,
-        "webgoat": WEBGOAT.repository.name,
-        "juice-shop": JUICE_SHOP.repository.name,
+        **{key: pin.repository.name for key, pin in CATALOG.items()},
         **{key: plan.pin.repository.name for key, plan in HOSTED.items()},
     }

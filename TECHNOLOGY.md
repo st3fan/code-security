@@ -18,7 +18,9 @@ Use `object` and narrow unknown values before use. Avoid `Any`, untyped dictiona
 
 Run Code Security from a Git checkout. Keep the MVP project list and schedule definitions in Python. Start MongoDB and Temporal with [Docker Compose](README.md#local-development). Run the Python worker separately from the API so reviews can continue when the UI is offline.
 
-Serve a read-only UI with FastAPI, Uvicorn and plain HTML, CSS and JavaScript. Bind to loopback only. Show projects, run history, progress, coverage gaps and observations with their evidence. Open each review at its executive summary. Link the recommendations, supporting chapters and checks even when the review has no findings. The MVP has no accounts, authentication, project administration or triage actions.
+Serve a read-only UI by default with FastAPI, Uvicorn and plain HTML, CSS and JavaScript. Bind to loopback only. Show projects, run history, progress, coverage gaps and observations with their evidence. Open each review at its executive summary. Link the recommendations, supporting chapters and checks even when the review has no findings. The MVP has no accounts, authentication, project administration or triage actions.
+
+The only development exception is a same-origin request for one full review of an explicitly enabled project. Confirm remote processing and charges before submission. Resolve the latest default-branch commit at confirmation, then freeze the plan for the run. Keep this permission separate from DEBUG and keep model credentials in the worker.
 
 ## Workflows and scheduling
 
