@@ -116,6 +116,22 @@ main > * { max-width: 1220px; margin-inline: auto; }
 .layout { grid-template-columns: minmax(0, 1fr) clamp(300px, 24vw, 350px); }
 .card { padding: 24px 26px; min-width: 0; background: white; border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 2px 4px #26345504; }
 .card > * + * { margin-top: 16px; }
+.raw > details + details { margin-top: 0; border-top: 1px solid var(--line); }
+.raw summary { display: flex; align-items: center; gap: 10px; padding: 14px 0; font-weight: 600; cursor: pointer; }
+.raw summary::-webkit-details-marker { display: none; }
+.raw summary:hover { color: var(--link); }
+.raw summary small { margin-left: auto; color: var(--muted); font-weight: 500; text-align: right; }
+.raw summary .icon { color: var(--purple); transform: rotate(-90deg); }
+.raw details[open] > summary .icon { transform: none; }
+.raw details details { border-left: 1px solid var(--line); padding-left: clamp(8px, 1.5vw, 22px); margin-left: 8px; }
+.raw details[open] { padding-bottom: 12px; }
+.raw pre { max-height: 55vh; overflow: auto; white-space: pre-wrap; padding: 16px; border-radius: 8px; background: #f5f6fc; font-size: 13px; }
+.raw details > a { margin-top: 10px; }
+@media (max-width: 760px) {
+  .raw summary { flex-wrap: wrap; gap: 4px; }
+  .raw summary small:not(.count, :empty) { flex-basis: 100%; padding-left: 22px; text-align: left; }
+  .raw details details { margin-left: 0; }
+}
 .card a { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; }
 .card h3 a { max-width: 100%; color: var(--ink); font-size: 16px; font-weight: 620; }
 .card h3 a:hover { color: var(--link); }

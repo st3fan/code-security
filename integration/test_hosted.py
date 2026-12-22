@@ -716,6 +716,60 @@ def invalid_assessment(*evidence: str) -> dict[str, object]:
     return draft
 
 
+@pytest.mark.parametrize("job", [JOB, SOL])
+async def test_debug_attempts(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, job: Job
+) -> None:
+    job = with_spares(monkeypatch, base=job)
+    monkeypatch.setenv("CODESEC_DEVELOPMENT", "1")
+    monkeypatch.setitem(app.dependency_overrides, database, lambda: db)
+    provider.outputs.insert(0, invalid_assessment("unknown"))
+    await provider.steps(db).run_stage(REF, job, "assess")
+    root = f"/v1/debug/{REF.run_id}"
+    path = f"/v1/runs/{REF.run_id}"
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=app), base_url="http://127.0.0.1:8080"
+    ) as client:
+        review = await client.get(path)
+        assert review.headers["X-Codesec-Development"] == "1"
+        assert "Rejected private text" not in review.text
+        assert review.json()["report"] is None
+        doc = f"{root}/documents/01-project-overview"
+        assert (await client.get(doc)).status_code == 200
+        for slot in (0, 1):
+            prompt = await client.get(f"{root}/calls/{slot}/prompt")
+            assert prompt.json()["body"] == provider.requests[slot].content.decode()
+            assert ("Previous proposal rejected" in prompt.text) == bool(slot)
+            response = await client.get(f"{root}/calls/{slot}/response")
+            assert response.status_code == 200
+            assert ("Rejected private text" in response.text) == (slot == 0)
+            for secret in (SECRET, SOL_SECRET, GITHUB_SECRET):
+                assert secret not in prompt.text + response.text
+        for route in (f"{root}/calls/2/prompt", "/v1/debug/other/calls/0/prompt"):
+            assert (await client.get(route)).status_code == 404
+        for flag in ("0", "true", ""):
+            monkeypatch.setenv("CODESEC_DEVELOPMENT", flag)
+            normal = await client.get(path)
+            assert "X-Codesec-Development" not in normal.headers
+            assert normal.content == review.content
+            assert (await client.get(doc)).status_code == 404
+            assert (await client.get(f"{root}/calls/0/prompt")).status_code == 404
+
+
+async def test_capture_is_opt_in_and_omits_credentials(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CODESEC_DEVELOPMENT", raising=False)
+    await provider.steps(db).run_stage(REF, JOB, "assess")
+    assert await db.debug_captures.count_documents({}) == 0
+    monkeypatch.setenv("CODESEC_DEVELOPMENT", "1")
+    provider.failure = "echo"
+    with pytest.raises(ProviderFailure):
+        await provider.steps(db).run_stage(REF, JOB, "observe")
+    records = await db.debug_captures.find().to_list()
+    assert len(records) == 1 and SECRET not in str(records)
+
+
 @pytest.mark.parametrize(
     "output,code",
     [
