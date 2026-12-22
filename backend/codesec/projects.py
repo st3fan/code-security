@@ -34,6 +34,20 @@ OMLX_GATEWAY = Pin(
     repository_id=1503344359,
     tree="e4c7f903b7e66c5f1b3b00713195fa503d080596",
 )
+EERO_MCP = Pin(
+    repository=Repository(
+        name="st3fan/eero-mcp", commit="a0e314fd758ff823a4a43ab64450a9eb34301b76"
+    ),
+    repository_id=1494184622,
+    tree="0b069b9d649fafa0cedd9592fd87e96b874c056d",
+)
+SOLOID = Pin(
+    repository=Repository(
+        name="st3fan/SoloID", commit="b1c24f2d7c869aebbcd98fc16f8f2efa1560d2d8"
+    ),
+    repository_id=1474530860,
+    tree="70a1c19e62e8b65d7796ee0dea5418b8011de1c2",
+)
 
 
 class Excerpt(ScanValue):
@@ -152,8 +166,9 @@ async def execution(db: Database, ref: ScanRef) -> Execution | None:
 
 def projects() -> dict[str, str]:
     return {
-        "orders": REQUEST.repository.name,
         "hello-web": HELLO_WEB.repository.name,
         "omlx-gateway": OMLX_GATEWAY.repository.name,
+        "eero-mcp": EERO_MCP.repository.name,
+        "soloid": SOLOID.repository.name,
         **{key: plan.pin.repository.name for key, plan in HOSTED.items()},
     }

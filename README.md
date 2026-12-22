@@ -41,20 +41,19 @@ For source-backed inputs, pass the independent `ReadContext` to both `save_asses
 
 ## Open the local review UI
 
-From the checkout, use [uv](https://docs.astral.sh/uv/getting-started/installation/) and Docker Compose to create a scripted review and start the reader:
+From the checkout, use [uv](https://docs.astral.sh/uv/getting-started/installation/) and Docker Compose to start MongoDB and the reader:
 
 ```sh
 uv sync --locked
 docker compose up -d --wait mongo
-uv run --locked python -m examples.mongo_scan --review
 uv run --locked uvicorn codesec.api:app --host 127.0.0.1 --port 8080
 ```
 
-Open [Code Security](http://127.0.0.1:8080/). The latest `demo/orders` run uses synthetic data. Select **Check the export columns** to see what to verify and the two excerpts behind the recommendation. **View coverage** explains which chapters lack evidence. Passing report checks means the records agree, even when the assessment is partial.
+Open [Code Security](http://127.0.0.1:8080/). The reader starts on `st3fan/hello-web`. Choose a project to open its latest saved review or select **Run history** to revisit an earlier one. **Awaiting first scan** means there are no saved runs for that project. Opening the reader never starts a scan.
 
-Each `--review` invocation adds a run to **Run history**. Bookmark any document or use **Export JSON** for the scan and its 15 verified records. Unpublished runs only show their state and saved record count. The UI checks active runs every five seconds while visible.
+Select a recommendation to see the evidence and verification steps. **View coverage** shows any gaps. Bookmark any document or use **Export JSON** for the scan and its 15 verified records. Unpublished runs only show their state and saved record count. The UI checks active runs every five seconds while visible.
 
-The read-only [API](backend/codesec/api.py) and UI share one origin and read `codesec_example` in MongoDB. Set `CODESEC_DATABASE` to match the example's `--database` if needed. Keep the server on loopback: it has no authentication. Neither Temporal nor inference is required.
+The read-only [API](backend/codesec/api.py) and UI share one origin and read `codesec_example` in MongoDB. Set `CODESEC_DATABASE` to the database containing your reviews if needed. Keep the server on loopback: it has no authentication. Neither Temporal nor inference is required.
 
 ## Run a scan step offline
 
@@ -160,7 +159,14 @@ With both services running, `uv run --locked pytest integration/test_workflow.py
 
 Run `uv run --locked pytest integration/test_hosted.py` with MongoDB and Temporal running. The tests use Pydantic AI's DeepSeek client with simulated GitHub and model responses. They need no real key. They reopen all 15 records through the API, replace a worker after an unacknowledged assessment and check what remains after a refusal or cancellation.
 
-The [fixed project list](backend/codesec/projects.py) includes [st3fan/hello-web at 8882f74](https://github.com/st3fan/hello-web/tree/8882f748f98dc126e0edcb43728b332f2d532358) and [st3fan/omlx-gateway at 1539274](https://github.com/st3fan/omlx-gateway/tree/15392743e577298bfee8a47f785a8095bd0e44bb). **Listing a project does not enable hosted inference.** Each project has its own run history, separate from the synthetic `demo/orders` project.
+The [fixed project list](backend/codesec/projects.py) pins four public repositories:
+
+- [st3fan/hello-web at 8882f74](https://github.com/st3fan/hello-web/tree/8882f748f98dc126e0edcb43728b332f2d532358)
+- [st3fan/omlx-gateway at 1539274](https://github.com/st3fan/omlx-gateway/tree/15392743e577298bfee8a47f785a8095bd0e44bb)
+- [st3fan/eero-mcp at a0e314f](https://github.com/st3fan/eero-mcp/tree/a0e314fd758ff823a4a43ab64450a9eb34301b76)
+- [st3fan/SoloID at b1c24f2](https://github.com/st3fan/SoloID/tree/b1c24f2d7c869aebbcd98fc16f8f2efa1560d2d8) (project ID `soloid`)
+
+**Listing a project does not enable hosted inference.** Each project has its own run history. The `demo/orders` fixture remains available to scripted examples and tests only. Its saved runs do not appear in the reader.
 
 A hosted entry requires a public repository pin, exact inclusive line ranges, provider, model and per-run budget. Review the excerpts for sensitive content before approving them. Each stage rechecks the pin and sends the chosen paths, line numbers and text, the gap count, knowledge base status and relevant prior proposals. The inventory, read log, run ID and other filenames stay local.
 
