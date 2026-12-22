@@ -235,6 +235,8 @@ Only after outbound approval, supply the selected provider's secret to the worke
 
 Both return a scan reference. The [hosted runner](backend/codesec/hosted.py) records attempts in MongoDB before inference. A lost response leaves usage unknown. Development runs stop rather than repeat an unconfirmed call. A worker restart preserves the correction count, and a saved checkpoint can finish publication without another model call. Temporal Activities keep source text and model results out of workflow history.
 
+Sol allows five minutes per request, with 60 seconds each for connecting, writing and waiting for a connection. Temporal allows 30 minutes per Sol stage, including source checks and corrections. DeepSeek keeps its 60-second HTTP timeouts and three-minute stage limit. A shorter review deadline always wins. If a provider request times out, the runner reports `Provider request timed out`, keeps the last checkpoint and stops without requesting a correction.
+
 **Only capped runs reserve requests for later stages.** Five requests leave no room for corrections. With six requests, the runner can ask for one replacement across the whole run. Even with more spare requests, it allows only one correction per stage. Corrections share the original budget and deadline.
 
 When a proposal fails validation, the runner saves the stage and a rule code such as `unknown_evidence` or `missing_limitation`. It discards the rejected text. For a correction, it rechecks approval and the public source, then sends the same model the approved input and a fixed explanation of the rule. The replacement must pass the same checks. Refusals, transport failures, token limits and invalid checkpoints never trigger corrections.

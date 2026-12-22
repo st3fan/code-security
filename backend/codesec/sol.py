@@ -44,6 +44,7 @@ class SolCall(ProviderCall):
     selection = OPENAI_SOL
     endpoint = ORIGIN + "/responses"
     base_url = ORIGIN
+    read_timeout = 300
 
     def configure[T: ScanValue](
         self, http: httpx2.AsyncClient, key: str, ids: list[str], output: type[T]
@@ -52,7 +53,7 @@ class SolCall(ProviderCall):
         provider.client.max_retries = 0
         return (
             _StageModel(provider, ids),
-            {"openai_store": False},
+            {"openai_store": False, "request_timeout": self.read_timeout},
             NativeOutput(output, name=output.__name__, strict=True),
         )
 
