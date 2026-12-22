@@ -5,6 +5,7 @@ from typing import Annotated, Literal, Self
 from pydantic import Field, PositiveInt, model_validator
 
 from codesec.domain import Identifier, ScanRef, ScanRequest, ScanValue
+from codesec.reader import ReadLog
 
 type Text = Annotated[str, Field(pattern=r"\S")]
 type Chapter = Literal[
@@ -33,6 +34,19 @@ class Evidence(ScanValue):
     excerpt: Text
 
 
+class Citation(ScanValue):
+    id: Identifier
+    span_id: Identifier
+    extent: Literal["lines", "file"] = "lines"
+
+
+class Provenance(ScanValue):
+    reads: ReadLog
+    citations: tuple[Citation, ...]
+    assumptions: tuple[Text, ...]
+    relevance: Literal["requires-human-review"] = "requires-human-review"
+
+
 class ReviewInput(ScanValue):
     scan: ScanRef
     request: ScanRequest
@@ -41,6 +55,10 @@ class ReviewInput(ScanValue):
     knowledge_base: Literal["unavailable", "disabled"]
     prompt_revision: Literal["498377af4798a6e926aa5fb108fd5bed5c2db2e1"]
     schema_version: Literal[1] = 1
+    # Existing scripted manifests hash the JSON without this field.
+    provenance: Provenance | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def check_source(self) -> Self:

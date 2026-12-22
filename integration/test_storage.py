@@ -9,6 +9,7 @@ import pytest
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.errors import OperationFailure
 
+from codesec.citations import verify_citations
 from codesec.domain import (
     Outcome,
     Repository,
@@ -19,7 +20,8 @@ from codesec.domain import (
 )
 from codesec.fixtures import REQUEST, inventory, register
 from codesec.publication import load_report, publish_review, run_direct, save_assessment
-from codesec.report import ReportDocument
+from codesec.report import Progress, Register, ReportDocument
+from codesec.review import Citation, ReportProposal
 from codesec.scripted import MODELS, source_for
 from codesec.stages import assess, propose
 from codesec.storage import (
@@ -30,6 +32,7 @@ from codesec.storage import (
     store_document,
     transition_scan,
 )
+from examples.citations import read_example
 
 pytestmark = pytest.mark.asyncio
 
@@ -42,6 +45,54 @@ END = START + timedelta(seconds=10)
 async def start(db: Database, ref: ScanRef = REF) -> None:
     await create_scan(db, ref, REQUEST, START)
     await transition_scan(db, ref, "running", START)
+
+
+async def test_check_citations_before_save_and_publish(db: Database) -> None:
+    await start(db)
+    ctx = await read_example(REF)
+    policy, checklist = ctx.log.spans
+    source = verify_citations(
+        ctx,
+        REQUEST,
+        (
+            Citation(id="E1", span_id=policy.id),
+            Citation(id="E2", span_id=checklist.id),
+        ),
+    )
+    assessment = await assess(source, MODELS["assess"])
+    assert assessment.register_entries[0].evidence_ids == ("E1", "E2")
+    proposal = await propose(assessment)
+    altered = proposal.model_dump()
+    saved_input = altered["consolidated"]["classified"]["observations"]["assessment"][
+        "source"
+    ]
+    saved_input["evidence"][0]["excerpt"] = "This did not appear in the read."
+    forged = ReportProposal.model_validate(altered)
+    with pytest.raises(ValueError, match="verified source"):
+        await save_assessment(
+            db, REF, forged.consolidated.classified.observations.assessment, context=ctx
+        )
+    assert not (await load_scan(db, REF)).documents
+    links = await save_assessment(db, REF, assessment, context=ctx)
+    with pytest.raises(ValueError, match="host read context"):
+        await publish_review(db, REF, proposal)
+    with pytest.raises(ValueError, match="verified source"):
+        await publish_review(db, REF, forged, context=ctx)
+    saved_input["evidence"][0]["excerpt"] = source.evidence[0].excerpt
+    saved_input["missing"] = ()
+    with pytest.raises(ValueError, match="verified source"):
+        await publish_review(
+            db, REF, ReportProposal.model_validate(altered), context=ctx
+        )
+    assert (await load_scan(db, REF)).documents == links
+    assert await db.project_reviews.count_documents({}) == 0
+    assert await publish_review(db, REF, proposal, context=ctx) == REF
+    docs = await load_report(db, REF)
+    register_doc = docs[7].content
+    progress = docs[-2].content
+    assert isinstance(register_doc, Register) and register_doc.source == source
+    assert isinstance(progress, Progress) and progress.outcome == "partial"
+    assert progress.missing == source.missing
 
 
 async def test_publication_rollback_retry_and_conflict(db: Database) -> None:

@@ -29,6 +29,14 @@ Give each invocation its own [SourceReader](backend/codesec/reader.py) and reade
 
 The three tools share 32 calls, 64 KiB of JSON responses, 128 locations or lines and 30 seconds by default. A response that cannot fit the byte budget fails without recording a read. Cancellation and timeout propagate to the caller.
 
+## Check citations offline
+
+Run `uv run --locked python -m examples.citations`. The [validator](backend/codesec/citations.py) resolves proposed span IDs against the host's snapshot, inventory, expected run and reader, and read log. It rebuilds the excerpts from the pinned bytes. A `file` citation must span the entire file. Overlapping reads count once. Partial, unread and unavailable files remain visible in `missing`.
+
+`E1` and `E2` together let a maintainer compare the export policy and the checklist. Both references are genuine, but **E2 alone only mentions column order**. It cannot establish that the export omits email. Relevance still needs human review. The example records production use as an assumption.
+
+For source-backed inputs, pass the independent `ReadContext` to both `save_assessment` and `publish_review`. Never accept that context from the model. Both functions reject changed excerpts or missing gaps. The register keeps the read log, references and displayed evidence so a published report can reopen without the snapshot. The fixed scripted example still works without a context.
+
 ## Open the local review UI
 
 From the checkout, use [uv](https://docs.astral.sh/uv/getting-started/installation/) and Docker Compose to create a scripted review and start the reader:
