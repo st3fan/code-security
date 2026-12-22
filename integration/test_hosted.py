@@ -28,7 +28,7 @@ from codesec.projects import (
 from codesec.publication import load_report
 from codesec.report import Register
 from codesec.review import OutputRule
-from codesec.scripted import DRAFT, MODELS, RATING
+from codesec.scripted import CHECK, DRAFT, MODELS, RATING
 from codesec.snapshot import Pin
 from codesec.storage import Database, create_scan, load_scan
 from examples.hosted import submit, worker
@@ -119,9 +119,6 @@ class Double:
         assert GITHUB_SECRET.encode() not in request.content
         assert all(GITHUB_SECRET not in value for value in request.headers.values())
         self.requests.append(request)
-        body = json.loads(request.content)
-        (tool,) = body["tools"]
-        name = tool["function"]["name"]
         if self.failure == "http":
             return httpx2.Response(503, text=SECRET)
         if self.failure == "echo":
@@ -130,31 +127,32 @@ class Double:
             self.blocked.set()
             await asyncio.Event().wait()
         args = self.outputs[(len(self.requests) - 1) % len(self.outputs)]
-        message = {
-            "role": "assistant",
-            "tool_calls": [
-                {
-                    "id": "call-1",
-                    "type": "function",
-                    "function": {"name": name, "arguments": json.dumps(args)},
-                }
-            ],
-        }
+        content = {"type": "output_text", "text": json.dumps(args), "annotations": []}
         if self.failure == "refuse":
-            message["refusal"] = "No"
+            content = {"type": "refusal", "refusal": "No"}
+        incomplete = self.failure in ("content_filter", "max_output_tokens", "unknown")
+        status = "incomplete" if incomplete else "completed"
         return httpx2.Response(
             200,
             json={
-                "id": "test",
-                "object": "chat.completion",
-                "model": "deepseek-flash",
-                "created": 1,
-                "choices": [
-                    {"index": 0, "finish_reason": "tool_calls", "message": message}
+                "id": "resp_test",
+                "object": "response",
+                "model": "other" if self.failure == "model" else PLAN.model,
+                "created_at": 1,
+                "status": status,
+                "incomplete_details": {"reason": self.failure} if incomplete else None,
+                "output": [
+                    {
+                        "type": "message",
+                        "id": "msg_1",
+                        "role": "assistant",
+                        "status": status,
+                        "content": [content],
+                    }
                 ],
                 "usage": {
-                    "prompt_tokens": 321,
-                    "completion_tokens": 4097 if self.failure == "tokens" else 123,
+                    "input_tokens": 321,
+                    "output_tokens": 4097 if self.failure == "tokens" else 123,
                     "total_tokens": 444,
                 },
             },
@@ -191,7 +189,7 @@ async def test_offline_provider_and_api(
         assert request.headers["authorization"] == "Bearer " + SECRET
         assert "openai-organization" not in request.headers
         assert "openai-project" not in request.headers
-        assert str(request.url) == "https://api.deepseek.com/chat/completions"
+        assert str(request.url) == "https://api.deepseek.com/responses"
         text = request.content.decode()
         for local in (
             SECRET,
@@ -204,7 +202,11 @@ async def test_offline_provider_and_api(
             assert local not in text
         assert "Exports omit email addresses." in text
         data = json.loads(text)
-        payload = json.loads(data["messages"][-1]["content"])
+        payload = json.loads(data["input"][0]["content"])
+        fmt = data["text"]["format"]
+        assert fmt["type"] == "json_schema" and fmt["strict"] is True
+        ids = {"assess": ["E1", "E2"], "observe": ["REG-001"]}.get(stage, ["OBS-001"])
+        assert fmt["schema"]["$defs"]["Identifier"] == {"type": "string", "enum": ids}
         if stage in ("classify", "consolidate", "report"):
             decisions = payload["observations"] if stage == "consolidate" else payload
             assessment = decisions["assessment"]
@@ -214,9 +216,10 @@ async def test_offline_provider_and_api(
             assert decisions["items"][0]["verification"]
         if stage in ("consolidate", "report"):
             assert payload["ratings"] == [RATING.model_dump(exclude={"rationale"})]
-        assert data["max_tokens"] == PLAN.budget.output_tokens
+        assert data["max_output_tokens"] == PLAN.budget.output_tokens
         assert data["model"] == PLAN.model
-        assert [tool["type"] for tool in data["tools"]] == ["function"]
+        assert data["reasoning"] == {"effort": "none"}
+        assert not data.get("tools") and not data.get("previous_response_id")
     monkeypatch.delenv("LLM_API_KEY")
     monkeypatch.setitem(app.dependency_overrides, database, lambda: db)
     async with httpx2.AsyncClient(
@@ -256,6 +259,58 @@ def with_spares(monkeypatch: pytest.MonkeyPatch, count: int = 1) -> Job:
     plan = PLAN.model_copy(update={"budget": budget})
     monkeypatch.setitem(HOSTED, JOB.project, plan)
     return Job(project=JOB.project, plan=plan)
+
+
+async def test_empty_review_constrains_lists_and_keeps_summary(
+    db: Database, provider: Double
+) -> None:
+    provider.outputs = [
+        {**DRAFT.model_dump(mode="json"), "concerns": []},
+        {"decisions": [], "exclusions": []},
+        {"ratings": []},
+        {"groups": [], "relationships": []},
+        {"summary": "No actions proposed.", "recommendations": []},
+    ]
+    await provider.steps(db).run(REF, JOB)
+    assert len(await load_report(db, REF)) == 15
+    for request in provider.requests[1:]:
+        schema = json.loads(request.content)["text"]["format"]["schema"]
+        assert "enum" not in schema["$defs"]["Identifier"]
+        for name, field in schema["properties"].items():
+            if name == "summary":
+                assert "maxItems" not in field
+            else:
+                assert field["maxItems"] == 0
+
+
+async def test_self_link_needs_correction_and_reporting_omits_duplicate_ids(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = with_spares(monkeypatch)
+    decision = CHECK.model_dump(mode="json")
+    rating = RATING.model_dump(mode="json")
+    link = {"kind": "duplicate-of", "source": "OBS-002", "rationale": "Same check."}
+    provider.outputs[1:4] = [
+        {"decisions": [decision, decision], "exclusions": []},
+        {"ratings": [rating, {**rating, "observationId": "OBS-002"}]},
+        {"relationships": [{**link, "target": "OBS-002"}], "groups": []},
+        {"relationships": [{**link, "target": "OBS-001"}], "groups": []},
+    ]
+    await provider.steps(db).run(REF, job)
+    state = await execution(db, REF)
+    assert state and state.completed == 5 and len(provider.requests) == 6
+    assert state.attempts[3].rejection is OutputRule.TARGET
+    for request in provider.requests[3:5]:
+        defs = json.loads(request.content)["text"]["format"]["schema"]["$defs"]
+        assert defs["Identifier"]["enum"] == ["OBS-001", "OBS-002"]
+        ref = {"$ref": "#/$defs/Identifier"}
+        for field in ("source", "target"):
+            assert defs["Relationship"]["properties"][field] == ref
+        assert defs["GroupProposal"]["properties"]["members"]["items"] == ref
+    report = json.loads(provider.requests[-1].content)
+    assert report["text"]["format"]["schema"]["$defs"]["Identifier"]["enum"] == [
+        "OBS-001"
+    ]
 
 
 def invalid_assessment(evidence: str) -> dict[str, object]:
@@ -418,10 +473,8 @@ async def test_worker_replay_after_checkpoint(
     assert len(provider.requests) == 6
     original, retry, *rest = provider.requests
     assert OutputRule.UNKNOWN_EVIDENCE.feedback.encode() in retry.content
-    assert (
-        json.loads(original.content)["messages"][-1]
-        == json.loads(retry.content)["messages"][-1]
-    )
+    for field in ("input", "text"):
+        assert json.loads(original.content)[field] == json.loads(retry.content)[field]
     assert all(b"Previous proposal rejected" not in r.content for r in rest)
     assert len(await load_report(db, ref)) == 15
     state = await execution(db, ref)
@@ -508,6 +561,10 @@ async def test_interrupted_requests_stay_charged(
     "failure,expected",
     [
         ("refuse", "refused"),
+        ("content_filter", "refused"),
+        ("max_output_tokens", "token limit"),
+        ("unknown", "did not complete"),
+        ("model", "Unexpected provider model"),
         ("http", "HTTP 503"),
         ("echo", "invalid output"),
         ("tokens", "token limit"),

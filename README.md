@@ -156,6 +156,8 @@ The [fixed project list](backend/codesec/projects.py) includes [st3fan/hello-web
 
 A hosted entry requires a public repository pin, exact inclusive line ranges, provider, model and per-run budget. Review the excerpts for sensitive content before approving them. Each stage rechecks the pin and sends the chosen paths, line numbers and text, the gap count, knowledge base status and relevant prior proposals. The inventory, read log, run ID and other filenames stay local.
 
+The [DeepSeek adapter](backend/codesec/deepseek.py) uses Pydantic AI's `NativeOutput` with a strict JSON Schema on the [Responses API](https://api-docs.deepseek.com/api/create-response). Each stage lists the IDs the model can reference: evidence for assessment, register entries for observation, observations for classification and consolidation, and only canonical observations for reporting. Python still rejects inconsistent proposals, such as an observation linked to itself.
+
 Classification and consolidation use the observations, register and cited excerpts without repeating chapter prose. Reporting gets the chapters back to summarize strengths and gaps. Consolidation and reporting receive the structured ratings without the earlier model’s rationale. MongoDB keeps the full records. If a request still exceeds the budget, the runner stops rather than truncating evidence.
 
 Hosted reviews have **no dollar ceiling by default**. For example, `Budget(requests=6, input_tokens=36000, output_tokens=4096, seconds=600)` allows six requests in ten minutes. The token limits apply to each request. The runner estimates input tokens from request bytes plus framing, limits output tokens and records reported usage.
