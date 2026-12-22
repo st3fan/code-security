@@ -25,7 +25,7 @@ By default, consider the whole repository. Review all eligible program and test 
 
 ## From a public repository to a citation
 
-Use anonymous access to explicitly configured public GitHub repositories. The API checks [repository metadata](https://docs.github.com/en/rest/repos/repos#get-a-repository) when the list is saved. In the hosted system, only the worker reads [source files](https://docs.github.com/en/rest/repos/contents). The [standalone CLI](03-architecture-and-standalone-review.md#local-inputs-and-report-files) checks the same public identity. Neither host needs a GitHub token.
+Use only explicitly configured public GitHub repositories. The API checks [repository metadata](https://docs.github.com/en/rest/repos/repos#get-a-repository) when the list is saved. In the hosted system, only the worker reads [source files](https://docs.github.com/en/rest/repos/contents). The [standalone CLI](03-architecture-and-standalone-review.md#local-inputs-and-report-files) checks the same public identity. Both readers work anonymously. An optional [REST token](07-public-repositories-and-local-review-data.md#what-stays-local) changes the quota only.
 
 ### One rule for primary and supporting repositories
 

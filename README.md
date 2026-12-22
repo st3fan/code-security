@@ -15,7 +15,9 @@ uv run --locked python -m examples.snapshot octocat/Hello-World master
 
 The command prints a JSON `Pin` with the public GitHub repository ID, full commit and tree ID. You can supply a full commit instead of a branch. On retry, pass the original `Pin` to [snapshot](backend/codesec/snapshot.py) to recheck public visibility and identity without advancing to a new revision.
 
-The reader uses anonymous HTTPS and checks each regular file against the committed Git blob ID. It never checks out or runs project files. Links, submodules and unavailable content retain their paths without bytes. The small-project limits are 60 seconds, 10,000 tree entries, 128 file requests, 256 KiB per file and 4 MiB of file content. Truncated trees fail. A pin identifies the revision, not coverage. No model, database or worker is needed.
+The reader uses anonymous HTTPS by default. For a higher [GitHub REST quota](docs/10-operations-and-evaluation.md), set `CODESEC_GITHUB_TOKEN` in the worker or standalone reader’s secret environment. Use a fine-grained token limited to **public repositories (read-only)**. The reader sends it only to `api.github.com` for repository, commit and tree lookups. It ignores `GH_TOKEN` and `GITHUB_TOKEN`, rejects non-public repositories and stops on authentication failure. Raw file downloads stay anonymous.
+
+The reader checks each regular file against the committed Git blob ID. It never checks out or runs project files. Links, submodules and unavailable content retain their paths without bytes. The small-project limits are 60 seconds, 10,000 tree entries, 128 file requests, 256 KiB per file and 4 MiB of file content. Truncated trees fail. A pin identifies the revision, not coverage. No model, database or worker is needed.
 
 Add `--inventory` to print the sorted path list with its policy, Git object IDs and selection reasons. For an offline example with a mixed synthetic tree, run `uv run --locked python -m examples.inventory`.
 

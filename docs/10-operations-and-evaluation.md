@@ -27,7 +27,7 @@ Track queue age, time waiting for the model, budget use, coverage, recoveries an
 
 Alert on lost worker health, missed dispatch, or a deadline or eligible run stalled for five minutes. Track capacity waits separately from stalled work. Exclude paused deadlines, FIFO waits and retry delays. Bound shutdown time.
 
-**Capacity limit** · GitHub’s [unauthenticated REST limit](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#primary-rate-limit-for-unauthenticated-users) is 60 requests per hour per originating IP. Respect backoff. Report a gap if retries run out. Use only the explicitly selected model provider.
+**Capacity limit** · GitHub’s [REST limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api) are 60 requests per hour per IP anonymously and typically 5,000 per hour per user with a personal access token. The optional `CODESEC_GITHUB_TOKEN` shares that user’s quota. Respect backoff. Report a gap if retries run out. Use only the explicitly selected model provider.
 
 ## Release checks for a trusted host
 

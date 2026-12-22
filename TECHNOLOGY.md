@@ -30,7 +30,9 @@ Bound retries and timeouts. A worker can reuse recorded results on replay, but a
 
 Use the [V4 defensive review prompt](https://github.com/st3fan/local-ai-code-review-results/blob/498377af4798a6e926aa5fb108fd5bed5c2db2e1/REVIEW_PROMPT_V4.md) as the review method. Assess existing controls across source, tests, documentation, dependency manifests, build and release workflows, configuration and deployment files. Distinguish repository defaults from actual deployment.
 
-Review a pinned commit of each configured public GitHub repository using anonymous, read-only access. Cite paths and lines at that commit. The optional local knowledge base explains recommended practices; only project evidence establishes what the project does. Treat both as untrusted data. Never execute project code, install its dependencies or perform active testing.
+Review a pinned commit of each configured public GitHub repository using read-only access. Default to anonymous requests. The reader may use a dedicated public-read token (`CODESEC_GITHUB_TOKEN`) for GitHub REST metadata to increase quota. Always verify public visibility and identity, and download raw files anonymously. Keep the token out of model inputs, review data, workflow history and logs.
+
+Cite paths and lines at that commit. The optional local knowledge base explains recommended practices; only project evidence establishes what the project does. Treat both as untrusted data. Never execute project code, install its dependencies or perform active testing.
 
 Use Pydantic AI with a provider and model selected for each run. Local inference and hosted services are both supported choices. Require explicit configuration for remote processing. Never fall back to a hosted provider when a local run fails. Keep provider credentials out of review inputs, reports and logs.
 

@@ -35,6 +35,7 @@ from examples.inventory import regular
 
 pytestmark = pytest.mark.asyncio
 SECRET = "fake-credential-for-local-tests"
+GITHUB_SECRET = "fake-github-token-for-tests"
 REF = ScanRef(run_id="private-run-id")
 PIN = Pin(
     repository=Repository(name="example/handbook", commit="d" * 40),
@@ -67,7 +68,10 @@ FILES = (
 
 
 def github(request: httpx2.Request) -> httpx2.Response:
-    assert "authorization" not in request.headers
+    if request.url.host == "api.github.com":
+        assert request.headers.get("authorization") == f"Bearer {GITHUB_SECRET}"
+    else:
+        assert "authorization" not in request.headers
     repo = PIN.repository
     base = f"https://api.github.com/repos/{repo.name}"
     url = str(request.url)
@@ -110,6 +114,8 @@ class Double:
         self.failure: str | None = None
 
     async def respond(self, request: httpx2.Request) -> httpx2.Response:
+        assert GITHUB_SECRET.encode() not in request.content
+        assert all(GITHUB_SECRET not in value for value in request.headers.values())
         self.requests.append(request)
         body = json.loads(request.content)
         (tool,) = body["tools"]
@@ -163,6 +169,7 @@ class Double:
 @pytest.fixture
 def provider(monkeypatch: pytest.MonkeyPatch) -> Double:
     monkeypatch.setitem(HOSTED, JOB.project, PLAN)
+    monkeypatch.setenv("CODESEC_GITHUB_TOKEN", GITHUB_SECRET)
     monkeypatch.setenv("LLM_BASE_URL", "https://api.deepseek.com")
     monkeypatch.setenv("LLM_PROVIDER", PLAN.provider)
     monkeypatch.setenv("LLM_MODEL", PLAN.model)
@@ -352,6 +359,7 @@ async def test_failure_never_retries_sdk_or_leaks_key(
     for collection in await db.list_collection_names():
         async for record in db[collection].find({}):
             assert SECRET not in str(record)
+            assert GITHUB_SECRET not in str(record)
 
 
 async def test_temporal_history_and_cancellation(
@@ -370,6 +378,7 @@ async def test_temporal_history_and_cancellation(
             events = (await run.fetch_history()).events
             history = b"".join(event.SerializeToString() for event in events)
             assert SECRET.encode() not in history
+            assert GITHUB_SECRET.encode() not in history
             assert b"Exports omit email addresses." not in history
         provider.failure = "block"
         blocked = await submit(client, JOB, db.name)

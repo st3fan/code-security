@@ -11,10 +11,17 @@ from codesec.snapshot import MAX_BLOB, Pin, snapshot
 pytestmark = pytest.mark.asyncio
 NAME = "demo/orders"
 META = {"id": 7, "full_name": NAME, "visibility": "public", "private": False}
+TOKEN = "test-public-read-token"
 
 
+@pytest.fixture(autouse=True)
+def anonymous(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CODESEC_GITHUB_TOKEN", raising=False)
+
+
+@pytest.mark.parametrize("authenticated", [False, True])
 async def test_retry_reads_only_committed_blobs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, authenticated: bool
 ) -> None:
     def git(*args: str) -> str:
         return subprocess.check_output(
@@ -30,11 +37,17 @@ async def test_retry_reads_only_committed_blobs(
     git("commit", "-qm", "first")
     original = git("rev-parse", "HEAD")
     monkeypatch.setenv("GITHUB_TOKEN", "sentinel")
+    monkeypatch.setenv("GH_TOKEN", "sentinel")
+    if authenticated:
+        monkeypatch.setenv("CODESEC_GITHUB_TOKEN", TOKEN)
     calls: list[str] = []
 
     def github(request: httpx2.Request) -> httpx2.Response:
-        assert request.method == "GET" and "authorization" not in request.headers
-        assert "sentinel" not in str(request.headers)
+        assert request.method == "GET"
+        if authenticated and request.url.host == "api.github.com":
+            assert request.headers.get("authorization") == f"Bearer {TOKEN}"
+        else:
+            assert "authorization" not in request.headers
         url = str(request.url)
         calls.append(url)
         base = f"https://api.github.com/repos/{NAME}"
@@ -91,7 +104,10 @@ async def test_retry_reads_only_committed_blobs(
         {"full_name": "other/orders"},
     ],
 )
-async def test_retry_must_reconfirm_public_identity(change: dict[str, object]) -> None:
+async def test_retry_must_reconfirm_public_identity(
+    change: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CODESEC_GITHUB_TOKEN", TOKEN)
     pin = Pin(
         repository=Repository(name=NAME, commit="a" * 40),
         repository_id=7,
@@ -106,14 +122,41 @@ async def test_retry_must_reconfirm_public_identity(change: dict[str, object]) -
         await snapshot(NAME, pin, transport=httpx2.MockTransport(denied))
 
 
-@pytest.mark.parametrize("status", [301, 404, 503])
-async def test_no_redirect_or_cache_fallback(status: int) -> None:
+@pytest.mark.parametrize("status", [301, 401, 403, 404, 503])
+async def test_no_redirect_or_cache_fallback(
+    status: int, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("CODESEC_GITHUB_TOKEN", TOKEN)
+    calls = 0
+
     def unavailable(request: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
         assert request.url.host == "api.github.com"
+        assert request.headers.get("authorization") == f"Bearer {TOKEN}"
         return httpx2.Response(status, headers={"Location": "https://other.test"})
 
-    with pytest.raises(httpx2.HTTPStatusError):
+    with pytest.raises(httpx2.HTTPStatusError) as error:
         await snapshot(NAME, "main", transport=httpx2.MockTransport(unavailable))
+    assert calls == 1
+    assert "authorization" not in error.value.request.headers
+    assert TOKEN not in str(error.value) + caplog.text
+
+
+async def test_reject_credentials_before_parsing_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def echo(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json={**META, "full_name": TOKEN})
+
+    monkeypatch.setenv("CODESEC_GITHUB_TOKEN", TOKEN)
+    with pytest.raises(ValueError, match="contains credentials") as error:
+        await snapshot(NAME, "main", transport=httpx2.MockTransport(echo))
+    assert TOKEN not in str(error.value)
+
+    monkeypatch.setenv("CODESEC_GITHUB_TOKEN", TOKEN + "\n")
+    with pytest.raises(ValueError, match="token format"):
+        await snapshot(NAME, "main", transport=httpx2.MockTransport(echo))
 
 
 async def test_reject_wrong_commit_incomplete_tree_and_oversized_response() -> None:
