@@ -10,17 +10,18 @@ from urllib.parse import urlsplit
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import Field
 from pymongo import AsyncMongoClient
 from pymongo.errors import PyMongoError
 from starlette.middleware.base import RequestResponseEndpoint
 
 from codesec.domain import Identifier, Scan, ScanRef, ScanValue
-from codesec.fixtures import REQUEST
+from codesec.projects import Execution, execution
+from codesec.projects import projects as configured_projects
 from codesec.publication import load_report
 from codesec.report import ReportDocument
 from codesec.storage import MONGO_URI, Database, Record, list_scans, load_scan
 
-PROJECTS: dict[str, str] = {"orders": REQUEST.repository.name}
 ORIGINS: set[str] = {"http://127.0.0.1:8080", "http://localhost:8080"}
 if preview := os.environ.get("CODESEC_PREVIEW_ORIGIN"):
     ORIGINS.add(preview.rstrip("/"))
@@ -34,6 +35,9 @@ class Project(ScanValue):
 class Review(ScanValue):
     scan: Scan
     report: tuple[ReportDocument, ...] | None
+    execution: Execution | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 @asynccontextmanager
@@ -95,14 +99,17 @@ async def inconsistent(request: Request, error: ValueError) -> JSONResponse:
 
 @app.get("/v1/projects")
 async def projects() -> list[Project]:
-    return [Project(id=key, repository=name) for key, name in PROJECTS.items()]
+    return [
+        Project(id=key, repository=name) for key, name in configured_projects().items()
+    ]
 
 
 @app.get("/v1/projects/{project}/runs")
 async def history(project: Identifier, db: DB) -> list[Scan]:
-    if project not in PROJECTS:
+    configured = configured_projects()
+    if project not in configured:
         raise HTTPException(404, "Project not found.")
-    return await list_scans(db, PROJECTS[project])
+    return await list_scans(db, configured[project])
 
 
 @app.get("/v1/runs/{run_id}")
@@ -112,7 +119,7 @@ async def review(run_id: Identifier, db: DB) -> Review:
         scan = await load_scan(db, ref)
     except LookupError:
         raise HTTPException(404, "Run not found.") from None
-    if scan.request.repository.name not in PROJECTS.values():
+    if scan.request.repository.name not in configured_projects().values():
         raise HTTPException(404, "Run not found.")
     report = None
     if any(doc.key == "13-validation" for doc in scan.documents) or (
@@ -125,7 +132,10 @@ async def review(run_id: Identifier, db: DB) -> Review:
             raise HTTPException(
                 409, "The published report is missing a required record."
             ) from None
-    return Review(scan=scan, report=report)
+    details = (
+        await execution(db, ref) if scan.request.config.provider == "deepseek" else None
+    )
+    return Review(scan=scan, report=report, execution=details)
 
 
 frontend = Path(__file__).resolve().parents[2] / "frontend"

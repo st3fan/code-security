@@ -27,7 +27,7 @@ Run `uv run --locked python -m examples.reader` to list and search the synthetic
 
 Give each invocation its own [SourceReader](backend/codesec/reader.py) and reader ID. The host fixes the run, pin and inventory. Listing and literal search return locations only. `read_lines` returns complete lines with inclusive, one-based bounds. A read past EOF is `empty`, a known gap is `missing`, and a shortened range is `truncated`. Unknown and excluded paths fail. Only delivered spans appear in the reader log, with IDs and digests instead of excerpts.
 
-The three tools share 32 calls, 64 KiB of JSON responses, 128 locations or lines and 30 seconds by default. A response that cannot fit the byte budget fails without recording a read. Cancellation and timeout propagate to the caller.
+The three tools share 32 calls, 64 KiB of JSON responses, 1,000 locations or lines and 30 seconds by default. A response that cannot fit the byte budget fails without recording a read. Cancellation and timeout propagate to the caller.
 
 ## Check citations offline
 
@@ -81,7 +81,7 @@ uv run --locked python -m examples.review
 
 The JSON includes the original evidence, seven assessment sections and a register entry linking the policy to a missing check. Unassessed sections explain what was missing. The response is scripted, so the example tests the handoff without evaluating a model or inspecting a repository.
 
-The [V4 stage functions](backend/codesec/stages.py) accept a typed input and an explicit Pydantic AI `TestModel` or `FunctionModel`. Each makes one request without tools or chat history. Inputs over 64 KiB fail rather than lose evidence. To resume, load the previous JSON with its [record type](backend/codesec/review.py), for example `Assessment.model_validate_json(data)`, and pass the result to `observe`.
+In scripted mode the [V4 stage functions](backend/codesec/stages.py) accept a typed input and an explicit Pydantic AI `TestModel` or `FunctionModel`. Each makes one request without tools or chat history. Inputs over 64 KiB fail rather than lose evidence. To resume, load the previous JSON with its [record type](backend/codesec/review.py), for example `Assessment.model_validate_json(data)`, and pass the result to `observe`.
 
 `classify` rates each observation. `consolidate` sees all ratings and proposes groups and duplicate links. `report` receives only canonical items, retaining register links from duplicates.
 
@@ -145,6 +145,23 @@ Each submission gets a new `review:<runId>` Workflow ID, printed to stderr. The 
 The [Activities](backend/codesec/activities.py) save each output before returning its reference. A replacement worker can retry an unacknowledged write without duplicating it. On cancellation or failure, MongoDB keeps committed links. A running scan ends `partial` with saved output or `failed` without it. Temporal retains the cancellation or failure status. Already terminal scans stay unchanged.
 
 With both services running, `uv run --locked pytest integration/test_workflow.py` starts isolated workers. The recovery test kills a worker after the assessment commits, waits for Temporal to retry and compares the recovered report with a direct run.
+
+## Check the hosted runner without sending data
+
+Run `uv run --locked pytest integration/test_hosted.py` with MongoDB and Temporal running. The tests use Pydantic AI's DeepSeek client with simulated GitHub and model responses. They need no real key. They reopen all 15 records through the API, replace a worker after an unacknowledged assessment and check what remains after a refusal or cancellation.
+
+The [fixed project list](backend/codesec/projects.py) includes [st3fan/hello-web at 8882f74](https://github.com/st3fan/hello-web/tree/8882f748f98dc126e0edcb43728b332f2d532358) and [st3fan/omlx-gateway at 1539274](https://github.com/st3fan/omlx-gateway/tree/15392743e577298bfee8a47f785a8095bd0e44bb). **Listing a project does not enable hosted inference.** Each project has its own run history, separate from the synthetic `demo/orders` project.
+
+A hosted entry requires a public repository pin, exact inclusive line ranges, provider, model and per-run budget. Review the excerpts for sensitive content before approving them. Each stage rechecks the pin and sends the chosen paths, line numbers and text, the gap count, knowledge base status and relevant prior proposals. The inventory, read log, run ID and other filenames stay local.
+
+The budget covers five stages plus any allowed retries. Set `nanodollars_per_token` at or above the higher current input or output rate (1,000 means $1 per million tokens). The plan rejects reservations above `max_microusd` (100,000 means $0.10). The runner estimates input tokens conservatively from request bytes plus framing, limits output tokens and checks returned usage. This estimate depends on the supplied prices and provider behavior. It is not a provider billing cap.
+
+Only after outbound approval, supply `LLM_PROVIDER=deepseek`, `LLM_BASE_URL=https://api.deepseek.com`, `LLM_MODEL=deepseek-flash` and a secret `LLM_API_KEY` to the worker or direct process. The UI and submitter need no credential. Choose **one** path, replacing `PROJECT` with the configured ID. Each submission starts a separate, potentially billable run.
+
+- Direct: `uv run --locked python -m examples.hosted direct PROJECT`.
+- Temporal: start `uv run --locked python -m examples.hosted worker`, then run `uv run --locked python -m examples.hosted submit PROJECT` in another terminal.
+
+Both return a scan reference. The [hosted runner](backend/codesec/hosted.py) reserves attempts in MongoDB before inference. A lost response leaves usage unknown and still consumes an attempt. A saved checkpoint can finish publication without another model call. Temporal Activities keep source text and model results out of workflow history. Refusals and invalid outputs stop the review without switching models. Open the project in the [review UI](#open-the-local-review-ui) to see the result or failure reason. The JSON export includes the plan, attempts and available token counts.
 
 ## Local development
 

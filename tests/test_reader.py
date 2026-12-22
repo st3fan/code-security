@@ -117,6 +117,17 @@ async def test_shared_budgets_count_utf8_bytes_and_complete_lines() -> None:
         await once.list_files()
 
 
+async def test_default_budget_stops_at_one_thousand_lines_across_reads() -> None:
+    source = Snapshot(TREE.pin, (regular(PATH, b"line\n" * 1001),))
+    reader = SourceReader(source, inventory(source), SCOPE)
+    assert (await reader.read_lines(PATH, 1, 700)).status == "ok"
+    last = await reader.read_lines(PATH, 701, 1001)
+    assert last.status == "truncated" and last.span and last.span.end == 1000
+    assert len(last.excerpt.splitlines()) == 300
+    with pytest.raises(ValueError, match="budget"):
+        await reader.read_lines(PATH, 1001, 1001)
+
+
 async def test_cancelled_and_expired_reads_leave_no_spans(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
