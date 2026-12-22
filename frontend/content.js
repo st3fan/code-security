@@ -63,3 +63,10 @@ export function prose(value, heading = 3) {
 export function inline(value) {
   return formatted(value);
 }
+
+export function coverageGaps({ missing, unassessed }, source) {
+  // Inventory gaps contain literal repository paths, even when they resemble Markdown.
+  const items = missing.map(gap => el('li', '', source.provenance ? gap : prose(gap, 4)));
+  if (unassessed.length) items.push(el('li', '', `Missing evidence for ${unassessed.length} of 7 chapters.`));
+  return items.length ? el('div', 'prose', el('ul', '', items)) : el('p', '', 'No gaps recorded.');
+}

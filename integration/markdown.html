@@ -3,7 +3,7 @@
 <title>Review Markdown checks</title>
 <main></main>
 <script type="module">
-  import { inline, prose } from '../frontend/content.js';
+  import { coverageGaps, inline, prose } from '../frontend/content.js';
 
   const main = document.querySelector('main');
   const title = inline('**Check** [`config`](#history)');
@@ -52,6 +52,15 @@ Keep *both* values and **compare** them.
   expect('td code', 'README');
   check(body.textContent.includes('Image description Route'), 'link and image labels');
   check(body.textContent.includes('<img src='), 'literal HTML');
+  const path = 'docs/**draft**/![diagram](./unexpected-request).md: unread';
+  const inventory = coverageGaps({ missing: [path], unassessed: [] }, { provenance: {} });
+  const narrative = coverageGaps({ missing: ['**Unknown**\n\nCheck `release`.'], unassessed: ['06-deployment'] }, {});
+  main.append(inventory, narrative);
+  check(inventory.querySelector('li').textContent === path, 'literal gap path');
+  check(narrative.querySelector('p strong').textContent === 'Unknown', 'gap emphasis');
+  check(narrative.querySelector('p + p code').textContent === 'release', 'gap paragraphs');
+  check(narrative.querySelectorAll('li').length === 2, 'unassessed chapters');
+  check(coverageGaps({ missing: [], unassessed: [] }, {}).textContent === 'No gaps recorded.', 'empty gaps');
   check(!main.querySelector('a, img, iframe, script, [src], [href], [onerror]'), 'active content');
   check(prose(null) === null && prose('Plain text').textContent === 'Plain text', 'plain fields');
   check(prose('> '.repeat(2500) + 'End').textContent.endsWith('End'), 'deeply nested text');

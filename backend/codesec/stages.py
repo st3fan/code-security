@@ -100,7 +100,9 @@ async def assess(source: ReviewInput, model: StageModel) -> Assessment:
         model,
         source,
         source,
-        "Assess chapters 01–07. Cite each strength. Record each concern or gap once, "
+        "Assess chapters 01–07. Cite each strength. Write its statement as a short "
+        "Markdown paragraph with backticks for identifiers and bold only for a key "
+        "phrase. Keep citations in evidenceIds. Record each concern or gap once, "
         "listing support separately for each affected chapter. Where support is "
         "missing, use an empty evidence list and explain the limitation. Give a "
         "reason for every chapter without evidence.",
@@ -164,9 +166,12 @@ async def report(consolidated: Consolidated, model: StageModel) -> ReportProposa
         canonical_set(consolidated),
         consolidated.classified.observations.assessment.source,
         "Give each canonical observation a next step and a distinct priority, lowest "
-        "number first. Explain benefits, prerequisites and priorities. Summarize "
-        "scope, strengths, decisions and gaps for "
-        "leadership, even with no actions. Leave counts and validation to the host.",
+        "number first. Explain benefits, prerequisites and priorities. Write the "
+        "summary field for leadership in short Markdown paragraphs separated by "
+        "blank lines. Lead with the main takeaway. Cover scope, strengths, decisions "
+        "and gaps even with no actions. Use bullets for multiple decisions, bold for "
+        "key phrases and backticks for identifiers. Leave the heading, counts and "
+        "validation to the host.",
         ReportDraft,
     )
     return draft.bind(consolidated)
