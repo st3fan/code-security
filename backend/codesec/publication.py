@@ -5,6 +5,7 @@ from hashlib import sha256
 
 from pymongo.asynchronous.client_session import AsyncClientSession
 
+from codesec.citations import ReadContext, verify_citations
 from codesec.domain import (
     DocumentRef,
     Scan,
@@ -21,7 +22,7 @@ from codesec.report import (
     reconcile,
     validate_documents,
 )
-from codesec.review import Assessment, ReportProposal, Section
+from codesec.review import Assessment, ReportProposal, ReviewInput, Section
 from codesec.storage import (
     _VERSION,
     Database,
@@ -75,9 +76,33 @@ async def _insert(
     return scan
 
 
+def _check_source(source: ReviewInput, context: ReadContext | None) -> None:
+    provenance = source.provenance
+    if context is None and provenance is None:
+        from codesec.scripted import source_for
+
+        expected = source_for(source.scan, source.request)
+    elif context is not None and provenance is not None:
+        expected = verify_citations(
+            context,
+            source.request,
+            provenance.citations,
+            assumptions=provenance.assumptions,
+        )
+    else:
+        raise ValueError("Source citations require the host read context")
+    if source != expected:
+        raise ValueError("Evidence or gaps differ from the verified source")
+
+
 async def save_assessment(
-    db: Database, ref: ScanRef, assessment: Assessment
+    db: Database,
+    ref: ScanRef,
+    assessment: Assessment,
+    *,
+    context: ReadContext | None = None,
 ) -> tuple[DocumentRef, ...]:
+    _check_source(assessment.source, context)
     docs = assessment_documents(assessment)
 
     async def save(session: AsyncClientSession) -> None:
@@ -152,8 +177,15 @@ async def load_report(db: Database, ref: ScanRef) -> tuple[ReportDocument, ...]:
 
 
 async def publish_review(
-    db: Database, ref: ScanRef, proposal: ReportProposal
+    db: Database,
+    ref: ScanRef,
+    proposal: ReportProposal,
+    *,
+    context: ReadContext | None = None,
 ) -> ScanRef:
+    assessment = proposal.consolidated.classified.observations.assessment
+    _check_source(assessment.source, context)
+
     async def publish(session: AsyncClientSession) -> None:
         scan = await load_scan(db, ref, session=session)
         saved = tuple([await read_record(db, link, session) for link in scan.documents])
@@ -166,9 +198,7 @@ async def publish_review(
             if saved != docs or existing != manifest:
                 raise ValueError("Conflicting or interrupted publication")
             return
-        if saved != assessment_documents(
-            proposal.consolidated.classified.observations.assessment
-        ):
+        if saved != assessment_documents(assessment):
             raise ValueError("Expected seven assessment sections and the register")
         updated = await _insert(db, scan, docs[len(saved) :], session)
         progress = docs[-2].content
