@@ -7,7 +7,14 @@ from typing import Annotated, Literal, Self, get_args
 
 from pydantic import Field, PositiveInt, model_validator
 
-from codesec.domain import DEEPSEEK_FLASH, Identifier, ScanRef, ScanRequest, ScanValue
+from codesec.domain import (
+    DEEPSEEK_FLASH,
+    OPENAI_SOL,
+    Identifier,
+    ScanRef,
+    ScanRequest,
+    ScanValue,
+)
 from codesec.reader import ReadLog
 
 type Text = Annotated[str, Field(pattern=r"\S")]
@@ -124,9 +131,9 @@ class ReviewInput(ScanValue):
     @model_validator(mode="after")
     def check_source(self) -> Self:
         config = self.request.config
-        if (config.provider, config.model) == (
-            DEEPSEEK_FLASH.provider,
-            DEEPSEEK_FLASH.model,
+        if (config.provider, config.model) in (
+            (DEEPSEEK_FLASH.provider, DEEPSEEK_FLASH.model),
+            (OPENAI_SOL.provider, OPENAI_SOL.model),
         ):
             if (
                 self.provenance is None

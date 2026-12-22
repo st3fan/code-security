@@ -10,34 +10,39 @@ from temporalio.client import Client, WorkflowHandle
 from temporalio.common import WorkflowIDReusePolicy
 from temporalio.worker import Worker
 
-from codesec.domain import ScanRef
+from codesec.domain import DEEPSEEK_FLASH, ScanRef
 from codesec.hosted import HostedSteps
 from codesec.hosted_workflow import HostedActivities, HostedScan
-from codesec.projects import HOSTED, Job
+from codesec.projects import HOSTED, Job, development_model
 from codesec.storage import MONGO_URI, Record
 
-QUEUE = "codesec-hosted-v4-strict"
+
+def hosted_queue() -> str:
+    if development_model() == DEEPSEEK_FLASH:
+        return "codesec-hosted-v4-strict"
+    return "codesec-hosted-v4-sol"
 
 
-def worker(client: Client, steps: HostedSteps, queue: str = QUEUE) -> Worker:
+def worker(client: Client, steps: HostedSteps, queue: str | None = None) -> Worker:
     activities = HostedActivities(steps)
     return Worker(
         client,
-        task_queue=queue,
+        task_queue=queue or hosted_queue(),
         workflows=[HostedScan],
         activities=[activities.hosted_stage, activities.interrupt_hosted],
     )
 
 
 async def submit(
-    client: Client, job: Job, queue: str = QUEUE
+    client: Client, job: Job, queue: str | None = None
 ) -> WorkflowHandle[HostedScan, ScanRef]:
+    job.plan.check_selection()
     return await client.start_workflow(
         HostedScan.run,
         job,
         id=f"review:{uuid4().hex}",
         id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
-        task_queue=queue,
+        task_queue=queue or hosted_queue(),
     )
 
 

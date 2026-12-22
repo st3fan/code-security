@@ -159,7 +159,7 @@ With both services running, `uv run --locked pytest integration/test_workflow.py
 
 ## Check the hosted runner without sending data
 
-Run `uv run --locked pytest integration/test_hosted.py` with MongoDB and Temporal running. The tests use Pydantic AI's DeepSeek client with simulated GitHub and model responses. They need no real key. They reopen all 15 records through the API, replace a worker after an unacknowledged assessment and check what remains after a refusal or cancellation.
+Run `uv run --locked pytest integration/test_hosted.py` with MongoDB and Temporal running. The tests use Pydantic AI's OpenAI and DeepSeek clients with simulated GitHub and model responses. They need no real key. They reopen all 15 records through the API, replace a worker after an unacknowledged assessment and check what remains after a refusal or cancellation.
 
 The [fixed project list](backend/codesec/projects.py) pins four public repositories:
 
@@ -172,9 +172,23 @@ The [fixed project list](backend/codesec/projects.py) pins four public repositor
 
 A hosted entry requires a public repository pin, exact inclusive line ranges, provider, model and an explicit choice of `"development"` or a `Budget`. Missing or null budgets are invalid. Review the excerpts for sensitive content before approving them. Each stage rechecks the pin and sends the chosen paths, line numbers and text, the gap count, knowledge base status and relevant prior proposals. The inventory, read log, run ID and other filenames stay local.
 
+### Choose one provider for all five stages
+
+Set `LLM_PROVIDER` to `OPENAI` (the default) or `DEEPSEEK` before planning. Use the same selection for the submitter and worker. Both sets of variables can coexist. The worker checks the selected model and base URL against the values below and uses only the matching secret. It never falls back to `LLM_API_KEY`, an SDK key or another provider.
+
+| Setting | `OPENAI` | `DEEPSEEK` |
+| --- | --- | --- |
+| Model | `LLM_MODEL_OPENAI=gpt-6.2-sol` | `LLM_MODEL_DEEPSEEK=deepseek-flash` |
+| Base URL | `LLM_BASE_URL_OPENAI=https://api.openai.com/v1` | `LLM_BASE_URL_DEEPSEEK=https://api.deepseek.com` |
+| Worker secret | `LLM_API_KEY_OPENAI` | `LLM_API_KEY_DEEPSEEK` |
+| Plan protocol | `responses-strict` | `beta-strict` |
+| Temporal queue | `codesec-hosted-v4-sol` | `codesec-hosted-v4-strict` |
+
+Both capped and development plans pin the provider, model and protocol. For manual excerpts, set all three explicitly using the lowercase provider name. Changing `LLM_PROVIDER` requires a new approval before sending the same evidence elsewhere. Run the original worker selection to finish pending jobs. Older DeepSeek Responses jobs still require their original worker on `codesec-hosted-v4`. Saved reports remain readable without either key.
+
 ### Plan a whole-repository review
 
-Generate the plan from a pinned snapshot instead of hand-picking excerpts. This example reads public GitHub files and prints the inventory and proposed plan locally. It does not register a project or contact DeepSeek.
+Generate the plan from a pinned snapshot instead of hand-picking excerpts. This example reads public GitHub files and prints the inventory and proposed plan locally. It does not register a project or contact a model provider.
 
 ```sh
 uv run --locked python - <<'PY'
@@ -202,17 +216,15 @@ To add a dollar ceiling to a `Budget`, supply `max_microusd` (100,000 means $0.1
 
 ### Run an approved hosted review
 
-`DEVELOPMENT_MODEL` in [projects.py](backend/codesec/projects.py) selects DeepSeek Flash for all five stages. Both capped and development plans pin the provider, model and protocol. The worker checks that selection against the approved plan before each request, including corrections. Changing the local selection stops mismatched jobs. Queue messages and environment variables cannot redirect them to another model.
+The [Sol adapter](backend/codesec/sol.py) uses Pydantic AI's `NativeOutput` with strict Structured Outputs at `https://api.openai.com/v1/responses`. It sets `store=false`, sends no tools and starts each request without a previous response ID. The response's output token total already includes reasoning tokens. The worker counts this total once against the output limit and records it as completion tokens.
 
 The [DeepSeek adapter](backend/codesec/deepseek.py) uses Pydantic AI's `ToolOutput` on [DeepSeek's strict beta endpoint](https://api-docs.deepseek.com/guides/tool_calls#strict-mode-beta). The worker appends `/beta/chat/completions` to the approved origin. It disables thinking and requires one named tool call per stage. The arguments are data only. No functions run, and the adapter never falls back to text, the Responses API or another model.
-
-New whole-repository plans include `protocol="beta-strict"`. Set it explicitly on manual excerpt plans too. Approve the new endpoint and evidence before starting a fresh review. Earlier reports remain readable. Finish pending Responses jobs with their original worker on `codesec-hosted-v4`. New workers and submitters use `codesec-hosted-v4-strict` and cannot resume those jobs.
 
 Each stage lists the IDs the model can reference: evidence for assessment, register entries for observation, observations for classification and consolidation, and only canonical observations for reporting. Python still rejects inconsistent proposals. For example, a strict tool can return the same allowed evidence ID twice.
 
 Classification and consolidation use the observations, register and cited excerpts without repeating chapter prose. Reporting gets the chapters back to summarize strengths and gaps. Consolidation and reporting receive the structured ratings without the earlier model’s rationale. MongoDB keeps the full records.
 
-Only after outbound approval, supply `LLM_PROVIDER=deepseek`, `LLM_BASE_URL=https://api.deepseek.com`, `LLM_MODEL=deepseek-flash` and a secret `LLM_API_KEY` to the worker or direct process. The UI and submitter need no credential. Choose **one** path, replacing `PROJECT` with the configured ID. Each submission starts a separate, potentially billable run.
+Only after outbound approval, supply the selected provider's secret to the worker or direct process. The UI and submitter need no credential. Choose **one** path, replacing `PROJECT` with the configured ID. Each submission starts a separate, potentially billable run.
 
 - Direct: `uv run --locked python -m examples.hosted direct PROJECT`.
 - Temporal: start `uv run --locked python -m examples.hosted worker`, then run `uv run --locked python -m examples.hosted submit PROJECT` in another terminal.

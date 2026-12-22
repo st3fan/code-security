@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 from codesec.citations import ReadContext
 from codesec.domain import ScanRef, ScanValue
-from codesec.inference import HostedCall, ProviderFailure, check_selection
+from codesec.inference import HostedCall
 from codesec.inventory import inventory
 from codesec.projects import (
     HOSTED,
@@ -17,6 +17,7 @@ from codesec.projects import (
     Execution,
     HostedPlan,
     Job,
+    ProviderFailure,
     ReviewBudget,
     Stage,
     execution,
@@ -131,7 +132,7 @@ class HostedSteps:
         if HOSTED.get(job.project) != job.plan:
             raise ValueError("No matching hosted review approval")
         plan = job.plan
-        check_selection(plan)
+        plan.check_selection()
         simulated = self.provider is not None
         runs = self.db.hosted_runs
         key = {"_id": ref.run_id}
@@ -236,7 +237,8 @@ class HostedSteps:
             context = await read_approved(ref, plan, self.github)
             if HOSTED.get(job.project) != plan:
                 raise ProviderFailure("Hosted review approval changed")
-            model = HostedCall(plan, context, self.provider, correction=correction)
+            plan.check_selection()
+            model = HostedCall(job, context, self.provider, correction=correction)
             # Claim this exact slot before I/O, including on Activity redelivery.
             reserved = await runs.update_one(
                 {**key, f"attempts.{slot}": {"$exists": False}},

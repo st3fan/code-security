@@ -1,5 +1,6 @@
 """Local approvals. A queue message cannot select arbitrary files or a provider URL."""
 
+import os
 from hashlib import sha256
 from typing import Literal, Self
 
@@ -7,6 +8,7 @@ from pydantic import BaseModel, Field, NonNegativeInt, PositiveInt, model_valida
 
 from codesec.domain import (
     DEEPSEEK_FLASH,
+    OPENAI_SOL,
     HostedModel,
     HostedProtocol,
     HostedProvider,
@@ -84,7 +86,23 @@ class Budget(ScanValue):
 
 type ReviewBudget = Budget | Literal["development"]
 
-DEVELOPMENT_MODEL = DEEPSEEK_FLASH
+
+class ProviderFailure(Exception):
+    pass
+
+
+def development_model() -> ModelSelection:
+    provider = os.getenv("LLM_PROVIDER", "OPENAI")
+    match provider:
+        case "OPENAI":
+            selection = OPENAI_SOL
+        case "DEEPSEEK":
+            selection = DEEPSEEK_FLASH
+        case _:
+            raise ProviderFailure("Expected LLM_PROVIDER=OPENAI or DEEPSEEK")
+    if os.getenv(f"LLM_MODEL_{provider}", selection.model) != selection.model:
+        raise ProviderFailure("Hosted model configuration mismatch")
+    return selection
 
 
 class HostedPlan(ScanValue):
@@ -105,6 +123,12 @@ class HostedPlan(ScanValue):
     def selection(self) -> ModelSelection:
         return ModelSelection(self.provider, self.model, self.protocol)
 
+    def check_selection(self) -> None:
+        if self.selection != development_model():
+            raise ProviderFailure(
+                "Model selection changed. Review requires its original worker"
+            )
+
     @property
     def request(self) -> ScanRequest:
         return ScanRequest(
@@ -114,6 +138,12 @@ class HostedPlan(ScanValue):
 
     @model_validator(mode="after")
     def check_approval(self) -> Self:
+        if self.selection not in (
+            OPENAI_SOL,
+            DEEPSEEK_FLASH,
+            DEEPSEEK_FLASH._replace(protocol="responses"),
+        ):
+            raise ValueError("Invalid provider, model or protocol combination")
         if self.pin.repository.name.lower() == REQUEST.repository.name:
             raise ValueError("Cannot use the scripted fixture for hosted inference")
         if (
@@ -126,6 +156,7 @@ class HostedPlan(ScanValue):
 
 def whole_repository_plan(source: Snapshot, budget: ReviewBudget) -> HostedPlan:
     """Freeze exact ranges and the entire inventory, including gaps, for approval."""
+    selection = development_model()
     files = inventory(source)
     eligible = source_files(source, files)
     excerpts = tuple(
@@ -137,9 +168,9 @@ def whole_repository_plan(source: Snapshot, budget: ReviewBudget) -> HostedPlan:
         raise ValueError("No nonblank source evidence")
     return HostedPlan(
         pin=source.pin,
-        provider=DEVELOPMENT_MODEL.provider,
-        model=DEVELOPMENT_MODEL.model,
-        protocol=DEVELOPMENT_MODEL.protocol,
+        provider=selection.provider,
+        model=selection.model,
+        protocol=selection.protocol,
         excerpts=excerpts,
         whole_repository_digest=sha256(files.model_dump_json().encode()).hexdigest(),
         budget=budget,
