@@ -21,6 +21,14 @@ Add `--inventory` to print the sorted path list with its policy, Git object IDs 
 
 The `regular-utf8-v1` policy admits regular UTF-8 text, including tests, documentation, manifests, workflows and deployment configuration. It excludes symlinks, submodules and binary files containing NUL. Oversized, unavailable and undecodable files remain gaps. **Eligible** means available to read. It does not imply a review occurred. Planning fails if no eligible files remain.
 
+## Try bounded reads offline
+
+Run `uv run --locked python -m examples.reader` to list and search the synthetic tree, read two lines directly and pass a README line to a scripted Pydantic AI caller. The README contains an instruction. The caller returns it as text without opening the URL.
+
+Give each invocation its own [SourceReader](backend/codesec/reader.py) and reader ID. The host fixes the run, pin and inventory. Listing and literal search return locations only. `read_lines` returns complete lines with inclusive, one-based bounds. A read past EOF is `empty`, a known gap is `missing`, and a shortened range is `truncated`. Unknown and excluded paths fail. Only delivered spans appear in the reader log, with IDs and digests instead of excerpts.
+
+The three tools share 32 calls, 64 KiB of JSON responses, 128 locations or lines and 30 seconds by default. A response that cannot fit the byte budget fails without recording a read. Cancellation and timeout propagate to the caller.
+
 ## Open the local review UI
 
 From the checkout, use [uv](https://docs.astral.sh/uv/getting-started/installation/) and Docker Compose to create a scripted review and start the reader:

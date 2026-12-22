@@ -65,6 +65,13 @@ class File:
     entry: Entry
     data: bytes | None = field(repr=False)
 
+    def __post_init__(self) -> None:
+        if self.data is not None:
+            size = len(self.data)
+            digest = sha1(f"blob {size}\0".encode() + self.data, usedforsecurity=False)
+            if size != self.entry.size or digest.hexdigest() != self.entry.sha:
+                raise ValueError("File does not match the pinned Git blob")
+
 
 @dataclass(frozen=True)
 class Snapshot:
@@ -106,16 +113,10 @@ async def _files(client: httpx2.AsyncClient, pin: Pin, tree: _Tree) -> tuple[Fil
             remaining -= entry.size
             reads += 1
             try:
-                blob = await _get(client, f"{base}/{quote(entry.path)}", entry.size)
+                data = await _get(client, f"{base}/{quote(entry.path)}", entry.size)
             except httpx2.HTTPError:
                 # Missing files stay in the tree so planning can account for them.
                 pass
-            else:
-                digest = sha1(
-                    f"blob {len(blob)}\0".encode() + blob, usedforsecurity=False
-                )
-                if len(blob) == entry.size and digest.hexdigest() == entry.sha:
-                    data = blob
         files.append(File(entry, data))
     return tuple(files)
 
