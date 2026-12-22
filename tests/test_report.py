@@ -15,7 +15,7 @@ from codesec.review import (
     Assessment,
     Classified,
     Consolidated,
-    ConsolidationDraft,
+    ConsolidationProposal,
     Observations,
     ReportProposal,
 )
@@ -28,7 +28,7 @@ def empty(assessment: Assessment) -> ReportProposal:
     return ReportProposal(
         consolidated=Consolidated(
             classified=Classified(observations=observations, ratings=()),
-            proposal=ConsolidationDraft(groups=(), relationships=()),
+            proposal=ConsolidationProposal(groups=(), relationships=()),
         ),
         summary="No actions proposed.",
         recommendations=(),

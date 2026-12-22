@@ -150,17 +150,17 @@ async def classify(observations: Observations, model: StageModel) -> Classified:
 
 
 async def consolidate(classified: Classified, model: StageModel) -> Consolidated:
-    proposal = await _propose(
+    draft = await _propose(
         model,
         classified,
         classified.observations.assessment.source,
-        "Compare the entire classified set. Point equivalent decisions directly to the "
-        "earliest one only when action, evidence and verification agree. Group related "
-        "but distinct decisions by goal. Use canonical IDs for groups and relationships. "
-        "A dependency points to a prerequisite, not merely another group member.",
+        "Put decisions in the same equivalence set only when action, evidence and "
+        "verification agree. Group distinct decisions by shared goal. Express each "
+        "relationship once. A dependency points to a prerequisite, not merely another "
+        "group member. Leave the choice of representative to the host.",
         ConsolidationDraft,
     )
-    return Consolidated(classified=classified, proposal=proposal)
+    return draft.bind(classified)
 
 
 async def report(consolidated: Consolidated, model: StageModel) -> ReportProposal:

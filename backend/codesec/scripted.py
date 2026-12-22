@@ -124,7 +124,9 @@ MODELS = {
     "assess": scripted(DRAFT),
     "observe": scripted(ObservationDraft(decisions=(CHECK,), exclusions=())),
     "classify": scripted(ClassificationDraft(ratings={"OBS-001": RATING})),
-    "consolidate": scripted(ConsolidationDraft(relationships=(), groups=())),
+    "consolidate": scripted(
+        ConsolidationDraft(equivalents=(), relationships=(), groups=())
+    ),
     "report": scripted(
         ReportDraft(
             summary="Synthetic review: the policy excludes email, but the checklist only covers column order. Add an omission check. Deployment and test results remain unknown.",
