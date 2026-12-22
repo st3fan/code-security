@@ -1,7 +1,7 @@
 """Immutable V4 proposals. A saved stage includes its validated inputs, not a chat."""
 
 from enum import StrEnum, auto
-from typing import Annotated, Literal, Self
+from typing import Annotated, Literal, Self, get_args
 
 from pydantic import Field, PositiveInt, model_validator
 
@@ -142,9 +142,32 @@ class Concern(ScanValue):
     limitation: Text | None
 
 
+class Strength(ScanValue):
+    chapter: Chapter
+    statement: Text
+    evidence_ids: tuple[Identifier, ...] = Field(min_length=1)
+
+
+class Limitation(ScanValue):
+    chapter: Chapter
+    reason: Text
+
+
+class ChapterSupport(ScanValue):
+    chapter: Chapter
+    evidence_ids: tuple[Identifier, ...]
+
+
+class ConcernDraft(ScanValue):
+    concern: Text
+    support: tuple[ChapterSupport, ...] = Field(min_length=1)
+    limitation: Text | None
+
+
 class AssessmentDraft(ScanValue):
-    sections: Sections
-    concerns: tuple[Concern, ...]
+    strengths: tuple[Strength, ...]
+    limitations: tuple[Limitation, ...]
+    concerns: tuple[ConcernDraft, ...]
 
 
 class RegisterEntry(Concern):
@@ -181,6 +204,52 @@ class Assessment(ScanValue):
             if not entry.evidence_ids and not entry.limitation:
                 raise RejectedOutput(OutputRule.MISSING_LIMITATION)
         return self
+
+
+def assemble_assessment(source: ReviewInput, draft: AssessmentDraft) -> Assessment:
+    chapters: tuple[Chapter, ...] = get_args(Chapter.__value__)
+    citations: dict[Chapter, dict[str, None]] = {c: {} for c in chapters}
+    gaps: dict[Chapter, list[str]] = {c: [] for c in chapters}
+    for strength in draft.strengths:
+        _unique(strength.evidence_ids)
+        citations[strength.chapter].update(dict.fromkeys(strength.evidence_ids))
+    for gap in draft.limitations:
+        gaps[gap.chapter].append(gap.reason)
+
+    entries: list[RegisterEntry] = []
+    for index, concern in enumerate(draft.concerns, 1):
+        evidence: dict[str, None] = {}
+        for support in concern.support:
+            if not support.evidence_ids:
+                if not concern.limitation:
+                    raise RejectedOutput(OutputRule.MISSING_LIMITATION)
+                gaps[support.chapter].append(concern.limitation)
+            _unique(support.evidence_ids)
+            refs = dict.fromkeys(support.evidence_ids)
+            citations[support.chapter].update(refs)
+            evidence.update(refs)
+        entries.append(
+            RegisterEntry(
+                id=f"REG-{index:03}",
+                concern=concern.concern,
+                chapters=tuple(s.chapter for s in concern.support),
+                evidence_ids=tuple(evidence),
+                limitation=concern.limitation,
+            )
+        )
+    return Assessment(
+        source=source,
+        sections=tuple(
+            Section(
+                chapter=c,
+                evidence_ids=tuple(citations[c]),
+                strengths=tuple(s.statement for s in draft.strengths if s.chapter == c),
+                limitations=tuple(dict.fromkeys(gaps[c])),
+            )
+            for c in chapters
+        ),
+        register_entries=tuple(entries),
+    )
 
 
 class Decision(ScanValue):
