@@ -163,12 +163,14 @@ With both services running, `uv run --locked pytest integration/test_workflow.py
 
 Run `uv run --locked pytest integration/test_hosted.py` with MongoDB and Temporal running. The tests use Pydantic AI's OpenAI and DeepSeek clients with simulated GitHub and model responses. They need no real key. They reopen all 15 records through the API, replace a worker after an unacknowledged assessment and check what remains after a refusal or cancellation.
 
-The [fixed project list](backend/codesec/projects.py) pins four public repositories:
+The [fixed project list](backend/codesec/projects.py) pins six public repositories:
 
 - [st3fan/hello-web at 8882f74](https://github.com/st3fan/hello-web/tree/8882f748f98dc126e0edcb43728b332f2d532358)
 - [st3fan/omlx-gateway at 1539274](https://github.com/st3fan/omlx-gateway/tree/15392743e577298bfee8a47f785a8095bd0e44bb)
 - [st3fan/eero-mcp at a0e314f](https://github.com/st3fan/eero-mcp/tree/a0e314fd758ff823a4a43ab64450a9eb34301b76)
 - [st3fan/SoloID at b1c24f2](https://github.com/st3fan/SoloID/tree/b1c24f2d7c869aebbcd98fc16f8f2efa1560d2d8) (project ID `soloid`)
+- [WebGoat/WebGoat at 06a8609](https://github.com/WebGoat/WebGoat/tree/06a8609b3bc8c2a1fb302e9534fc5de5f14288e9) (project ID `webgoat`)
+- [juice-shop/juice-shop at 2ce4a9b](https://github.com/juice-shop/juice-shop/tree/2ce4a9b3f6eabb27affe2cdb80cee71958142ac2) (project ID `juice-shop`)
 
 **Listing a project does not enable hosted inference.** Each project has its own run history. The `demo/orders` fixture remains available to scripted examples and tests only. Its saved runs do not appear in the reader.
 

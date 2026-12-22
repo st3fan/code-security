@@ -11,7 +11,7 @@ from pydantic import TypeAdapter
 from codesec.api import Review, app, database
 from codesec.domain import Repository, Scan, ScanConfig, ScanRef, ScanRequest
 from codesec.fixtures import REQUEST
-from codesec.projects import EERO_MCP, SOLOID, projects
+from codesec.projects import EERO_MCP, JUICE_SHOP, SOLOID, WEBGOAT, projects
 from codesec.publication import load_report, run_direct, save_assessment
 from codesec.scripted import MODELS, source_for
 from codesec.stages import assess
@@ -45,6 +45,8 @@ async def test_read_only_origin_and_static_files(client: AsyncClient) -> None:
         {"id": "omlx-gateway", "repository": "st3fan/omlx-gateway"},
         {"id": "eero-mcp", "repository": "st3fan/eero-mcp"},
         {"id": "soloid", "repository": "st3fan/SoloID"},
+        {"id": "webgoat", "repository": "WebGoat/WebGoat"},
+        {"id": "juice-shop", "repository": "juice-shop/juice-shop"},
     ]
     for headers in ({"Host": "other.test:8080"}, {"Origin": "https://other.test"}):
         assert (await client.get(path, headers=headers)).status_code == 403
@@ -61,7 +63,12 @@ async def test_catalog_isolates_histories_and_hides_saved_fixtures(
     assert (await load_scan(db, REF)).request == REQUEST
 
     config = ScanConfig(scope="full", provider="deepseek", model="deepseek-flash")
-    for project, pin in (("eero-mcp", EERO_MCP), ("soloid", SOLOID)):
+    for project, pin in (
+        ("eero-mcp", EERO_MCP),
+        ("soloid", SOLOID),
+        ("webgoat", WEBGOAT),
+        ("juice-shop", JUICE_SHOP),
+    ):
         path = f"/v1/projects/{project}/runs"
         assert (await client.get(path)).json() == []
         request = ScanRequest(repository=pin.repository, config=config)

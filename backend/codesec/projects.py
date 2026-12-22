@@ -55,6 +55,20 @@ SOLOID = Pin(
     repository_id=1474530860,
     tree="70a1c19e62e8b65d7796ee0dea5418b8011de1c2",
 )
+WEBGOAT = Pin(
+    repository=Repository(
+        name="WebGoat/WebGoat", commit="06a8609b3bc8c2a1fb302e9534fc5de5f14288e9"
+    ),
+    repository_id=31771754,
+    tree="1385825b4dec27373d907e15ad4afc9d2ebdd12c",
+)
+JUICE_SHOP = Pin(
+    repository=Repository(
+        name="juice-shop/juice-shop", commit="2ce4a9b3f6eabb27affe2cdb80cee71958142ac2"
+    ),
+    repository_id=24233689,
+    tree="9276311124c4450fe3e0186f7862585abb6b1da2",
+)
 
 
 class Excerpt(ScanValue):
@@ -220,5 +234,7 @@ def projects() -> dict[str, str]:
         "omlx-gateway": OMLX_GATEWAY.repository.name,
         "eero-mcp": EERO_MCP.repository.name,
         "soloid": SOLOID.repository.name,
+        "webgoat": WEBGOAT.repository.name,
+        "juice-shop": JUICE_SHOP.repository.name,
         **{key: plan.pin.repository.name for key, plan in HOSTED.items()},
     }
