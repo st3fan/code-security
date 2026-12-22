@@ -4,7 +4,7 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 
 import httpx2
-from pymongo import ReturnDocument
+from pydantic import ValidationError
 
 from codesec.citations import ReadContext
 from codesec.deepseek import DeepSeekCall, ProviderFailure
@@ -27,6 +27,8 @@ from codesec.review import (
     Classified,
     Consolidated,
     Observations,
+    OutputRule,
+    RejectedOutput,
     ReportProposal,
 )
 from codesec.snapshot import snapshot
@@ -68,6 +70,23 @@ async def _generate(stage: Stage, previous: object, model: DeepSeekCall) -> Scan
             return await consolidate(Classified.model_validate(previous), model)
         case "report":
             return await report(Consolidated.model_validate(previous), model)
+
+
+def _correction(
+    stage: Stage, attempts: tuple[Attempt, ...], budget: int
+) -> OutputRule | None:
+    # A reservation after a rejection counts even if its worker disappeared.
+    prior = [a for a in attempts if a.stage == stage]
+    rejected = [a.rejection for a in prior if a.rejection is not None]
+    if not rejected:
+        return None
+    rule = rejected[-1]
+    detail = f"{stage} [{rule}]: {rule.feedback}."
+    if len(rejected) > 1 or prior[-1].rejection is None:
+        raise ProviderFailure(f"{detail} Correction already attempted.")
+    if budget - len(attempts) < len(STAGES) - STAGES.index(stage):
+        raise ProviderFailure(f"{detail} No spare request for correction.")
+    return rule
 
 
 class HostedSteps:
@@ -131,11 +150,12 @@ class HostedSteps:
             if remaining <= 0:
                 raise TimeoutError
             async with asyncio.timeout(remaining):
-                context = await read_approved(ref, plan, self.github)
                 if current.completed == index:
-                    checkpoint = await self._advance(
-                        ref, job, stage, context, checkpoint
+                    checkpoint, context = await self._advance(
+                        ref, current, stage, checkpoint
                     )
+                else:
+                    context = await read_approved(ref, plan, self.github)
                 # Repeat an interrupted write from its checkpoint without another call.
                 if stage == "assess":
                     await save_assessment(
@@ -155,8 +175,10 @@ class HostedSteps:
             problem = str(exc)
         except TimeoutError:
             problem = "Review deadline or source timeout reached"
-        except ValueError, httpx2.HTTPError:
-            problem = "Invalid source, stage result or citation"
+        except httpx2.HTTPError:
+            problem = f"{stage}: GitHub source request failed"
+        except ValueError:
+            problem = f"{stage}: Source, checkpoint or publication validation failed"
         else:
             return
         await runs.update_one(key, {"$set": {"problem": problem}})
@@ -165,40 +187,58 @@ class HostedSteps:
     async def _advance(
         self,
         ref: ScanRef,
-        job: Job,
+        current: Execution,
         stage: Stage,
-        context: ReadContext,
         previous: object,
-    ) -> object:
+    ) -> tuple[ScanValue, ReadContext]:
+        job = current.job
         plan = job.plan
-        model = DeepSeekCall(plan, context, self.provider)
         runs = self.db.hosted_runs
         index = STAGES.index(stage)
-        # Reserve before I/O. A crash or lost response never refunds an attempt.
         key = {"_id": ref.run_id, "completed": index}
-        reserved = await runs.find_one_and_update(
-            {**key, f"attempts.{plan.budget.requests - 1}": {"$exists": False}},
-            {"$push": {"attempts": Attempt(stage=stage).model_dump()}},
-            projection={"checkpoint": 0},
-            return_document=ReturnDocument.AFTER,
-        )
-        if reserved is None:
-            raise ProviderFailure("Request budget exhausted or stage already advanced")
-        slot = len(Execution.model_validate(_payload(reserved)).attempts) - 1
-        try:
-            result = await _generate(stage, previous, model)
-        finally:
-            if model.usage is not None:
+        attempts = current.attempts
+        while True:
+            correction = _correction(stage, attempts, plan.budget.requests)
+            slot = len(attempts)
+            if slot >= plan.budget.requests:
+                raise ProviderFailure("Request budget exhausted")
+            context = await read_approved(ref, plan, self.github)
+            if HOSTED.get(job.project) != plan:
+                raise ProviderFailure("Hosted review approval changed")
+            model = DeepSeekCall(plan, context, self.provider, correction=correction)
+            # Claim this exact slot before I/O, including on Activity redelivery.
+            reserved = await runs.update_one(
+                {**key, f"attempts.{slot}": {"$exists": False}},
+                {"$push": {"attempts": Attempt(stage=stage).model_dump()}},
+            )
+            if not reserved.matched_count:
+                raise ProviderFailure("Attempt already reserved or stage advanced")
+            rejection = None
+            try:
+                result = await _generate(stage, previous, model)
+            except RejectedOutput as exc:
+                rejection = exc.rule
+            except ValidationError as exc:
+                # Pydantic wraps domain validators. Never forward its input or message.
+                error = exc.errors(include_input=False)[0].get("ctx", {}).get("error")
+                if model.usage is None or not isinstance(error, RejectedOutput):
+                    raise
+                rejection = error.rule
+            finally:
+                attempt = Attempt(stage=stage, usage=model.usage, rejection=rejection)
                 await runs.update_one(
                     {"_id": ref.run_id},
-                    {"$set": {f"attempts.{slot}.usage": model.usage.model_dump()}},
+                    {"$set": {f"attempts.{slot}": attempt.model_dump()}},
                 )
+            if rejection is None:
+                break
+            attempts += (attempt,)
         updated = await runs.update_one(
             key, {"$set": {"completed": index + 1, "checkpoint": result.model_dump()}}
         )
         if not updated.matched_count:
             raise ValueError("Stage advanced concurrently")
-        return result
+        return result, context
 
     async def interrupt(self, ref: ScanRef, job: Job) -> None:
         state = await execution(self.db, ref)

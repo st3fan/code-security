@@ -13,6 +13,7 @@ from codesec.domain import (
     ScanValue,
 )
 from codesec.fixtures import REQUEST
+from codesec.review import OutputRule
 from codesec.snapshot import Pin
 from codesec.storage import Database, _payload
 
@@ -44,11 +45,15 @@ class Budget(ScanValue):
     output_tokens: PositiveInt = Field(le=8192)
     seconds: PositiveInt = Field(le=1800)
     # Operator-supplied upper price for either token direction, in $0.001/M tokens.
-    nanodollars_per_token: PositiveInt
-    max_microusd: PositiveInt
+    nanodollars_per_token: PositiveInt | None = None
+    max_microusd: PositiveInt | None = None
 
     @model_validator(mode="after")
     def check_cost(self) -> Self:
+        if self.max_microusd is None:
+            return self
+        if self.nanodollars_per_token is None:
+            raise ValueError("A spend ceiling requires a token price")
         tokens = self.requests * (self.input_tokens + self.output_tokens)
         if tokens * self.nanodollars_per_token > self.max_microusd * 1000:
             raise ValueError("Worst-case token reservations exceed the spend ceiling")
@@ -97,6 +102,7 @@ class Usage(BaseModel, frozen=True):
 class Attempt(ScanValue):
     stage: Stage
     usage: Usage | None = None
+    rejection: OutputRule | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class Execution(ScanValue):

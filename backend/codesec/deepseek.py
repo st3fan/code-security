@@ -5,13 +5,22 @@ import os
 
 import httpx2
 from pydantic_ai import Agent, UsageLimits
+from pydantic_ai.exceptions import OutputRetriesExceeded
 from pydantic_ai.models.deepseek import DeepSeekChatModel
 from pydantic_ai.providers.deepseek import DeepSeekProvider
 
 from codesec.citations import ReadContext, verify_citations
 from codesec.domain import ScanValue
 from codesec.projects import HostedPlan, Usage
-from codesec.review import CanonicalSet, Citation, Classified, Observations, ReviewInput
+from codesec.review import (
+    CanonicalSet,
+    Citation,
+    Classified,
+    Observations,
+    OutputRule,
+    RejectedOutput,
+    ReviewInput,
+)
 
 ENDPOINT = "https://api.deepseek.com"
 
@@ -53,6 +62,8 @@ class DeepSeekCall:
         plan: HostedPlan,
         context: ReadContext,
         transport: httpx2.AsyncBaseTransport | None = None,
+        *,
+        correction: OutputRule | None = None,
     ) -> None:
         spans = context.log.spans
         if context.expected.pin != plan.pin or any(
@@ -64,6 +75,7 @@ class DeepSeekCall:
         self.plan = plan
         self.source = verify_citations(context, plan.request, refs)
         self.transport = transport
+        self.correction = correction
         self.usage: Usage | None = None
 
     async def generate[T: ScanValue](
@@ -77,6 +89,11 @@ class DeepSeekCall:
         ):
             raise ProviderFailure("Hosted model configuration mismatch")
         data = _outbound(inputs, self.source)
+        if self.correction:
+            task += (
+                f" Previous proposal rejected: {self.correction.feedback}. "
+                "Return a complete replacement using the supplied evidence."
+            )
         key = os.getenv("LLM_API_KEY")
         if not key or not key.strip() or key in data:
             raise ProviderFailure("Missing or unsafe provider credential")
@@ -159,5 +176,11 @@ class DeepSeekCall:
                 if self.usage is None or key in result.output.model_dump_json():
                     raise ProviderFailure()
                 return result.output
+        except OutputRetriesExceeded as exc:
+            if self.usage is not None and exc.last_cause == "validation_error":
+                raise RejectedOutput(OutputRule.SCHEMA) from None
+            raise ProviderFailure(
+                "Provider returned no usable structured output"
+            ) from None
         except Exception:  # noqa: BLE001 - never propagate SDK headers or response bodies
             raise ProviderFailure(failure) from None

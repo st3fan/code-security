@@ -118,7 +118,7 @@ The operator protects [MongoDB backups](https://www.mongodb.com/docs/manual/core
 | :---- | :---- |
 | **Fair scheduling** | Keep [strict FIFO within each project](05-scheduling-and-recovery.md#which-run-is-allowed-to-write). Rotate among ready projects, one unit per turn. Interleaving workers keep the [file list](#g15-file-selection-and-review-order) intact. A lone project can use spare capacity. |
 | **Waiting** | Save the waiting unit and release the task slot. Resume the same attempt when capacity returns. Waiting consumes no retry. |
-| **Per-review budget** | At first claim, save a deadline and limits for source bytes, model calls, tokens and cost. Reserve before dispatch and reconcile actual usage. Retries, checks and restarts share the same limits. |
+| **Per-review budget** | At first claim, save a deadline and limits for source bytes, model calls and tokens. Apply a dollar ceiling only if the operator sets one. Reserve before dispatch and reconcile actual usage. Retries, checks and restarts share the same limits. |
 | **Exhaustion** | Stop dispatching work. Keep valid results. List each unfinished unit and reason in [run detail](09-web-interface-and-api.md#reading-coverage-from-the-api). Apply the [completion rules](06-agent-led-security-review.md#how-the-backend-determines-completion). A partial or failed full review leaves a full review due. |
 
 ### Verify fairness and recovery
