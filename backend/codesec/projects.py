@@ -84,6 +84,10 @@ class HostedPlan(ScanValue):
     pin: Pin
     provider: Literal["deepseek"]
     model: Literal["deepseek-flash"]
+    # Saved and queued plans without a protocol predate strict tool calling.
+    protocol: Literal["responses", "beta-strict"] = Field(
+        default="responses", exclude_if=lambda value: value == "responses"
+    )
     excerpts: tuple[Excerpt, ...] = Field(min_length=1, max_length=MAX_READS)
     whole_repository_digest: str | None = Field(
         default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None
@@ -124,6 +128,7 @@ def whole_repository_plan(source: Snapshot, budget: ReviewBudget) -> HostedPlan:
         pin=source.pin,
         provider="deepseek",
         model="deepseek-flash",
+        protocol="beta-strict",
         excerpts=excerpts,
         whole_repository_digest=sha256(files.model_dump_json().encode()).hexdigest(),
         budget=budget,

@@ -56,6 +56,7 @@ PLAN = HostedPlan(
     pin=PIN,
     provider="deepseek",
     model="deepseek-flash",
+    protocol="beta-strict",
     excerpts=(
         Excerpt(path="policy.txt", start=2, end=2),
         Excerpt(path="checks.txt", start=1, end=1),
@@ -124,6 +125,12 @@ class Double:
         self.requests.append(request)
         if self.failure == "http":
             return httpx2.Response(503, text=SECRET)
+        if self.failure == "transport":
+            raise httpx2.ConnectError(SECRET)
+        if self.failure == "schema":
+            return httpx2.Response(
+                400, json={"error": {"param": "tools[0]", "message": SECRET}}
+            )
         if self.failure == "context":
             return httpx2.Response(
                 400,
@@ -138,32 +145,42 @@ class Double:
             await asyncio.Event().wait()
         args = self.outputs[(len(self.requests) - 1) % len(self.outputs)]
         text = args if isinstance(args, str) else json.dumps(args)
-        content = {"type": "output_text", "text": text, "annotations": []}
-        if self.failure == "refuse":
-            content = {"type": "refusal", "refusal": "No"}
-        incomplete = self.failure in ("content_filter", "max_output_tokens", "unknown")
-        status = "incomplete" if incomplete else "completed"
+        name = json.loads(request.content)["tools"][0]["function"]["name"]
+        call = {
+            "id": "call_1",
+            "type": "function",
+            "function": {
+                "name": "wrong" if self.failure == "misnamed" else name,
+                "arguments": {} if self.failure == "malformed" else text,
+            },
+        }
+        count = {"missing": 0, "multiple": 2}.get(self.failure or "", 1)
+        reason = (
+            self.failure
+            if self.failure in ("content_filter", "length", "unknown", "stop")
+            else "tool_calls"
+        )
+        choice = {
+            "index": 0,
+            "finish_reason": reason,
+            "message": {
+                "role": "assistant",
+                "content": text if self.failure in ("text", "missing") else None,
+                "refusal": "No" if self.failure == "refuse" else None,
+                "tool_calls": [call] * count,
+            },
+        }
         return httpx2.Response(
             200,
             json={
-                "id": "resp_test",
-                "object": "response",
+                "id": "chatcmpl_test",
+                "object": "chat.completion",
                 "model": "other" if self.failure == "model" else PLAN.model,
-                "created_at": 1,
-                "status": status,
-                "incomplete_details": {"reason": self.failure} if incomplete else None,
-                "output": [
-                    {
-                        "type": "message",
-                        "id": "msg_1",
-                        "role": "assistant",
-                        "status": status,
-                        "content": [content],
-                    }
-                ],
+                "created": 1,
+                "choices": [choice, choice] if self.failure == "choices" else [choice],
                 "usage": {
-                    "input_tokens": 321,
-                    "output_tokens": 8193 if self.failure == "tokens" else 123,
+                    "prompt_tokens": 321,
+                    "completion_tokens": 8193 if self.failure == "tokens" else 123,
                     "total_tokens": 444,
                 },
             },
@@ -243,7 +260,7 @@ async def test_full_text_survives_all_stages_and_publication(
     }
     assert len(provider.requests) == 5
     for request in provider.requests:
-        data = json.loads(json.loads(request.content)["input"][0]["content"])
+        data = json.loads(json.loads(request.content)["messages"][-1]["content"])
         for key in ("observations", "assessment", "source"):
             data = data.get(key, data)
         assert data["evidence"] == [e.model_dump() for e in source.evidence]
@@ -283,8 +300,8 @@ async def test_development_preserves_large_inputs_and_corrects_each_stage(
     assert all(a.usage and a.usage.completion_tokens == 8193 for a in state.attempts)
     for request in provider.requests:
         data = json.loads(request.content)
-        assert "max_output_tokens" not in data
-        payload = json.loads(data["input"][0]["content"])
+        assert "max_tokens" not in data and "max_completion_tokens" not in data
+        payload = json.loads(data["messages"][-1]["content"])
         for field in ("observations", "assessment", "source"):
             payload = payload.get(field, payload)
         assert {
@@ -379,7 +396,7 @@ async def test_offline_provider_and_api(
         assert request.headers["authorization"] == "Bearer " + SECRET
         assert "openai-organization" not in request.headers
         assert "openai-project" not in request.headers
-        assert str(request.url) == "https://api.deepseek.com/responses"
+        assert str(request.url) == "https://api.deepseek.com/beta/chat/completions"
         text = request.content.decode()
         for local in (
             SECRET,
@@ -392,15 +409,26 @@ async def test_offline_provider_and_api(
             assert local not in text
         assert "Exports omit email addresses." in text
         data = json.loads(text)
-        payload = json.loads(data["input"][0]["content"])
-        fmt = data["text"]["format"]
-        assert fmt["type"] == "json_schema" and fmt["strict"] is True
+        payload = json.loads(data["messages"][-1]["content"])
+        (tool,) = data["tools"]
+        name = {
+            "assess": "AssessmentDraft",
+            "observe": "ObservationDraft",
+            "classify": "ClassificationDraft",
+            "consolidate": "ConsolidationDraft",
+            "report": "ReportDraft",
+        }[stage]
+        assert tool["type"] == "function" and tool["function"]["strict"] is True
+        assert tool["function"]["name"] == name
+        assert data["tool_choice"] == {"type": "function", "function": {"name": name}}
+        assert data["parallel_tool_calls"] is False
+        schema = tool["function"]["parameters"]
         ids = {"assess": ["E1", "E2"], "observe": ["REG-001"]}.get(stage, ["OBS-001"])
         if stage in ("classify", "report"):
             name = "ratings" if stage == "classify" else "recommendations"
-            assert fmt["schema"]["properties"][name]["required"] == ids
+            assert schema["properties"][name]["required"] == ids
         else:
-            assert fmt["schema"]["$defs"]["Identifier"] == {
+            assert schema["$defs"]["Identifier"] == {
                 "type": "string",
                 "enum": ids,
             }
@@ -415,10 +443,11 @@ async def test_offline_provider_and_api(
             assert payload["ratings"] == [
                 {"observationId": "OBS-001", **RATING.model_dump(exclude={"rationale"})}
             ]
-        assert data["max_output_tokens"] == BUDGET.output_tokens
+        assert data["max_tokens"] == BUDGET.output_tokens
         assert data["model"] == PLAN.model
-        assert data["reasoning"] == {"effort": "none"}
-        assert not data.get("tools") and not data.get("previous_response_id")
+        assert data["thinking"] == {"type": "disabled"}
+        assert "reasoning_effort" not in data
+        assert "response_format" not in data
     monkeypatch.delenv("LLM_API_KEY")
     monkeypatch.setitem(app.dependency_overrides, database, lambda: db)
     async with httpx2.AsyncClient(
@@ -473,7 +502,7 @@ async def test_empty_review_constrains_lists_and_keeps_summary(
     await provider.steps(db).run(REF, JOB)
     assert len(await load_report(db, REF)) == 15
     for request in provider.requests[1:]:
-        schema = json.loads(request.content)["text"]["format"]["schema"]
+        schema = json.loads(request.content)["tools"][0]["function"]["parameters"]
         assert "enum" not in schema["$defs"].get("Identifier", {})
         for name, field in schema["properties"].items():
             if name in ("ratings", "recommendations"):
@@ -518,7 +547,7 @@ async def test_self_link_needs_correction_and_reporting_omits_duplicate_ids(
     assert state and state.completed == 5 and len(provider.requests) == 6
     batch = provider.requests[2].content
     assert len(batch) + 1024 <= BUDGET.input_tokens
-    schema = json.loads(batch)["text"]["format"]["schema"]
+    schema = json.loads(batch)["tools"][0]["function"]["parameters"]
     assert schema["properties"]["ratings"] == {
         "type": "object",
         "additionalProperties": False,
@@ -530,7 +559,9 @@ async def test_self_link_needs_correction_and_reporting_omits_duplicate_ids(
     assert "observationId" not in schema["$defs"]["RatingDraft"]["properties"]
     assert state.attempts[3].rejection is OutputRule.TARGET
     for request in provider.requests[3:5]:
-        defs = json.loads(request.content)["text"]["format"]["schema"]["$defs"]
+        defs = json.loads(request.content)["tools"][0]["function"]["parameters"][
+            "$defs"
+        ]
         assert defs["Identifier"]["enum"] == ["OBS-001", "OBS-002"]
         ref = {"$ref": "#/$defs/Identifier"}
         for field in ("source", "target"):
@@ -538,11 +569,34 @@ async def test_self_link_needs_correction_and_reporting_omits_duplicate_ids(
         assert defs["Equivalence"]["properties"]["members"]["items"] == ref
         assert defs["GroupProposal"]["properties"]["members"]["items"] == ref
     report = json.loads(provider.requests[-1].content)
-    schema = report["text"]["format"]["schema"]
+    schema = report["tools"][0]["function"]["parameters"]
     slots = schema["properties"]["recommendations"]
     assert slots["required"] == ["OBS-001"] and not slots["additionalProperties"]
     assert slots["properties"] == {"OBS-001": {"$ref": "#/$defs/ActionDraft"}}
     assert "priority" in schema["$defs"]["ActionDraft"]["required"]
+
+
+async def test_overlapping_groups_cannot_publish(
+    db: Database, provider: Double
+) -> None:
+    ids = ["OBS-001", "OBS-002", "OBS-003"]
+    provider.outputs[1:4] = [
+        {"decisions": [CHECK.model_dump(mode="json")] * 3, "exclusions": []},
+        {"ratings": {key: RATING.model_dump(mode="json") for key in ids}},
+        {
+            "equivalents": [],
+            "relationships": [],
+            "groups": [
+                {"goal": "First", "members": ids[:2]},
+                {"goal": "Second", "members": ids[1:]},
+            ],
+        },
+    ]
+    with pytest.raises(ProviderFailure, match=r"consolidate \[group\]"):
+        await provider.steps(db).run(REF, JOB)
+    assert len(provider.requests) == 4
+    with pytest.raises(LookupError, match="No published report"):
+        await load_report(db, REF)
 
 
 async def test_missing_action_cannot_publish(db: Database, provider: Double) -> None:
@@ -556,9 +610,9 @@ async def test_missing_action_cannot_publish(db: Database, provider: Double) -> 
         await load_report(db, REF)
 
 
-def invalid_assessment(evidence: str) -> dict[str, object]:
+def invalid_assessment(*evidence: str) -> dict[str, object]:
     draft = DRAFT.model_dump(mode="json")
-    draft["concerns"][0]["support"][0]["evidenceIds"] = [evidence]
+    draft["concerns"][0]["support"][0]["evidenceIds"] = list(evidence)
     draft["concerns"][0]["concern"] = "Rejected private text"
     return draft
 
@@ -567,6 +621,9 @@ def invalid_assessment(evidence: str) -> dict[str, object]:
     "output,code",
     [
         (invalid_assessment("untrusted-id"), "unknown_evidence"),
+        (invalid_assessment("E2", "E3"), "unknown_evidence"),
+        (invalid_assessment("E2", "E2"), "repeated_id"),
+        ('{"strengths":[', "schema"),
         ({**DRAFT.model_dump(mode="json"), "limitations": []}, "unassessed"),
         ({"untrusted-id": "Rejected private text"}, "schema"),
     ],
@@ -763,8 +820,9 @@ async def test_worker_replay_after_checkpoint(
     assert len(provider.requests) == 6
     original, retry, *rest = provider.requests
     assert OutputRule.UNKNOWN_EVIDENCE.feedback.encode() in retry.content
-    for field in ("input", "text"):
-        assert json.loads(original.content)[field] == json.loads(retry.content)[field]
+    first_body, retry_body = json.loads(original.content), json.loads(retry.content)
+    assert first_body["messages"][-1] == retry_body["messages"][-1]
+    assert first_body["tools"] == retry_body["tools"]
     assert all(b"Previous proposal rejected" not in r.content for r in rest)
     assert len(await load_report(db, ref)) == 15
     state = await execution(db, ref)
@@ -813,13 +871,38 @@ async def test_no_request_without_exact_approval(
     assert len(provider.requests) == 1
 
 
-@pytest.mark.parametrize("case", ["url", "credential", "input", "deadline"])
+async def test_legacy_plan_is_readable_but_never_switches_protocol(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steps = provider.steps(db)
+    await steps.run_stage(REF, JOB, "assess")
+    await db.hosted_runs.update_one(
+        {"_id": REF.run_id}, {"$unset": {"job.plan.protocol": ""}}
+    )
+    state = await execution(db, REF)
+    assert state and state.job.plan.protocol == "responses"
+    assert "protocol" not in state.job.plan.model_dump()
+    with pytest.raises(ValueError, match="Conflicting hosted plan"):
+        await steps.run_stage(REF, JOB, "observe")
+    with pytest.raises(ValueError, match="approval"):
+        await steps.run_stage(REF, state.job, "observe")
+    monkeypatch.setitem(HOSTED, JOB.project, state.job.plan)
+    with pytest.raises(ProviderFailure, match="original worker"):
+        await steps.run_stage(REF, state.job, "observe")
+    assert len(provider.requests) == 1
+    assert await execution(db, REF) == state
+
+
+@pytest.mark.parametrize(
+    "case", ["url", "provider", "model", "credential", "input", "deadline"]
+)
 async def test_preflight_limits(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     job = JOB
-    if case == "url":
-        monkeypatch.setenv("LLM_BASE_URL", "https://api.deepseek.com.invalid")
+    if case in ("url", "provider", "model"):
+        field = "BASE_URL" if case == "url" else case.upper()
+        monkeypatch.setenv(f"LLM_{field}", "https://api.deepseek.com.invalid")
         expected = "configuration mismatch"
     elif case == "credential":
         monkeypatch.delenv("LLM_API_KEY")
@@ -867,7 +950,16 @@ async def test_interrupted_requests_stay_charged(
     [
         ("refuse", "refused"),
         ("content_filter", "refused"),
-        ("max_output_tokens", "token limit"),
+        ("length", "token limit"),
+        ("choices", "one provider choice"),
+        ("missing", "one named output"),
+        ("multiple", "one named output"),
+        ("misnamed", "one named output"),
+        ("malformed", "one named output"),
+        ("text", "one named output"),
+        ("stop", "did not complete"),
+        ("schema", "rejected the tool schema"),
+        ("transport", "Provider request failed"),
         ("unknown", "did not complete"),
         ("model", "Unexpected provider model"),
         ("http", "HTTP 503"),
@@ -893,6 +985,11 @@ async def test_failure_never_retries_sdk_or_leaks_key(
     assert scan.state == "partial" and len(scan.documents) == 8
     metadata = await execution(db, REF)
     assert metadata and metadata.problem and expected in metadata.problem
+    assert metadata.attempts[-1].rejection is None
+    if failure not in ("http", "transport", "schema", "echo"):
+        assert metadata.attempts[-1].usage == Usage(
+            prompt_tokens=321, completion_tokens=8193 if failure == "tokens" else 123
+        )
     for collection in await db.list_collection_names():
         async for record in db[collection].find({}):
             assert SECRET not in str(record)
@@ -905,7 +1002,7 @@ async def test_failure_never_retries_sdk_or_leaks_key(
         ("context", "context window"),
         ("rate", "HTTP 429"),
         ("refuse", "refused"),
-        ("max_output_tokens", "token limit"),
+        ("length", "token limit"),
     ],
 )
 async def test_development_stops_on_provider_limits(

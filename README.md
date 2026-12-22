@@ -200,7 +200,11 @@ To add a dollar ceiling to a `Budget`, supply `max_microusd` (100,000 means $0.1
 
 ### Run an approved hosted review
 
-The [DeepSeek adapter](backend/codesec/deepseek.py) uses Pydantic AI's `NativeOutput` with a strict JSON Schema on the [Responses API](https://api-docs.deepseek.com/api/create-response). Each stage lists the IDs the model can reference: evidence for assessment, register entries for observation, observations for classification and consolidation, and only canonical observations for reporting. Python still rejects inconsistent proposals, such as an observation linked to itself.
+The [DeepSeek adapter](backend/codesec/deepseek.py) uses Pydantic AI's `ToolOutput` on [DeepSeek's strict beta endpoint](https://api-docs.deepseek.com/guides/tool_calls#strict-mode-beta). The worker appends `/beta/chat/completions` to the approved origin. It disables thinking and requires one named tool call per stage. The arguments are data only. No functions run, and the adapter never falls back to text, the Responses API or another model.
+
+New whole-repository plans include `protocol="beta-strict"`. Set it explicitly on manual excerpt plans too. Approve the new endpoint and evidence before starting a fresh review. Earlier reports remain readable. Finish pending Responses jobs with their original worker on `codesec-hosted-v4`. New workers and submitters use `codesec-hosted-v4-strict` and cannot resume those jobs.
+
+Each stage lists the IDs the model can reference: evidence for assessment, register entries for observation, observations for classification and consolidation, and only canonical observations for reporting. Python still rejects inconsistent proposals. For example, a strict tool can return the same allowed evidence ID twice.
 
 Classification and consolidation use the observations, register and cited excerpts without repeating chapter prose. Reporting gets the chapters back to summarize strengths and gaps. Consolidation and reporting receive the structured ratings without the earlier model’s rationale. MongoDB keeps the full records.
 

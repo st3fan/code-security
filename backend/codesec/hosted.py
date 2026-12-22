@@ -131,6 +131,8 @@ class HostedSteps:
         if HOSTED.get(job.project) != job.plan:
             raise ValueError("No matching hosted review approval")
         plan = job.plan
+        if plan.protocol != "beta-strict":
+            raise ProviderFailure("Legacy review requires its original worker")
         simulated = self.provider is not None
         runs = self.db.hosted_runs
         key = {"_id": ref.run_id}
