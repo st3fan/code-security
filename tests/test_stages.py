@@ -257,6 +257,18 @@ async def test_no_actions_preserves_limitations_and_test_gaps() -> None:
     assert saved.assessment.sections == assessment.sections
     assert saved.assessment.source.missing == SOURCE.missing
     assert result.recommendations == ()
+    for draft in (
+        ObservationDraft(decisions=(CHECK,), exclusions=(exclusion,)),
+        ObservationDraft(decisions=(), exclusions=(exclusion, exclusion)),
+        ObservationDraft(
+            decisions=(
+                CHECK.model_copy(update={"register_ids": ("REG-001", "REG-999")}),
+            ),
+            exclusions=(),
+        ),
+    ):
+        with pytest.raises(ValidationError):
+            await observe(assessment, scripted(draft))
 
 
 @pytest.mark.asyncio

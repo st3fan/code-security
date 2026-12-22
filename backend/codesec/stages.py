@@ -102,8 +102,9 @@ async def observe(assessment: Assessment, model: StageModel) -> Observations:
         assessment.source,
         "Read the sections and register together. Give each independently verifiable "
         "decision its own action, conditions and expected check. Link all contributing "
-        "register IDs. Explain exclusions and what would settle them. A missing test "
-        "does not show that the control fails.",
+        "register IDs, reusing an ID when it supports distinct actions. For every "
+        "entry without an action, explain the exclusion and what would settle it. "
+        "A missing test does not show that the control fails.",
         ObservationDraft,
     )
     return Observations(

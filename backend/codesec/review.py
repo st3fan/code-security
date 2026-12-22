@@ -286,15 +286,23 @@ class Observations(ScanValue):
     items: tuple[Observation, ...]
     exclusions: tuple[Exclusion, ...]
 
+    @property
+    def by_register(self) -> dict[str, list[str]]:
+        links: dict[str, list[str]] = {}
+        for item in self.items:
+            _unique(item.register_ids)
+            for entry in item.register_ids:
+                links.setdefault(entry, []).append(item.id)
+        return links
+
     @model_validator(mode="after")
     def check_register(self) -> Self:
         known = {entry.id for entry in self.assessment.register_entries}
         excluded = _unique(tuple(e.register_id for e in self.exclusions))
-        documented: set[str] = set()
+        documented = self.by_register.keys()
         for index, item in enumerate(self.items, 1):
             if item.id != f"OBS-{index:03}":
                 raise ValueError("Invalid observation ID")
-            documented.update(_unique(item.register_ids))
         if documented & excluded or documented | excluded != known:
             raise RejectedOutput(OutputRule.REGISTER)
         return self
