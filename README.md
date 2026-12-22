@@ -5,6 +5,18 @@ See the [design index](docs/README.md) for the full v1 design and [TECHNOLOGY.md
 
 Each repository review produces [13 standard documents](docs/12-standard-review-documents.md), including an executive summary and a prioritized set of recommendations. Follow each decision back to the assessment and the evidence at the reviewed commit.
 
+## Pin public source without running a review
+
+From a checkout with [uv](https://docs.astral.sh/uv/getting-started/installation/), run:
+
+```sh
+uv run --locked python -m examples.snapshot octocat/Hello-World master
+```
+
+The command prints a JSON `Pin` with the public GitHub repository ID, full commit and tree ID. You can supply a full commit instead of a branch. On retry, pass the original `Pin` to [snapshot](backend/codesec/snapshot.py) to recheck public visibility and identity without advancing to a new revision.
+
+The reader uses anonymous HTTPS and checks each regular file against the committed Git blob ID. It never checks out or runs project files. Links, submodules and unavailable content retain their paths without bytes. The small-project limits are 60 seconds, 10,000 tree entries, 128 file requests, 256 KiB per file and 4 MiB of file content. Truncated trees fail. A pin identifies the revision, not coverage. No model, database or worker is needed.
+
 ## Open the local review UI
 
 From the checkout, use [uv](https://docs.astral.sh/uv/getting-started/installation/) and Docker Compose to create a scripted review and start the reader:

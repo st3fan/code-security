@@ -1,0 +1,165 @@
+"""Bounded, anonymous GitHub reads. Never materialize a working tree."""
+
+import asyncio
+import re
+from dataclasses import dataclass, field
+from hashlib import sha1
+from typing import Literal
+from urllib.parse import quote
+
+import httpx2
+from pydantic import BaseModel, Field, PositiveInt, TypeAdapter, field_validator
+
+from codesec.domain import GitId, Repository, RepositoryName, ScanValue
+
+MAX_BLOB = 256 * 1024
+MAX_BYTES = 4 * 1024 * 1024
+MAX_READS = 128
+
+
+class Pin(ScanValue):
+    repository: Repository
+    repository_id: PositiveInt
+    tree: GitId
+
+
+class _Metadata(BaseModel):
+    id: PositiveInt
+    full_name: RepositoryName
+    visibility: Literal["public"]
+    private: Literal[False]
+
+
+class _Object(BaseModel):
+    sha: GitId
+
+
+class _CommitData(BaseModel):
+    tree: _Object
+
+
+class _Commit(_Object):
+    commit: _CommitData
+
+
+class Entry(_Object, frozen=True):
+    path: str
+    mode: Literal["040000", "100644", "100755", "120000", "160000"]
+    size: int | None = Field(default=None, ge=0)
+
+    @field_validator("path")
+    @classmethod
+    def relative(cls, path: str) -> str:
+        if any(p in ("", ".", "..") for p in path.split("/")) or "\0" in path:
+            raise ValueError("Expected a relative Git path")
+        return path
+
+
+class _Tree(_Object):
+    truncated: Literal[False]
+    tree: tuple[Entry, ...] = Field(max_length=10000)
+
+
+@dataclass(frozen=True)
+class File:
+    entry: Entry
+    data: bytes | None = field(repr=False)
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    pin: Pin
+    files: tuple[File, ...]
+
+
+async def _get(client: httpx2.AsyncClient, url: str, limit: int) -> bytes:
+    async with client.stream("GET", url) as response:
+        response.raise_for_status()
+        if response.headers.get("content-encoding", "identity") != "identity":
+            raise ValueError("Unexpected response encoding")
+        data = bytearray()
+        async for chunk in response.aiter_bytes():
+            if len(data) + len(chunk) > limit:
+                raise ValueError("GitHub response exceeds the size limit")
+            data.extend(chunk)
+        return bytes(data)
+
+
+async def _files(client: httpx2.AsyncClient, pin: Pin, tree: _Tree) -> tuple[File, ...]:
+    if tree.sha != pin.tree or len({e.path for e in tree.tree}) != len(tree.tree):
+        raise ValueError("Inconsistent Git tree")
+    repo = pin.repository
+    base = f"https://raw.githubusercontent.com/{repo.name}/{repo.commit}"
+    files: list[File] = []
+    remaining = MAX_BYTES
+    reads = 0
+    for entry in sorted(tree.tree, key=lambda e: e.path):
+        if entry.mode == "040000":
+            continue
+        data = None
+        if (
+            entry.mode in ("100644", "100755")
+            and entry.size is not None
+            and entry.size <= min(MAX_BLOB, remaining)
+            and reads < MAX_READS
+        ):
+            remaining -= entry.size
+            reads += 1
+            try:
+                blob = await _get(client, f"{base}/{quote(entry.path)}", entry.size)
+            except httpx2.HTTPError:
+                # Missing files stay in the tree so planning can account for them.
+                pass
+            else:
+                digest = sha1(
+                    f"blob {len(blob)}\0".encode() + blob, usedforsecurity=False
+                )
+                if len(blob) == entry.size and digest.hexdigest() == entry.sha:
+                    data = blob
+        files.append(File(entry, data))
+    return tuple(files)
+
+
+async def snapshot(
+    name: str,
+    revision: str | Pin,
+    *,
+    transport: httpx2.AsyncBaseTransport | None = None,
+) -> Snapshot:
+    """Pass the previous Pin, not a moving branch, when retrying a run."""
+    name = TypeAdapter(RepositoryName).validate_python(name)
+    ref = revision.repository.commit if isinstance(revision, Pin) else revision
+    if not ref or len(ref) > 255 or any(s in ("", ".", "..") for s in ref.split("/")):
+        raise ValueError("Invalid revision")
+    base = f"https://api.github.com/repos/{name}"
+    async with (
+        asyncio.timeout(60),
+        httpx2.AsyncClient(
+            transport=transport,
+            trust_env=False,
+            follow_redirects=False,
+            headers={"Accept-Encoding": "identity"},
+            timeout=10,
+        ) as client,
+    ):
+        meta = _Metadata.model_validate_json(await _get(client, base, 65536))
+        if meta.full_name.lower() != name.lower() or (
+            isinstance(revision, Pin) and revision.repository_id != meta.id
+        ):
+            raise ValueError("Repository identity changed")
+        commit = _Commit.model_validate_json(
+            await _get(client, f"{base}/commits/{quote(ref, safe='')}", 2 * 1024 * 1024)
+        )
+        pin = Pin(
+            repository=Repository(name=name, commit=commit.sha),
+            repository_id=meta.id,
+            tree=commit.commit.tree.sha,
+        )
+        if (isinstance(revision, Pin) and revision != pin) or (
+            re.fullmatch("[0-9a-fA-F]{40}", ref) and ref.lower() != commit.sha
+        ):
+            raise ValueError("GitHub did not return the pinned revision")
+        tree = _Tree.model_validate_json(
+            await _get(client, f"{base}/git/trees/{pin.tree}?recursive=1", MAX_BYTES)
+        )
+        return Snapshot(pin, await _files(client, pin, tree))

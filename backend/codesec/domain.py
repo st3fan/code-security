@@ -20,11 +20,15 @@ class ScanValue(BaseModel):
     )
 
 
+type RepositoryName = Annotated[
+    str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9-]*/\.*[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$")
+]
+type GitId = Annotated[str, Field(pattern=r"^[0-9a-f]{40}$")]
+
+
 class Repository(ScanValue):
-    name: str = Field(
-        pattern=r"^[a-zA-Z0-9][a-zA-Z0-9-]*/\.*[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$"
-    )
-    commit: str = Field(pattern=r"^[0-9a-f]{40}$")
+    name: RepositoryName
+    commit: GitId
 
 
 class ScanConfig(ScanValue):
