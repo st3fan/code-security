@@ -14,9 +14,8 @@ from temporalio.worker import Worker
 from codesec.activities import ScanActivities
 from codesec.domain import ScanRef, ScanRequest
 from codesec.fixtures import REQUEST
-from codesec.storage import Record
+from codesec.storage import MONGO_URI, Record
 from codesec.workflow import FixtureScan
-from examples.mongo_scan import MONGO_URI
 
 QUEUE = "codesec-scripted-v4"
 

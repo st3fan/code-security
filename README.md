@@ -5,6 +5,23 @@ See the [design index](docs/README.md) for the full v1 design and [TECHNOLOGY.md
 
 Each repository review produces [13 standard documents](docs/12-standard-review-documents.md), including an executive summary and a prioritized set of recommendations. Follow each decision back to the assessment and the evidence at the reviewed commit.
 
+## Open the local review UI
+
+From the checkout, use [uv](https://docs.astral.sh/uv/getting-started/installation/) and Docker Compose to create a scripted review and start the reader:
+
+```sh
+uv sync --locked
+docker compose up -d --wait mongo
+uv run --locked python -m examples.mongo_scan --review
+uv run --locked uvicorn codesec.api:app --host 127.0.0.1 --port 8080
+```
+
+Open [Code Security](http://127.0.0.1:8080/). The latest `demo/orders` run uses synthetic data. Select **Check the export columns** to see what to verify and the two excerpts behind the recommendation. **View coverage** explains which chapters lack evidence. Passing report checks means the records agree, even when the assessment is partial.
+
+Each `--review` invocation adds a run to **Run history**. Bookmark any document or use **Export JSON** for the scan and its 15 verified records. Unpublished runs only show their state and saved record count. The UI checks active runs every five seconds while visible.
+
+The read-only [API](backend/codesec/api.py) and UI share one origin and read `codesec_example` in MongoDB. Set `CODESEC_DATABASE` to match the example's `--database` if needed. Keep the server on loopback: it has no authentication. Neither Temporal nor inference is required.
+
 ## Run a scan step offline
 
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and run these commands from the checkout. The first command installs Python 3.15 and the locked dependencies. The [example](examples/scan.py) uses synthetic data. It never fetches a repository, runs a model or writes to storage.
@@ -99,7 +116,7 @@ With both services running, `uv run --locked pytest integration/test_workflow.py
 
 ## Local development
 
-From the checkout, start the two backing services with Docker and the Compose plugin. [Compose](compose.yaml) starts MongoDB and the Temporal development server, including Temporal's own UI. Run the fixture worker separately. The API and review UI are still in design.
+From the checkout, start the two backing services with Docker and the Compose plugin. [Compose](compose.yaml) starts MongoDB and the Temporal development server, including Temporal's own UI. Run the fixture worker and the [review UI](#open-the-local-review-ui) separately.
 
 ```sh
 docker compose up -d --wait

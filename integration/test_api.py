@@ -1,0 +1,98 @@
+"""Exercise the read-only HTTP boundary against a disposable MongoDB database."""
+
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
+
+import pytest
+import pytest_asyncio
+from httpx2 import ASGITransport, AsyncClient
+from pydantic import TypeAdapter
+
+from codesec.api import Review, app, database
+from codesec.domain import Repository, Scan, ScanRef, ScanRequest
+from codesec.fixtures import REQUEST
+from codesec.publication import load_report, run_direct, save_assessment
+from codesec.scripted import MODELS, source_for
+from codesec.stages import assess
+from codesec.storage import Database, create_scan, load_scan, transition_scan
+
+pytestmark = pytest.mark.asyncio
+START = datetime(2026, 12, 20, tzinfo=UTC)
+REF = ScanRef(run_id="example")
+
+
+@pytest_asyncio.fixture
+async def client(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[AsyncClient]:
+    monkeypatch.setitem(app.dependency_overrides, database, lambda: db)
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://127.0.0.1:8080"
+    ) as http:
+        yield http
+
+
+async def test_read_only_origin_and_static_files(client: AsyncClient) -> None:
+    home = await client.get("/")
+    assert home.status_code == 200 and "/review.js" in home.text
+    assert "default-src 'self'" in home.headers["content-security-policy"]
+    assert (await client.get("/review.js")).status_code == 200
+    assert (await client.get("/backend/codesec/api.py")).status_code == 404
+    path = "/v1/projects"
+    assert (await client.get(path)).json() == [
+        {"id": "orders", "repository": "demo/orders"}
+    ]
+    for headers in ({"Host": "other.test:8080"}, {"Origin": "https://other.test"}):
+        assert (await client.get(path, headers=headers)).status_code == 403
+    for method in ("POST", "PATCH", "DELETE"):
+        assert (await client.request(method, path)).status_code == 405
+
+
+async def test_project_history_and_interruption(
+    db: Database, client: AsyncClient
+) -> None:
+    path = "/v1/projects/orders/runs"
+    assert (await client.get(path)).json() == []
+    assert (await client.get("/v1/projects/other/runs")).status_code == 404
+    assert (await client.get("/v1/runs/example")).status_code == 404
+    other = ScanRequest(
+        repository=Repository(name="other/orders", commit="b" * 40),
+        config=REQUEST.config,
+    )
+    await create_scan(db, ScanRef(run_id="hidden"), other, START)
+    assert (await client.get("/v1/runs/hidden")).status_code == 404
+    await create_scan(db, REF, REQUEST, START)
+    await create_scan(db, ScanRef(run_id="a"), REQUEST, START + timedelta(seconds=1))
+    scans = TypeAdapter(list[Scan]).validate_json((await client.get(path)).content)
+    assert [scan.run_id for scan in scans] == ["a", "example"]
+    assert scans[1].state == "queued"
+    await transition_scan(db, REF, "running", START)
+    await save_assessment(
+        db, REF, await assess(source_for(REF, REQUEST), MODELS["assess"])
+    )
+    for state in ("running", "partial"):
+        if state == "partial":
+            await transition_scan(db, REF, "partial", START)
+        result = Review.model_validate_json(
+            (await client.get("/v1/runs/example")).content
+        )
+        assert result.scan.state == state and len(result.scan.documents) == 8
+        assert result.report is None
+
+
+async def test_only_verified_reports_are_served(
+    db: Database, client: AsyncClient
+) -> None:
+    await run_direct(db, REF, REQUEST)
+    path = "/v1/runs/example"
+    result = Review.model_validate_json((await client.get(path)).content)
+    assert result.scan == await load_scan(db, REF)
+    assert result.report == await load_report(db, REF)
+    assert len(result.report) == 15
+    await db.report_entries.update_one(
+        {"ref.key": "09-executive-summary"}, {"$set": {"content.summary": "Altered"}}
+    )
+    invalid = await client.get(path)
+    assert invalid.status_code == 409 and "Altered" not in invalid.text
+    await db.report_entries.delete_one({"ref.key": "09-executive-summary"})
+    assert (await client.get(path)).status_code == 409

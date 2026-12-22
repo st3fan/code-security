@@ -24,6 +24,7 @@ from codesec.domain import (
 type Record = dict[str, object]
 type Database = AsyncDatabase[Record]
 
+MONGO_URI = "mongodb://127.0.0.1:27017/?replicaSet=rs0&directConnection=true"
 _UTC: CodecOptions[Record] = CodecOptions(tz_aware=True, tzinfo=UTC)
 _VERSION = "1"
 
@@ -49,15 +50,30 @@ def _payload(record: Record | None) -> Record:
     return record
 
 
+def _parse_scan(record: Record) -> Scan:
+    run_id = record["_id"]
+    scan = Scan.model_validate({**_payload(record), "runId": run_id})
+    if scan.model_fields_set != Scan.model_fields.keys():
+        raise ValueError("Incomplete scan record")
+    return scan
+
+
 async def load_scan(
     db: Database, ref: ScanRef, *, session: AsyncClientSession | None = None
 ) -> Scan:
     runs = db.get_collection("runs", codec_options=_UTC)
     record = await runs.find_one({"_id": ref.run_id}, session=session)
-    scan = Scan.model_validate({**_payload(record), "runId": ref.run_id})
-    if scan.model_fields_set != Scan.model_fields.keys():
-        raise ValueError("Incomplete scan record")
-    return scan
+    if record is None:
+        raise LookupError("Missing scan")
+    return _parse_scan(record)
+
+
+async def list_scans(db: Database, repository: str) -> list[Scan]:
+    runs = db.get_collection("runs", codec_options=_UTC)
+    cursor = runs.find({"kind": "scan", "request.repository.name": repository}).sort(
+        [("requestedAt", -1), ("_id", -1)]
+    )
+    return [_parse_scan(record) async for record in cursor]
 
 
 async def load_document(db: Database, ref: DocumentRef) -> ScanDocument:
