@@ -1,18 +1,22 @@
-"""One bounded Chat Completions call. No client, credential or raw error leaves here."""
+"""One bounded Responses API call. No client, credential or raw error leaves here."""
 
 import json
 import os
+from copy import deepcopy
+from dataclasses import replace
 
 import httpx2
-from pydantic_ai import Agent, UsageLimits
+from pydantic_ai import Agent, NativeOutput, UsageLimits
 from pydantic_ai.exceptions import OutputRetriesExceeded
-from pydantic_ai.models.deepseek import DeepSeekChatModel
+from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.models.deepseek import DeepSeekResponsesModel
 from pydantic_ai.providers.deepseek import DeepSeekProvider
 
 from codesec.citations import ReadContext, verify_citations
 from codesec.domain import ScanValue
 from codesec.projects import HostedPlan, Usage
 from codesec.review import (
+    Assessment,
     CanonicalSet,
     Citation,
     Classified,
@@ -27,6 +31,42 @@ ENDPOINT = "https://api.deepseek.com"
 
 class ProviderFailure(Exception):
     pass
+
+
+class _StageModel(DeepSeekResponsesModel):
+    def __init__(
+        self, model: str, provider: DeepSeekProvider, inputs: ScanValue
+    ) -> None:
+        super().__init__(model, provider=provider)
+        # Each draft uses Identifier for exactly one kind of reference.
+        if isinstance(inputs, Classified):
+            inputs = inputs.observations
+        if isinstance(inputs, ReviewInput):
+            self.ids: list[str] = [e.id for e in inputs.evidence]
+        elif isinstance(inputs, Assessment):
+            self.ids = [entry.id for entry in inputs.register_entries]
+        elif isinstance(inputs, Observations | CanonicalSet):
+            self.ids = [item.id for item in inputs.items]
+        else:
+            raise TypeError("Unknown hosted stage input")
+
+    def customize_request_parameters(
+        self, model_request_parameters: ModelRequestParameters
+    ) -> ModelRequestParameters:
+        params = super().customize_request_parameters(model_request_parameters)
+        output = params.output_object
+        if output is None:
+            raise ProviderFailure("Expected native structured output")
+        schema = deepcopy(output.json_schema)
+        if self.ids:
+            schema["$defs"]["Identifier"] = {"type": "string", "enum": self.ids}
+        else:
+            # No register entries or observations: only empty lists are valid.
+            # Reporting still needs its narrative summary.
+            for field in schema["properties"].values():
+                if field.get("type") == "array":
+                    field["maxItems"] = 0
+        return replace(params, output_object=replace(output, json_schema=schema))
 
 
 def _outbound(inputs: ScanValue, source: ReviewInput) -> str:
@@ -103,7 +143,7 @@ class DeepSeekCall:
 
         async def before(request: httpx2.Request) -> None:
             nonlocal sent, failure
-            if sent or str(request.url) != ENDPOINT + "/chat/completions":
+            if sent or str(request.url) != ENDPOINT + "/responses":
                 raise ProviderFailure()
             # The OpenAI client also reads ambient account metadata. It does
             # not belong on a request to a different provider.
@@ -111,7 +151,7 @@ class DeepSeekCall:
             request.headers.pop("OpenAI-Project", None)
             if key.encode() in request.content:
                 raise ProviderFailure()
-            # Count the serialized messages AND tool schema conservatively, with
+            # Count the serialized input AND output schema conservatively, with
             # headroom for provider framing. Check reported usage as well.
             if len(request.content) + 1024 > budget.input_tokens:
                 failure = "Provider input budget exceeded"
@@ -127,23 +167,32 @@ class DeepSeekCall:
             if key.encode() in raw:
                 raise ProviderFailure()
             body = response.json()
-            self.usage = Usage.model_validate(body["usage"])
+            usage = body["usage"]
+            self.usage = Usage(
+                prompt_tokens=usage["input_tokens"],
+                completion_tokens=usage["output_tokens"],
+            )
             if body["model"] != plan.model:
                 failure = "Unexpected provider model"
                 raise ProviderFailure()
-            (choice,) = body["choices"]
-            if (
-                choice["message"].get("refusal")
-                or choice["finish_reason"] == "content_filter"
+            reason = (body.get("incomplete_details") or {}).get("reason")
+            if reason == "content_filter" or any(
+                part["type"] == "refusal"
+                for item in body["output"]
+                if item["type"] == "message"
+                for part in item["content"]
             ):
                 failure = "Provider refused the request"
                 raise ProviderFailure()
             if (
-                choice["finish_reason"] == "length"
+                reason == "max_output_tokens"
                 or self.usage.prompt_tokens > budget.input_tokens
                 or self.usage.completion_tokens > budget.output_tokens
             ):
                 failure = "Provider token limit reached"
+                raise ProviderFailure()
+            if body["status"] != "completed" or body.get("error") or reason:
+                failure = "Provider did not complete the response"
                 raise ProviderFailure()
 
         try:
@@ -160,9 +209,9 @@ class DeepSeekCall:
                 provider.client.max_retries = 0
                 result = await agent.run(
                     data,
-                    model=DeepSeekChatModel(plan.model, provider=provider),
+                    model=_StageModel(plan.model, provider, inputs),
                     instructions=task,
-                    output_type=output,
+                    output_type=NativeOutput(output, strict=True),
                     model_settings={
                         "thinking": False,
                         "max_tokens": budget.output_tokens,
