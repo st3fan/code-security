@@ -1,0 +1,137 @@
+import subprocess
+from pathlib import Path
+
+import httpx2
+import pytest
+
+from codesec.domain import Repository
+from codesec.snapshot import MAX_BLOB, Pin, snapshot
+
+pytestmark = pytest.mark.asyncio
+NAME = "demo/orders"
+META = {"id": 7, "full_name": NAME, "visibility": "public", "private": False}
+
+
+async def test_retry_reads_only_committed_blobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
+            cwd=tmp_path,
+            text=True,
+        ).strip()
+
+    git("init", "-q", "-b", "main")
+    path = tmp_path / "docs #1"
+    path.write_text("original")
+    git("add", ".")
+    git("commit", "-qm", "first")
+    original = git("rev-parse", "HEAD")
+    monkeypatch.setenv("GITHUB_TOKEN", "sentinel")
+    calls: list[str] = []
+
+    def github(request: httpx2.Request) -> httpx2.Response:
+        assert request.method == "GET" and "authorization" not in request.headers
+        assert "sentinel" not in str(request.headers)
+        url = str(request.url)
+        calls.append(url)
+        base = f"https://api.github.com/repos/{NAME}"
+        if url == base:
+            return httpx2.Response(200, json=META)
+        if url in (f"{base}/commits/main", f"{base}/commits/{original}"):
+            commit = git("rev-parse", url.split("/")[-1])
+            tree = git("rev-parse", f"{commit}^{{tree}}")
+            return httpx2.Response(
+                200, json={"sha": commit, "commit": {"tree": {"sha": tree}}}
+            )
+        tree = git("rev-parse", f"{original}^{{tree}}")
+        if url == f"{base}/git/trees/{tree}?recursive=1":
+            blob = git("rev-parse", f"{tree}:docs #1")
+            entries = [
+                {"mode": "100644", "path": "docs #1", "sha": blob, "size": 8},
+                {"mode": "120000", "path": "link", "sha": blob, "size": 8},
+                {"mode": "160000", "path": "module", "sha": original},
+                {
+                    "mode": "100755",
+                    "path": "oversize",
+                    "sha": blob,
+                    "size": MAX_BLOB + 1,
+                },
+            ]
+            return httpx2.Response(
+                200, json={"sha": tree, "tree": entries, "truncated": False}
+            )
+        assert url == f"https://raw.githubusercontent.com/{NAME}/{original}/docs%20%231"
+        return httpx2.Response(200, content=git("show", f"{original}:docs #1").encode())
+
+    transport = httpx2.MockTransport(github)
+    first = await snapshot(NAME, "main", transport=transport)
+    assert first.pin.repository.commit == original and first.pin.repository_id == 7
+    assert [f.data for f in first.files] == [b"original", None, None, None]
+    path.write_text("second")
+    git("commit", "-qam", "move branch")
+    path.write_text("dirty")
+    pin = Pin.model_validate_json(first.pin.model_dump_json())
+    assert await snapshot(NAME, pin, transport=transport) == first
+    assert len(calls) == 8 and calls[0] == calls[4]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"id": 8},
+        {"private": True},
+        {"visibility": "internal"},
+        {"visibility": "private"},
+        {"visibility": None},
+        {"full_name": "other/orders"},
+    ],
+)
+async def test_retry_must_reconfirm_public_identity(change: dict[str, object]) -> None:
+    pin = Pin(
+        repository=Repository(name=NAME, commit="a" * 40),
+        repository_id=7,
+        tree="b" * 40,
+    )
+
+    def denied(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.path == f"/repos/{NAME}"
+        return httpx2.Response(200, json={**META, **change})
+
+    with pytest.raises(ValueError):
+        await snapshot(NAME, pin, transport=httpx2.MockTransport(denied))
+
+
+@pytest.mark.parametrize("status", [301, 404, 503])
+async def test_no_redirect_or_cache_fallback(status: int) -> None:
+    def unavailable(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.host == "api.github.com"
+        return httpx2.Response(status, headers={"Location": "https://other.test"})
+
+    with pytest.raises(httpx2.HTTPStatusError):
+        await snapshot(NAME, "main", transport=httpx2.MockTransport(unavailable))
+
+
+async def test_reject_wrong_commit_incomplete_tree_and_oversized_response() -> None:
+    commit = "a" * 40
+    tree = "b" * 40
+
+    def github(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path.endswith(NAME):
+            return httpx2.Response(200, json=META)
+        if request.url.path.endswith("/huge"):
+            return httpx2.Response(200, content=b"x" * (2 * 1024 * 1024 + 1))
+        if "/commits/" in request.url.path:
+            return httpx2.Response(
+                200, json={"sha": commit, "commit": {"tree": {"sha": tree}}}
+            )
+        return httpx2.Response(200, json={"sha": tree, "tree": [], "truncated": True})
+
+    for ref, error in (
+        ("c" * 40, "pinned"),
+        (commit, "truncated"),
+        ("huge", "size limit"),
+    ):
+        with pytest.raises(ValueError, match=error):
+            await snapshot(NAME, ref, transport=httpx2.MockTransport(github))
