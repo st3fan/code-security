@@ -1,0 +1,281 @@
+"""Immutable V4 proposals. A saved stage includes its validated inputs, not a chat."""
+
+from typing import Annotated, Literal, Self
+
+from pydantic import Field, PositiveInt, model_validator
+
+from codesec.domain import Identifier, ScanRef, ScanRequest, ScanValue
+
+type Text = Annotated[str, Field(pattern=r"\S")]
+type Chapter = Literal[
+    "01-project-overview",
+    "02-source-inventory",
+    "03-security-architecture",
+    "04-security-controls",
+    "05-dependencies",
+    "06-deployment",
+    "07-test-coverage",
+]
+type Level = Literal["low", "medium", "high"]
+
+
+def _unique(ids: tuple[str, ...]) -> set[str]:
+    unique = set(ids)
+    if len(unique) != len(ids):
+        raise ValueError("Repeated ID")
+    return unique
+
+
+class Evidence(ScanValue):
+    id: Identifier
+    path: Text
+    line: PositiveInt
+    excerpt: Text
+
+
+class ReviewInput(ScanValue):
+    scan: ScanRef
+    request: ScanRequest
+    evidence: tuple[Evidence, ...]
+    missing: tuple[Text, ...]
+    knowledge_base: Literal["unavailable", "disabled"]
+    prompt_revision: Literal["498377af4798a6e926aa5fb108fd5bed5c2db2e1"]
+    schema_version: Literal[1] = 1
+
+    @model_validator(mode="after")
+    def check_source(self) -> Self:
+        config = self.request.config
+        if config.provider != "fixture" or config.model != "scripted":
+            raise ValueError("Expected fixture/scripted")
+        _unique(tuple(e.id for e in self.evidence))
+        if not self.evidence and not self.missing:
+            raise ValueError("Explain the missing evidence")
+        return self
+
+
+class Section(ScanValue):
+    chapter: Chapter
+    evidence_ids: tuple[Identifier, ...]
+    strengths: tuple[Text, ...]
+    limitations: tuple[Text, ...]
+
+
+type Sections = Annotated[tuple[Section, ...], Field(min_length=7, max_length=7)]
+
+
+class Concern(ScanValue):
+    chapters: tuple[Chapter, ...] = Field(min_length=1)
+    concern: Text
+    evidence_ids: tuple[Identifier, ...]
+    limitation: Text | None
+
+
+class AssessmentDraft(ScanValue):
+    sections: Sections
+    concerns: tuple[Concern, ...]
+
+
+class RegisterEntry(Concern):
+    id: Identifier
+
+
+class Assessment(ScanValue):
+    source: ReviewInput
+    sections: Sections
+    register_entries: tuple[RegisterEntry, ...] = Field(alias="register")
+
+    @model_validator(mode="after")
+    def check_evidence(self) -> Self:
+        known = {e.id for e in self.source.evidence}
+        chapters = _unique(tuple(s.chapter for s in self.sections))
+        for section in self.sections:
+            if not _unique(section.evidence_ids) <= known:
+                raise ValueError("Unknown section evidence")
+            if not section.evidence_ids and (
+                section.strengths or not section.limitations
+            ):
+                raise ValueError("An unassessed section needs a limitation, not claims")
+        for index, entry in enumerate(self.register_entries, 1):
+            if entry.id != f"REG-{index:03}" or not _unique(entry.chapters) <= chapters:
+                raise ValueError("Invalid register ID or source chapter")
+            cited = {
+                e
+                for s in self.sections
+                if s.chapter in entry.chapters
+                for e in s.evidence_ids
+            }
+            if not _unique(entry.evidence_ids) <= cited:
+                raise ValueError("Concern cites evidence outside its chapters")
+            if not entry.evidence_ids and not entry.limitation:
+                raise ValueError("An unsupported concern needs a limitation")
+        return self
+
+
+class Decision(ScanValue):
+    register_ids: tuple[Identifier, ...] = Field(min_length=1)
+    title: Text
+    expected: Text
+    current: Text
+    mitigations: tuple[Text, ...]
+    applicability: Text
+    deployment_dependent: bool | None
+    limitations: tuple[Text, ...]
+    recommendation: Text
+    verification: Text
+
+
+class Exclusion(ScanValue):
+    register_id: Identifier
+    disposition: Literal["insufficient-evidence", "out-of-scope"]
+    rationale: Text
+    follow_up: Text
+
+
+class ObservationDraft(ScanValue):
+    decisions: tuple[Decision, ...]
+    exclusions: tuple[Exclusion, ...]
+
+
+class Observation(Decision):
+    id: Identifier
+
+
+class Observations(ScanValue):
+    assessment: Assessment
+    items: tuple[Observation, ...]
+    exclusions: tuple[Exclusion, ...]
+
+    @model_validator(mode="after")
+    def check_register(self) -> Self:
+        known = {entry.id for entry in self.assessment.register_entries}
+        excluded = _unique(tuple(e.register_id for e in self.exclusions))
+        documented: set[str] = set()
+        for index, item in enumerate(self.items, 1):
+            if item.id != f"OBS-{index:03}":
+                raise ValueError("Invalid observation ID")
+            documented.update(_unique(item.register_ids))
+        if documented & excluded or documented | excluded != known:
+            raise ValueError("Every register entry needs a decision or exclusion")
+        return self
+
+
+class Rating(ScanValue):
+    observation_id: Identifier
+    type: Literal[
+        "security-defect",
+        "control-gap",
+        "hardening-opportunity",
+        "test-coverage-gap",
+        "operational-improvement",
+        "supply-chain-assurance",
+        "documentation-gap",
+        "architectural-consideration",
+        "requires-human-review",
+    ]
+    area: Text
+    severity: Level | Literal["informational"]
+    confidence: Level
+    engineering_value: Level
+    effort: Literal["small", "medium", "large"]
+    rationale: Text
+
+
+class ClassificationDraft(ScanValue):
+    ratings: tuple[Rating, ...]
+
+
+class Classified(ClassificationDraft):
+    observations: Observations
+
+    @model_validator(mode="after")
+    def check_set(self) -> Self:
+        if _unique(tuple(r.observation_id for r in self.ratings)) != {
+            item.id for item in self.observations.items
+        }:
+            raise ValueError("Expected one rating per observation")
+        return self
+
+
+class Relationship(ScanValue):
+    kind: Literal["duplicate-of", "related", "depends-on"]
+    source: Identifier
+    target: Identifier
+    rationale: Text
+
+
+class GroupProposal(ScanValue):
+    goal: Text
+    members: tuple[Identifier, ...] = Field(min_length=2)
+
+
+class ConsolidationDraft(ScanValue):
+    relationships: tuple[Relationship, ...]
+    groups: tuple[GroupProposal, ...]
+
+
+class Consolidated(ScanValue):
+    classified: Classified
+    proposal: ConsolidationDraft
+
+    @property
+    def aliases(self) -> dict[str, str]:
+        return {
+            r.source: r.target
+            for r in self.proposal.relationships
+            if r.kind == "duplicate-of"
+        }
+
+    @model_validator(mode="after")
+    def check_targets(self) -> Self:
+        order = {
+            item.id: i for i, item in enumerate(self.classified.observations.items)
+        }
+        aliases = self.aliases
+        canonical = order.keys() - aliases.keys()
+        seen: set[str] = set()
+        for link in self.proposal.relationships:
+            if (
+                link.target not in canonical
+                or link.source not in order
+                or link.source == link.target
+            ):
+                raise ValueError("Invalid relationship target")
+            if link.kind == "duplicate-of":
+                if link.source in seen or order[link.source] < order[link.target]:
+                    raise ValueError("Duplicates must point once to an earlier item")
+                seen.add(link.source)
+            elif link.source not in canonical:
+                raise ValueError("Use canonical relationships")
+        grouped: set[str] = set()
+        for group in self.proposal.groups:
+            members = _unique(group.members)
+            if not members <= canonical or members & grouped:
+                raise ValueError("Invalid primary group membership")
+            grouped.update(members)
+        return self
+
+
+class Recommendation(ScanValue):
+    observation_id: Identifier
+    next_step: Text
+    benefit: Text
+    priority_reason: Text
+
+
+class ReportDraft(ScanValue):
+    summary: Text
+    recommendations: tuple[Recommendation, ...]
+
+
+class ReportProposal(ReportDraft):
+    consolidated: Consolidated
+
+    @model_validator(mode="after")
+    def check_recommendations(self) -> Self:
+        known = {r.observation_id for r in self.consolidated.classified.ratings}
+        if (
+            _unique(tuple(r.observation_id for r in self.recommendations))
+            != known - self.consolidated.aliases.keys()
+        ):
+            raise ValueError("Expected one recommendation per canonical observation")
+        return self
