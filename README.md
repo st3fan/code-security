@@ -17,6 +17,10 @@ The command prints a JSON `Pin` with the public GitHub repository ID, full commi
 
 The reader uses anonymous HTTPS and checks each regular file against the committed Git blob ID. It never checks out or runs project files. Links, submodules and unavailable content retain their paths without bytes. The small-project limits are 60 seconds, 10,000 tree entries, 128 file requests, 256 KiB per file and 4 MiB of file content. Truncated trees fail. A pin identifies the revision, not coverage. No model, database or worker is needed.
 
+Add `--inventory` to print the sorted path list with its policy, Git object IDs and selection reasons. For an offline example with a mixed synthetic tree, run `uv run --locked python -m examples.inventory`.
+
+The `regular-utf8-v1` policy admits regular UTF-8 text, including tests, documentation, manifests, workflows and deployment configuration. It excludes symlinks, submodules and binary files containing NUL. Oversized, unavailable and undecodable files remain gaps. **Eligible** means available to read. It does not imply a review occurred. Planning fails if no eligible files remain.
+
 ## Open the local review UI
 
 From the checkout, use [uv](https://docs.astral.sh/uv/getting-started/installation/) and Docker Compose to create a scripted review and start the reader:
