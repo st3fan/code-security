@@ -18,9 +18,10 @@ from codesec.report import Index, Reconciliation, Summary, reconcile
 from codesec.review import (
     Assessment,
     AssessmentDraft,
+    ChapterSupport,
     ClassificationDraft,
     Classified,
-    Concern,
+    ConcernDraft,
     Consolidated,
     ConsolidationDraft,
     Exclusion,
@@ -54,19 +55,20 @@ def record(draft: ScanValue, requests: list[str]) -> FunctionModel:
 async def test_resume_each_stage_with_only_saved_records() -> None:
     requests: list[str] = []
     draft = AssessmentDraft(
-        sections=DRAFT.sections,
+        strengths=DRAFT.strengths,
+        limitations=DRAFT.limitations,
         concerns=(
             *DRAFT.concerns,
-            Concern(
-                chapters=("07-test-coverage",),
+            ConcernDraft(
+                support=(
+                    ChapterSupport(chapter="07-test-coverage", evidence_ids=("E2",)),
+                ),
                 concern="The checklist omits the policy check.",
-                evidence_ids=("E2",),
                 limitation=None,
             ),
-            Concern(
-                chapters=("06-deployment",),
+            ConcernDraft(
+                support=(ChapterSupport(chapter="06-deployment", evidence_ids=()),),
                 concern="Which deployments export data?",
-                evidence_ids=(),
                 limitation="No deployment information supplied.",
             ),
         ),
@@ -252,9 +254,35 @@ async def test_no_actions_preserves_limitations_and_test_gaps() -> None:
     )
     saved = result.consolidated.classified.observations
     assert saved.items == () and saved.exclusions == (exclusion,)
-    assert saved.assessment.sections == DRAFT.sections
+    assert saved.assessment.sections == assessment.sections
     assert saved.assessment.source.missing == SOURCE.missing
     assert result.recommendations == ()
+
+
+@pytest.mark.asyncio
+async def test_chapter_support_is_the_only_source_of_concern_evidence() -> None:
+    result = await assess(SOURCE, scripted(DRAFT.model_copy(update={"strengths": ()})))
+    assert [s.evidence_ids for s in result.sections] == [
+        (),
+        (),
+        (),
+        ("E1",),
+        (),
+        (),
+        ("E2",),
+    ]
+    assert result.register_entries[0].evidence_ids == ("E1", "E2")
+    clean = await assess(SOURCE, scripted(DRAFT.model_copy(update={"concerns": ()})))
+    assert not clean.register_entries and clean.sections[3].strengths
+    concern = ConcernDraft(
+        concern="Missing context",
+        support=(ChapterSupport(chapter="06-deployment", evidence_ids=()),),
+        limitation=None,
+    )
+    with pytest.raises(ValueError, match="needs a limitation"):
+        await assess(
+            SOURCE, scripted(DRAFT.model_copy(update={"concerns": (concern,)}))
+        )
 
 
 @pytest.mark.asyncio

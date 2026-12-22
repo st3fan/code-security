@@ -20,10 +20,10 @@ from codesec.review import (
     Observation,
     ObservationDraft,
     Observations,
-    RegisterEntry,
     ReportDraft,
     ReportProposal,
     ReviewInput,
+    assemble_assessment,
     canonical_set,
 )
 from codesec.scripted import MODELS
@@ -86,19 +86,13 @@ async def assess(source: ReviewInput, model: StageModel) -> Assessment:
         model,
         source,
         source,
-        "Assess the supplied scope across chapters 01–07. Cite evidence IDs for each "
-        "strength. Capture each concern, test gap or decision once, with every relevant "
-        "chapter and the evidence or limitation. Leave unassessed work visible.",
+        "Assess chapters 01–07. Cite each strength. Record each concern or gap once, "
+        "listing support separately for each affected chapter. Where support is "
+        "missing, use an empty evidence list and explain the limitation. Give a "
+        "reason for every chapter without evidence.",
         AssessmentDraft,
     )
-    return Assessment(
-        source=source,
-        sections=draft.sections,
-        register_entries=tuple(
-            RegisterEntry(id=f"REG-{i:03}", **entry.model_dump())
-            for i, entry in enumerate(draft.concerns, 1)
-        ),
-    )
+    return assemble_assessment(source, draft)
 
 
 async def observe(assessment: Assessment, model: StageModel) -> Observations:

@@ -18,8 +18,10 @@ from codesec.review import (
     ConsolidationDraft,
     Observations,
     ReportProposal,
+    Section,
+    assemble_assessment,
 )
-from codesec.scripted import DRAFT, MODELS, SOURCE, unassessed
+from codesec.scripted import DRAFT, MODELS, SOURCE
 from codesec.stages import assess, propose
 
 
@@ -38,7 +40,7 @@ def empty(assessment: Assessment) -> ReportProposal:
 @pytest.mark.parametrize("outcome", ["complete", "partial", "failed"])
 def test_empty_actions_do_not_decide_coverage(outcome: str) -> None:
     source = SOURCE
-    sections = DRAFT.sections
+    sections = assemble_assessment(SOURCE, DRAFT).sections
     if outcome == "complete":
         source = SOURCE.model_copy(update={"missing": ()})
         sections = tuple(
@@ -46,7 +48,15 @@ def test_empty_actions_do_not_decide_coverage(outcome: str) -> None:
         )
     elif outcome == "failed":
         source = SOURCE.model_copy(update={"evidence": ()})
-        sections = tuple(unassessed(s.chapter, "No input supplied.") for s in sections)
+        sections = tuple(
+            Section(
+                chapter=s.chapter,
+                evidence_ids=(),
+                strengths=(),
+                limitations=("No input supplied.",),
+            )
+            for s in sections
+        )
     assessment = Assessment(source=source, sections=sections, register_entries=())
     proposal = ReportProposal.model_validate_json(empty(assessment).model_dump_json())
     docs = reconcile(assessment, proposal)

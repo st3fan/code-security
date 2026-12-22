@@ -315,8 +315,8 @@ async def test_self_link_needs_correction_and_reporting_omits_duplicate_ids(
 
 def invalid_assessment(evidence: str) -> dict[str, object]:
     draft = DRAFT.model_dump(mode="json")
-    draft["sections"][3]["evidenceIds"] = [evidence]
-    draft["sections"][3]["strengths"] = ["Rejected private text"]
+    draft["concerns"][0]["support"][0]["evidenceIds"] = [evidence]
+    draft["concerns"][0]["concern"] = "Rejected private text"
     return draft
 
 
@@ -324,7 +324,7 @@ def invalid_assessment(evidence: str) -> dict[str, object]:
     "output,code",
     [
         (invalid_assessment("untrusted-id"), "unknown_evidence"),
-        (invalid_assessment("E2"), "chapter_evidence"),
+        ({**DRAFT.model_dump(mode="json"), "limitations": []}, "unassessed"),
         ({"untrusted-id": "Rejected private text"}, "schema"),
     ],
 )
