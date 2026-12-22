@@ -38,7 +38,7 @@ class _StageModel(DeepSeekResponsesModel):
         self, model: str, provider: DeepSeekProvider, inputs: ScanValue
     ) -> None:
         super().__init__(model, provider=provider)
-        # Each draft uses Identifier for exactly one kind of reference.
+        # Each draft refers to one set of IDs, as values or required object keys.
         if isinstance(inputs, Classified):
             inputs = inputs.observations
         if isinstance(inputs, ReviewInput):
@@ -58,23 +58,24 @@ class _StageModel(DeepSeekResponsesModel):
         if output is None:
             raise ProviderFailure("Expected native structured output")
         schema = deepcopy(output.json_schema)
-        if "ratings" in schema["properties"]:
-            schema["properties"]["ratings"] = {
+        slots = {"ratings": "RatingDraft", "recommendations": "ActionDraft"}
+        for field, definition in slots.items():
+            if field not in schema["properties"]:
+                continue
+            schema["properties"][field] = {
                 "type": "object",
                 "properties": {
-                    key: {"$ref": "#/$defs/RatingDraft"} for key in self.ids
+                    key: {"$ref": f"#/$defs/{definition}"} for key in self.ids
                 },
                 "required": self.ids,
                 "additionalProperties": False,
             }
-        elif self.ids:
+        if "Identifier" in schema["$defs"] and self.ids:
             schema["$defs"]["Identifier"] = {"type": "string", "enum": self.ids}
-        else:
-            # No register entries or observations: only empty lists are valid.
-            # Reporting still needs its narrative summary.
-            for field in schema["properties"].values():
-                if field.get("type") == "array":
-                    field["maxItems"] = 0
+        elif not self.ids:
+            for prop in schema["properties"].values():
+                if prop.get("type") == "array":
+                    prop["maxItems"] = 0
         return replace(params, output_object=replace(output, json_schema=schema))
 
 

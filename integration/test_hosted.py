@@ -207,8 +207,9 @@ async def test_offline_provider_and_api(
         fmt = data["text"]["format"]
         assert fmt["type"] == "json_schema" and fmt["strict"] is True
         ids = {"assess": ["E1", "E2"], "observe": ["REG-001"]}.get(stage, ["OBS-001"])
-        if stage == "classify":
-            assert fmt["schema"]["properties"]["ratings"]["required"] == ids
+        if stage in ("classify", "report"):
+            name = "ratings" if stage == "classify" else "recommendations"
+            assert fmt["schema"]["properties"][name]["required"] == ids
         else:
             assert fmt["schema"]["$defs"]["Identifier"] == {
                 "type": "string",
@@ -278,7 +279,7 @@ async def test_empty_review_constrains_lists_and_keeps_summary(
         {"decisions": [], "exclusions": []},
         {"ratings": {}},
         {"equivalents": [], "groups": [], "relationships": []},
-        {"summary": "No actions proposed.", "recommendations": []},
+        {"summary": "No actions proposed.", "recommendations": {}},
     ]
     await provider.steps(db).run(REF, JOB)
     assert len(await load_report(db, REF)) == 15
@@ -286,7 +287,7 @@ async def test_empty_review_constrains_lists_and_keeps_summary(
         schema = json.loads(request.content)["text"]["format"]["schema"]
         assert "enum" not in schema["$defs"].get("Identifier", {})
         for name, field in schema["properties"].items():
-            if name == "ratings":
+            if name in ("ratings", "recommendations"):
                 assert field["properties"] == {} and not field["additionalProperties"]
             elif name == "summary":
                 assert "maxItems" not in field
@@ -348,9 +349,22 @@ async def test_self_link_needs_correction_and_reporting_omits_duplicate_ids(
         assert defs["Equivalence"]["properties"]["members"]["items"] == ref
         assert defs["GroupProposal"]["properties"]["members"]["items"] == ref
     report = json.loads(provider.requests[-1].content)
-    assert report["text"]["format"]["schema"]["$defs"]["Identifier"]["enum"] == [
-        "OBS-001"
-    ]
+    schema = report["text"]["format"]["schema"]
+    slots = schema["properties"]["recommendations"]
+    assert slots["required"] == ["OBS-001"] and not slots["additionalProperties"]
+    assert slots["properties"] == {"OBS-001": {"$ref": "#/$defs/ActionDraft"}}
+    assert "priority" in schema["$defs"]["ActionDraft"]["required"]
+
+
+async def test_missing_action_cannot_publish(db: Database, provider: Double) -> None:
+    provider.outputs[-1] = {"summary": "Missing action", "recommendations": {}}
+    with pytest.raises(ProviderFailure, match=r"report \[recommendations\]"):
+        await provider.steps(db).run(REF, JOB)
+    assert len(provider.requests) == 5
+    scan = await load_scan(db, REF)
+    assert scan.state == "partial" and len(scan.documents) == 8
+    with pytest.raises(LookupError, match="No published report"):
+        await load_report(db, REF)
 
 
 def invalid_assessment(evidence: str) -> dict[str, object]:
@@ -574,6 +588,16 @@ async def test_worker_replay_after_checkpoint(
     for marker in (b"untrusted-id", b"Rejected private text"):
         assert marker not in history
         assert all(marker not in r.content for r in provider.requests)
+
+    # Span IDs include the run ID. Use the same ID in a separate disposable DB.
+    direct = db.client[f"{db.name}_direct"]
+    fresh = Double()
+    try:
+        await fresh.steps(direct).run(ref, job)
+        assert len(fresh.requests) == 5
+        assert await load_report(direct, ref) == await load_report(db, ref)
+    finally:
+        await db.client.drop_database(direct.name)
 
 
 async def test_no_request_without_exact_approval(

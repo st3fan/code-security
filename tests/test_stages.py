@@ -154,15 +154,14 @@ async def test_resume_each_stage_with_only_saved_records() -> None:
     assert consolidated.aliases == {"OBS-002": "OBS-001"}
     summary = ReportDraft(
         summary="The policy is clear. Deployment remains unknown.",
-        recommendations=(
-            ACTION,
-            ACTION.model_copy(
+        recommendations={
+            "OBS-001": ACTION.model_copy(update={"priority": 2}),
+            "OBS-003": ACTION.model_copy(
                 update={
-                    "observation_id": "OBS-003",
                     "next_step": "Add a policy reference.",
                 }
             ),
-        ),
+        },
     )
     proposal = await report(
         Consolidated.model_validate_json(consolidated.model_dump_json()),
@@ -170,6 +169,10 @@ async def test_resume_each_stage_with_only_saved_records() -> None:
     )
     assert ReportProposal.model_validate_json(proposal.model_dump_json()) == proposal
     assert proposal.consolidated == consolidated
+    assert [(r.observation_id, r.next_step) for r in proposal.recommendations] == [
+        ("OBS-003", "Add a policy reference."),
+        ("OBS-001", ACTION.next_step),
+    ]
     assert requests[:-1] == [
         value.model_dump_json()
         for value in (SOURCE, assessment, observations, classified)
@@ -207,6 +210,7 @@ async def test_resume_each_stage_with_only_saved_records() -> None:
     index = records["11-observation-index"]
     assert isinstance(index, Index)
     first, third = index.items
+    assert third.observation.verification == "The checklist names the policy."
     assert first.related == ("OBS-003",) and third.related == ("OBS-001",)
     assert first.group_id == third.group_id == "GRP-001"
     assert first.observation.register_ids == ("REG-001", "REG-002")
@@ -217,11 +221,20 @@ async def test_resume_each_stage_with_only_saved_records() -> None:
     assert merged.disposition == "merged" and merged.observation_ids == ("OBS-001",)
     assert excluded.follow_up == decisions.exclusions[0].follow_up
 
-    with pytest.raises(ValidationError, match="canonical observation"):
-        await report(
-            consolidated,
-            scripted(ReportDraft(summary="Missing action", recommendations=(ACTION,))),
-        )
+    for actions in (
+        {"OBS-001": ACTION},
+        {"OBS-001": ACTION, "OBS-003": ACTION},
+        {
+            **summary.recommendations,
+            "OBS-002": ACTION.model_copy(update={"priority": 3}),
+        },
+        {"OBS-999": ACTION, "OBS-001": summary.recommendations["OBS-001"]},
+    ):
+        with pytest.raises(ValueError, match="canonical observation"):
+            await report(
+                consolidated,
+                scripted(ReportDraft(summary="Invalid", recommendations=actions)),
+            )
     with pytest.raises(ValueError, match="primary group"):
         await consolidate(
             classified,
@@ -258,7 +271,7 @@ async def test_no_actions_preserves_limitations_and_test_gaps() -> None:
         grouped,
         scripted(
             ReportDraft(
-                summary="No action proposed pending more evidence.", recommendations=()
+                summary="No action proposed pending more evidence.", recommendations={}
             )
         ),
     )
@@ -376,13 +389,13 @@ async def test_group_indexes_and_conflicts_after_alias_resolution() -> None:
     assert result == draft.bind(
         Classified.model_validate_json(classified.model_dump_json())
     )
-    proposal = ReportProposal(
-        consolidated=result,
+    proposal = ReportDraft(
         summary="Two groups",
-        recommendations=tuple(
-            ACTION.model_copy(update={"observation_id": i}) for i in ids[:-1]
-        ),
-    )
+        recommendations={
+            key: ACTION.model_copy(update={"priority": i})
+            for i, key in enumerate(ids[:-1], 1)
+        },
+    ).bind(result)
     records = {doc.ref.key: doc.content for doc in reconcile(assessment, proposal)}
     groups, index = records["10-groups"], records["11-observation-index"]
     assert isinstance(groups, Groups) and groups.ungrouped == (e,)

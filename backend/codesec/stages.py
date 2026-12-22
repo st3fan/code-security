@@ -163,16 +163,13 @@ async def report(consolidated: Consolidated, model: StageModel) -> ReportProposa
         model,
         canonical_set(consolidated),
         consolidated.classified.observations.assessment.source,
-        "Propose an ordered next step for each canonical observation. Explain benefits, "
-        "prerequisites and priorities. Summarize scope, strengths, decisions and gaps for "
+        "Give each canonical observation a next step and a distinct priority, lowest "
+        "number first. Explain benefits, prerequisites and priorities. Summarize "
+        "scope, strengths, decisions and gaps for "
         "leadership, even with no actions. Leave counts and validation to the host.",
         ReportDraft,
     )
-    return ReportProposal(
-        consolidated=consolidated,
-        summary=draft.summary,
-        recommendations=draft.recommendations,
-    )
+    return draft.bind(consolidated)
 
 
 async def propose(assessment: Assessment) -> ReportProposal:

@@ -5,6 +5,7 @@ from pydantic_ai.models.test import TestModel
 from codesec.domain import ScanRef, ScanRequest, ScanValue
 from codesec.fixtures import REQUEST
 from codesec.review import (
+    ActionDraft,
     AssessmentDraft,
     ChapterSupport,
     ClassificationDraft,
@@ -15,7 +16,6 @@ from codesec.review import (
     Limitation,
     ObservationDraft,
     RatingDraft,
-    Recommendation,
     ReportDraft,
     ReviewInput,
     Strength,
@@ -117,8 +117,8 @@ RATING = RatingDraft(
     effort="small",
     rationale="One extra check guards the policy. No failure was observed.",
 )
-ACTION = Recommendation(
-    observation_id="OBS-001",
+ACTION = ActionDraft(
+    priority=1,
     next_step="Extend the checklist.",
     benefit="Make the policy check repeatable.",
     priority_reason="Local change with no prerequisites.",
@@ -139,7 +139,7 @@ MODELS = {
     "report": scripted(
         ReportDraft(
             summary="Synthetic review: the policy excludes email, but the checklist only covers column order. Add an omission check. Deployment and test results remain unknown.",
-            recommendations=(ACTION,),
+            recommendations={"OBS-001": ACTION},
         )
     ),
 }
