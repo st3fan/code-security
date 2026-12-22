@@ -11,6 +11,7 @@ from pydantic_ai.exceptions import OutputRetriesExceeded
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.deepseek import DeepSeekResponsesModel
 from pydantic_ai.providers.deepseek import DeepSeekProvider
+from pydantic_ai.settings import ModelSettings
 
 from codesec.citations import ReadContext, verify_citations
 from codesec.domain import ScanValue
@@ -155,6 +156,13 @@ class DeepSeekCall:
         if not key or not key.strip() or key in data:
             raise ProviderFailure("Missing or unsafe provider credential")
         budget = plan.budget
+        settings: ModelSettings = {"thinking": False}
+        # Each durable attempt owns exactly one SDK dispatch in either mode.
+        limits = UsageLimits(request_limit=1)
+        if budget != "development":
+            settings["max_tokens"] = budget.output_tokens
+            limits.input_tokens_limit = budget.input_tokens
+            limits.output_tokens_limit = budget.output_tokens
         failure = "Provider request failed or returned invalid output"
         sent = False
 
@@ -170,7 +178,10 @@ class DeepSeekCall:
                 raise ProviderFailure()
             # Count the serialized input AND output schema conservatively, with
             # headroom for provider framing. Check reported usage as well.
-            if len(request.content) + 1024 > budget.input_tokens:
+            if (
+                budget != "development"
+                and len(request.content) + 1024 > budget.input_tokens
+            ):
                 failure = "Provider input budget exceeded"
                 raise ProviderFailure()
             sent = True
@@ -179,6 +190,11 @@ class DeepSeekCall:
             nonlocal failure
             if response.status_code != 200:
                 failure = f"Provider returned HTTP {response.status_code}"
+                if response.status_code == 400:
+                    await response.aread()
+                    error = response.json().get("error") or {}
+                    if error.get("code") == "context_length_exceeded":
+                        failure = "Provider context window exceeded (HTTP 400)"
                 raise ProviderFailure()
             raw = await response.aread()
             if key.encode() in raw:
@@ -201,10 +217,12 @@ class DeepSeekCall:
             ):
                 failure = "Provider refused the request"
                 raise ProviderFailure()
-            if (
-                reason == "max_output_tokens"
-                or self.usage.prompt_tokens > budget.input_tokens
-                or self.usage.completion_tokens > budget.output_tokens
+            if reason == "max_output_tokens" or (
+                budget != "development"
+                and (
+                    self.usage.prompt_tokens > budget.input_tokens
+                    or self.usage.completion_tokens > budget.output_tokens
+                )
             ):
                 failure = "Provider token limit reached"
                 raise ProviderFailure()
@@ -229,15 +247,8 @@ class DeepSeekCall:
                     model=_StageModel(plan.model, provider, inputs),
                     instructions=task,
                     output_type=NativeOutput(output, strict=True),
-                    model_settings={
-                        "thinking": False,
-                        "max_tokens": budget.output_tokens,
-                    },
-                    usage_limits=UsageLimits(
-                        request_limit=1,
-                        output_tokens_limit=budget.output_tokens,
-                        input_tokens_limit=budget.input_tokens,
-                    ),
+                    model_settings=settings,
+                    usage_limits=limits,
                 )
                 if self.usage is None or key in result.output.model_dump_json():
                     raise ProviderFailure()

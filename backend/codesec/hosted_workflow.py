@@ -44,14 +44,17 @@ class HostedScan:
         if not workflow_id.startswith("review:"):
             raise ApplicationError("Expected review:<runId>", non_retryable=True)
         ref = ScanRef(run_id=workflow_id.removeprefix("review:"))
+        budget = job.plan.budget
         try:
             for stage in STAGES:
                 await workflow.execute_activity_method(
                     HostedActivities.hosted_stage,
                     args=[ref, job, stage],
                     start_to_close_timeout=timedelta(minutes=3),
-                    schedule_to_close_timeout=timedelta(
-                        seconds=job.plan.budget.seconds
+                    schedule_to_close_timeout=(
+                        None
+                        if budget == "development"
+                        else timedelta(seconds=budget.seconds)
                     ),
                     heartbeat_timeout=timedelta(seconds=10),
                     cancellation_type=workflow.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,

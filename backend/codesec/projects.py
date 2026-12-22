@@ -77,6 +77,9 @@ class Budget(ScanValue):
         return self
 
 
+type ReviewBudget = Budget | Literal["development"]
+
+
 class HostedPlan(ScanValue):
     pin: Pin
     provider: Literal["deepseek"]
@@ -85,7 +88,7 @@ class HostedPlan(ScanValue):
     whole_repository_digest: str | None = Field(
         default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None
     )
-    budget: Budget
+    budget: ReviewBudget
 
     @property
     def request(self) -> ScanRequest:
@@ -106,7 +109,7 @@ class HostedPlan(ScanValue):
         return self
 
 
-def whole_repository_plan(source: Snapshot, budget: Budget) -> HostedPlan:
+def whole_repository_plan(source: Snapshot, budget: ReviewBudget) -> HostedPlan:
     """Freeze exact ranges and the entire inventory, including gaps, for approval."""
     files = inventory(source)
     eligible = source_files(source, files)
@@ -127,7 +130,7 @@ def whole_repository_plan(source: Snapshot, budget: Budget) -> HostedPlan:
     )
 
 
-# Populated only after the operator chooses a pin, exact ranges and a budget.
+# Populated only after the operator chooses a pin, exact ranges and budget mode.
 HOSTED: dict[str, HostedPlan] = {}
 
 

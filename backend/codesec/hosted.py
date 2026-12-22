@@ -17,6 +17,7 @@ from codesec.projects import (
     Execution,
     HostedPlan,
     Job,
+    ReviewBudget,
     Stage,
     execution,
     whole_repository_plan,
@@ -55,11 +56,14 @@ async def read_approved(
     if plan.whole_repository_digest is not None:
         if whole_repository_plan(tree, plan.budget) != plan:
             raise ProviderFailure("Whole-repository manifest differs from approval")
-        # Reject obviously oversized input before allocating line-level provenance.
-        paths = {part.path for part in plan.excerpts}
-        size = sum(len(f.data) for f in tree.files if f.data and f.entry.path in paths)
-        if size > plan.budget.input_tokens:
-            raise ProviderFailure("Whole repository exceeds provider input budget")
+        if plan.budget != "development":
+            # Reject oversized input before allocating line-level provenance.
+            paths = {part.path for part in plan.excerpts}
+            size = sum(
+                len(f.data) for f in tree.files if f.data and f.entry.path in paths
+            )
+            if size > plan.budget.input_tokens:
+                raise ProviderFailure("Whole repository exceeds provider input budget")
         limits = Limits(
             calls=len(plan.excerpts),
             results=sum(part.end for part in plan.excerpts),
@@ -88,18 +92,23 @@ async def _generate(stage: Stage, previous: object, model: DeepSeekCall) -> Scan
 
 
 def _correction(
-    stage: Stage, attempts: tuple[Attempt, ...], budget: int
+    stage: Stage, attempts: tuple[Attempt, ...], budget: ReviewBudget
 ) -> OutputRule | None:
     # A reservation after a rejection counts even if its worker disappeared.
     prior = [a for a in attempts if a.stage == stage]
     rejected = [a.rejection for a in prior if a.rejection is not None]
     if not rejected:
+        if prior and budget == "development":
+            raise ProviderFailure(f"{stage}: Previous attempt has no checkpoint.")
         return None
     rule = rejected[-1]
     detail = f"{stage} [{rule}]: {rule.feedback}."
-    if len(rejected) > 1 or prior[-1].rejection is None:
+    if prior[-1].rejection is None or (budget != "development" and len(rejected) > 1):
         raise ProviderFailure(f"{detail} Correction already attempted.")
-    if budget - len(attempts) < len(STAGES) - STAGES.index(stage):
+    if budget == "development":
+        if len(rejected) > 3:
+            raise ProviderFailure(f"{detail} Three corrections exhausted.")
+    elif budget.requests - len(attempts) < len(STAGES) - STAGES.index(stage):
         raise ProviderFailure(f"{detail} No spare request for correction.")
     return rule
 
@@ -159,10 +168,12 @@ class HostedSteps:
             return
         if current.completed < index or (index > 0 and not scan.documents):
             raise ValueError("Missing prior stage")
-        deadline = scan.requested_at + timedelta(seconds=plan.budget.seconds)
-        remaining = (deadline - datetime.now(UTC)).total_seconds()
+        remaining = None
+        if plan.budget != "development":
+            deadline = scan.requested_at + timedelta(seconds=plan.budget.seconds)
+            remaining = (deadline - datetime.now(UTC)).total_seconds()
         try:
-            if remaining <= 0:
+            if remaining is not None and remaining <= 0:
                 raise TimeoutError
             async with asyncio.timeout(remaining):
                 if current.completed == index:
@@ -189,7 +200,11 @@ class HostedSteps:
         except ProviderFailure as exc:
             problem = str(exc)
         except TimeoutError:
-            problem = "Review deadline or source timeout reached"
+            problem = (
+                "Source timeout reached"
+                if remaining is None
+                else "Review deadline or source timeout reached"
+            )
         except httpx2.HTTPError:
             problem = f"{stage}: GitHub source request failed"
         except ValueError:
@@ -213,9 +228,9 @@ class HostedSteps:
         key = {"_id": ref.run_id, "completed": index}
         attempts = current.attempts
         while True:
-            correction = _correction(stage, attempts, plan.budget.requests)
+            correction = _correction(stage, attempts, plan.budget)
             slot = len(attempts)
-            if slot >= plan.budget.requests:
+            if plan.budget != "development" and slot >= plan.budget.requests:
                 raise ProviderFailure("Request budget exhausted")
             context = await read_approved(ref, plan, self.github)
             if HOSTED.get(job.project) != plan:
