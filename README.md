@@ -85,7 +85,15 @@ The JSON includes the original evidence, seven assessment sections and a registe
 
 In scripted mode the [V4 stage functions](backend/codesec/stages.py) accept a typed input and an explicit Pydantic AI `TestModel` or `FunctionModel`. Each makes one request without tools or chat history. Inputs over 64 KiB fail rather than lose evidence. To resume, load the previous JSON with its [record type](backend/codesec/review.py), for example `Assessment.model_validate_json(data)`, and pass the result to `observe`.
 
-`classify` rates each observation. `consolidate` sees all ratings and proposes groups and duplicate links. `report` receives only canonical items, retaining register links from duplicates.
+The model makes each judgment once. Python builds the saved records:
+
+- Assessment cites strengths and concerns by chapter. The same citations populate the chapters and register. A limitation alone leaves a chapter unassessed.
+- Observation names each action’s contributing concerns. Python derives the reverse links and rejects omissions and conflicting exclusions.
+- Classification fills one rating per observation ID in one request. The response order cannot move a rating to another observation.
+- Consolidation identifies equivalent decisions. Python keeps the earliest member and its rating, combines supporting references, limitations and mitigations, and resolves group membership and links. Related decisions stay separate.
+- Reporting fills one action per canonical ID and ranks it, lowest number first. Python rejects ties, orders the backlog and keeps verification on the original observation. An empty backlog still needs a summary.
+
+Python rejects duplicate JSON keys, unknown references and contradictory links before publication. It cannot decide whether a citation supports a claim, two decisions really are equivalent or the proposed priority makes sense. Review those judgments against the source. A separately approved live comparison should hold the commit, excerpts, provider, model and limits fixed, then compare rejected stages, corrections, usage and human-checked evidence. Mock responses only test the contracts.
 
 ## Try the full scripted review offline
 
@@ -173,7 +181,7 @@ Both return a scan reference. The [hosted runner](backend/codesec/hosted.py) res
 
 **Five requests leave no room for corrections.** The runner keeps one request for each remaining stage. With six requests, it can ask for one replacement across the whole run. Even with more spare requests, it allows only one correction per stage, including after a worker restart. Corrections share the original budget and deadline.
 
-When a proposal fails validation, the runner saves the stage and a rule code such as `unknown_evidence` or `chapter_evidence`. It discards the rejected text. For a correction, it rechecks approval and the public source, then sends the same model the approved input and a fixed explanation of the rule. The replacement must pass the same checks. Refusals, transport failures, token limits and invalid checkpoints never trigger corrections.
+When a proposal fails validation, the runner saves the stage and a rule code such as `unknown_evidence` or `missing_limitation`. It discards the rejected text. For a correction, it rechecks approval and the public source, then sends the same model the approved input and a fixed explanation of the rule. The replacement must pass the same checks. Refusals, transport failures, token limits and invalid checkpoints never trigger corrections.
 
 Open the project in the [review UI](#open-the-local-review-ui) to see the result or failure reason. `GET /v1/runs/{run_id}` returns the plan, attempts, rejection codes and available token counts even when the run stopped before publication.
 

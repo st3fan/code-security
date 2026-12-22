@@ -58,7 +58,7 @@ _FEEDBACK = {
     OutputRule.DUPLICATE: "Use disjoint equivalence sets of known observations",
     OutputRule.CANONICAL: "Use canonical IDs on both sides of non-duplicate relationships",
     OutputRule.GROUP: "Assign each canonical ID to at most one primary group",
-    OutputRule.RECOMMENDATIONS: "Provide one recommendation per canonical observation",
+    OutputRule.RECOMMENDATIONS: "Give each canonical observation one action with a distinct priority",
 }
 
 
@@ -491,19 +491,48 @@ def canonical_set(stage: Consolidated) -> CanonicalSet:
     )
 
 
-class Recommendation(ScanValue):
-    observation_id: Identifier
+class Action(ScanValue):
     next_step: Text
     benefit: Text
     priority_reason: Text
 
 
+class ActionDraft(Action):
+    priority: int = Field(strict=True, gt=0)
+
+
+class Recommendation(Action, ObservationRef):
+    """Published priority is the position in the ordered backlog."""
+
+
 class ReportDraft(ScanValue):
     summary: Text
+    recommendations: dict[str, ActionDraft]
+
+    def bind(self, consolidated: Consolidated) -> ReportProposal:
+        actions = self.recommendations
+        ids = {item.id for item in consolidated.classified.observations.items}
+        if actions.keys() != ids - consolidated.aliases.keys() or len(
+            {action.priority for action in actions.values()}
+        ) != len(actions):
+            raise RejectedOutput(OutputRule.RECOMMENDATIONS)
+        return ReportProposal(
+            consolidated=consolidated,
+            summary=self.summary,
+            recommendations=tuple(
+                Recommendation(
+                    observation_id=key, **action.model_dump(exclude={"priority"})
+                )
+                for key, action in sorted(
+                    actions.items(), key=lambda pair: pair[1].priority
+                )
+            ),
+        )
+
+
+class ReportProposal(ScanValue):
+    summary: Text
     recommendations: tuple[Recommendation, ...]
-
-
-class ReportProposal(ReportDraft):
     consolidated: Consolidated
 
     @model_validator(mode="after")
