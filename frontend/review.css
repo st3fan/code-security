@@ -138,19 +138,18 @@ main > * { max-width: 1220px; margin-inline: auto; }
 .card h3 a .arrow { color: var(--link); }
 .overview { padding: 0; overflow: hidden; }
 .hero {
-  padding: 30px 34% 30px 28px;
-  background: url('/summary.svg') no-repeat right center / 34% auto, linear-gradient(110deg, #f4f3ff, #eae9ff);
+  padding: 30px 28px;
+  background: linear-gradient(110deg, #f4f3ff, #eae9ff);
   border-bottom: 1px solid #dfdff7;
 }
 .hero h2 { font-size: 22px; margin-bottom: 12px; }
 .hero .prose { font-size: 15px; line-height: 1.65; color: #333c58; }
-.notes { display: grid; grid-template-columns: 1fr 1fr; margin: 0; padding: 26px 28px; }
-.notes > div, dd, .inline { min-width: 0; }
-.notes > div:first-child { padding-right: 24px; }
-.notes > div + div { border-left: 1px solid var(--line); padding-left: 24px; }
+.notes { margin: 0; padding: 26px 28px; }
+dd, .inline { min-width: 0; }
+.notes > div + div { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 18px; }
 .notes h3 { margin-bottom: 12px; }
 .notes p, .notes .prose { font-size: 13.5px; line-height: 1.6; }
-.notes p + p, .notes .prose + .prose { margin-top: 10px; }
+.notes .prose + .prose { margin-top: 10px; }
 .notes .validation { color: var(--green); }
 .gap { color: #bb7408; }
 .action, dl { border-top: 1px solid var(--line); padding-top: 18px; }
@@ -233,9 +232,7 @@ dd .prose + .prose { margin-top: 6px; }
   nav { padding-inline: 8px; }
   .layout { grid-template-columns: minmax(0, 1fr) 270px; }
   .card:not(.overview), .notes { padding: 20px; }
-  .hero { padding: 22px 31% 22px 20px; background-size: 31% auto, cover; }
-  .notes > div:first-child { padding-right: 16px; }
-  .notes > div + div { padding-left: 16px; }
+  .hero { padding: 22px 20px; }
 }
 @media (max-width: 980px) {
   .cost-stats { grid-template-columns: 1.3fr 1fr; }
@@ -277,12 +274,9 @@ dd .prose + .prose { margin-top: 6px; }
   .cost-stats strong { font-size: 18px; }
   .cost-stats span { font-size: 11px; }
   .cost-table { font-size: 12px; }
-  .hero { padding: 22px 20px; background-size: 90px auto, cover; background-position: right top, center; }
-  .hero h2 { font-size: 18px; margin: 0 60px 22px 0; }
+  .hero h2 { font-size: 18px; }
   .hero .prose { font-size: 14px; }
-  .notes, dl { grid-template-columns: 1fr; gap: 6px; }
-  .notes > div:first-child { padding: 0 0 12px; }
-  .notes > div + div { padding: 18px 0 0; border: 0; border-top: 1px solid var(--line); }
+  dl { grid-template-columns: 1fr; gap: 6px; }
   .notes h3 { margin-bottom: 8px; }
   dt:not(:first-child) { margin-top: 10px; }
   #fixture { font-size: 11px; gap: 2px; white-space: nowrap; }

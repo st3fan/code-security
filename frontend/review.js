@@ -1,4 +1,4 @@
-import { el, inline, prose } from './content.js';
+import { coverageGaps, el, inline, prose } from './content.js';
 
 const main = document.querySelector('main');
 const nav = document.querySelector('nav');
@@ -234,13 +234,11 @@ function renderReport(report, scan, usage) {
 
   function overview() {
     const strengths = chapters.flatMap(key => docs[key].strengths);
-    const gaps = [...progress.missing];
-    if (progress.unassessed.length) gaps.push(`${progress.unassessed.length} of 7 chapters lack evidence.`);
     const intro = el('section', 'card overview',
       el('div', 'hero', title('Executive summary'), prose(summary.summary)),
       el('div', 'notes', el('div', '', el('h3', '', icon('validation'), 'Strengths'),
         strengths.length ? narratives(strengths, 4) : text('No strengths recorded.')),
-      el('div', '', el('h3', '', icon('gap'), 'Coverage gaps'), gaps.length ? gaps.map(text) : text('No gaps recorded.'))));
+      el('div', '', el('h3', '', icon('gap'), 'Coverage gaps'), coverageGaps(progress, register.source))));
     const actions = card(el('div', 'spread', title('Recommendations'), more('actions', 'View all')),
       backlog.recommendations.length ? backlog.recommendations.slice(0, 3).map(action) : text('No recommendations recorded.'));
     const checks = card(title('Report checks'), validation.checks.map(check =>
