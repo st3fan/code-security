@@ -154,6 +154,8 @@ The [fixed project list](backend/codesec/projects.py) includes [st3fan/hello-web
 
 A hosted entry requires a public repository pin, exact inclusive line ranges, provider, model and per-run budget. Review the excerpts for sensitive content before approving them. Each stage rechecks the pin and sends the chosen paths, line numbers and text, the gap count, knowledge base status and relevant prior proposals. The inventory, read log, run ID and other filenames stay local.
 
+Classification and consolidation use the observations, register and cited excerpts without repeating chapter prose. Reporting gets the chapters back to summarize strengths and gaps. Consolidation and reporting receive the structured ratings without the earlier model’s rationale. MongoDB keeps the full records. If a request still exceeds the budget, the runner stops rather than truncating evidence.
+
 The budget covers five stages plus any allowed retries. Set `nanodollars_per_token` at or above the higher current input or output rate (1,000 means $1 per million tokens). The plan rejects reservations above `max_microusd` (100,000 means $0.10). The runner estimates input tokens conservatively from request bytes plus framing, limits output tokens and checks returned usage. This estimate depends on the supplied prices and provider behavior. It is not a provider billing cap.
 
 Only after outbound approval, supply `LLM_PROVIDER=deepseek`, `LLM_BASE_URL=https://api.deepseek.com`, `LLM_MODEL=deepseek-flash` and a secret `LLM_API_KEY` to the worker or direct process. The UI and submitter need no credential. Choose **one** path, replacing `PROJECT` with the configured ID. Each submission starts a separate, potentially billable run.

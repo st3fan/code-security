@@ -11,7 +11,7 @@ from pydantic_ai.providers.deepseek import DeepSeekProvider
 from codesec.citations import ReadContext, verify_citations
 from codesec.domain import ScanValue
 from codesec.projects import HostedPlan, Usage
-from codesec.review import Citation, ReviewInput
+from codesec.review import CanonicalSet, Citation, Classified, Observations, ReviewInput
 
 ENDPOINT = "https://api.deepseek.com"
 
@@ -36,6 +36,14 @@ def _outbound(inputs: ScanValue, source: ReviewInput) -> str:
         coverageGaps=len(source.missing),
         knowledgeBase=source.knowledge_base,
     )
+    # Classification and grouping use decisions and their cited register entries.
+    # Reporting needs the chapters again for the summary, even with no decisions.
+    if isinstance(inputs, (Observations, Classified)):
+        decisions = data["observations"] if isinstance(inputs, Classified) else data
+        del decisions["assessment"]["sections"]
+    if isinstance(inputs, (Classified, CanonicalSet)):
+        for rating in data["ratings"]:
+            del rating["rationale"]
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 

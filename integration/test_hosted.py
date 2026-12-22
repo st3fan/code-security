@@ -27,7 +27,7 @@ from codesec.projects import (
 )
 from codesec.publication import load_report
 from codesec.report import Register
-from codesec.scripted import MODELS
+from codesec.scripted import MODELS, RATING
 from codesec.snapshot import Pin
 from codesec.storage import Database, create_scan, load_scan
 from examples.hosted import submit, worker
@@ -178,7 +178,7 @@ async def test_offline_provider_and_api(
     steps = provider.steps(db)
     assert await steps.run(REF, JOB) == REF
     assert len(provider.requests) == 5
-    for request in provider.requests:
+    for stage, request in zip(STAGES, provider.requests, strict=True):
         assert request.headers["authorization"] == "Bearer " + SECRET
         assert "openai-organization" not in request.headers
         assert "openai-project" not in request.headers
@@ -195,6 +195,16 @@ async def test_offline_provider_and_api(
             assert local not in text
         assert "Exports omit email addresses." in text
         data = json.loads(text)
+        payload = json.loads(data["messages"][-1]["content"])
+        if stage in ("classify", "consolidate", "report"):
+            decisions = payload["observations"] if stage == "consolidate" else payload
+            assessment = decisions["assessment"]
+            assert ("sections" in assessment) == (stage == "report")
+            assert assessment["register"][0]["evidenceIds"] == ["E1", "E2"]
+            assert decisions["items"][0]["registerIds"] == ["REG-001"]
+            assert decisions["items"][0]["verification"]
+        if stage in ("consolidate", "report"):
+            assert payload["ratings"] == [RATING.model_dump(exclude={"rationale"})]
         assert data["max_tokens"] == PLAN.budget.output_tokens
         assert data["model"] == PLAN.model
         assert [tool["type"] for tool in data["tools"]] == ["function"]
@@ -212,6 +222,7 @@ async def test_offline_provider_and_api(
         ] == REF.run_id
         response = await client.get(f"/v1/runs/{REF.run_id}")
     assert SECRET not in response.text
+    assert RATING.rationale in response.text
     review = Review.model_validate_json(response.content)
     assert review.report and len(review.report) == 15 and review.scan.state == "partial"
     register = review.report[7].content
