@@ -17,11 +17,13 @@ from codesec.projects import (
     Execution,
     HostedPlan,
     Job,
+    ReviewBudget,
     Stage,
     execution,
+    whole_repository_plan,
 )
 from codesec.publication import load_report, publish_review, save_assessment
-from codesec.reader import Scope, SourceReader
+from codesec.reader import DEFAULT_LIMITS, Limits, Scope, SourceReader
 from codesec.review import (
     Assessment,
     Classified,
@@ -31,7 +33,7 @@ from codesec.review import (
     RejectedOutput,
     ReportProposal,
 )
-from codesec.snapshot import snapshot
+from codesec.snapshot import MAX_BYTES, snapshot
 from codesec.stages import assess, classify, consolidate, observe, report
 from codesec.storage import (
     _VERSION,
@@ -50,7 +52,24 @@ async def read_approved(
     tree = await snapshot(plan.pin.repository.name, plan.pin, transport=github)
     files = inventory(tree)
     scope = Scope(scan=ref, reader="assessment", pin=plan.pin)
-    reader = SourceReader(tree, files, scope)
+    limits = DEFAULT_LIMITS
+    if plan.whole_repository_digest is not None:
+        if whole_repository_plan(tree, plan.budget) != plan:
+            raise ProviderFailure("Whole-repository manifest differs from approval")
+        if plan.budget != "development":
+            # Reject oversized input before allocating line-level provenance.
+            paths = {part.path for part in plan.excerpts}
+            size = sum(
+                len(f.data) for f in tree.files if f.data and f.entry.path in paths
+            )
+            if size > plan.budget.input_tokens:
+                raise ProviderFailure("Whole repository exceeds provider input budget")
+        limits = Limits(
+            calls=len(plan.excerpts),
+            results=sum(part.end for part in plan.excerpts),
+            bytes=MAX_BYTES,
+        )
+    reader = SourceReader(tree, files, scope, limits)
     for part in plan.excerpts:
         read = await reader.read_lines(part.path, part.start, part.end)
         if read.status != "ok":
@@ -73,18 +92,23 @@ async def _generate(stage: Stage, previous: object, model: DeepSeekCall) -> Scan
 
 
 def _correction(
-    stage: Stage, attempts: tuple[Attempt, ...], budget: int
+    stage: Stage, attempts: tuple[Attempt, ...], budget: ReviewBudget
 ) -> OutputRule | None:
     # A reservation after a rejection counts even if its worker disappeared.
     prior = [a for a in attempts if a.stage == stage]
     rejected = [a.rejection for a in prior if a.rejection is not None]
     if not rejected:
+        if prior and budget == "development":
+            raise ProviderFailure(f"{stage}: Previous attempt has no checkpoint.")
         return None
     rule = rejected[-1]
     detail = f"{stage} [{rule}]: {rule.feedback}."
-    if len(rejected) > 1 or prior[-1].rejection is None:
+    if prior[-1].rejection is None or (budget != "development" and len(rejected) > 1):
         raise ProviderFailure(f"{detail} Correction already attempted.")
-    if budget - len(attempts) < len(STAGES) - STAGES.index(stage):
+    if budget == "development":
+        if len(rejected) > 3:
+            raise ProviderFailure(f"{detail} Three corrections exhausted.")
+    elif budget.requests - len(attempts) < len(STAGES) - STAGES.index(stage):
         raise ProviderFailure(f"{detail} No spare request for correction.")
     return rule
 
@@ -107,6 +131,8 @@ class HostedSteps:
         if HOSTED.get(job.project) != job.plan:
             raise ValueError("No matching hosted review approval")
         plan = job.plan
+        if plan.protocol != "beta-strict":
+            raise ProviderFailure("Legacy review requires its original worker")
         simulated = self.provider is not None
         runs = self.db.hosted_runs
         key = {"_id": ref.run_id}
@@ -144,10 +170,12 @@ class HostedSteps:
             return
         if current.completed < index or (index > 0 and not scan.documents):
             raise ValueError("Missing prior stage")
-        deadline = scan.requested_at + timedelta(seconds=plan.budget.seconds)
-        remaining = (deadline - datetime.now(UTC)).total_seconds()
+        remaining = None
+        if plan.budget != "development":
+            deadline = scan.requested_at + timedelta(seconds=plan.budget.seconds)
+            remaining = (deadline - datetime.now(UTC)).total_seconds()
         try:
-            if remaining <= 0:
+            if remaining is not None and remaining <= 0:
                 raise TimeoutError
             async with asyncio.timeout(remaining):
                 if current.completed == index:
@@ -174,7 +202,11 @@ class HostedSteps:
         except ProviderFailure as exc:
             problem = str(exc)
         except TimeoutError:
-            problem = "Review deadline or source timeout reached"
+            problem = (
+                "Source timeout reached"
+                if remaining is None
+                else "Review deadline or source timeout reached"
+            )
         except httpx2.HTTPError:
             problem = f"{stage}: GitHub source request failed"
         except ValueError:
@@ -198,9 +230,9 @@ class HostedSteps:
         key = {"_id": ref.run_id, "completed": index}
         attempts = current.attempts
         while True:
-            correction = _correction(stage, attempts, plan.budget.requests)
+            correction = _correction(stage, attempts, plan.budget)
             slot = len(attempts)
-            if slot >= plan.budget.requests:
+            if plan.budget != "development" and slot >= plan.budget.requests:
                 raise ProviderFailure("Request budget exhausted")
             context = await read_approved(ref, plan, self.github)
             if HOSTED.get(job.project) != plan:

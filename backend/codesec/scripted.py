@@ -5,19 +5,20 @@ from pydantic_ai.models.test import TestModel
 from codesec.domain import ScanRef, ScanRequest, ScanValue
 from codesec.fixtures import REQUEST
 from codesec.review import (
+    ActionDraft,
     AssessmentDraft,
-    Chapter,
+    ChapterSupport,
     ClassificationDraft,
-    Concern,
+    ConcernDraft,
     ConsolidationDraft,
     Decision,
     Evidence,
+    Limitation,
     ObservationDraft,
-    Rating,
-    Recommendation,
+    RatingDraft,
     ReportDraft,
     ReviewInput,
-    Section,
+    Strength,
 )
 
 SOURCE = ReviewInput(
@@ -40,41 +41,49 @@ SOURCE = ReviewInput(
 )
 
 
-def unassessed(chapter: Chapter, reason: str) -> Section:
-    return Section(
-        chapter=chapter, evidence_ids=(), strengths=(), limitations=(reason,)
-    )
-
-
 DRAFT = AssessmentDraft(
-    sections=(
-        unassessed(
-            "01-project-overview", "Only the export policy and checklist are available."
-        ),
-        unassessed("02-source-inventory", "No source tree supplied."),
-        unassessed(
-            "03-security-architecture", "The excerpts do not describe data flows."
-        ),
-        Section(
+    strengths=(
+        Strength(
             chapter="04-security-controls",
             evidence_ids=("E1",),
-            strengths=("The export policy explicitly excludes email addresses.",),
-            limitations=("The policy alone does not verify runtime behaviour.",),
+            statement="The export policy explicitly excludes email addresses.",
         ),
-        unassessed("05-dependencies", "No manifests supplied."),
-        unassessed("06-deployment", "No deployment information supplied."),
-        Section(
+        Strength(
             chapter="07-test-coverage",
             evidence_ids=("E2",),
-            strengths=("The checklist covers column order.",),
-            limitations=("No check for omitted email addresses is listed.",),
+            statement="The checklist covers column order.",
+        ),
+    ),
+    limitations=(
+        Limitation(
+            chapter="01-project-overview",
+            reason="Only the export policy and checklist are available.",
+        ),
+        Limitation(chapter="02-source-inventory", reason="No source tree supplied."),
+        Limitation(
+            chapter="03-security-architecture",
+            reason="The excerpts do not describe data flows.",
+        ),
+        Limitation(
+            chapter="04-security-controls",
+            reason="The policy alone does not verify runtime behaviour.",
+        ),
+        Limitation(chapter="05-dependencies", reason="No manifests supplied."),
+        Limitation(
+            chapter="06-deployment", reason="No deployment information supplied."
+        ),
+        Limitation(
+            chapter="07-test-coverage",
+            reason="No check for omitted email addresses is listed.",
         ),
     ),
     concerns=(
-        Concern(
-            chapters=("04-security-controls", "07-test-coverage"),
+        ConcernDraft(
+            support=(
+                ChapterSupport(chapter="04-security-controls", evidence_ids=("E1",)),
+                ChapterSupport(chapter="07-test-coverage", evidence_ids=("E2",)),
+            ),
             concern="How will maintainers notice a regression in export policy?",
-            evidence_ids=("E1", "E2"),
             limitation="Other test suites were not supplied.",
         ),
     ),
@@ -99,8 +108,7 @@ CHECK = Decision(
     recommendation="Add an omission check.",
     verification="The checklist explicitly checks for absence of email.",
 )
-RATING = Rating(
-    observation_id="OBS-001",
+RATING = RatingDraft(
     type="test-coverage-gap",
     area="Exports",
     severity="informational",
@@ -109,8 +117,8 @@ RATING = Rating(
     effort="small",
     rationale="One extra check guards the policy. No failure was observed.",
 )
-ACTION = Recommendation(
-    observation_id="OBS-001",
+ACTION = ActionDraft(
+    priority=1,
     next_step="Extend the checklist.",
     benefit="Make the policy check repeatable.",
     priority_reason="Local change with no prerequisites.",
@@ -124,12 +132,14 @@ def scripted(draft: ScanValue) -> TestModel:
 MODELS = {
     "assess": scripted(DRAFT),
     "observe": scripted(ObservationDraft(decisions=(CHECK,), exclusions=())),
-    "classify": scripted(ClassificationDraft(ratings=(RATING,))),
-    "consolidate": scripted(ConsolidationDraft(relationships=(), groups=())),
+    "classify": scripted(ClassificationDraft(ratings={"OBS-001": RATING})),
+    "consolidate": scripted(
+        ConsolidationDraft(equivalents=(), relationships=(), groups=())
+    ),
     "report": scripted(
         ReportDraft(
             summary="Synthetic review: the policy excludes email, but the checklist only covers column order. Add an omission check. Deployment and test results remain unknown.",
-            recommendations=(ACTION,),
+            recommendations={"OBS-001": ACTION},
         )
     ),
 }

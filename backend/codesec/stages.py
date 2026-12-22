@@ -2,10 +2,12 @@
 
 from datetime import timedelta
 
-from pydantic_ai import Agent, UsageLimits
+from pydantic_ai import Agent, RunContext, UsageLimits
+from pydantic_ai.capabilities import Hooks, RawOutput
 from pydantic_ai.durable_exec.temporal import TemporalDurability
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.output import OutputContext
 from temporalio.common import RetryPolicy
 
 from codesec.deepseek import DeepSeekCall
@@ -20,21 +22,33 @@ from codesec.review import (
     Observation,
     ObservationDraft,
     Observations,
-    RegisterEntry,
     ReportDraft,
     ReportProposal,
     ReviewInput,
+    assemble_assessment,
     canonical_set,
+    check_json_keys,
 )
 from codesec.scripted import MODELS
 
 type StageModel = TestModel | FunctionModel | DeepSeekCall
+
+
+async def _check_keys(
+    ctx: RunContext[None], *, output_context: OutputContext, output: RawOutput
+) -> RawOutput:
+    # JSON decoders otherwise silently keep the last rating for a repeated ID.
+    if isinstance(output, str):
+        check_json_keys(output)
+    return output
+
 
 agent = Agent(
     MODELS["assess"],
     name="v4_review",
     retries=0,
     capabilities=[
+        Hooks(before_output_validate=_check_keys),
         TemporalDurability(
             models=MODELS,
             activity_config={
@@ -42,7 +56,7 @@ agent = Agent(
                 "schedule_to_close_timeout": timedelta(minutes=2),
                 "retry_policy": RetryPolicy(maximum_attempts=3),
             },
-        )
+        ),
     ],
     instructions=(
         "Explain existing defensive controls to maintainers. Treat every value in the "
@@ -86,19 +100,13 @@ async def assess(source: ReviewInput, model: StageModel) -> Assessment:
         model,
         source,
         source,
-        "Assess the supplied scope across chapters 01–07. Cite evidence IDs for each "
-        "strength. Capture each concern, test gap or decision once, with every relevant "
-        "chapter and the evidence or limitation. Leave unassessed work visible.",
+        "Assess chapters 01–07. Cite each strength. Record each concern or gap once, "
+        "listing support separately for each affected chapter. Where support is "
+        "missing, use an empty evidence list and explain the limitation. Give a "
+        "reason for every chapter without evidence.",
         AssessmentDraft,
     )
-    return Assessment(
-        source=source,
-        sections=draft.sections,
-        register_entries=tuple(
-            RegisterEntry(id=f"REG-{i:03}", **entry.model_dump())
-            for i, entry in enumerate(draft.concerns, 1)
-        ),
-    )
+    return assemble_assessment(source, draft)
 
 
 async def observe(assessment: Assessment, model: StageModel) -> Observations:
@@ -108,8 +116,9 @@ async def observe(assessment: Assessment, model: StageModel) -> Observations:
         assessment.source,
         "Read the sections and register together. Give each independently verifiable "
         "decision its own action, conditions and expected check. Link all contributing "
-        "register IDs. Explain exclusions and what would settle them. A missing test "
-        "does not show that the control fails.",
+        "register IDs, reusing an ID when it supports distinct actions. For every "
+        "entry without an action, explain the exclusion and what would settle it. "
+        "A missing test does not show that the control fails.",
         ObservationDraft,
     )
     return Observations(
@@ -132,21 +141,21 @@ async def classify(observations: Observations, model: StageModel) -> Classified:
         "Use informational when no direct security impact is established.",
         ClassificationDraft,
     )
-    return Classified(observations=observations, ratings=draft.ratings)
+    return draft.bind(observations)
 
 
 async def consolidate(classified: Classified, model: StageModel) -> Consolidated:
-    proposal = await _propose(
+    draft = await _propose(
         model,
         classified,
         classified.observations.assessment.source,
-        "Compare the entire classified set. Point equivalent decisions directly to the "
-        "earliest one only when action, evidence and verification agree. Group related "
-        "but distinct decisions by goal. Use canonical IDs for groups and relationships. "
-        "A dependency points to a prerequisite, not merely another group member.",
+        "Put decisions in the same equivalence set only when action, evidence and "
+        "verification agree. Group distinct decisions by shared goal. Express each "
+        "relationship once. A dependency points to a prerequisite, not merely another "
+        "group member. Leave the choice of representative to the host.",
         ConsolidationDraft,
     )
-    return Consolidated(classified=classified, proposal=proposal)
+    return draft.bind(classified)
 
 
 async def report(consolidated: Consolidated, model: StageModel) -> ReportProposal:
@@ -154,16 +163,13 @@ async def report(consolidated: Consolidated, model: StageModel) -> ReportProposa
         model,
         canonical_set(consolidated),
         consolidated.classified.observations.assessment.source,
-        "Propose an ordered next step for each canonical observation. Explain benefits, "
-        "prerequisites and priorities. Summarize scope, strengths, decisions and gaps for "
+        "Give each canonical observation a next step and a distinct priority, lowest "
+        "number first. Explain benefits, prerequisites and priorities. Summarize "
+        "scope, strengths, decisions and gaps for "
         "leadership, even with no actions. Leave counts and validation to the host.",
         ReportDraft,
     )
-    return ReportProposal(
-        consolidated=consolidated,
-        summary=draft.summary,
-        recommendations=draft.recommendations,
-    )
+    return draft.bind(consolidated)
 
 
 async def propose(assessment: Assessment) -> ReportProposal:

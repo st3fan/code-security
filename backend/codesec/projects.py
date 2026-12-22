@@ -1,5 +1,6 @@
 """Local approvals. A queue message cannot select arbitrary files or a provider URL."""
 
+from hashlib import sha256
 from typing import Literal, Self
 
 from pydantic import BaseModel, Field, NonNegativeInt, PositiveInt, model_validator
@@ -13,8 +14,10 @@ from codesec.domain import (
     ScanValue,
 )
 from codesec.fixtures import REQUEST
+from codesec.inventory import inventory
+from codesec.reader import DEFAULT_LIMITS, lines, source_files
 from codesec.review import OutputRule
-from codesec.snapshot import Pin
+from codesec.snapshot import MAX_READS, Pin, Snapshot
 from codesec.storage import Database, _payload
 
 HELLO_WEB = Pin(
@@ -31,6 +34,20 @@ OMLX_GATEWAY = Pin(
     repository_id=1503344359,
     tree="e4c7f903b7e66c5f1b3b00713195fa503d080596",
 )
+EERO_MCP = Pin(
+    repository=Repository(
+        name="st3fan/eero-mcp", commit="a0e314fd758ff823a4a43ab64450a9eb34301b76"
+    ),
+    repository_id=1494184622,
+    tree="0b069b9d649fafa0cedd9592fd87e96b874c056d",
+)
+SOLOID = Pin(
+    repository=Repository(
+        name="st3fan/SoloID", commit="b1c24f2d7c869aebbcd98fc16f8f2efa1560d2d8"
+    ),
+    repository_id=1474530860,
+    tree="70a1c19e62e8b65d7796ee0dea5418b8011de1c2",
+)
 
 
 class Excerpt(ScanValue):
@@ -41,7 +58,7 @@ class Excerpt(ScanValue):
 
 class Budget(ScanValue):
     requests: int = Field(ge=5, le=10)
-    input_tokens: PositiveInt = Field(le=100_000)
+    input_tokens: PositiveInt = Field(le=262_144)
     output_tokens: PositiveInt = Field(le=8192)
     seconds: PositiveInt = Field(le=1800)
     # Operator-supplied upper price for either token direction, in $0.001/M tokens.
@@ -60,12 +77,22 @@ class Budget(ScanValue):
         return self
 
 
+type ReviewBudget = Budget | Literal["development"]
+
+
 class HostedPlan(ScanValue):
     pin: Pin
     provider: Literal["deepseek"]
     model: Literal["deepseek-flash"]
-    excerpts: tuple[Excerpt, ...] = Field(min_length=1, max_length=32)
-    budget: Budget
+    # Saved and queued plans without a protocol predate strict tool calling.
+    protocol: Literal["responses", "beta-strict"] = Field(
+        default="responses", exclude_if=lambda value: value == "responses"
+    )
+    excerpts: tuple[Excerpt, ...] = Field(min_length=1, max_length=MAX_READS)
+    whole_repository_digest: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None
+    )
+    budget: ReviewBudget
 
     @property
     def request(self) -> ScanRequest:
@@ -75,13 +102,40 @@ class HostedPlan(ScanValue):
         )
 
     @model_validator(mode="after")
-    def reject_fixture(self) -> Self:
+    def check_approval(self) -> Self:
         if self.pin.repository.name.lower() == REQUEST.repository.name:
             raise ValueError("Cannot use the scripted fixture for hosted inference")
+        if (
+            self.whole_repository_digest is None
+            and len(self.excerpts) > DEFAULT_LIMITS.calls
+        ):
+            raise ValueError("Too many manual excerpts")
         return self
 
 
-# Populated only after the operator chooses a pin, exact ranges and a budget.
+def whole_repository_plan(source: Snapshot, budget: ReviewBudget) -> HostedPlan:
+    """Freeze exact ranges and the entire inventory, including gaps, for approval."""
+    files = inventory(source)
+    eligible = source_files(source, files)
+    excerpts = tuple(
+        Excerpt(path=path, start=1, end=len(lines(data)))
+        for path, data in sorted(eligible.items())
+        if data.decode().strip()
+    )
+    if not excerpts:
+        raise ValueError("No nonblank source evidence")
+    return HostedPlan(
+        pin=source.pin,
+        provider="deepseek",
+        model="deepseek-flash",
+        protocol="beta-strict",
+        excerpts=excerpts,
+        whole_repository_digest=sha256(files.model_dump_json().encode()).hexdigest(),
+        budget=budget,
+    )
+
+
+# Populated only after the operator chooses a pin, exact ranges and budget mode.
 HOSTED: dict[str, HostedPlan] = {}
 
 
@@ -120,8 +174,9 @@ async def execution(db: Database, ref: ScanRef) -> Execution | None:
 
 def projects() -> dict[str, str]:
     return {
-        "orders": REQUEST.repository.name,
         "hello-web": HELLO_WEB.repository.name,
         "omlx-gateway": OMLX_GATEWAY.repository.name,
+        "eero-mcp": EERO_MCP.repository.name,
+        "soloid": SOLOID.repository.name,
         **{key: plan.pin.repository.name for key, plan in HOSTED.items()},
     }

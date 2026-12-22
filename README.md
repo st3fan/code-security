@@ -41,22 +41,21 @@ For source-backed inputs, pass the independent `ReadContext` to both `save_asses
 
 ## Open the local review UI
 
-From the checkout, use [uv](https://docs.astral.sh/uv/getting-started/installation/) and Docker Compose to create a scripted review and start the reader:
+From the checkout, use [uv](https://docs.astral.sh/uv/getting-started/installation/) and Docker Compose to start MongoDB and the reader:
 
 ```sh
 uv sync --locked
 docker compose up -d --wait mongo
-uv run --locked python -m examples.mongo_scan --review
 uv run --locked uvicorn codesec.api:app --host 127.0.0.1 --port 8080
 ```
 
-Open [Code Security](http://127.0.0.1:8080/). The latest `demo/orders` run uses synthetic data. Select **Check the export columns** to see what to verify and the two excerpts behind the recommendation. **View coverage** explains which chapters lack evidence. Passing report checks means the records agree, even when the assessment is partial.
+Open [Code Security](http://127.0.0.1:8080/). The reader starts on `st3fan/hello-web`. Choose a project to open its latest saved review or select **Run history** to revisit an earlier one. **Awaiting first scan** means there are no saved runs for that project. Opening the reader never starts a scan.
 
-Each `--review` invocation adds a run to **Run history**. Bookmark any document or use **Export JSON** for the scan and its 15 verified records. Unpublished runs only show their state and saved record count. The UI checks active runs every five seconds while visible.
+Select a recommendation to see the evidence and verification steps. **View coverage** shows any gaps. Bookmark any document or use **Export JSON** for the scan and its 15 verified records. Unpublished runs only show their state and saved record count. The UI checks active runs every five seconds while visible.
 
 The reader formats Markdown in report prose. It shows link labels and image descriptions as text, never loads embedded content and leaves source excerpts and paths literal. JSON exports keep the original Markdown. The [renderer](frontend/content.js) uses only the lexer from [Marked 18.4.2](https://www.npmjs.com/package/marked/v/18.4.2). Its `lib/marked.esm.js` and [license](frontend/vendor/marked-LICENSE.txt) ship in `frontend/vendor/` so reading reports needs no CDN or build step.
 
-The read-only [API](backend/codesec/api.py) and UI share one origin and read `codesec_example` in MongoDB. Set `CODESEC_DATABASE` to match the example's `--database` if needed. Keep the server on loopback: it has no authentication. Neither Temporal nor inference is required.
+The read-only [API](backend/codesec/api.py) and UI share one origin and read `codesec_example` in MongoDB. Set `CODESEC_DATABASE` to the database containing your reviews if needed. Keep the server on loopback: it has no authentication. Neither Temporal nor inference is required.
 
 ## Run a scan step offline
 
@@ -87,7 +86,15 @@ The JSON includes the original evidence, seven assessment sections and a registe
 
 In scripted mode the [V4 stage functions](backend/codesec/stages.py) accept a typed input and an explicit Pydantic AI `TestModel` or `FunctionModel`. Each makes one request without tools or chat history. Inputs over 64 KiB fail rather than lose evidence. To resume, load the previous JSON with its [record type](backend/codesec/review.py), for example `Assessment.model_validate_json(data)`, and pass the result to `observe`.
 
-`classify` rates each observation. `consolidate` sees all ratings and proposes groups and duplicate links. `report` receives only canonical items, retaining register links from duplicates.
+The model makes each judgment once. Python builds the saved records:
+
+- Assessment cites strengths and concerns by chapter. The same citations populate the chapters and register. A limitation alone leaves a chapter unassessed.
+- Observation names each action’s contributing concerns. Python derives the reverse links and rejects omissions and conflicting exclusions.
+- Classification fills one rating per observation ID in one request. The response order cannot move a rating to another observation.
+- Consolidation identifies equivalent decisions. Python keeps the earliest member and its rating, combines supporting references, limitations and mitigations, and resolves group membership and links. Related decisions stay separate.
+- Reporting fills one action per canonical ID and ranks it, lowest number first. Python rejects ties, orders the backlog and keeps verification on the original observation. An empty backlog still needs a summary.
+
+Python rejects duplicate JSON keys, unknown references and contradictory links before publication. It cannot decide whether a citation supports a claim, two decisions really are equivalent or the proposed priority makes sense. Review those judgments against the source. A separately approved live comparison should hold the commit, excerpts, provider, model and limits fixed, then compare rejected stages, corrections, usage and human-checked evidence. Mock responses only test the contracts.
 
 ## Try the full scripted review offline
 
@@ -154,28 +161,65 @@ With both services running, `uv run --locked pytest integration/test_workflow.py
 
 Run `uv run --locked pytest integration/test_hosted.py` with MongoDB and Temporal running. The tests use Pydantic AI's DeepSeek client with simulated GitHub and model responses. They need no real key. They reopen all 15 records through the API, replace a worker after an unacknowledged assessment and check what remains after a refusal or cancellation.
 
-The [fixed project list](backend/codesec/projects.py) includes [st3fan/hello-web at 8882f74](https://github.com/st3fan/hello-web/tree/8882f748f98dc126e0edcb43728b332f2d532358) and [st3fan/omlx-gateway at 1539274](https://github.com/st3fan/omlx-gateway/tree/15392743e577298bfee8a47f785a8095bd0e44bb). **Listing a project does not enable hosted inference.** Each project has its own run history, separate from the synthetic `demo/orders` project.
+The [fixed project list](backend/codesec/projects.py) pins four public repositories:
 
-A hosted entry requires a public repository pin, exact inclusive line ranges, provider, model and per-run budget. Review the excerpts for sensitive content before approving them. Each stage rechecks the pin and sends the chosen paths, line numbers and text, the gap count, knowledge base status and relevant prior proposals. The inventory, read log, run ID and other filenames stay local.
+- [st3fan/hello-web at 8882f74](https://github.com/st3fan/hello-web/tree/8882f748f98dc126e0edcb43728b332f2d532358)
+- [st3fan/omlx-gateway at 1539274](https://github.com/st3fan/omlx-gateway/tree/15392743e577298bfee8a47f785a8095bd0e44bb)
+- [st3fan/eero-mcp at a0e314f](https://github.com/st3fan/eero-mcp/tree/a0e314fd758ff823a4a43ab64450a9eb34301b76)
+- [st3fan/SoloID at b1c24f2](https://github.com/st3fan/SoloID/tree/b1c24f2d7c869aebbcd98fc16f8f2efa1560d2d8) (project ID `soloid`)
 
-The [DeepSeek adapter](backend/codesec/deepseek.py) uses Pydantic AI's `NativeOutput` with a strict JSON Schema on the [Responses API](https://api-docs.deepseek.com/api/create-response). Each stage lists the IDs the model can reference: evidence for assessment, register entries for observation, observations for classification and consolidation, and only canonical observations for reporting. Python still rejects inconsistent proposals, such as an observation linked to itself.
+**Listing a project does not enable hosted inference.** Each project has its own run history. The `demo/orders` fixture remains available to scripted examples and tests only. Its saved runs do not appear in the reader.
 
-Classification and consolidation use the observations, register and cited excerpts without repeating chapter prose. Reporting gets the chapters back to summarize strengths and gaps. Consolidation and reporting receive the structured ratings without the earlier model’s rationale. MongoDB keeps the full records. If a request still exceeds the budget, the runner stops rather than truncating evidence.
+A hosted entry requires a public repository pin, exact inclusive line ranges, provider, model and an explicit choice of `"development"` or a `Budget`. Missing or null budgets are invalid. Review the excerpts for sensitive content before approving them. Each stage rechecks the pin and sends the chosen paths, line numbers and text, the gap count, knowledge base status and relevant prior proposals. The inventory, read log, run ID and other filenames stay local.
 
-Hosted reviews have **no dollar ceiling by default**. For example, `Budget(requests=6, input_tokens=36000, output_tokens=4096, seconds=600)` allows six requests in ten minutes. The token limits apply to each request. The runner estimates input tokens from request bytes plus framing, limits output tokens and records reported usage.
+### Plan a whole-repository review
 
-To set a dollar ceiling, supply `max_microusd` (100,000 means $0.10) and set `nanodollars_per_token` at or above the higher input or output rate (1,000 means $1 per million tokens). The app rejects plans whose worst-case estimate exceeds that ceiling. Provider billing depends on actual prices and usage.
+Generate the plan from a pinned snapshot instead of hand-picking excerpts. This example reads public GitHub files and prints the inventory and proposed plan locally. It does not register a project or contact DeepSeek.
+
+```sh
+uv run --locked python - <<'PY'
+import asyncio
+from codesec.inventory import inventory
+from codesec.projects import OMLX_GATEWAY, whole_repository_plan
+from codesec.snapshot import snapshot
+
+tree = asyncio.run(snapshot(OMLX_GATEWAY.repository.name, OMLX_GATEWAY))
+plan = whole_repository_plan(tree, budget="development")
+print(inventory(tree).model_dump_json(indent=2))
+print(plan.model_dump_json(indent=2))
+PY
+```
+
+The plan lists one complete range per nonblank eligible file, sorted by path. Its digest covers the inventory, including blob IDs and gaps. Inspect the content and approve the exact plan before adding it to `HOSTED` in the worker and submitter. Each attempt rebuilds the plan and stops if it differs. The snapshot limits still apply. Empty and whitespace-only files cannot supply evidence and appear as gaps. An oversized image can leave the report **partial** even when every text line was supplied.
+
+Whole-repository reads use the approved file and line counts instead of the interactive reader limits. Manual excerpt plans keep their original limits. Neither mode samples or truncates approved evidence.
+
+**Development reviews have no application spending ceiling, shared request quota, input or output token cap, or overall deadline.** Each stage can request up to three corrections independently. The provider's context window, output and rate limits still apply. A refusal or incomplete response stops the review. Source reads, HTTP calls and Temporal Activities still have timeouts.
+
+For a capped review, import `Budget` from `codesec.projects` and pass `budget=Budget(requests=6, input_tokens=262144, output_tokens=8192, seconds=600)` instead. This allows six requests in ten minutes. The adapter conservatively counts each serialized request byte as one input token plus 1,024 for framing, including the schema and prior stage context. The token limits apply to each request.
+
+To add a dollar ceiling to a `Budget`, supply `max_microusd` (100,000 means $0.10) and set `nanodollars_per_token` at or above the higher input or output rate (1,000 means $1 per million tokens). The app rejects plans whose worst-case estimate exceeds that ceiling. Provider billing depends on actual prices and usage.
+
+### Run an approved hosted review
+
+The [DeepSeek adapter](backend/codesec/deepseek.py) uses Pydantic AI's `ToolOutput` on [DeepSeek's strict beta endpoint](https://api-docs.deepseek.com/guides/tool_calls#strict-mode-beta). The worker appends `/beta/chat/completions` to the approved origin. It disables thinking and requires one named tool call per stage. The arguments are data only. No functions run, and the adapter never falls back to text, the Responses API or another model.
+
+New whole-repository plans include `protocol="beta-strict"`. Set it explicitly on manual excerpt plans too. Approve the new endpoint and evidence before starting a fresh review. Earlier reports remain readable. Finish pending Responses jobs with their original worker on `codesec-hosted-v4`. New workers and submitters use `codesec-hosted-v4-strict` and cannot resume those jobs.
+
+Each stage lists the IDs the model can reference: evidence for assessment, register entries for observation, observations for classification and consolidation, and only canonical observations for reporting. Python still rejects inconsistent proposals. For example, a strict tool can return the same allowed evidence ID twice.
+
+Classification and consolidation use the observations, register and cited excerpts without repeating chapter prose. Reporting gets the chapters back to summarize strengths and gaps. Consolidation and reporting receive the structured ratings without the earlier model’s rationale. MongoDB keeps the full records.
 
 Only after outbound approval, supply `LLM_PROVIDER=deepseek`, `LLM_BASE_URL=https://api.deepseek.com`, `LLM_MODEL=deepseek-flash` and a secret `LLM_API_KEY` to the worker or direct process. The UI and submitter need no credential. Choose **one** path, replacing `PROJECT` with the configured ID. Each submission starts a separate, potentially billable run.
 
 - Direct: `uv run --locked python -m examples.hosted direct PROJECT`.
 - Temporal: start `uv run --locked python -m examples.hosted worker`, then run `uv run --locked python -m examples.hosted submit PROJECT` in another terminal.
 
-Both return a scan reference. The [hosted runner](backend/codesec/hosted.py) reserves attempts in MongoDB before inference. A lost response leaves usage unknown and still consumes an attempt. A saved checkpoint can finish publication without another model call. Temporal Activities keep source text and model results out of workflow history.
+Both return a scan reference. The [hosted runner](backend/codesec/hosted.py) records attempts in MongoDB before inference. A lost response leaves usage unknown. Development runs stop rather than repeat an unconfirmed call. A worker restart preserves the correction count, and a saved checkpoint can finish publication without another model call. Temporal Activities keep source text and model results out of workflow history.
 
-**Five requests leave no room for corrections.** The runner keeps one request for each remaining stage. With six requests, it can ask for one replacement across the whole run. Even with more spare requests, it allows only one correction per stage, including after a worker restart. Corrections share the original budget and deadline.
+**Only capped runs reserve requests for later stages.** Five requests leave no room for corrections. With six requests, the runner can ask for one replacement across the whole run. Even with more spare requests, it allows only one correction per stage. Corrections share the original budget and deadline.
 
-When a proposal fails validation, the runner saves the stage and a rule code such as `unknown_evidence` or `chapter_evidence`. It discards the rejected text. For a correction, it rechecks approval and the public source, then sends the same model the approved input and a fixed explanation of the rule. The replacement must pass the same checks. Refusals, transport failures, token limits and invalid checkpoints never trigger corrections.
+When a proposal fails validation, the runner saves the stage and a rule code such as `unknown_evidence` or `missing_limitation`. It discards the rejected text. For a correction, it rechecks approval and the public source, then sends the same model the approved input and a fixed explanation of the rule. The replacement must pass the same checks. Refusals, transport failures, token limits and invalid checkpoints never trigger corrections.
 
 Open the project in the [review UI](#open-the-local-review-ui) to see the result or failure reason. `GET /v1/runs/{run_id}` returns the plan, attempts, rejection codes and available token counts even when the run stopped before publication.
 

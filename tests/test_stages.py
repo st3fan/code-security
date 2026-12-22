@@ -14,20 +14,22 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel as Script
 
 from codesec.domain import ScanValue
-from codesec.report import Index, Reconciliation, Summary, reconcile
+from codesec.report import Groups, Index, Reconciliation, Summary, reconcile
 from codesec.review import (
     Assessment,
     AssessmentDraft,
+    ChapterSupport,
     ClassificationDraft,
     Classified,
-    Concern,
+    ConcernDraft,
     Consolidated,
     ConsolidationDraft,
+    Equivalence,
     Exclusion,
     GroupProposal,
+    Link,
     ObservationDraft,
     Observations,
-    Relationship,
     ReportDraft,
     ReportProposal,
     ReviewInput,
@@ -54,19 +56,20 @@ def record(draft: ScanValue, requests: list[str]) -> FunctionModel:
 async def test_resume_each_stage_with_only_saved_records() -> None:
     requests: list[str] = []
     draft = AssessmentDraft(
-        sections=DRAFT.sections,
+        strengths=DRAFT.strengths,
+        limitations=DRAFT.limitations,
         concerns=(
             *DRAFT.concerns,
-            Concern(
-                chapters=("07-test-coverage",),
+            ConcernDraft(
+                support=(
+                    ChapterSupport(chapter="07-test-coverage", evidence_ids=("E2",)),
+                ),
                 concern="The checklist omits the policy check.",
-                evidence_ids=("E2",),
                 limitation=None,
             ),
-            Concern(
-                chapters=("06-deployment",),
+            ConcernDraft(
+                support=(ChapterSupport(chapter="06-deployment", evidence_ids=()),),
                 concern="Which deployments export data?",
-                evidence_ids=(),
                 limitation="No deployment information supplied.",
             ),
         ),
@@ -84,6 +87,7 @@ async def test_resume_each_stage_with_only_saved_records() -> None:
                 update={
                     "register_ids": ("REG-002",),
                     "limitations": ("Checklist date unknown.",),
+                    "mitigations": ("A second reviewer signs off.",),
                 }
             ),
             CHECK.model_copy(
@@ -108,36 +112,38 @@ async def test_resume_each_stage_with_only_saved_records() -> None:
         record(decisions, requests),
     )
     ratings = ClassificationDraft(
-        ratings=(
-            RATING,
-            RATING.model_copy(update={"observation_id": "OBS-002"}),
-            RATING.model_copy(
-                update={"observation_id": "OBS-003", "type": "documentation-gap"}
+        ratings={
+            "OBS-003": RATING.model_copy(
+                update={"type": "documentation-gap", "effort": "large"}
             ),
-        )
+            "OBS-002": RATING.model_copy(update={"confidence": "low"}),
+            "OBS-001": RATING,
+        }
     )
     classified = await classify(
         Observations.model_validate_json(observations.model_dump_json()),
         record(ratings, requests),
     )
+    assert [(r.observation_id, r.confidence, r.effort) for r in classified.ratings] == [
+        ("OBS-001", "high", "small"),
+        ("OBS-002", "low", "small"),
+        ("OBS-003", "high", "large"),
+    ]
     grouping = ConsolidationDraft(
+        equivalents=(
+            Equivalence(members=("OBS-002", "OBS-001"), rationale="Same check."),
+        ),
         relationships=(
-            Relationship(
-                kind="duplicate-of",
-                source="OBS-002",
-                target="OBS-001",
-                rationale="Same check.",
-            ),
-            Relationship(
+            Link(
                 kind="related",
-                source="OBS-001",
+                source="OBS-002",
                 target="OBS-003",
                 rationale="Separate documentation decision.",
             ),
         ),
         groups=(
             GroupProposal(
-                goal="Maintain export checks", members=("OBS-001", "OBS-003")
+                goal="Maintain export checks", members=("OBS-003", "OBS-002")
             ),
         ),
     )
@@ -148,15 +154,14 @@ async def test_resume_each_stage_with_only_saved_records() -> None:
     assert consolidated.aliases == {"OBS-002": "OBS-001"}
     summary = ReportDraft(
         summary="The policy is clear. Deployment remains unknown.",
-        recommendations=(
-            ACTION,
-            ACTION.model_copy(
+        recommendations={
+            "OBS-001": ACTION.model_copy(update={"priority": 2}),
+            "OBS-003": ACTION.model_copy(
                 update={
-                    "observation_id": "OBS-003",
                     "next_step": "Add a policy reference.",
                 }
             ),
-        ),
+        },
     )
     proposal = await report(
         Consolidated.model_validate_json(consolidated.model_dump_json()),
@@ -164,6 +169,10 @@ async def test_resume_each_stage_with_only_saved_records() -> None:
     )
     assert ReportProposal.model_validate_json(proposal.model_dump_json()) == proposal
     assert proposal.consolidated == consolidated
+    assert [(r.observation_id, r.next_step) for r in proposal.recommendations] == [
+        ("OBS-003", "Add a policy reference."),
+        ("OBS-001", ACTION.next_step),
+    ]
     assert requests[:-1] == [
         value.model_dump_json()
         for value in (SOURCE, assessment, observations, classified)
@@ -176,10 +185,14 @@ async def test_resume_each_stage_with_only_saved_records() -> None:
         "Checklist date unknown.",
     ]
     assert [r["observationId"] for r in reporting["ratings"]] == ["OBS-001", "OBS-003"]
-    assert reporting["relationships"] == [
-        grouping.relationships[1].model_dump(mode="json")
+    assert reporting["items"][0]["mitigations"] == [
+        *CHECK.mitigations,
+        "A second reviewer signs off.",
     ]
-    assert reporting["groups"] == grouping.model_dump(mode="json")["groups"]
+    assert reporting["relationships"] == [
+        {**grouping.relationships[0].model_dump(mode="json"), "source": "OBS-001"}
+    ]
+    assert reporting["groups"][0]["members"] == ["OBS-001", "OBS-003"]
     assert reporting["exclusions"] == decisions.model_dump(mode="json")["exclusions"]
     assert reporting["assessment"] == assessment.model_dump(mode="json")
 
@@ -197,6 +210,7 @@ async def test_resume_each_stage_with_only_saved_records() -> None:
     index = records["11-observation-index"]
     assert isinstance(index, Index)
     first, third = index.items
+    assert third.observation.verification == "The checklist names the policy."
     assert first.related == ("OBS-003",) and third.related == ("OBS-001",)
     assert first.group_id == third.group_id == "GRP-001"
     assert first.observation.register_ids == ("REG-001", "REG-002")
@@ -207,16 +221,26 @@ async def test_resume_each_stage_with_only_saved_records() -> None:
     assert merged.disposition == "merged" and merged.observation_ids == ("OBS-001",)
     assert excluded.follow_up == decisions.exclusions[0].follow_up
 
-    with pytest.raises(ValidationError, match="canonical observation"):
-        await report(
-            consolidated,
-            scripted(ReportDraft(summary="Missing action", recommendations=(ACTION,))),
-        )
-    with pytest.raises(ValidationError, match="primary group"):
+    for actions in (
+        {"OBS-001": ACTION},
+        {"OBS-001": ACTION, "OBS-003": ACTION},
+        {
+            **summary.recommendations,
+            "OBS-002": ACTION.model_copy(update={"priority": 3}),
+        },
+        {"OBS-999": ACTION, "OBS-001": summary.recommendations["OBS-001"]},
+    ):
+        with pytest.raises(ValueError, match="canonical observation"):
+            await report(
+                consolidated,
+                scripted(ReportDraft(summary="Invalid", recommendations=actions)),
+            )
+    with pytest.raises(ValueError, match="primary group"):
         await consolidate(
             classified,
             scripted(
                 ConsolidationDraft(
+                    equivalents=grouping.equivalents,
                     relationships=grouping.relationships,
                     groups=(
                         GroupProposal(goal="Incorrect", members=("OBS-001", "OBS-002")),
@@ -238,23 +262,62 @@ async def test_no_actions_preserves_limitations_and_test_gaps() -> None:
     observations = await observe(
         assessment, scripted(ObservationDraft(decisions=(), exclusions=(exclusion,)))
     )
-    classified = await classify(observations, scripted(ClassificationDraft(ratings=())))
+    classified = await classify(observations, scripted(ClassificationDraft(ratings={})))
     grouped = await consolidate(
-        classified, scripted(ConsolidationDraft(relationships=(), groups=()))
+        classified,
+        scripted(ConsolidationDraft(equivalents=(), relationships=(), groups=())),
     )
     result = await report(
         grouped,
         scripted(
             ReportDraft(
-                summary="No action proposed pending more evidence.", recommendations=()
+                summary="No action proposed pending more evidence.", recommendations={}
             )
         ),
     )
     saved = result.consolidated.classified.observations
     assert saved.items == () and saved.exclusions == (exclusion,)
-    assert saved.assessment.sections == DRAFT.sections
+    assert saved.assessment.sections == assessment.sections
     assert saved.assessment.source.missing == SOURCE.missing
     assert result.recommendations == ()
+    for draft in (
+        ObservationDraft(decisions=(CHECK,), exclusions=(exclusion,)),
+        ObservationDraft(decisions=(), exclusions=(exclusion, exclusion)),
+        ObservationDraft(
+            decisions=(
+                CHECK.model_copy(update={"register_ids": ("REG-001", "REG-999")}),
+            ),
+            exclusions=(),
+        ),
+    ):
+        with pytest.raises(ValidationError):
+            await observe(assessment, scripted(draft))
+
+
+@pytest.mark.asyncio
+async def test_chapter_support_is_the_only_source_of_concern_evidence() -> None:
+    result = await assess(SOURCE, scripted(DRAFT.model_copy(update={"strengths": ()})))
+    assert [s.evidence_ids for s in result.sections] == [
+        (),
+        (),
+        (),
+        ("E1",),
+        (),
+        (),
+        ("E2",),
+    ]
+    assert result.register_entries[0].evidence_ids == ("E1", "E2")
+    clean = await assess(SOURCE, scripted(DRAFT.model_copy(update={"concerns": ()})))
+    assert not clean.register_entries and clean.sections[3].strengths
+    concern = ConcernDraft(
+        concern="Missing context",
+        support=(ChapterSupport(chapter="06-deployment", evidence_ids=()),),
+        limitation=None,
+    )
+    with pytest.raises(ValueError, match="needs a limitation"):
+        await assess(
+            SOURCE, scripted(DRAFT.model_copy(update={"concerns": (concern,)}))
+        )
 
 
 @pytest.mark.asyncio
@@ -275,12 +338,8 @@ async def test_incomplete_or_forged_handoffs_fail() -> None:
     observations = await observe(
         assessment, scripted(ObservationDraft(decisions=(CHECK,), exclusions=()))
     )
-    for ratings in (
-        (),
-        (RATING, RATING),
-        (RATING.model_copy(update={"observation_id": "OBS-999"}),),
-    ):
-        with pytest.raises(ValidationError):
+    for ratings in ({}, {"OBS-999": RATING}, {"OBS-001": RATING, "OBS-999": RATING}):
+        with pytest.raises(ValueError, match="one rating"):
             await classify(observations, scripted(ClassificationDraft(ratings=ratings)))
     forged = DRAFT.model_dump(mode="json")
     forged["concerns"][0]["id"] = "REG-999"
@@ -305,3 +364,53 @@ async def test_untrusted_text_is_data_and_oversized_input_never_reaches_model() 
     source["request"]["config"]["provider"] = "hosted"
     with pytest.raises(ValidationError, match="fixture/scripted"):
         ReviewInput.model_validate(source)
+
+
+@pytest.mark.asyncio
+async def test_group_indexes_and_conflicts_after_alias_resolution() -> None:
+    assessment = await assess(SOURCE, scripted(DRAFT))
+    observations = await observe(
+        assessment, scripted(ObservationDraft(decisions=(CHECK,) * 6, exclusions=()))
+    )
+    ids = tuple(item.id for item in observations.items)
+    a, b, c, d, e, f = ids
+    classified = ClassificationDraft(ratings=dict.fromkeys(ids, RATING)).bind(
+        observations
+    )
+    equivalent = Equivalence(members=(f, b), rationale="Same action")
+    link = Link(kind="depends-on", source=d, target=f, rationale="Check first")
+    group = GroupProposal(goal="Checks", members=(f, a))
+    draft = ConsolidationDraft(
+        equivalents=(equivalent,),
+        relationships=(link,),
+        groups=(GroupProposal(goal="Docs", members=(d, c)), group),
+    )
+    result = await consolidate(classified, scripted(draft))
+    assert result == draft.bind(
+        Classified.model_validate_json(classified.model_dump_json())
+    )
+    proposal = ReportDraft(
+        summary="Two groups",
+        recommendations={
+            key: ACTION.model_copy(update={"priority": i})
+            for i, key in enumerate(ids[:-1], 1)
+        },
+    ).bind(result)
+    records = {doc.ref.key: doc.content for doc in reconcile(assessment, proposal)}
+    groups, index = records["10-groups"], records["11-observation-index"]
+    assert isinstance(groups, Groups) and groups.ungrouped == (e,)
+    assert [(g.id, g.members) for g in groups.groups] == [
+        ("GRP-001", (a, b)),
+        ("GRP-002", (c, d)),
+    ]
+    assert isinstance(index, Index) and index.items[3].depends_on == (b,)
+    assert not index.items[1].depends_on
+    for change in (
+        {"equivalents": (equivalent, Equivalence(members=(a, b), rationale="Overlap"))},
+        {"relationships": (link, link.model_copy(update={"source": b, "target": d}))},
+        {"relationships": (link.model_copy(update={"target": "OBS-999"}),)},
+        {"relationships": (link, link.model_copy(update={"target": b}))},
+        {"groups": (group, GroupProposal(goal="Overlap", members=(b, c)))},
+    ):
+        with pytest.raises(ValueError):
+            draft.model_copy(update=change).bind(classified)

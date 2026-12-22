@@ -249,7 +249,11 @@ function renderReview({ scan, report, execution }) {
   const details = metadata(scan);
   if (execution) {
     const { model } = scan.request.config;
-    const attempts = `${execution.attempts.length} of ${execution.job.plan.budget.requests} attempts`;
+    const { budget } = execution.job.plan;
+    const count = execution.attempts.length;
+    const attempts = budget === 'development'
+      ? `${count} ${count === 1 ? 'attempt' : 'attempts'}`
+      : `${count} of ${budget.requests} attempts`;
     details.append(el('span', '', icon('progress'), `${model} · ${attempts}`));
   }
   const heading = el('div', 'heading', el('div', '', el('div', 'row', el('h1', '', 'Security review'),

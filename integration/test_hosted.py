@@ -24,12 +24,13 @@ from codesec.projects import (
     Stage,
     Usage,
     execution,
+    whole_repository_plan,
 )
 from codesec.publication import load_report
 from codesec.report import Register
-from codesec.review import OutputRule
+from codesec.review import Observations, OutputRule
 from codesec.scripted import CHECK, DRAFT, MODELS, RATING
-from codesec.snapshot import Pin
+from codesec.snapshot import MAX_BLOB, Entry, File, Pin, Snapshot
 from codesec.storage import Database, create_scan, load_scan
 from examples.hosted import submit, worker
 from examples.inventory import regular
@@ -43,24 +44,27 @@ PIN = Pin(
     repository_id=17,
     tree="b" * 40,
 )
+BUDGET = Budget(
+    requests=5,
+    input_tokens=32000,
+    output_tokens=4096,
+    seconds=90,
+    nanodollars_per_token=1000,
+    max_microusd=180480,
+)
 PLAN = HostedPlan(
     pin=PIN,
     provider="deepseek",
     model="deepseek-flash",
+    protocol="beta-strict",
     excerpts=(
         Excerpt(path="policy.txt", start=2, end=2),
         Excerpt(path="checks.txt", start=1, end=1),
     ),
-    budget=Budget(
-        requests=5,
-        input_tokens=32000,
-        output_tokens=4096,
-        seconds=90,
-        nanodollars_per_token=1000,
-        max_microusd=180480,
-    ),
+    budget=BUDGET,
 )
 JOB = Job(project="handbook", plan=PLAN)
+DEV = Job(project=JOB.project, plan=PLAN.model_copy(update={"budget": "development"}))
 FILES = (
     regular("policy.txt", b"Unapproved line\nExports omit email addresses.\n"),
     regular("checks.txt", b"Export checks: column order only."),
@@ -121,38 +125,62 @@ class Double:
         self.requests.append(request)
         if self.failure == "http":
             return httpx2.Response(503, text=SECRET)
+        if self.failure == "transport":
+            raise httpx2.ConnectError(SECRET)
+        if self.failure == "schema":
+            return httpx2.Response(
+                400, json={"error": {"param": "tools[0]", "message": SECRET}}
+            )
+        if self.failure == "context":
+            return httpx2.Response(
+                400,
+                json={"error": {"code": "context_length_exceeded", "message": SECRET}},
+            )
+        if self.failure == "rate":
+            return httpx2.Response(429, text=SECRET)
         if self.failure == "echo":
             return httpx2.Response(200, json={"error": SECRET})
         if self.failure == "block":
             self.blocked.set()
             await asyncio.Event().wait()
         args = self.outputs[(len(self.requests) - 1) % len(self.outputs)]
-        content = {"type": "output_text", "text": json.dumps(args), "annotations": []}
-        if self.failure == "refuse":
-            content = {"type": "refusal", "refusal": "No"}
-        incomplete = self.failure in ("content_filter", "max_output_tokens", "unknown")
-        status = "incomplete" if incomplete else "completed"
+        text = args if isinstance(args, str) else json.dumps(args)
+        name = json.loads(request.content)["tools"][0]["function"]["name"]
+        call = {
+            "id": "call_1",
+            "type": "function",
+            "function": {
+                "name": "wrong" if self.failure == "misnamed" else name,
+                "arguments": {} if self.failure == "malformed" else text,
+            },
+        }
+        count = {"missing": 0, "multiple": 2}.get(self.failure or "", 1)
+        reason = (
+            self.failure
+            if self.failure in ("content_filter", "length", "unknown", "stop")
+            else "tool_calls"
+        )
+        choice = {
+            "index": 0,
+            "finish_reason": reason,
+            "message": {
+                "role": "assistant",
+                "content": text if self.failure in ("text", "missing") else None,
+                "refusal": "No" if self.failure == "refuse" else None,
+                "tool_calls": [call] * count,
+            },
+        }
         return httpx2.Response(
             200,
             json={
-                "id": "resp_test",
-                "object": "response",
+                "id": "chatcmpl_test",
+                "object": "chat.completion",
                 "model": "other" if self.failure == "model" else PLAN.model,
-                "created_at": 1,
-                "status": status,
-                "incomplete_details": {"reason": self.failure} if incomplete else None,
-                "output": [
-                    {
-                        "type": "message",
-                        "id": "msg_1",
-                        "role": "assistant",
-                        "status": status,
-                        "content": [content],
-                    }
-                ],
+                "created": 1,
+                "choices": [choice, choice] if self.failure == "choices" else [choice],
                 "usage": {
-                    "input_tokens": 321,
-                    "output_tokens": 4097 if self.failure == "tokens" else 123,
+                    "prompt_tokens": 321,
+                    "completion_tokens": 8193 if self.failure == "tokens" else 123,
                     "total_tokens": 444,
                 },
             },
@@ -177,6 +205,185 @@ def provider(monkeypatch: pytest.MonkeyPatch) -> Double:
     return Double()
 
 
+@pytest.fixture
+def whole_job(provider: Double, monkeypatch: pytest.MonkeyPatch) -> Job:
+    files = (
+        regular("tests/gateway.rs", b"check behavior\n" * 1277),
+        regular("Cargo.lock", b"example package and exact dependency version\n" * 1989),
+        regular("README.md", b"Documentation\n" * 1705),
+        regular("empty", b""),
+        regular("blank", b" \n"),
+        regular("image", b"\x00"),
+        File(
+            Entry(path="header.png", mode="100644", size=MAX_BLOB + 1, sha="a" * 40),
+            None,
+        ),
+    )
+    monkeypatch.setattr(f"{__name__}.FILES", files)
+    budget = Budget(requests=6, input_tokens=262144, output_tokens=8192, seconds=600)
+    plan = whole_repository_plan(Snapshot(PIN, files), budget)
+    monkeypatch.setitem(HOSTED, JOB.project, plan)
+    return Job(project=JOB.project, plan=plan)
+
+
+@pytest.mark.parametrize("temporal", [False, True])
+async def test_full_text_survives_all_stages_and_publication(
+    db: Database, provider: Double, whole_job: Job, temporal: bool
+) -> None:
+    steps = provider.steps(db)
+    if temporal:
+        client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
+        async with asyncio.timeout(40), worker(client, steps, db.name):
+            handle = await submit(client, whole_job, db.name)
+            ref = await handle.result()
+        history = (await handle.fetch_history()).events
+        assert all(b"example package" not in e.SerializeToString() for e in history)
+    else:
+        ref = await steps.run(REF, whole_job)
+    register = (await load_report(db, ref))[7].content
+    assert isinstance(register, Register)
+    source = register.source
+    assert source.missing == (
+        "blank: empty or whitespace only",
+        "empty: empty or whitespace only",
+        "header.png: oversized",
+    )
+    assert source.provenance
+    assert [c.extent for c in source.provenance.citations] == ["file"] * 3
+    assert [(s.path, s.start, s.end) for s in source.provenance.reads.spans] == [
+        ("Cargo.lock", 1, 1989),
+        ("README.md", 1, 1705),
+        ("tests/gateway.rs", 1, 1277),
+    ]
+    assert {e.path: e.excerpt.encode() + b"\n" for e in source.evidence} == {
+        f.entry.path: f.data for f in FILES[:3]
+    }
+    assert len(provider.requests) == 5
+    for request in provider.requests:
+        data = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        for key in ("observations", "assessment", "source"):
+            data = data.get(key, data)
+        assert data["evidence"] == [e.model_dump() for e in source.evidence]
+        assert data["coverageGaps"] == 3
+        assert b"header.png" not in request.content
+
+
+@pytest.mark.parametrize("temporal", [False, True])
+async def test_development_preserves_large_inputs_and_corrects_each_stage(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, temporal: bool
+) -> None:
+    files = (
+        regular("a.txt", b"policy\n" * 22000),
+        regular("b.txt", b"checks\n" * 21000),
+    )
+    monkeypatch.setattr(f"{__name__}.FILES", files)
+    plan = whole_repository_plan(Snapshot(PIN, files), "development")
+    monkeypatch.setitem(HOSTED, JOB.project, plan)
+    job = Job(project=JOB.project, plan=plan)
+    provider.failure = "tokens"
+    provider.outputs[1:1] = [{}, {}, {}]
+    provider.outputs[0:0] = [{}, {}, {}]
+    steps = provider.steps(db)
+    if temporal:
+        client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
+        async with asyncio.timeout(40), worker(client, steps, db.name):
+            handle = await submit(client, job, db.name)
+            ref = await handle.result()
+    else:
+        await create_scan(db, REF, plan.request, datetime.now(UTC) - timedelta(days=1))
+        ref = await steps.run(REF, job)
+    state = await execution(db, ref)
+    assert state and state.job == job and state.completed == 5
+    assert len(provider.requests) == len(state.attempts) == 11
+    expected = ["assess"] * 4 + ["observe"] * 4 + list(STAGES[2:])
+    assert [a.stage for a in state.attempts] == expected
+    assert all(a.usage and a.usage.completion_tokens == 8193 for a in state.attempts)
+    for request in provider.requests:
+        data = json.loads(request.content)
+        assert "max_tokens" not in data and "max_completion_tokens" not in data
+        payload = json.loads(data["messages"][-1]["content"])
+        for field in ("observations", "assessment", "source"):
+            payload = payload.get(field, payload)
+        assert {
+            e["path"]: e["excerpt"].encode() + b"\n" for e in payload["evidence"]
+        } == {f.entry.path: f.data for f in files}
+    assert len(await load_report(db, ref)) == 15
+
+
+async def test_development_replacement_worker_keeps_correction_count(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(HOSTED, JOB.project, DEV.plan)
+    provider.outputs = [{}]
+    paused = asyncio.Event()
+
+    def lose_worker(request: httpx2.Request) -> httpx2.Response:
+        if len(provider.requests) == 2:
+            paused.set()
+            activity.raise_complete_async()
+        return github(request)
+
+    first = HostedSteps(
+        db,
+        github=httpx2.MockTransport(lose_worker),
+        provider=httpx2.MockTransport(provider.respond),
+    )
+    client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
+    async with asyncio.timeout(45):
+        async with worker(client, first, db.name):
+            handle = await submit(client, DEV, db.name)
+            await paused.wait()
+        async with worker(client, provider.steps(db), db.name):
+            with pytest.raises(WorkflowFailureError):
+                await handle.result()
+    ref = ScanRef(run_id=handle.id.removeprefix("review:"))
+    state = await execution(db, ref)
+    assert state and state.problem and "Three corrections exhausted" in state.problem
+    assert len(provider.requests) == len(state.attempts) == 4
+    assert all(a.rejection is OutputRule.SCHEMA for a in state.attempts)
+    assert (await load_scan(db, ref)).state == "failed"
+
+
+async def test_whole_review_rechecks_blob_ids_on_correction(
+    db: Database, provider: Double, whole_job: Job, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def replace_blob(request: httpx2.Request) -> httpx2.Response:
+        changed = regular("tests/gateway.rs", b"other behavior\n" * 1277)
+        monkeypatch.setattr(f"{__name__}.FILES", (changed, *FILES[1:]))
+        return await provider.respond(request)
+
+    provider.outputs.insert(0, {})
+    steps = HostedSteps(
+        db,
+        github=httpx2.MockTransport(github),
+        provider=httpx2.MockTransport(replace_blob),
+    )
+    with pytest.raises(ProviderFailure, match="manifest differs"):
+        await steps.run(REF, whole_job)
+    assert len(provider.requests) == 1
+
+
+@pytest.mark.parametrize("case", ["omitted", "oversize"])
+async def test_whole_review_never_falls_back_to_a_sample(
+    db: Database,
+    provider: Double,
+    whole_job: Job,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    plan = whole_job.plan
+    if case == "omitted":
+        plan = plan.model_copy(update={"excerpts": plan.excerpts[1:]})
+        expected = "manifest differs"
+    else:
+        plan = plan.model_copy(update={"budget": PLAN.budget})
+        expected = "input budget"
+    monkeypatch.setitem(HOSTED, JOB.project, plan)
+    with pytest.raises(ProviderFailure, match=expected):
+        await provider.steps(db).run(REF, Job(project=JOB.project, plan=plan))
+    assert not provider.requests
+
+
 async def test_offline_provider_and_api(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -189,7 +396,7 @@ async def test_offline_provider_and_api(
         assert request.headers["authorization"] == "Bearer " + SECRET
         assert "openai-organization" not in request.headers
         assert "openai-project" not in request.headers
-        assert str(request.url) == "https://api.deepseek.com/responses"
+        assert str(request.url) == "https://api.deepseek.com/beta/chat/completions"
         text = request.content.decode()
         for local in (
             SECRET,
@@ -202,11 +409,29 @@ async def test_offline_provider_and_api(
             assert local not in text
         assert "Exports omit email addresses." in text
         data = json.loads(text)
-        payload = json.loads(data["input"][0]["content"])
-        fmt = data["text"]["format"]
-        assert fmt["type"] == "json_schema" and fmt["strict"] is True
+        payload = json.loads(data["messages"][-1]["content"])
+        (tool,) = data["tools"]
+        name = {
+            "assess": "AssessmentDraft",
+            "observe": "ObservationDraft",
+            "classify": "ClassificationDraft",
+            "consolidate": "ConsolidationDraft",
+            "report": "ReportDraft",
+        }[stage]
+        assert tool["type"] == "function" and tool["function"]["strict"] is True
+        assert tool["function"]["name"] == name
+        assert data["tool_choice"] == {"type": "function", "function": {"name": name}}
+        assert data["parallel_tool_calls"] is False
+        schema = tool["function"]["parameters"]
         ids = {"assess": ["E1", "E2"], "observe": ["REG-001"]}.get(stage, ["OBS-001"])
-        assert fmt["schema"]["$defs"]["Identifier"] == {"type": "string", "enum": ids}
+        if stage in ("classify", "report"):
+            name = "ratings" if stage == "classify" else "recommendations"
+            assert schema["properties"][name]["required"] == ids
+        else:
+            assert schema["$defs"]["Identifier"] == {
+                "type": "string",
+                "enum": ids,
+            }
         if stage in ("classify", "consolidate", "report"):
             decisions = payload["observations"] if stage == "consolidate" else payload
             assessment = decisions["assessment"]
@@ -215,11 +440,14 @@ async def test_offline_provider_and_api(
             assert decisions["items"][0]["registerIds"] == ["REG-001"]
             assert decisions["items"][0]["verification"]
         if stage in ("consolidate", "report"):
-            assert payload["ratings"] == [RATING.model_dump(exclude={"rationale"})]
-        assert data["max_output_tokens"] == PLAN.budget.output_tokens
+            assert payload["ratings"] == [
+                {"observationId": "OBS-001", **RATING.model_dump(exclude={"rationale"})}
+            ]
+        assert data["max_tokens"] == BUDGET.output_tokens
         assert data["model"] == PLAN.model
-        assert data["reasoning"] == {"effort": "none"}
-        assert not data.get("tools") and not data.get("previous_response_id")
+        assert data["thinking"] == {"type": "disabled"}
+        assert "reasoning_effort" not in data
+        assert "response_format" not in data
     monkeypatch.delenv("LLM_API_KEY")
     monkeypatch.setitem(app.dependency_overrides, database, lambda: db)
     async with httpx2.AsyncClient(
@@ -252,9 +480,9 @@ async def test_offline_provider_and_api(
 def with_spares(monkeypatch: pytest.MonkeyPatch, count: int = 1) -> Job:
     budget = Budget(
         requests=5 + count,
-        input_tokens=PLAN.budget.input_tokens,
-        output_tokens=PLAN.budget.output_tokens,
-        seconds=PLAN.budget.seconds,
+        input_tokens=BUDGET.input_tokens,
+        output_tokens=BUDGET.output_tokens,
+        seconds=BUDGET.seconds,
     )
     plan = PLAN.model_copy(update={"budget": budget})
     monkeypatch.setitem(HOSTED, JOB.project, plan)
@@ -267,20 +495,32 @@ async def test_empty_review_constrains_lists_and_keeps_summary(
     provider.outputs = [
         {**DRAFT.model_dump(mode="json"), "concerns": []},
         {"decisions": [], "exclusions": []},
-        {"ratings": []},
-        {"groups": [], "relationships": []},
-        {"summary": "No actions proposed.", "recommendations": []},
+        {"ratings": {}},
+        {"equivalents": [], "groups": [], "relationships": []},
+        {"summary": "No actions proposed.", "recommendations": {}},
     ]
     await provider.steps(db).run(REF, JOB)
     assert len(await load_report(db, REF)) == 15
     for request in provider.requests[1:]:
-        schema = json.loads(request.content)["text"]["format"]["schema"]
-        assert "enum" not in schema["$defs"]["Identifier"]
+        schema = json.loads(request.content)["tools"][0]["function"]["parameters"]
+        assert "enum" not in schema["$defs"].get("Identifier", {})
         for name, field in schema["properties"].items():
-            if name == "summary":
+            if name in ("ratings", "recommendations"):
+                assert field["properties"] == {} and not field["additionalProperties"]
+            elif name == "summary":
                 assert "maxItems" not in field
             else:
                 assert field["maxItems"] == 0
+
+
+async def test_duplicate_rating_keys_are_not_overwritten(
+    db: Database, provider: Double
+) -> None:
+    pair = '"OBS-001":' + RATING.model_dump_json()
+    provider.outputs[2] = '{"ratings":{' + pair + "," + pair + "}}"
+    with pytest.raises(ProviderFailure, match=r"classify \[repeated_id\].*No spare"):
+        await provider.steps(db).run(REF, JOB)
+    assert len(provider.requests) == 3
 
 
 async def test_self_link_needs_correction_and_reporting_omits_duplicate_ids(
@@ -289,34 +529,91 @@ async def test_self_link_needs_correction_and_reporting_omits_duplicate_ids(
     job = with_spares(monkeypatch)
     decision = CHECK.model_dump(mode="json")
     rating = RATING.model_dump(mode="json")
-    link = {"kind": "duplicate-of", "source": "OBS-002", "rationale": "Same check."}
+    equivalent = {"members": ["OBS-002", "OBS-001"], "rationale": "Same check."}
+    link = {
+        "kind": "related",
+        "source": "OBS-002",
+        "target": "OBS-001",
+        "rationale": "Same check.",
+    }
     provider.outputs[1:4] = [
         {"decisions": [decision, decision], "exclusions": []},
-        {"ratings": [rating, {**rating, "observationId": "OBS-002"}]},
-        {"relationships": [{**link, "target": "OBS-002"}], "groups": []},
-        {"relationships": [{**link, "target": "OBS-001"}], "groups": []},
+        {"ratings": {"OBS-002": rating, "OBS-001": rating}},
+        {"equivalents": [equivalent], "relationships": [link], "groups": []},
+        {"equivalents": [equivalent], "relationships": [], "groups": []},
     ]
     await provider.steps(db).run(REF, job)
     state = await execution(db, REF)
     assert state and state.completed == 5 and len(provider.requests) == 6
+    batch = provider.requests[2].content
+    assert len(batch) + 1024 <= BUDGET.input_tokens
+    schema = json.loads(batch)["tools"][0]["function"]["parameters"]
+    assert schema["properties"]["ratings"] == {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["OBS-001", "OBS-002"],
+        "properties": {
+            key: {"$ref": "#/$defs/RatingDraft"} for key in ("OBS-001", "OBS-002")
+        },
+    }
+    assert "observationId" not in schema["$defs"]["RatingDraft"]["properties"]
     assert state.attempts[3].rejection is OutputRule.TARGET
     for request in provider.requests[3:5]:
-        defs = json.loads(request.content)["text"]["format"]["schema"]["$defs"]
+        defs = json.loads(request.content)["tools"][0]["function"]["parameters"][
+            "$defs"
+        ]
         assert defs["Identifier"]["enum"] == ["OBS-001", "OBS-002"]
         ref = {"$ref": "#/$defs/Identifier"}
         for field in ("source", "target"):
-            assert defs["Relationship"]["properties"][field] == ref
+            assert defs["Link"]["properties"][field] == ref
+        assert defs["Equivalence"]["properties"]["members"]["items"] == ref
         assert defs["GroupProposal"]["properties"]["members"]["items"] == ref
     report = json.loads(provider.requests[-1].content)
-    assert report["text"]["format"]["schema"]["$defs"]["Identifier"]["enum"] == [
-        "OBS-001"
+    schema = report["tools"][0]["function"]["parameters"]
+    slots = schema["properties"]["recommendations"]
+    assert slots["required"] == ["OBS-001"] and not slots["additionalProperties"]
+    assert slots["properties"] == {"OBS-001": {"$ref": "#/$defs/ActionDraft"}}
+    assert "priority" in schema["$defs"]["ActionDraft"]["required"]
+
+
+async def test_overlapping_groups_cannot_publish(
+    db: Database, provider: Double
+) -> None:
+    ids = ["OBS-001", "OBS-002", "OBS-003"]
+    provider.outputs[1:4] = [
+        {"decisions": [CHECK.model_dump(mode="json")] * 3, "exclusions": []},
+        {"ratings": {key: RATING.model_dump(mode="json") for key in ids}},
+        {
+            "equivalents": [],
+            "relationships": [],
+            "groups": [
+                {"goal": "First", "members": ids[:2]},
+                {"goal": "Second", "members": ids[1:]},
+            ],
+        },
     ]
+    with pytest.raises(ProviderFailure, match=r"consolidate \[group\]"):
+        await provider.steps(db).run(REF, JOB)
+    assert len(provider.requests) == 4
+    with pytest.raises(LookupError, match="No published report"):
+        await load_report(db, REF)
 
 
-def invalid_assessment(evidence: str) -> dict[str, object]:
+async def test_missing_action_cannot_publish(db: Database, provider: Double) -> None:
+    provider.outputs[-1] = {"summary": "Missing action", "recommendations": {}}
+    with pytest.raises(ProviderFailure, match=r"report \[recommendations\]"):
+        await provider.steps(db).run(REF, JOB)
+    assert len(provider.requests) == 5
+    scan = await load_scan(db, REF)
+    assert scan.state == "partial" and len(scan.documents) == 8
+    with pytest.raises(LookupError, match="No published report"):
+        await load_report(db, REF)
+
+
+def invalid_assessment(*evidence: str) -> dict[str, object]:
     draft = DRAFT.model_dump(mode="json")
-    draft["sections"][3]["evidenceIds"] = [evidence]
-    draft["sections"][3]["strengths"] = ["Rejected private text"]
+    draft["concerns"][0]["support"][0]["evidenceIds"] = list(evidence)
+    draft["concerns"][0]["concern"] = "Rejected private text"
     return draft
 
 
@@ -324,7 +621,10 @@ def invalid_assessment(evidence: str) -> dict[str, object]:
     "output,code",
     [
         (invalid_assessment("untrusted-id"), "unknown_evidence"),
-        (invalid_assessment("E2"), "chapter_evidence"),
+        (invalid_assessment("E2", "E3"), "unknown_evidence"),
+        (invalid_assessment("E2", "E2"), "repeated_id"),
+        ('{"strengths":[', "schema"),
+        ({**DRAFT.model_dump(mode="json"), "limitations": []}, "unassessed"),
         ({"untrusted-id": "Rejected private text"}, "schema"),
     ],
 )
@@ -349,10 +649,12 @@ async def test_no_spare_reports_safe_rule(
         assert marker not in str(record) + caplog.text
 
 
+@pytest.mark.parametrize("development", [False, True])
 async def test_lost_correction_is_not_repeated_on_redelivery(
-    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, development: bool
 ) -> None:
-    job = with_spares(monkeypatch, 2)
+    job = DEV if development else with_spares(monkeypatch, 2)
+    monkeypatch.setitem(HOSTED, job.project, job.plan)
     provider.outputs.insert(0, invalid_assessment("unknown"))
 
     async def block_second(request: httpx2.Request) -> httpx2.Response:
@@ -424,6 +726,51 @@ async def test_invalid_checkpoint_is_not_a_rejected_proposal(
     assert all(a.rejection is None for a in state.attempts)
 
 
+async def test_register_splits_and_combinations_survive_checkpoint(
+    db: Database, provider: Double
+) -> None:
+    draft = DRAFT.model_dump(mode="json")
+    first = draft["concerns"][0]
+    draft["concerns"].extend(
+        [{**first, "concern": "Policy source?"}, {**first, "concern": "Other exports?"}]
+    )
+    decision = CHECK.model_dump(mode="json")
+    provider.outputs[:2] = [
+        draft,
+        {
+            "decisions": [
+                decision,
+                {
+                    **decision,
+                    "title": "Link policy",
+                    "registerIds": ["REG-002", "REG-001"],
+                },
+            ],
+            "exclusions": [
+                {
+                    "registerId": "REG-003",
+                    "disposition": "out-of-scope",
+                    "rationale": "Only one export supplied.",
+                    "followUp": "Request examples.",
+                }
+            ],
+        },
+    ]
+    steps = provider.steps(db)
+    for stage in ("assess", "observe", "observe"):
+        await steps.run_stage(REF, JOB, stage)
+    assert len(provider.requests) == 2
+    saved = await db.hosted_runs.find_one({"_id": REF.run_id})
+    assert saved
+    observations = Observations.model_validate(saved["checkpoint"])
+    assert observations.by_register == {
+        "REG-001": ["OBS-001", "OBS-002"],
+        "REG-002": ["OBS-002"],
+    }
+    assert observations.exclusions[0].register_id == "REG-003"
+    assert observations.assessment.register_entries[1].evidence_ids == ("E1", "E2")
+
+
 async def test_bad_replacement_stops_even_with_extra_budget(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -473,13 +820,17 @@ async def test_worker_replay_after_checkpoint(
     assert len(provider.requests) == 6
     original, retry, *rest = provider.requests
     assert OutputRule.UNKNOWN_EVIDENCE.feedback.encode() in retry.content
-    for field in ("input", "text"):
-        assert json.loads(original.content)[field] == json.loads(retry.content)[field]
+    first_body, retry_body = json.loads(original.content), json.loads(retry.content)
+    assert first_body["messages"][-1] == retry_body["messages"][-1]
+    assert first_body["tools"] == retry_body["tools"]
     assert all(b"Previous proposal rejected" not in r.content for r in rest)
     assert len(await load_report(db, ref)) == 15
     state = await execution(db, ref)
     assert state and state.job == job and state.problem is None
-    assert state.job.plan.budget.max_microusd is None
+    assert (
+        isinstance(state.job.plan.budget, Budget)
+        and state.job.plan.budget.max_microusd is None
+    )
     assert [a.stage for a in state.attempts] == ["assess", *STAGES]
     assert state.attempts[0].rejection is OutputRule.UNKNOWN_EVIDENCE
     assert all(a.usage for a in state.attempts)
@@ -490,6 +841,16 @@ async def test_worker_replay_after_checkpoint(
         assert marker not in history
         assert all(marker not in r.content for r in provider.requests)
 
+    # Span IDs include the run ID. Use the same ID in a separate disposable DB.
+    direct = db.client[f"{db.name}_direct"]
+    fresh = Double()
+    try:
+        await fresh.steps(direct).run(ref, job)
+        assert len(fresh.requests) == 5
+        assert await load_report(direct, ref) == await load_report(db, ref)
+    finally:
+        await db.client.drop_database(direct.name)
+
 
 async def test_no_request_without_exact_approval(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
@@ -499,6 +860,8 @@ async def test_no_request_without_exact_approval(
     other = Job(project=JOB.project, plan=changed)
     with pytest.raises(ValueError, match="approval"):
         await steps.run(REF, other)
+    with pytest.raises(ValueError, match="approval"):
+        await steps.run(REF, DEV)
     assert await db.runs.count_documents({}) == 0
     await steps.run_stage(REF, JOB, "assess")
     monkeypatch.setitem(HOSTED, JOB.project, changed)
@@ -508,20 +871,45 @@ async def test_no_request_without_exact_approval(
     assert len(provider.requests) == 1
 
 
-@pytest.mark.parametrize("case", ["url", "credential", "input", "deadline"])
+async def test_legacy_plan_is_readable_but_never_switches_protocol(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steps = provider.steps(db)
+    await steps.run_stage(REF, JOB, "assess")
+    await db.hosted_runs.update_one(
+        {"_id": REF.run_id}, {"$unset": {"job.plan.protocol": ""}}
+    )
+    state = await execution(db, REF)
+    assert state and state.job.plan.protocol == "responses"
+    assert "protocol" not in state.job.plan.model_dump()
+    with pytest.raises(ValueError, match="Conflicting hosted plan"):
+        await steps.run_stage(REF, JOB, "observe")
+    with pytest.raises(ValueError, match="approval"):
+        await steps.run_stage(REF, state.job, "observe")
+    monkeypatch.setitem(HOSTED, JOB.project, state.job.plan)
+    with pytest.raises(ProviderFailure, match="original worker"):
+        await steps.run_stage(REF, state.job, "observe")
+    assert len(provider.requests) == 1
+    assert await execution(db, REF) == state
+
+
+@pytest.mark.parametrize(
+    "case", ["url", "provider", "model", "credential", "input", "deadline"]
+)
 async def test_preflight_limits(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     job = JOB
-    if case == "url":
-        monkeypatch.setenv("LLM_BASE_URL", "https://api.deepseek.com.invalid")
+    if case in ("url", "provider", "model"):
+        field = "BASE_URL" if case == "url" else case.upper()
+        monkeypatch.setenv(f"LLM_{field}", "https://api.deepseek.com.invalid")
         expected = "configuration mismatch"
     elif case == "credential":
         monkeypatch.delenv("LLM_API_KEY")
         monkeypatch.setenv("DEEPSEEK_API_KEY", "no-fallback")
         expected = "credential"
     elif case == "input":
-        budget = PLAN.budget.model_copy(update={"input_tokens": 1024})
+        budget = BUDGET.model_copy(update={"input_tokens": 1024})
         plan = PLAN.model_copy(update={"budget": budget})
         monkeypatch.setitem(HOSTED, JOB.project, plan)
         job = Job(project=JOB.project, plan=plan)
@@ -562,7 +950,16 @@ async def test_interrupted_requests_stay_charged(
     [
         ("refuse", "refused"),
         ("content_filter", "refused"),
-        ("max_output_tokens", "token limit"),
+        ("length", "token limit"),
+        ("choices", "one provider choice"),
+        ("missing", "one named output"),
+        ("multiple", "one named output"),
+        ("misnamed", "one named output"),
+        ("malformed", "one named output"),
+        ("text", "one named output"),
+        ("stop", "did not complete"),
+        ("schema", "rejected the tool schema"),
+        ("transport", "Provider request failed"),
         ("unknown", "did not complete"),
         ("model", "Unexpected provider model"),
         ("http", "HTTP 503"),
@@ -588,22 +985,77 @@ async def test_failure_never_retries_sdk_or_leaks_key(
     assert scan.state == "partial" and len(scan.documents) == 8
     metadata = await execution(db, REF)
     assert metadata and metadata.problem and expected in metadata.problem
+    assert metadata.attempts[-1].rejection is None
+    if failure not in ("http", "transport", "schema", "echo"):
+        assert metadata.attempts[-1].usage == Usage(
+            prompt_tokens=321, completion_tokens=8193 if failure == "tokens" else 123
+        )
     for collection in await db.list_collection_names():
         async for record in db[collection].find({}):
             assert SECRET not in str(record)
             assert GITHUB_SECRET not in str(record)
 
 
-async def test_temporal_history_and_cancellation(
-    db: Database, provider: Double
+@pytest.mark.parametrize(
+    "failure,expected",
+    [
+        ("context", "context window"),
+        ("rate", "HTTP 429"),
+        ("refuse", "refused"),
+        ("length", "token limit"),
+    ],
+)
+async def test_development_stops_on_provider_limits(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    expected: str,
 ) -> None:
+    monkeypatch.setitem(HOSTED, DEV.project, DEV.plan)
+    provider.failure = failure
+    with pytest.raises(ProviderFailure, match=expected):
+        await provider.steps(db).run(REF, DEV)
+    state = await execution(db, REF)
+    assert (
+        state
+        and state.problem
+        and expected in state.problem
+        and SECRET not in state.problem
+    )
+    assert len(state.attempts) == len(provider.requests) == 1
+    assert state.attempts[0].rejection is None
+    assert not (await load_scan(db, REF)).documents
+
+
+async def test_development_does_not_resend_an_unconfirmed_request(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(HOSTED, DEV.project, DEV.plan)
+    provider.failure = "block"
+    task = asyncio.create_task(provider.steps(db).run_stage(REF, DEV, "assess"))
+    await asyncio.wait_for(provider.blocked.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    provider.failure = None
+    with pytest.raises(ProviderFailure, match="no checkpoint"):
+        await provider.steps(db).run(REF, DEV)
+    assert len(provider.requests) == 1
+
+
+@pytest.mark.parametrize("job", [JOB, DEV])
+async def test_temporal_history_and_cancellation(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, job: Job
+) -> None:
+    monkeypatch.setitem(HOSTED, job.project, job.plan)
     client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
     async with asyncio.timeout(40), worker(client, provider.steps(db), db.name):
-        handle = await submit(client, JOB, db.name)
+        handle = await submit(client, job, db.name)
         ref = await handle.result()
         assert len(await load_report(db, ref)) == 15 and len(provider.requests) == 5
         provider.failure = "http"
-        failed = await submit(client, JOB, db.name)
+        failed = await submit(client, job, db.name)
         with pytest.raises(WorkflowFailureError):
             await failed.result()
         for run in (handle, failed):
@@ -613,7 +1065,7 @@ async def test_temporal_history_and_cancellation(
             assert GITHUB_SECRET.encode() not in history
             assert b"Exports omit email addresses." not in history
         provider.failure = "block"
-        blocked = await submit(client, JOB, db.name)
+        blocked = await submit(client, job, db.name)
         await provider.blocked.wait()
         await blocked.cancel()
         with pytest.raises(WorkflowFailureError):

@@ -9,8 +9,9 @@ from httpx2 import ASGITransport, AsyncClient
 from pydantic import TypeAdapter
 
 from codesec.api import Review, app, database
-from codesec.domain import Repository, Scan, ScanRef, ScanRequest
+from codesec.domain import Repository, Scan, ScanConfig, ScanRef, ScanRequest
 from codesec.fixtures import REQUEST
+from codesec.projects import EERO_MCP, SOLOID, projects
 from codesec.publication import load_report, run_direct, save_assessment
 from codesec.scripted import MODELS, source_for
 from codesec.stages import assess
@@ -40,9 +41,10 @@ async def test_read_only_origin_and_static_files(client: AsyncClient) -> None:
     assert (await client.get("/backend/codesec/api.py")).status_code == 404
     path = "/v1/projects"
     assert (await client.get(path)).json() == [
-        {"id": "orders", "repository": "demo/orders"},
         {"id": "hello-web", "repository": "st3fan/hello-web"},
         {"id": "omlx-gateway", "repository": "st3fan/omlx-gateway"},
+        {"id": "eero-mcp", "repository": "st3fan/eero-mcp"},
+        {"id": "soloid", "repository": "st3fan/SoloID"},
     ]
     for headers in ({"Host": "other.test:8080"}, {"Origin": "https://other.test"}):
         assert (await client.get(path, headers=headers)).status_code == 403
@@ -50,6 +52,34 @@ async def test_read_only_origin_and_static_files(client: AsyncClient) -> None:
         assert (await client.request(method, path)).status_code == 405
 
 
+async def test_catalog_isolates_histories_and_hides_saved_fixtures(
+    db: Database, client: AsyncClient
+) -> None:
+    await create_scan(db, REF, REQUEST, START)
+    assert (await client.get("/v1/projects/orders/runs")).status_code == 404
+    assert (await client.get("/v1/runs/example")).status_code == 404
+    assert (await load_scan(db, REF)).request == REQUEST
+
+    config = ScanConfig(scope="full", provider="deepseek", model="deepseek-flash")
+    for project, pin in (("eero-mcp", EERO_MCP), ("soloid", SOLOID)):
+        path = f"/v1/projects/{project}/runs"
+        assert (await client.get(path)).json() == []
+        request = ScanRequest(repository=pin.repository, config=config)
+        ref = ScanRef(run_id=f"{project}-run")
+        await create_scan(db, ref, request, START)
+        scans = TypeAdapter(list[Scan]).validate_json((await client.get(path)).content)
+        assert scans == [await load_scan(db, ref)]
+
+
+@pytest.fixture
+def scripted_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "codesec.api.configured_projects",
+        lambda: {**projects(), "orders": REQUEST.repository.name},
+    )
+
+
+@pytest.mark.usefixtures("scripted_catalog")
 async def test_project_history_and_interruption(
     db: Database, client: AsyncClient
 ) -> None:
@@ -84,6 +114,7 @@ async def test_project_history_and_interruption(
         assert result.report is None
 
 
+@pytest.mark.usefixtures("scripted_catalog")
 async def test_only_verified_reports_are_served(
     db: Database, client: AsyncClient
 ) -> None:

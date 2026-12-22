@@ -74,7 +74,9 @@ def verify_citations(
             gaps.append(f"{item.path}: {item.disposition}")
         elif item.disposition == "eligible":
             seen = supplied.get(item.path)
-            if not seen:
+            if not files[item.path].decode().strip():
+                gaps.append(f"{item.path}: empty or whitespace only")
+            elif not seen:
                 gaps.append(f"{item.path}: unread")
             elif len(seen) < len(lines(files[item.path])):
                 gaps.append(f"{item.path}: partially read")

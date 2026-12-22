@@ -1,7 +1,9 @@
 """Immutable V4 proposals. A saved stage includes its validated inputs, not a chat."""
 
+import graphlib
+import json
 from enum import StrEnum, auto
-from typing import Annotated, Literal, Self
+from typing import Annotated, Literal, Self, get_args
 
 from pydantic import Field, PositiveInt, model_validator
 
@@ -52,11 +54,11 @@ _FEEDBACK = {
     OutputRule.MISSING_LIMITATION: "An unsupported concern needs a limitation",
     OutputRule.REGISTER: "Every register entry needs a decision or exclusion, never both",
     OutputRule.RATINGS: "Provide one rating per observation",
-    OutputRule.TARGET: "Link distinct observations and use a canonical target",
-    OutputRule.DUPLICATE: "Point each duplicate directly to an earlier item once",
+    OutputRule.TARGET: "Link distinct decisions once and avoid dependency cycles",
+    OutputRule.DUPLICATE: "Use disjoint equivalence sets of known observations",
     OutputRule.CANONICAL: "Use canonical IDs on both sides of non-duplicate relationships",
     OutputRule.GROUP: "Assign each canonical ID to at most one primary group",
-    OutputRule.RECOMMENDATIONS: "Provide one recommendation per canonical observation",
+    OutputRule.RECOMMENDATIONS: "Give each canonical observation one action with a distinct priority",
 }
 
 
@@ -71,6 +73,19 @@ def _unique(ids: tuple[str, ...]) -> set[str]:
     if len(unique) != len(ids):
         raise RejectedOutput(OutputRule.REPEATED_ID)
     return unique
+
+
+def check_json_keys(output: str) -> None:
+    def distinct(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise RejectedOutput(OutputRule.REPEATED_ID)
+        return fields
+
+    try:
+        json.loads(output, object_pairs_hook=distinct)
+    except json.JSONDecodeError:
+        raise RejectedOutput(OutputRule.SCHEMA) from None
 
 
 class Evidence(ScanValue):
@@ -142,9 +157,32 @@ class Concern(ScanValue):
     limitation: Text | None
 
 
+class Strength(ScanValue):
+    chapter: Chapter
+    statement: Text
+    evidence_ids: tuple[Identifier, ...] = Field(min_length=1)
+
+
+class Limitation(ScanValue):
+    chapter: Chapter
+    reason: Text
+
+
+class ChapterSupport(ScanValue):
+    chapter: Chapter
+    evidence_ids: tuple[Identifier, ...]
+
+
+class ConcernDraft(ScanValue):
+    concern: Text
+    support: tuple[ChapterSupport, ...] = Field(min_length=1)
+    limitation: Text | None
+
+
 class AssessmentDraft(ScanValue):
-    sections: Sections
-    concerns: tuple[Concern, ...]
+    strengths: tuple[Strength, ...]
+    limitations: tuple[Limitation, ...]
+    concerns: tuple[ConcernDraft, ...]
 
 
 class RegisterEntry(Concern):
@@ -183,6 +221,52 @@ class Assessment(ScanValue):
         return self
 
 
+def assemble_assessment(source: ReviewInput, draft: AssessmentDraft) -> Assessment:
+    chapters: tuple[Chapter, ...] = get_args(Chapter.__value__)
+    citations: dict[Chapter, dict[str, None]] = {c: {} for c in chapters}
+    gaps: dict[Chapter, list[str]] = {c: [] for c in chapters}
+    for strength in draft.strengths:
+        _unique(strength.evidence_ids)
+        citations[strength.chapter].update(dict.fromkeys(strength.evidence_ids))
+    for gap in draft.limitations:
+        gaps[gap.chapter].append(gap.reason)
+
+    entries: list[RegisterEntry] = []
+    for index, concern in enumerate(draft.concerns, 1):
+        evidence: dict[str, None] = {}
+        for support in concern.support:
+            if not support.evidence_ids:
+                if not concern.limitation:
+                    raise RejectedOutput(OutputRule.MISSING_LIMITATION)
+                gaps[support.chapter].append(concern.limitation)
+            _unique(support.evidence_ids)
+            refs = dict.fromkeys(support.evidence_ids)
+            citations[support.chapter].update(refs)
+            evidence.update(refs)
+        entries.append(
+            RegisterEntry(
+                id=f"REG-{index:03}",
+                concern=concern.concern,
+                chapters=tuple(s.chapter for s in concern.support),
+                evidence_ids=tuple(evidence),
+                limitation=concern.limitation,
+            )
+        )
+    return Assessment(
+        source=source,
+        sections=tuple(
+            Section(
+                chapter=c,
+                evidence_ids=tuple(citations[c]),
+                strengths=tuple(s.statement for s in draft.strengths if s.chapter == c),
+                limitations=tuple(dict.fromkeys(gaps[c])),
+            )
+            for c in chapters
+        ),
+        register_entries=tuple(entries),
+    )
+
+
 class Decision(ScanValue):
     register_ids: tuple[Identifier, ...] = Field(min_length=1)
     title: Text
@@ -217,22 +301,33 @@ class Observations(ScanValue):
     items: tuple[Observation, ...]
     exclusions: tuple[Exclusion, ...]
 
+    @property
+    def by_register(self) -> dict[str, list[str]]:
+        links: dict[str, list[str]] = {}
+        for item in self.items:
+            _unique(item.register_ids)
+            for entry in item.register_ids:
+                links.setdefault(entry, []).append(item.id)
+        return links
+
     @model_validator(mode="after")
     def check_register(self) -> Self:
         known = {entry.id for entry in self.assessment.register_entries}
         excluded = _unique(tuple(e.register_id for e in self.exclusions))
-        documented: set[str] = set()
+        documented = self.by_register.keys()
         for index, item in enumerate(self.items, 1):
             if item.id != f"OBS-{index:03}":
                 raise ValueError("Invalid observation ID")
-            documented.update(_unique(item.register_ids))
         if documented & excluded or documented | excluded != known:
             raise RejectedOutput(OutputRule.REGISTER)
         return self
 
 
-class Rating(ScanValue):
+class ObservationRef(ScanValue):
     observation_id: Identifier
+
+
+class RatingDraft(ScanValue):
     type: Literal[
         "security-defect",
         "control-gap",
@@ -253,10 +348,26 @@ class Rating(ScanValue):
 
 
 class ClassificationDraft(ScanValue):
+    ratings: dict[str, RatingDraft]
+
+    def bind(self, observations: Observations) -> Classified:
+        if self.ratings.keys() != {item.id for item in observations.items}:
+            raise RejectedOutput(OutputRule.RATINGS)
+        return Classified(
+            observations=observations,
+            ratings=tuple(
+                Rating(observation_id=item.id, **self.ratings[item.id].model_dump())
+                for item in observations.items
+            ),
+        )
+
+
+class Rating(RatingDraft, ObservationRef):
+    """Keep observationId first for existing report manifests."""
+
+
+class Classified(ScanValue):
     ratings: tuple[Rating, ...]
-
-
-class Classified(ClassificationDraft):
     observations: Observations
 
     @model_validator(mode="after")
@@ -280,14 +391,102 @@ class GroupProposal(ScanValue):
     members: tuple[Identifier, ...] = Field(min_length=2)
 
 
-class ConsolidationDraft(ScanValue):
+class ConsolidationProposal(ScanValue):
     relationships: tuple[Relationship, ...]
     groups: tuple[GroupProposal, ...]
 
 
+class Equivalence(ScanValue):
+    members: tuple[Identifier, ...] = Field(min_length=2)
+    rationale: Text
+
+
+class Link(ScanValue):
+    kind: Literal["related", "depends-on"]
+    source: Identifier
+    target: Identifier
+    rationale: Text
+
+
+class ConsolidationDraft(ScanValue):
+    equivalents: tuple[Equivalence, ...]
+    relationships: tuple[Link, ...]
+    groups: tuple[GroupProposal, ...]
+
+    def bind(self, classified: Classified) -> Consolidated:
+        order = {item.id: i for i, item in enumerate(classified.observations.items)}
+        representatives = {key: key for key in order}
+        assigned: set[str] = set()
+        links: list[Relationship] = []
+        for equivalent in self.equivalents:
+            members = _unique(equivalent.members)
+            if members & assigned or not members <= order.keys():
+                raise RejectedOutput(OutputRule.DUPLICATE)
+            assigned.update(members)
+            first, *aliases = sorted(members, key=order.__getitem__)
+            for alias in aliases:
+                representatives[alias] = first
+                links.append(
+                    Relationship(
+                        kind="duplicate-of",
+                        source=alias,
+                        target=first,
+                        rationale=equivalent.rationale,
+                    )
+                )
+
+        seen: set[tuple[str, str, str]] = set()
+        dependencies = graphlib.TopologicalSorter[str]()
+        for link in self.relationships:
+            if link.source not in order or link.target not in order:
+                raise RejectedOutput(OutputRule.TARGET)
+            source, target = representatives[link.source], representatives[link.target]
+            if link.kind == "related" and order[source] > order[target]:
+                source, target = target, source
+            edge = (link.kind, source, target)
+            if source == target or edge in seen:
+                raise RejectedOutput(OutputRule.TARGET)
+            seen.add(edge)
+            if link.kind == "depends-on":
+                dependencies.add(source, target)
+            links.append(
+                Relationship(
+                    kind=link.kind,
+                    source=source,
+                    target=target,
+                    rationale=link.rationale,
+                )
+            )
+        try:
+            dependencies.prepare()
+        except graphlib.CycleError:
+            raise RejectedOutput(OutputRule.TARGET) from None
+
+        groups: list[GroupProposal] = []
+        for group in self.groups:
+            if not _unique(group.members) <= order.keys():
+                raise RejectedOutput(OutputRule.GROUP)
+            canonical = {representatives[m] for m in group.members}
+            if len(canonical) < 2:
+                raise RejectedOutput(OutputRule.GROUP)
+            groups.append(
+                GroupProposal(
+                    goal=group.goal,
+                    members=tuple(sorted(canonical, key=order.__getitem__)),
+                )
+            )
+        groups.sort(key=lambda g: order[g.members[0]])
+        return Consolidated(
+            classified=classified,
+            proposal=ConsolidationProposal(
+                relationships=tuple(links), groups=tuple(groups)
+            ),
+        )
+
+
 class Consolidated(ScanValue):
     classified: Classified
-    proposal: ConsolidationDraft
+    proposal: ConsolidationProposal
 
     @property
     def aliases(self) -> dict[str, str]:
@@ -369,19 +568,48 @@ def canonical_set(stage: Consolidated) -> CanonicalSet:
     )
 
 
-class Recommendation(ScanValue):
-    observation_id: Identifier
+class Action(ScanValue):
     next_step: Text
     benefit: Text
     priority_reason: Text
 
 
+class ActionDraft(Action):
+    priority: int = Field(strict=True, gt=0)
+
+
+class Recommendation(Action, ObservationRef):
+    """Published priority is the position in the ordered backlog."""
+
+
 class ReportDraft(ScanValue):
     summary: Text
+    recommendations: dict[str, ActionDraft]
+
+    def bind(self, consolidated: Consolidated) -> ReportProposal:
+        actions = self.recommendations
+        ids = {item.id for item in consolidated.classified.observations.items}
+        if actions.keys() != ids - consolidated.aliases.keys() or len(
+            {action.priority for action in actions.values()}
+        ) != len(actions):
+            raise RejectedOutput(OutputRule.RECOMMENDATIONS)
+        return ReportProposal(
+            consolidated=consolidated,
+            summary=self.summary,
+            recommendations=tuple(
+                Recommendation(
+                    observation_id=key, **action.model_dump(exclude={"priority"})
+                )
+                for key, action in sorted(
+                    actions.items(), key=lambda pair: pair[1].priority
+                )
+            ),
+        )
+
+
+class ReportProposal(ScanValue):
+    summary: Text
     recommendations: tuple[Recommendation, ...]
-
-
-class ReportProposal(ReportDraft):
     consolidated: Consolidated
 
     @model_validator(mode="after")
