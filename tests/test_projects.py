@@ -1,6 +1,14 @@
 import pytest
 
-from codesec.projects import Budget
+from codesec.projects import (
+    HELLO_WEB,
+    Budget,
+    Excerpt,
+    HostedPlan,
+    whole_repository_plan,
+)
+from codesec.snapshot import Snapshot
+from examples.inventory import regular
 
 
 def test_hosted_budget_only_checks_cost_with_an_explicit_ceiling() -> None:
@@ -15,3 +23,36 @@ def test_hosted_budget_only_checks_cost_with_an_explicit_ceiling() -> None:
     assert Budget.model_validate(priced).model_dump() == priced
     with pytest.raises(ValueError, match="exceed the spend ceiling"):
         Budget.model_validate({**priced, "maxMicrousd": 288691})
+
+
+def test_whole_repository_is_sorted_and_preserves_git_line_boundaries() -> None:
+    budget = Budget(requests=6, input_tokens=262144, output_tokens=8192, seconds=600)
+    files = (
+        regular("tests/checks.txt", "å\r\n\nβ\u2028γ".encode()),
+        regular("empty", b""),
+        regular("logo", b"\0"),
+        regular("Cargo.lock", b"first\nlast\n"),
+    )
+    plan = whole_repository_plan(Snapshot(HELLO_WEB, files), budget)
+    assert plan == whole_repository_plan(Snapshot(HELLO_WEB, files[::-1]), budget)
+    assert plan.excerpts == (
+        Excerpt(path="Cargo.lock", start=1, end=2),
+        Excerpt(path="tests/checks.txt", start=1, end=3),
+    )
+    assert HostedPlan.model_validate_json(plan.model_dump_json()) == plan
+    with pytest.raises(ValueError, match="nonblank"):
+        whole_repository_plan(Snapshot(HELLO_WEB, files[1:3]), budget)
+    with pytest.raises(ValueError, match="inputTokens"):
+        Budget.model_validate({**budget.model_dump(), "inputTokens": 262145})
+
+
+def test_more_than_32_files_requires_a_whole_repository_plan() -> None:
+    files = tuple(regular(f"{i}.txt", b"content") for i in range(33))
+    budget = Budget(requests=5, input_tokens=32000, output_tokens=4096, seconds=90)
+    plan = whole_repository_plan(Snapshot(HELLO_WEB, files), budget)
+    assert len(plan.excerpts) == 33
+    manual = plan.model_dump(exclude={"whole_repository_digest"})
+    with pytest.raises(ValueError, match="manual excerpts"):
+        HostedPlan.model_validate(manual)
+    manual["excerpts"] = manual["excerpts"][:32]
+    assert HostedPlan.model_validate(manual).model_dump() == manual

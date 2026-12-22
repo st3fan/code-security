@@ -19,9 +19,10 @@ from codesec.projects import (
     Job,
     Stage,
     execution,
+    whole_repository_plan,
 )
 from codesec.publication import load_report, publish_review, save_assessment
-from codesec.reader import Scope, SourceReader
+from codesec.reader import DEFAULT_LIMITS, Limits, Scope, SourceReader
 from codesec.review import (
     Assessment,
     Classified,
@@ -31,7 +32,7 @@ from codesec.review import (
     RejectedOutput,
     ReportProposal,
 )
-from codesec.snapshot import snapshot
+from codesec.snapshot import MAX_BYTES, snapshot
 from codesec.stages import assess, classify, consolidate, observe, report
 from codesec.storage import (
     _VERSION,
@@ -50,7 +51,21 @@ async def read_approved(
     tree = await snapshot(plan.pin.repository.name, plan.pin, transport=github)
     files = inventory(tree)
     scope = Scope(scan=ref, reader="assessment", pin=plan.pin)
-    reader = SourceReader(tree, files, scope)
+    limits = DEFAULT_LIMITS
+    if plan.whole_repository_digest is not None:
+        if whole_repository_plan(tree, plan.budget) != plan:
+            raise ProviderFailure("Whole-repository manifest differs from approval")
+        # Reject obviously oversized input before allocating line-level provenance.
+        paths = {part.path for part in plan.excerpts}
+        size = sum(len(f.data) for f in tree.files if f.data and f.entry.path in paths)
+        if size > plan.budget.input_tokens:
+            raise ProviderFailure("Whole repository exceeds provider input budget")
+        limits = Limits(
+            calls=len(plan.excerpts),
+            results=sum(part.end for part in plan.excerpts),
+            bytes=MAX_BYTES,
+        )
+    reader = SourceReader(tree, files, scope, limits)
     for part in plan.excerpts:
         read = await reader.read_lines(part.path, part.start, part.end)
         if read.status != "ok":
