@@ -5,6 +5,7 @@ requires-python = ">=3.15"
 dependencies = [
     "pydantic>=2.14.4",
     "pymongo>=4.20.3",
+    "temporalio>=1.38.0",
 ]
 
 [build-system]

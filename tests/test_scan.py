@@ -11,10 +11,11 @@ from codesec.domain import (
     ScanConfig,
     ScanRef,
     ScanRequest,
+    interrupt,
     link_document,
     transition,
 )
-from examples.scan import inventory, register
+from codesec.fixtures import inventory, register
 
 REQUESTED = datetime(2026, 12, 20, 3, tzinfo=UTC)
 STARTED = REQUESTED + timedelta(seconds=3)
@@ -90,10 +91,20 @@ def test_terminal_scans_preserve_links_and_reject_changes(
     terminal = transition(before, outcome, FINISHED)
     assert terminal.documents == before.documents
     assert terminal.state == outcome
+    assert interrupt(terminal, FINISHED + timedelta(seconds=1)) == terminal
     with pytest.raises(ValueError, match="Cannot transition"):
         transition(terminal, "running", FINISHED)
     with pytest.raises(ValueError, match="Only a running scan"):
         link_document(terminal, register(queued.run_id, "D-2", ()).ref)
+
+
+def test_interruption_uses_committed_links(queued: Scan) -> None:
+    assert interrupt(queued, FINISHED).state == "skipped"
+    running = transition(queued, "running", STARTED)
+    assert interrupt(running, FINISHED).state == "failed"
+    saved = register(queued.run_id, "D-1", ()).ref
+    partial = interrupt(link_document(running, saved), FINISHED)
+    assert partial.state == "partial" and partial.documents == (saved,)
 
 
 def test_scan_must_start_before_producing_output(queued: Scan) -> None:

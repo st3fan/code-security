@@ -11,7 +11,7 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and run th
 
 ```sh
 uv sync --locked
-uv run --locked python -c 'from examples.scan import inventory; print(inventory("example", "D-1", ("orders.py", "README.md")).model_dump_json())'
+uv run --locked python -c 'from codesec.fixtures import inventory; print(inventory("example", "D-1", ("orders.py", "README.md")).model_dump_json())'
 ```
 
 The inventory step returns its document reference and sorted paths. To compose the steps, run:
@@ -41,9 +41,32 @@ uv run --locked python -m examples.mongo_scan --read RUN_ID
 
 Run `uv run --locked pytest` for offline tests. With MongoDB running, `uv run --locked pytest integration/test_storage.py` also exercises rollback, concurrent writes and retries after a lost acknowledgment. Each integration test creates and drops its own `codesec_test_…` database.
 
+## Run the same fixture through Temporal
+
+Start the [local services](#local-development) and the scripted worker in one terminal:
+
+```sh
+docker compose up -d --wait
+uv run --locked python -m examples.temporal_scan worker
+```
+
+In a second terminal, submit a scan with the [Python client](examples/temporal_scan.py):
+
+```sh
+uv run --locked python -m examples.temporal_scan submit
+```
+
+The client passes a [typed request](backend/codesec/fixtures.py) for `demo/orders` and a full scan to `submit(client, request)`. You can pass another `ScanRequest` with a repository name, pinned commit and scope. The worker only accepts provider `fixture` and model `scripted`. It always produces the same synthetic inventory and empty register. It never reads the repository or calls a model.
+
+Each submission gets a new `review:<runId>` Workflow ID, printed to stderr. The [Workflow](backend/codesec/workflow.py) returns only `{"runId":"…"}` on stdout. Use that ID with `uv run --locked python -m examples.mongo_scan --read RUN_ID` to inspect the scan and its outputs, even after stopping the worker and Temporal.
+
+The [Activities](backend/codesec/activities.py) save each output before returning its reference. A replacement worker can retry an unacknowledged write without duplicating it. On cancellation or failure, MongoDB keeps committed links. A running scan ends `partial` with saved output or `failed` without it. Temporal retains the cancellation or failure status. Already terminal scans stay unchanged.
+
+With both services running, `uv run --locked pytest integration/test_workflow.py` starts isolated workers. The recovery test kills a worker after the inventory commits and waits for Temporal to retry, which takes about 40 seconds.
+
 ## Local development
 
-From the checkout, start the two backing services with Docker and the Compose plugin. [Compose](compose.yaml) starts MongoDB and the Temporal development server, including Temporal's own UI. The Code Security worker, API and review UI are still in design.
+From the checkout, start the two backing services with Docker and the Compose plugin. [Compose](compose.yaml) starts MongoDB and the Temporal development server, including Temporal's own UI. Run the fixture worker separately. The API and review UI are still in design.
 
 ```sh
 docker compose up -d --wait
