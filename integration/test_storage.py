@@ -18,6 +18,10 @@ from codesec.domain import (
     ScanRequest,
 )
 from codesec.fixtures import REQUEST, inventory, register
+from codesec.publication import load_report, publish_review, run_direct, save_assessment
+from codesec.report import ReportDocument
+from codesec.scripted import MODELS, source_for
+from codesec.stages import assess, propose
 from codesec.storage import (
     Database,
     create_scan,
@@ -38,6 +42,68 @@ END = START + timedelta(seconds=10)
 async def start(db: Database, ref: ScanRef = REF) -> None:
     await create_scan(db, ref, REQUEST, START)
     await transition_scan(db, ref, "running", START)
+
+
+async def test_publication_rollback_retry_and_conflict(db: Database) -> None:
+    await start(db)
+    assessment = await assess(source_for(REF, REQUEST), MODELS["assess"])
+    proposal = await propose(assessment)
+    links = await save_assessment(db, REF, assessment)
+    await db.command("collMod", "runs", validator={"state": "running"})
+    with pytest.raises(OperationFailure) as error:
+        await publish_review(db, REF, proposal)
+    assert error.value.code == 121
+    assert (await load_scan(db, REF)).documents == links
+    assert await db.report_entries.count_documents({}) == 1
+    assert await db.project_reviews.count_documents({}) == 0
+    await db.command("collMod", "runs", validator={})
+    assert await publish_review(db, REF, proposal) == REF
+    published = await load_scan(db, REF)
+    assert published.state == "partial" and len(published.documents) == 15
+    assert await publish_review(db, REF, proposal) == REF
+    with pytest.raises(ValueError, match="Conflicting"):
+        await publish_review(
+            db, REF, proposal.model_copy(update={"summary": "Different"})
+        )
+    assert await load_scan(db, REF) == published
+    assert await db.project_reviews.count_documents({}) == 1
+
+
+async def test_fresh_reader_and_repeat_need_no_inference(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await run_direct(db, REF, REQUEST)
+    docs = await load_report(db, REF)
+    with monkeypatch.context() as patch:
+        for key in tuple(MODELS):
+            patch.delitem(MODELS, key)
+        assert await run_direct(db, REF, REQUEST) == REF
+    output = await asyncio.to_thread(
+        subprocess.check_output,
+        [
+            sys.executable,
+            "-m",
+            "examples.mongo_scan",
+            "--database",
+            db.name,
+            "--review",
+            "--read",
+            REF.run_id,
+        ],
+        timeout=20,
+    )
+    assert (
+        tuple(ReportDocument.model_validate_json(line) for line in output.splitlines())
+        == docs
+    )
+    await db.report_entries.update_one(
+        {"ref.key": "09-executive-summary"}, {"$set": {"content.summary": "Altered"}}
+    )
+    with pytest.raises(ValueError, match="manifest"):
+        await load_report(db, REF)
+    await db.report_entries.delete_one({"ref.key": "10-groups"})
+    with pytest.raises(LookupError, match="Missing"):
+        await load_report(db, REF)
 
 
 async def test_follow_links_in_fresh_process(db: Database) -> None:

@@ -5,12 +5,12 @@ from datetime import UTC, datetime
 from temporalio import activity
 
 from codesec.domain import DocumentRef, ScanRef, ScanRequest
-from codesec.fixtures import Step, fixture_document
+from codesec.publication import publish_review, save_assessment
+from codesec.review import Assessment, ReportProposal
 from codesec.storage import (
     Database,
     create_scan,
     interrupt_scan,
-    store_document,
     transition_scan,
 )
 
@@ -25,12 +25,14 @@ class ScanActivities:
         return await transition_scan(self.db, ref, "running", datetime.now(UTC))
 
     @activity.defn
-    async def save_fixture(self, ref: ScanRef, step: Step) -> DocumentRef:
-        return await store_document(self.db, ref, fixture_document(ref, step))
+    async def save_assessment(
+        self, ref: ScanRef, assessment: Assessment
+    ) -> tuple[DocumentRef, ...]:
+        return await save_assessment(self.db, ref, assessment)
 
     @activity.defn
-    async def complete_scan(self, ref: ScanRef) -> ScanRef:
-        return await transition_scan(self.db, ref, "complete", datetime.now(UTC))
+    async def publish_review(self, ref: ScanRef, proposal: ReportProposal) -> ScanRef:
+        return await publish_review(self.db, ref, proposal)
 
     @activity.defn
     async def record_interruption(self, ref: ScanRef, request: ScanRequest) -> None:

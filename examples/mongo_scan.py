@@ -31,11 +31,21 @@ async def write_example(db: Database) -> ScanRef:
     return await transition_scan(db, ref, "complete", datetime.now(UTC))
 
 
-async def main(database: str, read: str | None) -> None:
+async def main(database: str, read: str | None, review: bool) -> None:
     async with AsyncMongoClient[Record](
         MONGO_URI, serverSelectionTimeoutMS=5000
     ) as client:
         db = client[database]
+        if review:
+            from codesec.publication import load_report, run_direct
+
+            if read is None:
+                ref = await run_direct(db, ScanRef(run_id=uuid4().hex), REQUEST)
+                print(ref.model_dump_json())
+            else:
+                for doc in await load_report(db, ScanRef(run_id=read)):
+                    print(doc.model_dump_json())
+            return
         if read is None:
             print((await write_example(db)).model_dump_json())
             return
@@ -50,5 +60,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database", default="codesec_example")
     parser.add_argument("--read", metavar="RUN_ID")
+    parser.add_argument("--review", action="store_true")
     args = parser.parse_args()
-    asyncio.run(main(args.database, args.read))
+    asyncio.run(main(args.database, args.read, args.review))

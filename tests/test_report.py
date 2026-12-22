@@ -1,0 +1,117 @@
+import pytest
+
+from codesec.report import (
+    Backlog,
+    Index,
+    Progress,
+    Reconciliation,
+    ReportDocument,
+    Summary,
+    Validation,
+    reconcile,
+    validate_documents,
+)
+from codesec.review import (
+    Assessment,
+    Classified,
+    Consolidated,
+    ConsolidationDraft,
+    Observations,
+    ReportProposal,
+)
+from codesec.scripted import DRAFT, MODELS, SOURCE, unassessed
+from codesec.stages import assess, propose
+
+
+def empty(assessment: Assessment) -> ReportProposal:
+    observations = Observations(assessment=assessment, items=(), exclusions=())
+    return ReportProposal(
+        consolidated=Consolidated(
+            classified=Classified(observations=observations, ratings=()),
+            proposal=ConsolidationDraft(groups=(), relationships=()),
+        ),
+        summary="No actions proposed.",
+        recommendations=(),
+    )
+
+
+@pytest.mark.parametrize("outcome", ["complete", "partial", "failed"])
+def test_empty_actions_do_not_decide_coverage(outcome: str) -> None:
+    source = SOURCE
+    sections = DRAFT.sections
+    if outcome == "complete":
+        source = SOURCE.model_copy(update={"missing": ()})
+        sections = tuple(
+            s.model_copy(update={"evidence_ids": ("E1",)}) for s in sections
+        )
+    elif outcome == "failed":
+        source = SOURCE.model_copy(update={"evidence": ()})
+        sections = tuple(unassessed(s.chapter, "No input supplied.") for s in sections)
+    assessment = Assessment(source=source, sections=sections, register_entries=())
+    proposal = ReportProposal.model_validate_json(empty(assessment).model_dump_json())
+    docs = reconcile(assessment, proposal)
+    assert len(docs) == len({d.ref.key for d in docs}) == 15
+    by_key = {d.ref.key: d.content for d in docs}
+    assert by_key["08-recommendations"] == Backlog(recommendations=())
+    assert by_key["11-observation-index"] == Index(items=(), relationships=())
+    assert by_key["12-reconciliation"] == Reconciliation(rows=())
+    summary = by_key["09-executive-summary"]
+    assert isinstance(summary, Summary) and summary.observations == 0
+    progress = by_key["00-progress"]
+    assert isinstance(progress, Progress) and progress.outcome == outcome
+    assert progress.missing == source.missing
+    assert bool(progress.next_step) == (outcome != "complete")
+
+
+@pytest.mark.asyncio
+async def test_recheck_saved_proposal_against_independent_register() -> None:
+    original = await assess(SOURCE, MODELS["assess"])
+    omitted = Assessment(source=SOURCE, sections=original.sections, register_entries=())
+    with pytest.raises(ValueError, match="REG-001"):
+        reconcile(original, empty(omitted))
+    proposal = await propose(original)
+    docs = reconcile(original, proposal)
+    assert (
+        reconcile(
+            Assessment.model_validate_json(original.model_dump_json()),
+            ReportProposal.model_validate_json(proposal.model_dump_json()),
+        )
+        == docs
+    )
+    checks = validate_documents(original, docs[:-1])
+    assert docs[-1].content == checks
+    checks.require_pass()
+    incomplete = validate_documents(original, docs[1:-1])
+    assert [check.result for check in incomplete.checks] == [
+        "fail",
+        "unchecked",
+        "unchecked",
+    ]
+    with pytest.raises(ValueError, match="Missing"):
+        Validation(checks=checks.checks[:-1]).require_pass()
+    with pytest.raises(ValueError, match="unchecked"):
+        Validation(checks=(checks.checks[0], *incomplete.checks[1:])).require_pass()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("defect", ["total", "breakdown", "link", "row", "gap"])
+async def test_well_formed_records_can_still_fail_validation(defect: str) -> None:
+    assessment = await assess(SOURCE, MODELS["assess"])
+    docs = reconcile(assessment, await propose(assessment))
+    values = {d.ref.key: d.model_dump(mode="json") for d in docs[:-1]}
+    if defect == "total":
+        values["09-executive-summary"]["content"]["observations"] = 2
+    elif defect == "breakdown":
+        values["09-executive-summary"]["content"]["breakdown"][0]["count"] = 2
+    elif defect == "link":
+        values["11-observation-index"]["content"]["items"][0]["dependsOn"] = ["OBS-404"]
+    elif defect == "row":
+        values["12-reconciliation"]["content"]["rows"] = []
+    else:
+        values["00-progress"]["content"]["missing"] = []
+    changed = tuple(ReportDocument.model_validate(v) for v in values.values())
+    checks = validate_documents(assessment, changed)
+    expected = "completeness" if defect in ("row", "gap") else "integrity"
+    assert [c.category for c in checks.checks if c.result == "fail"] == [expected]
+    with pytest.raises(ValueError, match=expected):
+        checks.require_pass()

@@ -255,6 +255,48 @@ class Consolidated(ScanValue):
         return self
 
 
+class CanonicalSet(ScanValue):
+    assessment: Assessment
+    exclusions: tuple[Exclusion, ...]
+    items: tuple[Observation, ...]
+    ratings: tuple[Rating, ...]
+    groups: tuple[GroupProposal, ...]
+    relationships: tuple[Relationship, ...]
+
+
+def canonical_set(stage: Consolidated) -> CanonicalSet:
+    observations = stage.classified.observations
+    aliases = stage.aliases
+    canonical: dict[str, Observation] = {}
+    for item in observations.items:
+        if item.id not in aliases:
+            canonical[item.id] = item
+            continue
+        original = canonical[aliases[item.id]]
+        canonical[original.id] = Observation(
+            **original.model_dump(
+                exclude={"register_ids", "limitations", "mitigations"}
+            ),
+            register_ids=tuple(
+                dict.fromkeys(original.register_ids + item.register_ids)
+            ),
+            limitations=tuple(dict.fromkeys(original.limitations + item.limitations)),
+            mitigations=tuple(dict.fromkeys(original.mitigations + item.mitigations)),
+        )
+    return CanonicalSet(
+        assessment=observations.assessment,
+        exclusions=observations.exclusions,
+        items=tuple(canonical.values()),
+        ratings=tuple(
+            r for r in stage.classified.ratings if r.observation_id not in aliases
+        ),
+        groups=stage.proposal.groups,
+        relationships=tuple(
+            r for r in stage.proposal.relationships if r.kind != "duplicate-of"
+        ),
+    )
+
+
 class Recommendation(ScanValue):
     observation_id: Identifier
     next_step: Text
