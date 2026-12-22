@@ -17,11 +17,13 @@ The command prints a JSON `Pin` with the public GitHub repository ID, full commi
 
 The reader uses anonymous HTTPS by default. For a higher [GitHub REST quota](docs/10-operations-and-evaluation.md), set `CODESEC_GITHUB_TOKEN` in the worker or standalone reader’s secret environment. Use a fine-grained token limited to **public repositories (read-only)**. The reader sends it only to `api.github.com` for repository, commit and tree lookups. It ignores `GH_TOKEN` and `GITHUB_TOKEN`, rejects non-public repositories and stops on authentication failure. Raw file downloads stay anonymous.
 
-The reader checks each regular file against the committed Git blob ID. It never checks out or runs project files. Links, submodules and unavailable content retain their paths without bytes. The small-project limits are 60 seconds, 10,000 tree entries, 128 file requests, 256 KiB per file and 4 MiB of file content. Truncated trees fail. A pin identifies the revision, not coverage. No model, database or worker is needed.
+The reader checks every file used as evidence against its committed Git blob ID. It never checks out or runs project files. The small-project limits are 60 seconds, 10,000 tree entries, 128 file requests and 4 MiB of file content across the snapshot. Truncated trees fail. A pin identifies the revision, not coverage. No model, database or worker is needed.
 
 Add `--inventory` to print the sorted path list with its policy, Git object IDs and selection reasons. For an offline example with a mixed synthetic tree, run `uv run --locked python -m examples.inventory`.
 
-The `regular-utf8-v1` policy admits regular UTF-8 text, including tests, documentation, manifests, workflows and deployment configuration. It excludes symlinks, submodules and binary files containing NUL. Oversized, unavailable and undecodable files remain gaps. **Eligible** means available to read. It does not imply a review occurred. Planning fails if no eligible files remain.
+The `regular-utf8-v2` policy includes UTF-8 text without NUL bytes by default, regardless of its name or MIME type. This includes large lockfiles, generated text and SVG. For other content, the reader uses `puremagic` signatures to identify binary media. Binary files, symlinks and submodules stay in the inventory as exclusions. Unavailable files, text that cannot fit and undecodable files without a clear binary signature remain coverage gaps. **Eligible** means available to read. It does not imply a review occurred. Planning fails if no eligible files remain.
+
+The reader tries smaller files first. For files larger than 4 KiB, it checks the first 4 KiB and stops early for obvious binary content. If the whole file cannot fit, it requests only that prefix when the remaining limits allow. Samples count toward the snapshot limits and never become review evidence.
 
 ## Try bounded reads offline
 
@@ -204,7 +206,7 @@ print(plan.model_dump_json(indent=2))
 PY
 ```
 
-The plan lists one complete range per nonblank eligible file, sorted by path. Its digest covers the inventory, including blob IDs and gaps. Inspect the content and approve the exact plan before adding it to `HOSTED` in the worker and submitter. Each attempt rebuilds the plan and stops if it differs. The snapshot limits still apply. Empty and whitespace-only files cannot supply evidence and appear as gaps. An oversized image can leave the report **partial** even when every text line was supplied.
+The plan lists one complete range per nonblank eligible file, sorted by path. Its digest covers the selection policy, blob IDs, exclusions and gaps. Regenerate and approve whole-repository plans after a policy change. Inspect the content and approve the exact plan before adding it to `HOSTED` in the worker and submitter. Each attempt rebuilds the plan and stops if it differs. Empty and whitespace-only files cannot supply evidence and appear as gaps. Excluded media does not make a review **partial**.
 
 Whole-repository reads use the approved file and line counts instead of the interactive reader limits. Manual excerpt plans keep their original limits. Neither mode samples or truncates approved evidence.
 

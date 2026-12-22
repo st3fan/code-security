@@ -1,4 +1,5 @@
 import subprocess
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import httpx2
@@ -6,7 +7,8 @@ import pytest
 
 from codesec.domain import Repository
 from codesec.inventory import inventory
-from codesec.snapshot import MAX_BLOB, Pin, snapshot
+from codesec.snapshot import MAX_BYTES, Pin, snapshot
+from examples.inventory import regular
 
 pytestmark = pytest.mark.asyncio
 NAME = "demo/orders"
@@ -70,11 +72,18 @@ async def test_retry_reads_only_committed_blobs(
                     "mode": "100755",
                     "path": "oversize",
                     "sha": blob,
-                    "size": MAX_BLOB + 1,
+                    "size": MAX_BYTES + 1,
                 },
             ]
             return httpx2.Response(
                 200, json={"sha": tree, "tree": entries, "truncated": False}
+            )
+        if url.endswith("/oversize"):
+            assert request.headers["range"] == "bytes=0-4095"
+            return httpx2.Response(
+                206,
+                content=b"x" * 4096,
+                headers={"Content-Range": f"bytes 0-4095/{MAX_BYTES + 1}"},
             )
         assert url == f"https://raw.githubusercontent.com/{NAME}/{original}/docs%20%231"
         return httpx2.Response(200, content=git("show", f"{original}:docs #1").encode())
@@ -90,7 +99,89 @@ async def test_retry_reads_only_committed_blobs(
     retried = await snapshot(NAME, pin, transport=transport)
     assert retried == first
     assert inventory(retried).model_dump_json() == inventory(first).model_dump_json()
-    assert len(calls) == 8 and calls[0] == calls[4]
+    assert len(calls) == 10 and calls[0] == calls[5]
+
+
+@pytest.mark.parametrize("exhaust", ["requests", "bytes"])
+async def test_binary_prefixes_are_not_evidence_or_full_downloads(
+    monkeypatch: pytest.MonkeyPatch,
+    exhaust: str,
+) -> None:
+    monkeypatch.setenv("CODESEC_GITHUB_TOKEN", TOKEN)
+    if exhaust == "requests":
+        monkeypatch.setattr("codesec.snapshot.MAX_READS", 5)
+    # Leave room for exactly four samples in the byte-limited case.
+    size = MAX_BYTES - 4 * 4096 if exhaust == "bytes" else 600_000
+    # The first 4 KiB look like media and end halfway through a UTF-8 character.
+    text = b"GIF89a" + b"x" * 4089 + "é".encode() + b"y" * (size - 4097)
+    source = regular("source", text)
+    sizes = {
+        "media": 500_000,
+        "huge": MAX_BYTES + 1,
+        "failed": MAX_BYTES + 2,
+        "ignored": MAX_BYTES + 3,
+        "exhausted": MAX_BYTES + 4,
+    }
+    tree = "b" * 40
+    calls: list[str] = []
+
+    class Header(httpx2.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"\x89PNG\r\n\x1a\n" + bytes(4088)
+            raise AssertionError("Read beyond the image signature sample")
+
+    def github(request: httpx2.Request) -> httpx2.Response:
+        path = request.url.path
+        if path.endswith(NAME):
+            return httpx2.Response(200, json=META)
+        if "/commits/" in path:
+            return httpx2.Response(
+                200, json={"sha": "a" * 40, "commit": {"tree": {"sha": tree}}}
+            )
+        if "/trees/" in path:
+            entries = [
+                {"path": p, "size": n, "mode": "100644", "sha": "c" * 40}
+                for p, n in sizes.items()
+            ]
+            return httpx2.Response(
+                200,
+                json={
+                    "sha": tree,
+                    "tree": [*entries, source.entry.model_dump()],
+                    "truncated": False,
+                },
+            )
+        assert request.url.host == "raw.githubusercontent.com"
+        assert "authorization" not in request.headers
+        name = path.rsplit("/", 1)[1]
+        calls.append(name)
+        if name == "source":
+            assert "range" not in request.headers
+            return httpx2.Response(200, content=text)
+        if name == "media":
+            return httpx2.Response(200, stream=Header())
+        assert request.headers["range"] == "bytes=0-4095"
+        if name == "failed":
+            return httpx2.Response(503)
+        if name == "huge":
+            return httpx2.Response(
+                206,
+                stream=Header(),
+                headers={"Content-Range": f"bytes 0-4095/{sizes[name]}"},
+            )
+        return httpx2.Response(200, stream=Header())
+
+    result = await snapshot(NAME, "main", transport=httpx2.MockTransport(github))
+    assert calls == ["media", "source", "huge", "failed", "ignored"]
+    assert [f for f in result.files if f.data is not None] == [source]
+    assert {f.path: f.disposition for f in inventory(result).files} == {
+        "media": "image",
+        "source": "eligible",
+        "huge": "image",
+        "failed": "oversized",
+        "ignored": "image",
+        "exhausted": "oversized",
+    }
 
 
 @pytest.mark.parametrize(

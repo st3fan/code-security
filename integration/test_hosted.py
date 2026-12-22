@@ -30,7 +30,7 @@ from codesec.publication import load_report
 from codesec.report import Register
 from codesec.review import Observations, OutputRule
 from codesec.scripted import CHECK, DRAFT, MODELS, RATING
-from codesec.snapshot import MAX_BLOB, Entry, File, Pin, Snapshot
+from codesec.snapshot import Pin, Snapshot
 from codesec.storage import Database, create_scan, load_scan
 from examples.hosted import submit, worker
 from examples.inventory import regular
@@ -274,10 +274,7 @@ def whole_job(provider: Double, monkeypatch: pytest.MonkeyPatch) -> Job:
         regular("empty", b""),
         regular("blank", b" \n"),
         regular("image", b"\x00"),
-        File(
-            Entry(path="header.png", mode="100644", size=MAX_BLOB + 1, sha="a" * 40),
-            None,
-        ),
+        regular("header.png", b"\x89PNG\r\n\x1a\n" + bytes(606_000)),
     )
     monkeypatch.setattr(f"{__name__}.FILES", files)
     budget = Budget(requests=6, input_tokens=262144, output_tokens=8192, seconds=600)
@@ -306,7 +303,6 @@ async def test_full_text_survives_all_stages_and_publication(
     assert source.missing == (
         "blank: empty or whitespace only",
         "empty: empty or whitespace only",
-        "header.png: oversized",
     )
     assert source.provenance
     assert [c.extent for c in source.provenance.citations] == ["file"] * 3
@@ -324,7 +320,7 @@ async def test_full_text_survives_all_stages_and_publication(
         for key in ("observations", "assessment", "source"):
             data = data.get(key, data)
         assert data["evidence"] == [e.model_dump() for e in source.evidence]
-        assert data["coverageGaps"] == 3
+        assert data["coverageGaps"] == 2
         assert b"header.png" not in request.content
 
 
@@ -334,7 +330,7 @@ async def test_development_preserves_large_inputs_and_corrects_each_stage(
 ) -> None:
     files = (
         regular("a.txt", b"policy\n" * 22000),
-        regular("b.txt", b"checks\n" * 21000),
+        regular("uv.lock", b"version = '1.2.3'\n" * 18000),
     )
     monkeypatch.setattr(f"{__name__}.FILES", files)
     plan = whole_repository_plan(Snapshot(PIN, files), "development")
@@ -364,10 +360,17 @@ async def test_development_preserves_large_inputs_and_corrects_each_stage(
         payload = json.loads(data["messages"][-1]["content"])
         for field in ("observations", "assessment", "source"):
             payload = payload.get(field, payload)
+        assert payload["coverageGaps"] == 0
         assert {
             e["path"]: e["excerpt"].encode() + b"\n" for e in payload["evidence"]
         } == {f.entry.path: f.data for f in files}
-    assert len(await load_report(db, ref)) == 15
+    docs = await load_report(db, ref)
+    assert len(docs) == 15
+    register = docs[7].content
+    assert isinstance(register, Register) and register.source.provenance
+    span = register.source.provenance.reads.spans[1]
+    assert (span.path, span.start, span.end) == ("uv.lock", 1, 18000)
+    assert register.source.provenance.citations[1].extent == "file"
 
 
 async def test_development_replacement_worker_keeps_correction_count(
