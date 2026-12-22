@@ -1,6 +1,7 @@
-"""Bounded, anonymous GitHub reads. Never materialize a working tree."""
+"""Bounded, public GitHub reads. Never materialize a working tree."""
 
 import asyncio
+import os
 import re
 from dataclasses import dataclass, field
 from hashlib import sha1
@@ -80,7 +81,18 @@ class Snapshot:
 
 
 async def _get(client: httpx2.AsyncClient, url: str, limit: int) -> bytes:
-    async with client.stream("GET", url) as response:
+    # The same client also reads raw files, which must remain anonymous.
+    token = (
+        os.getenv("CODESEC_GITHUB_TOKEN")
+        if url.startswith("https://api.github.com/repos/")
+        else None
+    )
+    if token and not re.fullmatch(r"[!-~]+", token):
+        raise ValueError("Invalid GitHub token format")
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    async with client.stream("GET", url, headers=headers) as response:
+        if not response.is_success:
+            response.request.headers.pop("Authorization", None)
         response.raise_for_status()
         if response.headers.get("content-encoding", "identity") != "identity":
             raise ValueError("Unexpected response encoding")
@@ -89,6 +101,8 @@ async def _get(client: httpx2.AsyncClient, url: str, limit: int) -> bytes:
             if len(data) + len(chunk) > limit:
                 raise ValueError("GitHub response exceeds the size limit")
             data.extend(chunk)
+        if token and token.encode() in data:
+            raise ValueError("GitHub response contains credentials")
         return bytes(data)
 
 

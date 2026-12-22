@@ -33,13 +33,13 @@ The service keeps review results local. G10 defines the [shared contract tests](
 | **G6 · Comparable coverage** | **Decided for v1.** Require [explicit verification](06-agent-led-security-review.md#how-the-agent-verifies-a-fix) in a later comparable full scan and [human confirmation](09-web-interface-and-api.md#confirming-a-verified-fix). | **Verification pending.** Reject R-92 and silence. R-94 enables human confirmation. |
 | **G7 · Supporting evidence** | **Decided for v1.** Link [each factual claim](02-projects-evidence-and-findings.md#code-evidence-for-every-claim) to current project code at a line, function, section or file. | **Verification pending.** Swap citations. Reject unsupported delivery. Keep only C1 current on R-92. |
 | **G8 · Review completion** | **Decided for v1.** The backend counts [required units](06-agent-led-security-review.md#how-the-backend-determines-completion) once. Produce the [standard documents](12-standard-review-documents.md) independently of finding count. Pending human decisions do not delay completion. | **Verification pending.** Replay a result. Check [3 of 4 on R-92](09-web-interface-and-api.md#reading-coverage-from-the-api), full success, total failure and a legitimate skip. Test report completeness separately. |
-| **G9 · Public repositories** | **Decided for v1.** Require [public access](02-projects-evidence-and-findings.md#from-a-public-repository-to-a-citation) for both repository modes. No repository credentials. | **Verification pending.** Reject a mixed list. Change visibility before retry. Verify a gap and unchanged history. |
+| **G9 · Public repositories** | **Decided for v1.** Require [public access](02-projects-evidence-and-findings.md#from-a-public-repository-to-a-citation) for both repository modes, even with a host token for REST quota. | **Verification pending.** Reject a mixed list. Change visibility before retry. Verify a gap and unchanged history. |
 
 ### G9 / A simpler boundary for v1
 
 **Eligibility.** Use GitHub visibility for both primary and supporting code. A public repository qualifies without a license classification step. The [local checkout](03-architecture-and-standalone-review.md#local-inputs-and-report-files) follows the same rule. Private and internal repositories remain outside scope.
 
-**Source handling.** Use anonymous reads and ordinary working files. Keep pinned citations for evidence. Leave out private repository onboarding, token management, a source archive and configurable source retention.
+**Source handling.** Download files anonymously. Allow an optional [public-read token](07-public-repositories-and-local-review-data.md#what-stays-local) for REST metadata only. Keep pinned citations for evidence. Leave out private repository onboarding, in-app token management, a source archive and configurable source retention.
 
 **Local results.** A public project can still have an unpublished finding or a private threat model. Keep reports, assumptions and reviewer notes local. Leave the existing read-only and no-execution rules in place.
 
