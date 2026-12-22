@@ -58,7 +58,16 @@ class _StageModel(DeepSeekResponsesModel):
         if output is None:
             raise ProviderFailure("Expected native structured output")
         schema = deepcopy(output.json_schema)
-        if self.ids:
+        if "ratings" in schema["properties"]:
+            schema["properties"]["ratings"] = {
+                "type": "object",
+                "properties": {
+                    key: {"$ref": "#/$defs/RatingDraft"} for key in self.ids
+                },
+                "required": self.ids,
+                "additionalProperties": False,
+            }
+        elif self.ids:
             schema["$defs"]["Identifier"] = {"type": "string", "enum": self.ids}
         else:
             # No register entries or observations: only empty lists are valid.
@@ -225,6 +234,8 @@ class DeepSeekCall:
                 if self.usage is None or key in result.output.model_dump_json():
                     raise ProviderFailure()
                 return result.output
+        except RejectedOutput:
+            raise
         except OutputRetriesExceeded as exc:
             if self.usage is not None and exc.last_cause == "validation_error":
                 raise RejectedOutput(OutputRule.SCHEMA) from None

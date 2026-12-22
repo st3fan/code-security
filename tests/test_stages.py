@@ -110,18 +110,23 @@ async def test_resume_each_stage_with_only_saved_records() -> None:
         record(decisions, requests),
     )
     ratings = ClassificationDraft(
-        ratings=(
-            RATING,
-            RATING.model_copy(update={"observation_id": "OBS-002"}),
-            RATING.model_copy(
-                update={"observation_id": "OBS-003", "type": "documentation-gap"}
+        ratings={
+            "OBS-003": RATING.model_copy(
+                update={"type": "documentation-gap", "effort": "large"}
             ),
-        )
+            "OBS-002": RATING.model_copy(update={"confidence": "low"}),
+            "OBS-001": RATING,
+        }
     )
     classified = await classify(
         Observations.model_validate_json(observations.model_dump_json()),
         record(ratings, requests),
     )
+    assert [(r.observation_id, r.confidence, r.effort) for r in classified.ratings] == [
+        ("OBS-001", "high", "small"),
+        ("OBS-002", "low", "small"),
+        ("OBS-003", "high", "large"),
+    ]
     grouping = ConsolidationDraft(
         relationships=(
             Relationship(
@@ -240,7 +245,7 @@ async def test_no_actions_preserves_limitations_and_test_gaps() -> None:
     observations = await observe(
         assessment, scripted(ObservationDraft(decisions=(), exclusions=(exclusion,)))
     )
-    classified = await classify(observations, scripted(ClassificationDraft(ratings=())))
+    classified = await classify(observations, scripted(ClassificationDraft(ratings={})))
     grouped = await consolidate(
         classified, scripted(ConsolidationDraft(relationships=(), groups=()))
     )
@@ -315,12 +320,8 @@ async def test_incomplete_or_forged_handoffs_fail() -> None:
     observations = await observe(
         assessment, scripted(ObservationDraft(decisions=(CHECK,), exclusions=()))
     )
-    for ratings in (
-        (),
-        (RATING, RATING),
-        (RATING.model_copy(update={"observation_id": "OBS-999"}),),
-    ):
-        with pytest.raises(ValidationError):
+    for ratings in ({}, {"OBS-999": RATING}, {"OBS-001": RATING, "OBS-999": RATING}):
+        with pytest.raises(ValueError, match="one rating"):
             await classify(observations, scripted(ClassificationDraft(ratings=ratings)))
     forged = DRAFT.model_dump(mode="json")
     forged["concerns"][0]["id"] = "REG-999"

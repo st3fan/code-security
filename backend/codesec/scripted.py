@@ -14,7 +14,7 @@ from codesec.review import (
     Evidence,
     Limitation,
     ObservationDraft,
-    Rating,
+    RatingDraft,
     Recommendation,
     ReportDraft,
     ReviewInput,
@@ -108,8 +108,7 @@ CHECK = Decision(
     recommendation="Add an omission check.",
     verification="The checklist explicitly checks for absence of email.",
 )
-RATING = Rating(
-    observation_id="OBS-001",
+RATING = RatingDraft(
     type="test-coverage-gap",
     area="Exports",
     severity="informational",
@@ -133,7 +132,7 @@ def scripted(draft: ScanValue) -> TestModel:
 MODELS = {
     "assess": scripted(DRAFT),
     "observe": scripted(ObservationDraft(decisions=(CHECK,), exclusions=())),
-    "classify": scripted(ClassificationDraft(ratings=(RATING,))),
+    "classify": scripted(ClassificationDraft(ratings={"OBS-001": RATING})),
     "consolidate": scripted(ConsolidationDraft(relationships=(), groups=())),
     "report": scripted(
         ReportDraft(
