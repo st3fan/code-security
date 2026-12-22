@@ -10,10 +10,11 @@ from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
 from temporalio import activity
 from temporalio.client import Client, WorkflowFailureError
 
+from codesec import projects
 from codesec.api import Review, app, database
-from codesec.deepseek import ProviderFailure
 from codesec.domain import Repository, ScanRef
 from codesec.hosted import HostedSteps
+from codesec.inference import ProviderFailure
 from codesec.projects import (
     HOSTED,
     STAGES,
@@ -681,9 +682,20 @@ async def test_lost_correction_is_not_repeated_on_redelivery(
     assert state.attempts[1].usage is None and state.completed == 0
 
 
-@pytest.mark.parametrize("change", ["private", "revoked"])
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("private", "Source"),
+        ("revoked", "approval changed"),
+        ("model", "original worker"),
+    ],
+)
 async def test_correction_rechecks_source_and_approval(
-    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, change: str
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+    reason: str,
 ) -> None:
     job = with_spares(monkeypatch)
     provider.outputs.insert(0, {})
@@ -693,7 +705,14 @@ async def test_correction_rechecks_source_and_approval(
         if provider.requests and request.url.path == f"/repos/{PIN.repository.name}":
             if change == "private":
                 return httpx2.Response(200, json={**response.json(), "private": True})
-            monkeypatch.delitem(HOSTED, JOB.project)
+            if change == "model":
+                monkeypatch.setattr(
+                    projects,
+                    "DEVELOPMENT_MODEL",
+                    PLAN.selection._replace(protocol="responses"),
+                )
+            else:
+                monkeypatch.delitem(HOSTED, JOB.project)
         return response
 
     steps = HostedSteps(
@@ -701,7 +720,6 @@ async def test_correction_rechecks_source_and_approval(
         github=httpx2.MockTransport(changed),
         provider=httpx2.MockTransport(provider.respond),
     )
-    reason = "Source" if change == "private" else "approval changed"
     with pytest.raises(ProviderFailure, match=reason):
         await steps.run(REF, job)
     state = await execution(db, REF)

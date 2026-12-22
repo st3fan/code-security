@@ -1,7 +1,7 @@
 """Immutable inputs, references and lifecycle rules for one scan."""
 
 from datetime import datetime
-from typing import Annotated, Literal, Self
+from typing import Annotated, Literal, NamedTuple, Self
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from pydantic.alias_generators import to_camel
@@ -35,6 +35,20 @@ class ScanConfig(ScanValue):
     scope: Literal["full", "changed"]
     provider: Identifier
     model: str = Field(pattern=r"^\S+$")
+
+
+type HostedProvider = Literal["deepseek"]
+type HostedModel = Literal["deepseek-flash"]
+type HostedProtocol = Literal["responses", "beta-strict"]
+
+
+class ModelSelection(NamedTuple):
+    provider: HostedProvider
+    model: HostedModel
+    protocol: HostedProtocol
+
+
+DEEPSEEK_FLASH = ModelSelection("deepseek", "deepseek-flash", "beta-strict")
 
 
 class ScanRequest(ScanValue):

@@ -7,8 +7,8 @@ import httpx2
 from pydantic import ValidationError
 
 from codesec.citations import ReadContext
-from codesec.deepseek import DeepSeekCall, ProviderFailure
 from codesec.domain import ScanRef, ScanValue
+from codesec.inference import HostedCall, ProviderFailure, check_selection
 from codesec.inventory import inventory
 from codesec.projects import (
     HOSTED,
@@ -77,7 +77,7 @@ async def read_approved(
     return ReadContext(tree, files, scope, reader.log)
 
 
-async def _generate(stage: Stage, previous: object, model: DeepSeekCall) -> ScanValue:
+async def _generate(stage: Stage, previous: object, model: HostedCall) -> ScanValue:
     match stage:
         case "assess":
             return await assess(model.source, model)
@@ -131,8 +131,7 @@ class HostedSteps:
         if HOSTED.get(job.project) != job.plan:
             raise ValueError("No matching hosted review approval")
         plan = job.plan
-        if plan.protocol != "beta-strict":
-            raise ProviderFailure("Legacy review requires its original worker")
+        check_selection(plan)
         simulated = self.provider is not None
         runs = self.db.hosted_runs
         key = {"_id": ref.run_id}
@@ -237,7 +236,7 @@ class HostedSteps:
             context = await read_approved(ref, plan, self.github)
             if HOSTED.get(job.project) != plan:
                 raise ProviderFailure("Hosted review approval changed")
-            model = DeepSeekCall(plan, context, self.provider, correction=correction)
+            model = HostedCall(plan, context, self.provider, correction=correction)
             # Claim this exact slot before I/O, including on Activity redelivery.
             reserved = await runs.update_one(
                 {**key, f"attempts.{slot}": {"$exists": False}},

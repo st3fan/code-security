@@ -1,5 +1,6 @@
 import pytest
 
+from codesec import projects
 from codesec.projects import (
     HELLO_WEB,
     Budget,
@@ -23,6 +24,20 @@ def test_hosted_budget_only_checks_cost_with_an_explicit_ceiling() -> None:
     assert Budget.model_validate(priced).model_dump() == priced
     with pytest.raises(ValueError, match="exceed the spend ceiling"):
         Budget.model_validate({**priced, "maxMicrousd": 288691})
+
+
+def test_plan_freezes_local_model_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    tree = Snapshot(HELLO_WEB, (regular("README.md", b"test"),))
+    plan = whole_repository_plan(tree, "development")
+    assert plan.selection == ("deepseek", "deepseek-flash", "beta-strict")
+    saved = plan.model_dump_json()
+    changed = plan.selection._replace(protocol="responses")
+    monkeypatch.setattr(projects, "DEVELOPMENT_MODEL", changed)
+    assert whole_repository_plan(tree, "development").selection == changed
+    assert HostedPlan.model_validate_json(saved).selection == plan.selection
+    for field in ("provider", "model", "protocol", "baseUrl", "fallback"):
+        with pytest.raises(ValueError, match=field):
+            HostedPlan.model_validate({**plan.model_dump(), field: "unapproved"})
 
 
 def test_development_requires_an_explicit_choice() -> None:

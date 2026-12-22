@@ -10,8 +10,8 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import OutputContext
 from temporalio.common import RetryPolicy
 
-from codesec.deepseek import DeepSeekCall
 from codesec.domain import ScanValue
+from codesec.inference import HostedCall
 from codesec.review import (
     Assessment,
     AssessmentDraft,
@@ -31,7 +31,7 @@ from codesec.review import (
 )
 from codesec.scripted import MODELS
 
-type StageModel = TestModel | FunctionModel | DeepSeekCall
+type StageModel = TestModel | FunctionModel | HostedCall
 
 
 async def _check_keys(
@@ -77,7 +77,7 @@ async def _propose[T: ScanValue](
     output: type[T],
 ) -> T:
     if source.request.config.provider != "fixture":
-        if not isinstance(model, DeepSeekCall):
+        if not isinstance(model, HostedCall):
             raise TypeError("Hosted reviews cannot use scripted responses")
         return await model.generate(agent, inputs, task, output)
     if not isinstance(model, (TestModel, FunctionModel)):
