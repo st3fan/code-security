@@ -164,6 +164,31 @@ The [fixed project list](backend/codesec/projects.py) includes [st3fan/hello-web
 
 A hosted entry requires a public repository pin, exact inclusive line ranges, provider, model and per-run budget. Review the excerpts for sensitive content before approving them. Each stage rechecks the pin and sends the chosen paths, line numbers and text, the gap count, knowledge base status and relevant prior proposals. The inventory, read log, run ID and other filenames stay local.
 
+### Plan a whole-repository review
+
+Generate the plan from a pinned snapshot instead of hand-picking excerpts. This example reads public GitHub files and prints the inventory and proposed plan locally. It does not register a project or contact DeepSeek.
+
+```sh
+uv run --locked python - <<'PY'
+import asyncio
+from codesec.inventory import inventory
+from codesec.projects import OMLX_GATEWAY, Budget, whole_repository_plan
+from codesec.snapshot import snapshot
+
+tree = asyncio.run(snapshot(OMLX_GATEWAY.repository.name, OMLX_GATEWAY))
+budget = Budget(requests=6, input_tokens=262144, output_tokens=8192, seconds=600)
+plan = whole_repository_plan(tree, budget)
+print(inventory(tree).model_dump_json(indent=2))
+print(plan.model_dump_json(indent=2))
+PY
+```
+
+The plan lists one complete range per nonblank eligible file, sorted by path. Its digest covers the inventory, including blob IDs and gaps. Inspect the content and approve the exact plan before adding it to `HOSTED` in the worker and submitter. Each attempt rebuilds the plan and stops if it differs. The snapshot limits still apply. Empty and whitespace-only files cannot supply evidence and appear as gaps. An oversized image can leave the report **partial** even when every text line was supplied.
+
+Whole-repository reads use the approved file and line counts instead of the interactive reader limits. Manual excerpt plans keep their original limits. The entire request, including the schema and prior stage context, must fit the approved input budget (at most 262,144). The adapter counts each serialized byte as one token plus 1,024 for framing. It stops before sending an oversized request and never substitutes a sample.
+
+### Run an approved hosted review
+
 The [DeepSeek adapter](backend/codesec/deepseek.py) uses Pydantic AI's `NativeOutput` with a strict JSON Schema on the [Responses API](https://api-docs.deepseek.com/api/create-response). Each stage lists the IDs the model can reference: evidence for assessment, register entries for observation, observations for classification and consolidation, and only canonical observations for reporting. Python still rejects inconsistent proposals, such as an observation linked to itself.
 
 Classification and consolidation use the observations, register and cited excerpts without repeating chapter prose. Reporting gets the chapters back to summarize strengths and gaps. Consolidation and reporting receive the structured ratings without the earlier model’s rationale. MongoDB keeps the full records. If a request still exceeds the budget, the runner stops rather than truncating evidence.

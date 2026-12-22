@@ -121,7 +121,14 @@ class DeepSeekCall:
             for part, span in zip(plan.excerpts, spans, strict=True)
         ):
             raise ValueError("Read outside the approved excerpts")
-        refs = tuple(Citation(id=f"E{i}", span_id=s.id) for i, s in enumerate(spans, 1))
+        refs = tuple(
+            Citation(
+                id=f"E{i}",
+                span_id=s.id,
+                extent="file" if plan.whole_repository_digest is not None else "lines",
+            )
+            for i, s in enumerate(spans, 1)
+        )
         self.plan = plan
         self.source = verify_citations(context, plan.request, refs)
         self.transport = transport

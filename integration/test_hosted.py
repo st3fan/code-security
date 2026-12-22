@@ -24,12 +24,13 @@ from codesec.projects import (
     Stage,
     Usage,
     execution,
+    whole_repository_plan,
 )
 from codesec.publication import load_report
 from codesec.report import Register
 from codesec.review import Observations, OutputRule
 from codesec.scripted import CHECK, DRAFT, MODELS, RATING
-from codesec.snapshot import Pin
+from codesec.snapshot import MAX_BLOB, Entry, File, Pin, Snapshot
 from codesec.storage import Database, create_scan, load_scan
 from examples.hosted import submit, worker
 from examples.inventory import regular
@@ -176,6 +177,109 @@ def provider(monkeypatch: pytest.MonkeyPatch) -> Double:
     monkeypatch.setenv("LLM_MODEL", PLAN.model)
     monkeypatch.setenv("LLM_API_KEY", SECRET)
     return Double()
+
+
+@pytest.fixture
+def whole_job(provider: Double, monkeypatch: pytest.MonkeyPatch) -> Job:
+    files = (
+        regular("tests/gateway.rs", b"check behavior\n" * 1277),
+        regular("Cargo.lock", b"example package and exact dependency version\n" * 1989),
+        regular("README.md", b"Documentation\n" * 1705),
+        regular("empty", b""),
+        regular("blank", b" \n"),
+        regular("image", b"\x00"),
+        File(
+            Entry(path="header.png", mode="100644", size=MAX_BLOB + 1, sha="a" * 40),
+            None,
+        ),
+    )
+    monkeypatch.setattr(f"{__name__}.FILES", files)
+    budget = Budget(requests=6, input_tokens=262144, output_tokens=8192, seconds=600)
+    plan = whole_repository_plan(Snapshot(PIN, files), budget)
+    monkeypatch.setitem(HOSTED, JOB.project, plan)
+    return Job(project=JOB.project, plan=plan)
+
+
+@pytest.mark.parametrize("temporal", [False, True])
+async def test_full_text_survives_all_stages_and_publication(
+    db: Database, provider: Double, whole_job: Job, temporal: bool
+) -> None:
+    steps = provider.steps(db)
+    if temporal:
+        client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
+        async with asyncio.timeout(40), worker(client, steps, db.name):
+            handle = await submit(client, whole_job, db.name)
+            ref = await handle.result()
+        history = (await handle.fetch_history()).events
+        assert all(b"example package" not in e.SerializeToString() for e in history)
+    else:
+        ref = await steps.run(REF, whole_job)
+    register = (await load_report(db, ref))[7].content
+    assert isinstance(register, Register)
+    source = register.source
+    assert source.missing == (
+        "blank: empty or whitespace only",
+        "empty: empty or whitespace only",
+        "header.png: oversized",
+    )
+    assert source.provenance
+    assert [c.extent for c in source.provenance.citations] == ["file"] * 3
+    assert [(s.path, s.start, s.end) for s in source.provenance.reads.spans] == [
+        ("Cargo.lock", 1, 1989),
+        ("README.md", 1, 1705),
+        ("tests/gateway.rs", 1, 1277),
+    ]
+    assert {e.path: e.excerpt.encode() + b"\n" for e in source.evidence} == {
+        f.entry.path: f.data for f in FILES[:3]
+    }
+    assert len(provider.requests) == 5
+    for request in provider.requests:
+        data = json.loads(json.loads(request.content)["input"][0]["content"])
+        for key in ("observations", "assessment", "source"):
+            data = data.get(key, data)
+        assert data["evidence"] == [e.model_dump() for e in source.evidence]
+        assert data["coverageGaps"] == 3
+        assert b"header.png" not in request.content
+
+
+async def test_whole_review_rechecks_blob_ids_on_correction(
+    db: Database, provider: Double, whole_job: Job, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def replace_blob(request: httpx2.Request) -> httpx2.Response:
+        changed = regular("tests/gateway.rs", b"other behavior\n" * 1277)
+        monkeypatch.setattr(f"{__name__}.FILES", (changed, *FILES[1:]))
+        return await provider.respond(request)
+
+    provider.outputs.insert(0, {})
+    steps = HostedSteps(
+        db,
+        github=httpx2.MockTransport(github),
+        provider=httpx2.MockTransport(replace_blob),
+    )
+    with pytest.raises(ProviderFailure, match="manifest differs"):
+        await steps.run(REF, whole_job)
+    assert len(provider.requests) == 1
+
+
+@pytest.mark.parametrize("case", ["omitted", "oversize"])
+async def test_whole_review_never_falls_back_to_a_sample(
+    db: Database,
+    provider: Double,
+    whole_job: Job,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    plan = whole_job.plan
+    if case == "omitted":
+        plan = plan.model_copy(update={"excerpts": plan.excerpts[1:]})
+        expected = "manifest differs"
+    else:
+        plan = plan.model_copy(update={"budget": PLAN.budget})
+        expected = "input budget"
+    monkeypatch.setitem(HOSTED, JOB.project, plan)
+    with pytest.raises(ProviderFailure, match=expected):
+        await provider.steps(db).run(REF, Job(project=JOB.project, plan=plan))
+    assert not provider.requests
 
 
 async def test_offline_provider_and_api(

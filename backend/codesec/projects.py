@@ -1,5 +1,6 @@
 """Local approvals. A queue message cannot select arbitrary files or a provider URL."""
 
+from hashlib import sha256
 from typing import Literal, Self
 
 from pydantic import BaseModel, Field, NonNegativeInt, PositiveInt, model_validator
@@ -13,8 +14,10 @@ from codesec.domain import (
     ScanValue,
 )
 from codesec.fixtures import REQUEST
+from codesec.inventory import inventory
+from codesec.reader import DEFAULT_LIMITS, lines, source_files
 from codesec.review import OutputRule
-from codesec.snapshot import Pin
+from codesec.snapshot import MAX_READS, Pin, Snapshot
 from codesec.storage import Database, _payload
 
 HELLO_WEB = Pin(
@@ -41,7 +44,7 @@ class Excerpt(ScanValue):
 
 class Budget(ScanValue):
     requests: int = Field(ge=5, le=10)
-    input_tokens: PositiveInt = Field(le=100_000)
+    input_tokens: PositiveInt = Field(le=262_144)
     output_tokens: PositiveInt = Field(le=8192)
     seconds: PositiveInt = Field(le=1800)
     # Operator-supplied upper price for either token direction, in $0.001/M tokens.
@@ -64,7 +67,10 @@ class HostedPlan(ScanValue):
     pin: Pin
     provider: Literal["deepseek"]
     model: Literal["deepseek-flash"]
-    excerpts: tuple[Excerpt, ...] = Field(min_length=1, max_length=32)
+    excerpts: tuple[Excerpt, ...] = Field(min_length=1, max_length=MAX_READS)
+    whole_repository_digest: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None
+    )
     budget: Budget
 
     @property
@@ -75,10 +81,36 @@ class HostedPlan(ScanValue):
         )
 
     @model_validator(mode="after")
-    def reject_fixture(self) -> Self:
+    def check_approval(self) -> Self:
         if self.pin.repository.name.lower() == REQUEST.repository.name:
             raise ValueError("Cannot use the scripted fixture for hosted inference")
+        if (
+            self.whole_repository_digest is None
+            and len(self.excerpts) > DEFAULT_LIMITS.calls
+        ):
+            raise ValueError("Too many manual excerpts")
         return self
+
+
+def whole_repository_plan(source: Snapshot, budget: Budget) -> HostedPlan:
+    """Freeze exact ranges and the entire inventory, including gaps, for approval."""
+    files = inventory(source)
+    eligible = source_files(source, files)
+    excerpts = tuple(
+        Excerpt(path=path, start=1, end=len(lines(data)))
+        for path, data in sorted(eligible.items())
+        if data.decode().strip()
+    )
+    if not excerpts:
+        raise ValueError("No nonblank source evidence")
+    return HostedPlan(
+        pin=source.pin,
+        provider="deepseek",
+        model="deepseek-flash",
+        excerpts=excerpts,
+        whole_repository_digest=sha256(files.model_dump_json().encode()).hexdigest(),
+        budget=budget,
+    )
 
 
 # Populated only after the operator chooses a pin, exact ranges and a budget.
