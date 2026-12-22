@@ -22,6 +22,20 @@ uv run --locked python -m examples.scan
 
 The example links the inventory and an empty observation register to an in-memory scan. It prints only `{"runId":"example"}`. No database record survives the example. See the [scan functions](backend/codesec/domain.py) and [offline tests](tests/test_scan.py) for lifecycle and retry behaviour.
 
+## Run one scripted review stage
+
+The [assessment example](examples/review.py) reads two synthetic excerpts: an export policy and a checklist. Run it after `uv sync --locked`:
+
+```sh
+uv run --locked python -m examples.review
+```
+
+The JSON includes the original evidence, seven assessment sections and a register entry linking the policy to a missing check. Unassessed sections explain what was missing. The response is scripted, so the example tests the handoff without evaluating a model or inspecting a repository.
+
+The [V4 stage functions](backend/codesec/stages.py) accept a typed input and an explicit Pydantic AI `TestModel` or `FunctionModel`. Each makes one request without tools or chat history. Inputs over 64 KiB fail rather than lose evidence. To resume, load the previous JSON with its [record type](backend/codesec/review.py), for example `Assessment.model_validate_json(data)`, and pass the result to `observe`.
+
+`classify` rates each observation. `consolidate` sees all ratings and proposes groups and duplicate links. `report` receives only canonical items, retaining register links from duplicates. The [offline tests](tests/test_stages.py) run all five stages. These proposals are separate from the Temporal fixture below. They do not publish a validated report.
+
 ## Save a synthetic scan and follow its links
 
 The [MongoDB example](examples/mongo_scan.py) calls the [async storage functions](backend/codesec/storage.py) directly. Start only MongoDB, then write a new scan to the local `codesec_example` database. No Temporal worker or model is needed.

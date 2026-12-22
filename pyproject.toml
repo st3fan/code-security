@@ -4,6 +4,7 @@ version = "0.1.0"
 requires-python = ">=3.15"
 dependencies = [
     "pydantic>=2.14.4",
+    "pydantic-ai-slim>=2.83.0",
     "pymongo>=4.20.3",
     "temporalio>=1.38.0",
 ]
