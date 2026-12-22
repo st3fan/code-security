@@ -24,6 +24,6 @@ jobs:
       - run: uv run --locked ty check --error-on-warning
       - run: uv run --locked pytest
       - run: docker compose up -d --wait mongo
-      - run: uv run --locked pytest integration/test_storage.py
+      - run: uv run --locked pytest integration/test_storage.py integration/test_api.py
       - run: docker compose up -d --wait temporal
       - run: uv run --locked pytest integration/test_workflow.py

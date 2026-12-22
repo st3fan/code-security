@@ -11,8 +11,7 @@ from temporalio.client import Client
 from codesec.activities import ScanActivities
 from codesec.domain import DocumentRef, ScanRef
 from codesec.review import Assessment
-from codesec.storage import Record, load_scan
-from examples.mongo_scan import MONGO_URI
+from codesec.storage import MONGO_URI, Record, load_scan
 from examples.temporal_scan import worker
 
 

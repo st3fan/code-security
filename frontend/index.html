@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Code Security</title>
+  <link rel="icon" href="/mark.svg">
+  <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/review.css">
+  <script type="module" src="/review.js"></script>
+</head>
+<body>
+  <header>
+    <button hidden id="menu" aria-label="Review navigation" aria-controls="nav" aria-expanded="false"></button>
+    <a href="/" class="brand" aria-label="Code Security"><img src="/mark.svg" width="32" height="34" alt=""><span>Code Security</span></a>
+    <label class="project"><select id="projects" aria-label="Project"></select></label>
+    <span id="fixture" hidden>Synthetic data</span>
+    <a href="#history" id="history" class="button" aria-label="Run history"><span>Run history</span></a>
+  </header>
+  <nav id="nav" aria-label="Review documents"></nav>
+  <main id="main" tabindex="-1" aria-live="polite"><p>Loading review…</p></main>
+  <noscript>Enable JavaScript to read the review.</noscript>
+</body>
+</html>

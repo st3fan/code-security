@@ -4,8 +4,7 @@ from uuid import uuid4
 import pytest_asyncio
 from pymongo import AsyncMongoClient
 
-from codesec.storage import Database, Record
-from examples.mongo_scan import MONGO_URI
+from codesec.storage import MONGO_URI, Database, Record
 
 
 @pytest_asyncio.fixture

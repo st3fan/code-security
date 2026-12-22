@@ -10,6 +10,7 @@ from pymongo import AsyncMongoClient
 from codesec.domain import ScanRef
 from codesec.fixtures import REQUEST, STEPS, fixture_document
 from codesec.storage import (
+    MONGO_URI,
     Database,
     Record,
     create_scan,
@@ -18,8 +19,6 @@ from codesec.storage import (
     store_document,
     transition_scan,
 )
-
-MONGO_URI = "mongodb://127.0.0.1:27017/?replicaSet=rs0&directConnection=true"
 
 
 async def write_example(db: Database) -> ScanRef:
