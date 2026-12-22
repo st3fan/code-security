@@ -14,6 +14,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel as Script
 
 from codesec.domain import ScanValue
+from codesec.report import Index, Reconciliation, Summary, reconcile
 from codesec.review import (
     Assessment,
     AssessmentDraft,
@@ -22,53 +23,17 @@ from codesec.review import (
     Concern,
     Consolidated,
     ConsolidationDraft,
-    Decision,
     Exclusion,
     GroupProposal,
     ObservationDraft,
     Observations,
-    Rating,
-    Recommendation,
     Relationship,
     ReportDraft,
     ReportProposal,
     ReviewInput,
 )
+from codesec.scripted import ACTION, CHECK, DRAFT, RATING, SOURCE, scripted
 from codesec.stages import assess, classify, consolidate, observe, report
-from examples.review import DRAFT, SOURCE
-
-CHECK = Decision(
-    register_ids=("REG-001",),
-    title="Check the export columns",
-    expected="Email addresses are omitted.",
-    current="Only column order is listed.",
-    mitigations=("The policy documents the rule.",),
-    applicability="Exports covered by the policy.",
-    deployment_dependent=False,
-    limitations=("No test results available.",),
-    recommendation="Add an omission check.",
-    verification="The checklist explicitly checks for absence of email.",
-)
-RATING = Rating(
-    observation_id="OBS-001",
-    type="test-coverage-gap",
-    area="Exports",
-    severity="informational",
-    confidence="high",
-    engineering_value="high",
-    effort="small",
-    rationale="One extra check guards the policy. No failure was observed.",
-)
-ACTION = Recommendation(
-    observation_id="OBS-001",
-    next_step="Extend the checklist.",
-    benefit="Make the policy check repeatable.",
-    priority_reason="Local change with no prerequisites.",
-)
-
-
-def scripted(draft: ScanValue) -> Script:
-    return Script(custom_output_args=draft.model_dump(mode="json"))
 
 
 def record(draft: ScanValue, requests: list[str]) -> FunctionModel:
@@ -217,6 +182,30 @@ async def test_resume_each_stage_with_only_saved_records() -> None:
     assert reporting["groups"] == grouping.model_dump(mode="json")["groups"]
     assert reporting["exclusions"] == decisions.model_dump(mode="json")["exclusions"]
     assert reporting["assessment"] == assessment.model_dump(mode="json")
+
+    records = {d.ref.key: d.content for d in reconcile(assessment, proposal)}
+    summary_doc = records["09-executive-summary"]
+    assert isinstance(summary_doc, Summary)
+    assert (summary_doc.observations, summary_doc.groups, summary_doc.duplicates) == (
+        2,
+        1,
+        1,
+    )
+    assert {
+        b.label: b.count for b in summary_doc.breakdown if b.dimension == "type"
+    } == {"test-coverage-gap": 1, "documentation-gap": 1}
+    index = records["11-observation-index"]
+    assert isinstance(index, Index)
+    first, third = index.items
+    assert first.related == ("OBS-003",) and third.related == ("OBS-001",)
+    assert first.group_id == third.group_id == "GRP-001"
+    assert first.observation.register_ids == ("REG-001", "REG-002")
+    reconciliation = records["12-reconciliation"]
+    assert isinstance(reconciliation, Reconciliation)
+    documented, merged, excluded = reconciliation.rows
+    assert documented.observation_ids == ("OBS-001", "OBS-003")
+    assert merged.disposition == "merged" and merged.observation_ids == ("OBS-001",)
+    assert excluded.follow_up == decisions.exclusions[0].follow_up
 
     with pytest.raises(ValidationError, match="canonical observation"):
         await report(

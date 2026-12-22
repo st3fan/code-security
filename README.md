@@ -34,7 +34,17 @@ The JSON includes the original evidence, seven assessment sections and a registe
 
 The [V4 stage functions](backend/codesec/stages.py) accept a typed input and an explicit Pydantic AI `TestModel` or `FunctionModel`. Each makes one request without tools or chat history. Inputs over 64 KiB fail rather than lose evidence. To resume, load the previous JSON with its [record type](backend/codesec/review.py), for example `Assessment.model_validate_json(data)`, and pass the result to `observe`.
 
-`classify` rates each observation. `consolidate` sees all ratings and proposes groups and duplicate links. `report` receives only canonical items, retaining register links from duplicates. The [offline tests](tests/test_stages.py) run all five stages. These proposals are separate from the Temporal fixture below. They do not publish a validated report.
+`classify` rates each observation. `consolidate` sees all ratings and proposes groups and duplicate links. `report` receives only canonical items, retaining register links from duplicates.
+
+## Try the full scripted review offline
+
+```sh
+uv run --locked python -m examples.review --report
+```
+
+This runs all five stages and [reconciles the proposals](backend/codesec/report.py) in Python. The JSON array contains the 13 standard documents, progress and the register. Start with `09-executive-summary`. Follow `OBS-001` from `08-recommendations` through `11-observation-index` to `REG-001` in `observation-register` and its two evidence excerpts.
+
+The result is **partial**. The checklist covers column order, but five chapters lack evidence. The report can pass structure, integrity and completeness checks because it accounts for these gaps. These checks compare structured records. They cannot detect a concern expressed only in prose or verify the model's judgment. To repeat the checks without inference, pass the original `Assessment` and saved `ReportProposal` to `reconcile`.
 
 ## Save a synthetic scan and follow its links
 
@@ -55,9 +65,18 @@ uv run --locked python -m examples.mongo_scan --read RUN_ID
 
 Run `uv run --locked pytest` for offline tests. With MongoDB running, `uv run --locked pytest integration/test_storage.py` also exercises rollback, concurrent writes and retries after a lost acknowledgment. Each integration test creates and drops its own `codesec_test_…` database.
 
-## Run the same fixture through Temporal
+## Save the review directly or through Temporal
 
-Start the [local services](#local-development) and the scripted worker in one terminal:
+With MongoDB running, write the scripted review directly and use its `runId` to retrieve all 15 records as JSON lines:
+
+```sh
+uv run --locked python -m examples.mongo_scan --review
+uv run --locked python -m examples.mongo_scan --review --read RUN_ID
+```
+
+The [publication functions](backend/codesec/publication.py) first save seven sections and the register. They compare the saved assessment with the later proposals, then commit the remaining records, scan links, `project_reviews` manifest and terminal state together. The reader checks each record against the manifest. A cancelled scan can retain its assessment without a published report.
+
+To run the same stages durably, start the [local services](#local-development) and the scripted worker in one terminal:
 
 ```sh
 docker compose up -d --wait
@@ -70,13 +89,13 @@ In a second terminal, submit a scan with the [Python client](examples/temporal_s
 uv run --locked python -m examples.temporal_scan submit
 ```
 
-The client passes a [typed request](backend/codesec/fixtures.py) for `demo/orders` and a full scan to `submit(client, request)`. You can pass another `ScanRequest` with a repository name, pinned commit and scope. The worker only accepts provider `fixture` and model `scripted`. It always produces the same synthetic inventory and empty register. It never reads the repository or calls a model.
+The client passes a [typed request](backend/codesec/fixtures.py) for `demo/orders` and a full scan to `submit(client, request)`. The worker accepts only `fixture` and `scripted`. Changing the repository metadata does not change the synthetic evidence. Pydantic AI's `TemporalDurability` runs each scripted model request in an Activity. The worker never fetches the repository or contacts a model provider. Temporal history includes the synthetic inputs and responses.
 
-Each submission gets a new `review:<runId>` Workflow ID, printed to stderr. The [Workflow](backend/codesec/workflow.py) returns only `{"runId":"…"}` on stdout. Use that ID with `uv run --locked python -m examples.mongo_scan --read RUN_ID` to inspect the scan and its outputs, even after stopping the worker and Temporal.
+Each submission gets a new `review:<runId>` Workflow ID, printed to stderr. The [Workflow](backend/codesec/workflow.py) returns only `{"runId":"…"}` on stdout. Use that ID with `uv run --locked python -m examples.mongo_scan --review --read RUN_ID` to inspect the report, even after stopping the worker and Temporal.
 
 The [Activities](backend/codesec/activities.py) save each output before returning its reference. A replacement worker can retry an unacknowledged write without duplicating it. On cancellation or failure, MongoDB keeps committed links. A running scan ends `partial` with saved output or `failed` without it. Temporal retains the cancellation or failure status. Already terminal scans stay unchanged.
 
-With both services running, `uv run --locked pytest integration/test_workflow.py` starts isolated workers. The recovery test kills a worker after the inventory commits and waits for Temporal to retry, which takes about 40 seconds.
+With both services running, `uv run --locked pytest integration/test_workflow.py` starts isolated workers. The recovery test kills a worker after the assessment commits, waits for Temporal to retry and compares the recovered report with a direct run.
 
 ## Local development
 
