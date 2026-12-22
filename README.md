@@ -202,6 +202,8 @@ To add a dollar ceiling to a `Budget`, supply `max_microusd` (100,000 means $0.1
 
 ### Run an approved hosted review
 
+`DEVELOPMENT_MODEL` in [projects.py](backend/codesec/projects.py) selects DeepSeek Flash for all five stages. Both capped and development plans pin the provider, model and protocol. The worker checks that selection against the approved plan before each request, including corrections. Changing the local selection stops mismatched jobs. Queue messages and environment variables cannot redirect them to another model.
+
 The [DeepSeek adapter](backend/codesec/deepseek.py) uses Pydantic AI's `ToolOutput` on [DeepSeek's strict beta endpoint](https://api-docs.deepseek.com/guides/tool_calls#strict-mode-beta). The worker appends `/beta/chat/completions` to the approved origin. It disables thinking and requires one named tool call per stage. The arguments are data only. No functions run, and the adapter never falls back to text, the Responses API or another model.
 
 New whole-repository plans include `protocol="beta-strict"`. Set it explicitly on manual excerpt plans too. Approve the new endpoint and evidence before starting a fresh review. Earlier reports remain readable. Finish pending Responses jobs with their original worker on `codesec-hosted-v4`. New workers and submitters use `codesec-hosted-v4-strict` and cannot resume those jobs.

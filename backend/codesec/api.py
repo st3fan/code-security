@@ -133,7 +133,7 @@ async def review(run_id: Identifier, db: DB) -> Review:
                 409, "The published report is missing a required record."
             ) from None
     details = (
-        await execution(db, ref) if scan.request.config.provider == "deepseek" else None
+        await execution(db, ref) if scan.request.config.provider != "fixture" else None
     )
     return Review(scan=scan, report=report, execution=details)
 

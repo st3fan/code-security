@@ -6,7 +6,12 @@ from typing import Literal, Self
 from pydantic import BaseModel, Field, NonNegativeInt, PositiveInt, model_validator
 
 from codesec.domain import (
+    DEEPSEEK_FLASH,
+    HostedModel,
+    HostedProtocol,
+    HostedProvider,
     Identifier,
+    ModelSelection,
     Repository,
     ScanConfig,
     ScanRef,
@@ -79,13 +84,15 @@ class Budget(ScanValue):
 
 type ReviewBudget = Budget | Literal["development"]
 
+DEVELOPMENT_MODEL = DEEPSEEK_FLASH
+
 
 class HostedPlan(ScanValue):
     pin: Pin
-    provider: Literal["deepseek"]
-    model: Literal["deepseek-flash"]
+    provider: HostedProvider
+    model: HostedModel
     # Saved and queued plans without a protocol predate strict tool calling.
-    protocol: Literal["responses", "beta-strict"] = Field(
+    protocol: HostedProtocol = Field(
         default="responses", exclude_if=lambda value: value == "responses"
     )
     excerpts: tuple[Excerpt, ...] = Field(min_length=1, max_length=MAX_READS)
@@ -93,6 +100,10 @@ class HostedPlan(ScanValue):
         default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None
     )
     budget: ReviewBudget
+
+    @property
+    def selection(self) -> ModelSelection:
+        return ModelSelection(self.provider, self.model, self.protocol)
 
     @property
     def request(self) -> ScanRequest:
@@ -126,9 +137,9 @@ def whole_repository_plan(source: Snapshot, budget: ReviewBudget) -> HostedPlan:
         raise ValueError("No nonblank source evidence")
     return HostedPlan(
         pin=source.pin,
-        provider="deepseek",
-        model="deepseek-flash",
-        protocol="beta-strict",
+        provider=DEVELOPMENT_MODEL.provider,
+        model=DEVELOPMENT_MODEL.model,
+        protocol=DEVELOPMENT_MODEL.protocol,
         excerpts=excerpts,
         whole_repository_digest=sha256(files.model_dump_json().encode()).hexdigest(),
         budget=budget,
