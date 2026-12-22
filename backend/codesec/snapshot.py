@@ -11,9 +11,9 @@ from urllib.parse import quote
 import httpx2
 from pydantic import BaseModel, Field, PositiveInt, TypeAdapter, field_validator
 
+from codesec.content import SAMPLE_BYTES, BinaryKind, classify_content
 from codesec.domain import GitId, Repository, RepositoryName, ScanValue
 
-MAX_BLOB = 256 * 1024
 MAX_BYTES = 4 * 1024 * 1024
 MAX_READS = 128
 
@@ -65,9 +65,12 @@ class _Tree(_Object):
 class File:
     entry: Entry
     data: bytes | None = field(repr=False)
+    exclusion: BinaryKind | None = None
 
     def __post_init__(self) -> None:
         if self.data is not None:
+            if self.exclusion is not None:
+                raise ValueError("An excluded prefix cannot supply file content")
             size = len(self.data)
             digest = sha1(f"blob {size}\0".encode() + self.data, usedforsecurity=False)
             if size != self.entry.size or digest.hexdigest() != self.entry.sha:
@@ -106,6 +109,35 @@ async def _get(client: httpx2.AsyncClient, url: str, limit: int) -> bytes:
         return bytes(data)
 
 
+async def _blob(client: httpx2.AsyncClient, url: str, entry: Entry, limit: int) -> File:
+    # Stream once when the blob fits. Otherwise request only a classification sample.
+    sample_only = limit != entry.size
+    headers = {"Range": f"bytes=0-{limit - 1}"} if sample_only else {}
+    async with client.stream("GET", url, headers=headers) as response:
+        response.raise_for_status()
+        if response.headers.get("content-encoding", "identity") != "identity":
+            raise ValueError("Unexpected response encoding")
+        if response.status_code == 206 and (
+            not sample_only
+            or response.headers.get("content-range")
+            != f"bytes 0-{limit - 1}/{entry.size}"
+        ):
+            raise ValueError("Unexpected GitHub byte range")
+        data = bytearray()
+        async for chunk in response.aiter_bytes(chunk_size=SAMPLE_BYTES):
+            if len(data) + len(chunk) > limit:
+                raise ValueError("GitHub response exceeds the size limit")
+            data.extend(chunk)
+            if len(data) == SAMPLE_BYTES and entry.size != SAMPLE_BYTES:
+                kind = classify_content(chunk, partial=True)
+                if kind not in ("eligible", "non-utf8"):
+                    return File(entry, None, kind)
+                if sample_only:
+                    # A server ignoring Range must not turn this into a full read.
+                    return File(entry, None)
+        return File(entry, None if sample_only else bytes(data))
+
+
 async def _files(client: httpx2.AsyncClient, pin: Pin, tree: _Tree) -> tuple[File, ...]:
     if tree.sha != pin.tree or len({e.path for e in tree.tree}) != len(tree.tree):
         raise ValueError("Inconsistent Git tree")
@@ -114,25 +146,29 @@ async def _files(client: httpx2.AsyncClient, pin: Pin, tree: _Tree) -> tuple[Fil
     files: list[File] = []
     remaining = MAX_BYTES
     reads = 0
-    for entry in sorted(tree.tree, key=lambda e: e.path):
+    # Read smaller files first, before spending remaining requests on oversized probes.
+    for entry in sorted(tree.tree, key=lambda e: (e.size or 0, e.path)):
         if entry.mode == "040000":
             continue
-        data = None
+        file = File(entry, None)
         if (
             entry.mode in ("100644", "100755")
             and entry.size is not None
-            and entry.size <= min(MAX_BLOB, remaining)
+            and min(entry.size, SAMPLE_BYTES) <= remaining
             and reads < MAX_READS
         ):
-            remaining -= entry.size
+            limit = entry.size if entry.size <= remaining else SAMPLE_BYTES
+            remaining -= limit
             reads += 1
             try:
-                data = await _get(client, f"{base}/{quote(entry.path)}", entry.size)
+                file = await _blob(client, f"{base}/{quote(entry.path)}", entry, limit)
+                if file.exclusion:
+                    remaining += limit - SAMPLE_BYTES
             except httpx2.HTTPError:
                 # Missing files stay in the tree so planning can account for them.
                 pass
-        files.append(File(entry, data))
-    return tuple(files)
+        files.append(file)
+    return tuple(sorted(files, key=lambda f: f.entry.path))
 
 
 async def snapshot(

@@ -4,12 +4,11 @@ from typing import Literal, Self
 
 from pydantic import model_validator
 
+from codesec.content import Content, classify_content
 from codesec.domain import GitId, ScanValue
-from codesec.snapshot import MAX_BLOB, File, Pin, Snapshot
+from codesec.snapshot import MAX_BYTES, File, Pin, Snapshot
 
-type Disposition = Literal[
-    "eligible", "symlink", "submodule", "binary", "oversized", "unavailable", "non-utf8"
-]
+type Disposition = Content | Literal["symlink", "submodule", "oversized", "unavailable"]
 
 
 class PathRecord(ScanValue):
@@ -24,7 +23,7 @@ class PathRecord(ScanValue):
 
 class Inventory(ScanValue):
     pin: Pin
-    policy: Literal["regular-utf8-v1"] = "regular-utf8-v1"
+    policy: Literal["regular-utf8-v2"] = "regular-utf8-v2"
     files: tuple[PathRecord, ...]
 
     @model_validator(mode="after")
@@ -45,17 +44,13 @@ def _classify(file: File) -> Disposition:
         return "symlink"
     if entry.mode == "160000":
         return "submodule"
-    if entry.size is not None and entry.size > MAX_BLOB:
+    if file.exclusion:
+        return file.exclusion
+    if entry.size is not None and entry.size > MAX_BYTES:
         return "oversized"
     if file.data is None:
         return "unavailable"
-    if b"\0" in file.data:
-        return "binary"
-    try:
-        file.data.decode("utf-8")
-    except UnicodeDecodeError:
-        return "non-utf8"
-    return "eligible"
+    return classify_content(file.data)
 
 
 def inventory(source: Snapshot) -> Inventory:

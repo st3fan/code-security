@@ -4,7 +4,7 @@ from hashlib import sha1
 
 from codesec.fixtures import REQUEST
 from codesec.inventory import inventory
-from codesec.snapshot import MAX_BLOB, Entry, File, Pin, Snapshot
+from codesec.snapshot import MAX_BYTES, Entry, File, Pin, Snapshot
 
 
 def regular(path: str, data: bytes) -> File:
@@ -33,7 +33,7 @@ def mixed_tree() -> Snapshot:
             File(Entry(path="alias", mode="120000", sha="c" * 40), None),
             File(Entry(path="vendor", mode="160000", sha="d" * 40), None),
             File(
-                Entry(path="large.py", mode="100644", size=MAX_BLOB + 1, sha="e" * 40),
+                Entry(path="large.py", mode="100644", size=MAX_BYTES + 1, sha="e" * 40),
                 None,
             ),
             File(Entry(path="missing.py", mode="100644", size=50, sha="f" * 40), None),
