@@ -16,6 +16,13 @@ from codesec.fixtures import REQUEST
 from codesec.snapshot import Pin
 from codesec.storage import Database, _payload
 
+HELLO_WEB = Pin(
+    repository=Repository(
+        name="st3fan/hello-web", commit="8882f748f98dc126e0edcb43728b332f2d532358"
+    ),
+    repository_id=672085194,
+    tree="56c5a8cb4cc73e57b9212d25c02f60da4d7ad747",
+)
 OMLX_GATEWAY = Pin(
     repository=Repository(
         name="st3fan/omlx-gateway", commit="15392743e577298bfee8a47f785a8095bd0e44bb"
@@ -108,6 +115,7 @@ async def execution(db: Database, ref: ScanRef) -> Execution | None:
 def projects() -> dict[str, str]:
     return {
         "orders": REQUEST.repository.name,
+        "hello-web": HELLO_WEB.repository.name,
         "omlx-gateway": OMLX_GATEWAY.repository.name,
         **{key: plan.pin.repository.name for key, plan in HOSTED.items()},
     }

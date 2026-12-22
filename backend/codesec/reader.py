@@ -15,7 +15,7 @@ from codesec.snapshot import Pin, Snapshot
 class Limits(ScanValue):
     calls: PositiveInt = 32
     bytes: PositiveInt = 65536
-    results: PositiveInt = 128
+    results: PositiveInt = 1000
     seconds: PositiveFloat = Field(default=30, allow_inf_nan=False)
 
 

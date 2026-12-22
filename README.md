@@ -27,7 +27,7 @@ Run `uv run --locked python -m examples.reader` to list and search the synthetic
 
 Give each invocation its own [SourceReader](backend/codesec/reader.py) and reader ID. The host fixes the run, pin and inventory. Listing and literal search return locations only. `read_lines` returns complete lines with inclusive, one-based bounds. A read past EOF is `empty`, a known gap is `missing`, and a shortened range is `truncated`. Unknown and excluded paths fail. Only delivered spans appear in the reader log, with IDs and digests instead of excerpts.
 
-The three tools share 32 calls, 64 KiB of JSON responses, 128 locations or lines and 30 seconds by default. A response that cannot fit the byte budget fails without recording a read. Cancellation and timeout propagate to the caller.
+The three tools share 32 calls, 64 KiB of JSON responses, 1,000 locations or lines and 30 seconds by default. A response that cannot fit the byte budget fails without recording a read. Cancellation and timeout propagate to the caller.
 
 ## Check citations offline
 
@@ -150,7 +150,7 @@ With both services running, `uv run --locked pytest integration/test_workflow.py
 
 Run `uv run --locked pytest integration/test_hosted.py` with MongoDB and Temporal running. The tests use Pydantic AI's DeepSeek client with simulated GitHub and model responses. They need no real key. They reopen all 15 records through the API, replace a worker after an unacknowledged assessment and check what remains after a refusal or cancellation.
 
-The [fixed project list](backend/codesec/projects.py) includes [st3fan/omlx-gateway at 1539274](https://github.com/st3fan/omlx-gateway/tree/15392743e577298bfee8a47f785a8095bd0e44bb) separately from the synthetic `demo/orders` project. **Listing a project does not enable hosted inference.** The gateway has its own empty history until its first run.
+The [fixed project list](backend/codesec/projects.py) includes [st3fan/hello-web at 8882f74](https://github.com/st3fan/hello-web/tree/8882f748f98dc126e0edcb43728b332f2d532358) and [st3fan/omlx-gateway at 1539274](https://github.com/st3fan/omlx-gateway/tree/15392743e577298bfee8a47f785a8095bd0e44bb). **Listing a project does not enable hosted inference.** Each project has its own run history, separate from the synthetic `demo/orders` project.
 
 A hosted entry requires a public repository pin, exact inclusive line ranges, provider, model and per-run budget. Review the excerpts for sensitive content before approving them. Each stage rechecks the pin and sends the chosen paths, line numbers and text, the gap count, knowledge base status and relevant prior proposals. The inventory, read log, run ID and other filenames stay local.
 
