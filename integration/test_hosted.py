@@ -44,6 +44,14 @@ PIN = Pin(
     repository_id=17,
     tree="b" * 40,
 )
+BUDGET = Budget(
+    requests=5,
+    input_tokens=32000,
+    output_tokens=4096,
+    seconds=90,
+    nanodollars_per_token=1000,
+    max_microusd=180480,
+)
 PLAN = HostedPlan(
     pin=PIN,
     provider="deepseek",
@@ -52,16 +60,10 @@ PLAN = HostedPlan(
         Excerpt(path="policy.txt", start=2, end=2),
         Excerpt(path="checks.txt", start=1, end=1),
     ),
-    budget=Budget(
-        requests=5,
-        input_tokens=32000,
-        output_tokens=4096,
-        seconds=90,
-        nanodollars_per_token=1000,
-        max_microusd=180480,
-    ),
+    budget=BUDGET,
 )
 JOB = Job(project="handbook", plan=PLAN)
+DEV = Job(project=JOB.project, plan=PLAN.model_copy(update={"budget": "development"}))
 FILES = (
     regular("policy.txt", b"Unapproved line\nExports omit email addresses.\n"),
     regular("checks.txt", b"Export checks: column order only."),
@@ -122,6 +124,13 @@ class Double:
         self.requests.append(request)
         if self.failure == "http":
             return httpx2.Response(503, text=SECRET)
+        if self.failure == "context":
+            return httpx2.Response(
+                400,
+                json={"error": {"code": "context_length_exceeded", "message": SECRET}},
+            )
+        if self.failure == "rate":
+            return httpx2.Response(429, text=SECRET)
         if self.failure == "echo":
             return httpx2.Response(200, json={"error": SECRET})
         if self.failure == "block":
@@ -154,7 +163,7 @@ class Double:
                 ],
                 "usage": {
                     "input_tokens": 321,
-                    "output_tokens": 4097 if self.failure == "tokens" else 123,
+                    "output_tokens": 8193 if self.failure == "tokens" else 123,
                     "total_tokens": 444,
                 },
             },
@@ -240,6 +249,82 @@ async def test_full_text_survives_all_stages_and_publication(
         assert data["evidence"] == [e.model_dump() for e in source.evidence]
         assert data["coverageGaps"] == 3
         assert b"header.png" not in request.content
+
+
+@pytest.mark.parametrize("temporal", [False, True])
+async def test_development_preserves_large_inputs_and_corrects_each_stage(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, temporal: bool
+) -> None:
+    files = (
+        regular("a.txt", b"policy\n" * 22000),
+        regular("b.txt", b"checks\n" * 21000),
+    )
+    monkeypatch.setattr(f"{__name__}.FILES", files)
+    plan = whole_repository_plan(Snapshot(PIN, files), "development")
+    monkeypatch.setitem(HOSTED, JOB.project, plan)
+    job = Job(project=JOB.project, plan=plan)
+    provider.failure = "tokens"
+    provider.outputs[1:1] = [{}, {}, {}]
+    provider.outputs[0:0] = [{}, {}, {}]
+    steps = provider.steps(db)
+    if temporal:
+        client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
+        async with asyncio.timeout(40), worker(client, steps, db.name):
+            handle = await submit(client, job, db.name)
+            ref = await handle.result()
+    else:
+        await create_scan(db, REF, plan.request, datetime.now(UTC) - timedelta(days=1))
+        ref = await steps.run(REF, job)
+    state = await execution(db, ref)
+    assert state and state.job == job and state.completed == 5
+    assert len(provider.requests) == len(state.attempts) == 11
+    expected = ["assess"] * 4 + ["observe"] * 4 + list(STAGES[2:])
+    assert [a.stage for a in state.attempts] == expected
+    assert all(a.usage and a.usage.completion_tokens == 8193 for a in state.attempts)
+    for request in provider.requests:
+        data = json.loads(request.content)
+        assert "max_output_tokens" not in data
+        payload = json.loads(data["input"][0]["content"])
+        for field in ("observations", "assessment", "source"):
+            payload = payload.get(field, payload)
+        assert {
+            e["path"]: e["excerpt"].encode() + b"\n" for e in payload["evidence"]
+        } == {f.entry.path: f.data for f in files}
+    assert len(await load_report(db, ref)) == 15
+
+
+async def test_development_replacement_worker_keeps_correction_count(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(HOSTED, JOB.project, DEV.plan)
+    provider.outputs = [{}]
+    paused = asyncio.Event()
+
+    def lose_worker(request: httpx2.Request) -> httpx2.Response:
+        if len(provider.requests) == 2:
+            paused.set()
+            activity.raise_complete_async()
+        return github(request)
+
+    first = HostedSteps(
+        db,
+        github=httpx2.MockTransport(lose_worker),
+        provider=httpx2.MockTransport(provider.respond),
+    )
+    client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
+    async with asyncio.timeout(45):
+        async with worker(client, first, db.name):
+            handle = await submit(client, DEV, db.name)
+            await paused.wait()
+        async with worker(client, provider.steps(db), db.name):
+            with pytest.raises(WorkflowFailureError):
+                await handle.result()
+    ref = ScanRef(run_id=handle.id.removeprefix("review:"))
+    state = await execution(db, ref)
+    assert state and state.problem and "Three corrections exhausted" in state.problem
+    assert len(provider.requests) == len(state.attempts) == 4
+    assert all(a.rejection is OutputRule.SCHEMA for a in state.attempts)
+    assert (await load_scan(db, ref)).state == "failed"
 
 
 async def test_whole_review_rechecks_blob_ids_on_correction(
@@ -330,7 +415,7 @@ async def test_offline_provider_and_api(
             assert payload["ratings"] == [
                 {"observationId": "OBS-001", **RATING.model_dump(exclude={"rationale"})}
             ]
-        assert data["max_output_tokens"] == PLAN.budget.output_tokens
+        assert data["max_output_tokens"] == BUDGET.output_tokens
         assert data["model"] == PLAN.model
         assert data["reasoning"] == {"effort": "none"}
         assert not data.get("tools") and not data.get("previous_response_id")
@@ -366,9 +451,9 @@ async def test_offline_provider_and_api(
 def with_spares(monkeypatch: pytest.MonkeyPatch, count: int = 1) -> Job:
     budget = Budget(
         requests=5 + count,
-        input_tokens=PLAN.budget.input_tokens,
-        output_tokens=PLAN.budget.output_tokens,
-        seconds=PLAN.budget.seconds,
+        input_tokens=BUDGET.input_tokens,
+        output_tokens=BUDGET.output_tokens,
+        seconds=BUDGET.seconds,
     )
     plan = PLAN.model_copy(update={"budget": budget})
     monkeypatch.setitem(HOSTED, JOB.project, plan)
@@ -432,7 +517,7 @@ async def test_self_link_needs_correction_and_reporting_omits_duplicate_ids(
     state = await execution(db, REF)
     assert state and state.completed == 5 and len(provider.requests) == 6
     batch = provider.requests[2].content
-    assert len(batch) + 1024 <= job.plan.budget.input_tokens
+    assert len(batch) + 1024 <= BUDGET.input_tokens
     schema = json.loads(batch)["text"]["format"]["schema"]
     assert schema["properties"]["ratings"] == {
         "type": "object",
@@ -507,10 +592,12 @@ async def test_no_spare_reports_safe_rule(
         assert marker not in str(record) + caplog.text
 
 
+@pytest.mark.parametrize("development", [False, True])
 async def test_lost_correction_is_not_repeated_on_redelivery(
-    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, development: bool
 ) -> None:
-    job = with_spares(monkeypatch, 2)
+    job = DEV if development else with_spares(monkeypatch, 2)
+    monkeypatch.setitem(HOSTED, job.project, job.plan)
     provider.outputs.insert(0, invalid_assessment("unknown"))
 
     async def block_second(request: httpx2.Request) -> httpx2.Response:
@@ -682,7 +769,10 @@ async def test_worker_replay_after_checkpoint(
     assert len(await load_report(db, ref)) == 15
     state = await execution(db, ref)
     assert state and state.job == job and state.problem is None
-    assert state.job.plan.budget.max_microusd is None
+    assert (
+        isinstance(state.job.plan.budget, Budget)
+        and state.job.plan.budget.max_microusd is None
+    )
     assert [a.stage for a in state.attempts] == ["assess", *STAGES]
     assert state.attempts[0].rejection is OutputRule.UNKNOWN_EVIDENCE
     assert all(a.usage for a in state.attempts)
@@ -712,6 +802,8 @@ async def test_no_request_without_exact_approval(
     other = Job(project=JOB.project, plan=changed)
     with pytest.raises(ValueError, match="approval"):
         await steps.run(REF, other)
+    with pytest.raises(ValueError, match="approval"):
+        await steps.run(REF, DEV)
     assert await db.runs.count_documents({}) == 0
     await steps.run_stage(REF, JOB, "assess")
     monkeypatch.setitem(HOSTED, JOB.project, changed)
@@ -734,7 +826,7 @@ async def test_preflight_limits(
         monkeypatch.setenv("DEEPSEEK_API_KEY", "no-fallback")
         expected = "credential"
     elif case == "input":
-        budget = PLAN.budget.model_copy(update={"input_tokens": 1024})
+        budget = BUDGET.model_copy(update={"input_tokens": 1024})
         plan = PLAN.model_copy(update={"budget": budget})
         monkeypatch.setitem(HOSTED, JOB.project, plan)
         job = Job(project=JOB.project, plan=plan)
@@ -807,16 +899,66 @@ async def test_failure_never_retries_sdk_or_leaks_key(
             assert GITHUB_SECRET not in str(record)
 
 
-async def test_temporal_history_and_cancellation(
-    db: Database, provider: Double
+@pytest.mark.parametrize(
+    "failure,expected",
+    [
+        ("context", "context window"),
+        ("rate", "HTTP 429"),
+        ("refuse", "refused"),
+        ("max_output_tokens", "token limit"),
+    ],
+)
+async def test_development_stops_on_provider_limits(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    expected: str,
 ) -> None:
+    monkeypatch.setitem(HOSTED, DEV.project, DEV.plan)
+    provider.failure = failure
+    with pytest.raises(ProviderFailure, match=expected):
+        await provider.steps(db).run(REF, DEV)
+    state = await execution(db, REF)
+    assert (
+        state
+        and state.problem
+        and expected in state.problem
+        and SECRET not in state.problem
+    )
+    assert len(state.attempts) == len(provider.requests) == 1
+    assert state.attempts[0].rejection is None
+    assert not (await load_scan(db, REF)).documents
+
+
+async def test_development_does_not_resend_an_unconfirmed_request(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(HOSTED, DEV.project, DEV.plan)
+    provider.failure = "block"
+    task = asyncio.create_task(provider.steps(db).run_stage(REF, DEV, "assess"))
+    await asyncio.wait_for(provider.blocked.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    provider.failure = None
+    with pytest.raises(ProviderFailure, match="no checkpoint"):
+        await provider.steps(db).run(REF, DEV)
+    assert len(provider.requests) == 1
+
+
+@pytest.mark.parametrize("job", [JOB, DEV])
+async def test_temporal_history_and_cancellation(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, job: Job
+) -> None:
+    monkeypatch.setitem(HOSTED, job.project, job.plan)
     client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
     async with asyncio.timeout(40), worker(client, provider.steps(db), db.name):
-        handle = await submit(client, JOB, db.name)
+        handle = await submit(client, job, db.name)
         ref = await handle.result()
         assert len(await load_report(db, ref)) == 15 and len(provider.requests) == 5
         provider.failure = "http"
-        failed = await submit(client, JOB, db.name)
+        failed = await submit(client, job, db.name)
         with pytest.raises(WorkflowFailureError):
             await failed.result()
         for run in (handle, failed):
@@ -826,7 +968,7 @@ async def test_temporal_history_and_cancellation(
             assert GITHUB_SECRET.encode() not in history
             assert b"Exports omit email addresses." not in history
         provider.failure = "block"
-        blocked = await submit(client, JOB, db.name)
+        blocked = await submit(client, job, db.name)
         await provider.blocked.wait()
         await blocked.cancel()
         with pytest.raises(WorkflowFailureError):

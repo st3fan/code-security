@@ -168,7 +168,7 @@ The [fixed project list](backend/codesec/projects.py) pins four public repositor
 
 **Listing a project does not enable hosted inference.** Each project has its own run history. The `demo/orders` fixture remains available to scripted examples and tests only. Its saved runs do not appear in the reader.
 
-A hosted entry requires a public repository pin, exact inclusive line ranges, provider, model and per-run budget. Review the excerpts for sensitive content before approving them. Each stage rechecks the pin and sends the chosen paths, line numbers and text, the gap count, knowledge base status and relevant prior proposals. The inventory, read log, run ID and other filenames stay local.
+A hosted entry requires a public repository pin, exact inclusive line ranges, provider, model and an explicit choice of `"development"` or a `Budget`. Missing or null budgets are invalid. Review the excerpts for sensitive content before approving them. Each stage rechecks the pin and sends the chosen paths, line numbers and text, the gap count, knowledge base status and relevant prior proposals. The inventory, read log, run ID and other filenames stay local.
 
 ### Plan a whole-repository review
 
@@ -178,12 +178,11 @@ Generate the plan from a pinned snapshot instead of hand-picking excerpts. This 
 uv run --locked python - <<'PY'
 import asyncio
 from codesec.inventory import inventory
-from codesec.projects import OMLX_GATEWAY, Budget, whole_repository_plan
+from codesec.projects import OMLX_GATEWAY, whole_repository_plan
 from codesec.snapshot import snapshot
 
 tree = asyncio.run(snapshot(OMLX_GATEWAY.repository.name, OMLX_GATEWAY))
-budget = Budget(requests=6, input_tokens=262144, output_tokens=8192, seconds=600)
-plan = whole_repository_plan(tree, budget)
+plan = whole_repository_plan(tree, budget="development")
 print(inventory(tree).model_dump_json(indent=2))
 print(plan.model_dump_json(indent=2))
 PY
@@ -191,26 +190,28 @@ PY
 
 The plan lists one complete range per nonblank eligible file, sorted by path. Its digest covers the inventory, including blob IDs and gaps. Inspect the content and approve the exact plan before adding it to `HOSTED` in the worker and submitter. Each attempt rebuilds the plan and stops if it differs. The snapshot limits still apply. Empty and whitespace-only files cannot supply evidence and appear as gaps. An oversized image can leave the report **partial** even when every text line was supplied.
 
-Whole-repository reads use the approved file and line counts instead of the interactive reader limits. Manual excerpt plans keep their original limits. The entire request, including the schema and prior stage context, must fit the approved input budget (at most 262,144). The adapter counts each serialized byte as one token plus 1,024 for framing. It stops before sending an oversized request and never substitutes a sample.
+Whole-repository reads use the approved file and line counts instead of the interactive reader limits. Manual excerpt plans keep their original limits. Neither mode samples or truncates approved evidence.
+
+**Development reviews have no application spending ceiling, shared request quota, input or output token cap, or overall deadline.** Each stage can request up to three corrections independently. The provider's context window, output and rate limits still apply. A refusal or incomplete response stops the review. Source reads, HTTP calls and Temporal Activities still have timeouts.
+
+For a capped review, import `Budget` from `codesec.projects` and pass `budget=Budget(requests=6, input_tokens=262144, output_tokens=8192, seconds=600)` instead. This allows six requests in ten minutes. The adapter conservatively counts each serialized request byte as one input token plus 1,024 for framing, including the schema and prior stage context. The token limits apply to each request.
+
+To add a dollar ceiling to a `Budget`, supply `max_microusd` (100,000 means $0.10) and set `nanodollars_per_token` at or above the higher input or output rate (1,000 means $1 per million tokens). The app rejects plans whose worst-case estimate exceeds that ceiling. Provider billing depends on actual prices and usage.
 
 ### Run an approved hosted review
 
 The [DeepSeek adapter](backend/codesec/deepseek.py) uses Pydantic AI's `NativeOutput` with a strict JSON Schema on the [Responses API](https://api-docs.deepseek.com/api/create-response). Each stage lists the IDs the model can reference: evidence for assessment, register entries for observation, observations for classification and consolidation, and only canonical observations for reporting. Python still rejects inconsistent proposals, such as an observation linked to itself.
 
-Classification and consolidation use the observations, register and cited excerpts without repeating chapter prose. Reporting gets the chapters back to summarize strengths and gaps. Consolidation and reporting receive the structured ratings without the earlier model’s rationale. MongoDB keeps the full records. If a request still exceeds the budget, the runner stops rather than truncating evidence.
-
-Hosted reviews have **no dollar ceiling by default**. For example, `Budget(requests=6, input_tokens=36000, output_tokens=4096, seconds=600)` allows six requests in ten minutes. The token limits apply to each request. The runner estimates input tokens from request bytes plus framing, limits output tokens and records reported usage.
-
-To set a dollar ceiling, supply `max_microusd` (100,000 means $0.10) and set `nanodollars_per_token` at or above the higher input or output rate (1,000 means $1 per million tokens). The app rejects plans whose worst-case estimate exceeds that ceiling. Provider billing depends on actual prices and usage.
+Classification and consolidation use the observations, register and cited excerpts without repeating chapter prose. Reporting gets the chapters back to summarize strengths and gaps. Consolidation and reporting receive the structured ratings without the earlier model’s rationale. MongoDB keeps the full records.
 
 Only after outbound approval, supply `LLM_PROVIDER=deepseek`, `LLM_BASE_URL=https://api.deepseek.com`, `LLM_MODEL=deepseek-flash` and a secret `LLM_API_KEY` to the worker or direct process. The UI and submitter need no credential. Choose **one** path, replacing `PROJECT` with the configured ID. Each submission starts a separate, potentially billable run.
 
 - Direct: `uv run --locked python -m examples.hosted direct PROJECT`.
 - Temporal: start `uv run --locked python -m examples.hosted worker`, then run `uv run --locked python -m examples.hosted submit PROJECT` in another terminal.
 
-Both return a scan reference. The [hosted runner](backend/codesec/hosted.py) reserves attempts in MongoDB before inference. A lost response leaves usage unknown and still consumes an attempt. A saved checkpoint can finish publication without another model call. Temporal Activities keep source text and model results out of workflow history.
+Both return a scan reference. The [hosted runner](backend/codesec/hosted.py) records attempts in MongoDB before inference. A lost response leaves usage unknown. Development runs stop rather than repeat an unconfirmed call. A worker restart preserves the correction count, and a saved checkpoint can finish publication without another model call. Temporal Activities keep source text and model results out of workflow history.
 
-**Five requests leave no room for corrections.** The runner keeps one request for each remaining stage. With six requests, it can ask for one replacement across the whole run. Even with more spare requests, it allows only one correction per stage, including after a worker restart. Corrections share the original budget and deadline.
+**Only capped runs reserve requests for later stages.** Five requests leave no room for corrections. With six requests, the runner can ask for one replacement across the whole run. Even with more spare requests, it allows only one correction per stage. Corrections share the original budget and deadline.
 
 When a proposal fails validation, the runner saves the stage and a rule code such as `unknown_evidence` or `missing_limitation`. It discards the rejected text. For a correction, it rechecks approval and the public source, then sends the same model the approved input and a fixed explanation of the rule. The replacement must pass the same checks. Refusals, transport failures, token limits and invalid checkpoints never trigger corrections.
 

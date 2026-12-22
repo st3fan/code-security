@@ -25,6 +25,16 @@ def test_hosted_budget_only_checks_cost_with_an_explicit_ceiling() -> None:
         Budget.model_validate({**priced, "maxMicrousd": 288691})
 
 
+def test_development_requires_an_explicit_choice() -> None:
+    tree = Snapshot(HELLO_WEB, (regular("README.md", b"test"),))
+    plan = whole_repository_plan(tree, "development")
+    assert HostedPlan.model_validate_json(plan.model_dump_json()) == plan
+    missing = plan.model_dump(exclude={"budget"})
+    for data in (missing, {**missing, "budget": None}, {**missing, "budget": {}}):
+        with pytest.raises(ValueError, match="budget"):
+            HostedPlan.model_validate(data)
+
+
 def test_whole_repository_is_sorted_and_preserves_git_line_boundaries() -> None:
     budget = Budget(requests=6, input_tokens=262144, output_tokens=8192, seconds=600)
     files = (
