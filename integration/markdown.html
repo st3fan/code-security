@@ -1,0 +1,62 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Review Markdown checks</title>
+<main></main>
+<script type="module">
+  import { inline, prose } from '../frontend/content.js';
+
+  const main = document.querySelector('main');
+  const title = inline('**Check** [`config`](#history)');
+  const body = prose(`# Release notes
+
+Keep *both* values and **compare** them.
+
+3. Review the release
+   - Check the \\*literal star and \\_underscore
+   - [Read **the docs**](https://example.invalid/)
+
+> Verify the input.
+
+~~~html
+<sample>plain & **literal**</sample>
+~~~
+
+| File | Status |
+| ---- | ------ |
+| \`README\` | Done |
+
+![Image description](./unexpected-request) [Route](#history)
+
+<img src="./unexpected-request" onerror="document.title='Unexpected'">
+
+<iframe src="./unexpected-request"></iframe>`, 4);
+  main.append(title, body);
+
+  function check(ok, message) {
+    if (!ok) throw new Error(message);
+  }
+  function expect(selector, text) {
+    check(main.querySelector(selector)?.textContent === text, selector);
+  }
+
+  expect('span strong', 'Check');
+  expect('span code', 'config');
+  expect('h4', 'Release notes');
+  expect('p em', 'both');
+  expect('p strong', 'compare');
+  expect('ol[start="3"] ul li', 'Check the *literal star and _underscore');
+  expect('li strong', 'the docs');
+  expect('blockquote p', 'Verify the input.');
+  expect('pre code', '<sample>plain & **literal**</sample>');
+  expect('thead th', 'File');
+  expect('td code', 'README');
+  check(body.textContent.includes('Image description Route'), 'link and image labels');
+  check(body.textContent.includes('<img src='), 'literal HTML');
+  check(!main.querySelector('a, img, iframe, script, [src], [href], [onerror]'), 'active content');
+  check(prose(null) === null && prose('Plain text').textContent === 'Plain text', 'plain fields');
+  check(prose('> '.repeat(2500) + 'End').textContent.endsWith('End'), 'deeply nested text');
+  window.addEventListener('load', () => {
+    check(!performance.getEntriesByType('resource').some(r => r.name.includes('unexpected-request')), 'network');
+    document.title = 'Passed';
+  });
+</script>

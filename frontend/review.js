@@ -1,17 +1,11 @@
+import { el, inline, prose } from './content.js';
+
 const main = document.querySelector('main');
 const nav = document.querySelector('nav');
 const menu = document.querySelector('#menu');
 const projects = document.querySelector('#projects');
 const fixture = document.querySelector('#fixture');
 const params = new URLSearchParams(location.search);
-
-// Only text nodes receive report content, including Markdown and source excerpts.
-function el(tag, className, ...children) {
-  const node = document.createElement(tag);
-  node.className = className;
-  node.append(...children.flat().filter(child => child != null));
-  return node;
-}
 
 function link(href, ...children) {
   const a = el('a', '', ...children);
@@ -84,7 +78,7 @@ const title = text => el('h2', '', text);
 const text = value => el('p', '', value);
 const card = (...content) => el('section', 'card', ...content);
 const more = (route, caption) => link(`#${route}`, caption, icon('arrow'));
-const lines = values => values.map(text);
+const narratives = (values, heading) => values.map(value => prose(value, heading));
 const chip = value => el('span', `chip ${value}`, label(value));
 const chapters = ['01-project-overview', '02-source-inventory', '03-security-architecture',
   '04-security-controls', '05-dependencies', '06-deployment', '07-test-coverage'];
@@ -162,9 +156,9 @@ function renderReport(report) {
   function action(rec) {
     const { observation, rating } = itemFor(rec.observationId);
     return el('article', 'action', el('div', 'row', observationLink(observation.id), chip(rating.severity)),
-      el('h3', '', link(`#observations/${observation.id}`, observation.title, icon('arrow'))),
-      text(observation.recommendation), route === 'actions' ? fields({
-        'Next step': rec.nextStep, Benefit: rec.benefit, Priority: rec.priorityReason,
+      el('h3', '', link(`#observations/${observation.id}`, inline(observation.title), icon('arrow'))),
+      prose(observation.recommendation, 4), route === 'actions' ? fields({
+        'Next step': prose(rec.nextStep, 4), Benefit: prose(rec.benefit, 4), Priority: prose(rec.priorityReason, 4),
       }) : null);
   }
 
@@ -173,10 +167,10 @@ function renderReport(report) {
     const gaps = [...progress.missing];
     if (progress.unassessed.length) gaps.push(`${progress.unassessed.length} of 7 chapters lack evidence.`);
     const intro = el('section', 'card overview',
-      el('div', 'hero', title('Executive summary'), text(summary.summary)),
+      el('div', 'hero', title('Executive summary'), prose(summary.summary)),
       el('div', 'notes', el('div', '', el('h3', '', icon('validation'), 'Strengths'),
-        lines(strengths.length ? strengths : ['No strengths recorded.'])),
-      el('div', '', el('h3', '', icon('gap'), 'Coverage gaps'), lines(gaps.length ? gaps : ['No gaps recorded.']))));
+        strengths.length ? narratives(strengths, 4) : text('No strengths recorded.')),
+      el('div', '', el('h3', '', icon('gap'), 'Coverage gaps'), gaps.length ? gaps.map(text) : text('No gaps recorded.'))));
     const actions = card(el('div', 'spread', title('Recommendations'), more('actions', 'View all')),
       backlog.recommendations.length ? backlog.recommendations.slice(0, 3).map(action) : text('No recommendations recorded.'));
     const checks = card(title('Report checks'), validation.checks.map(check =>
@@ -190,11 +184,11 @@ function renderReport(report) {
   function observationDetail({ observation: o, rating: r, groupId, related, dependsOn }) {
     const entries = register.entries.filter(entry => o.registerIds.includes(entry.id));
     return [card(el('div', 'row', link('#observations', 'Observations'), '/', o.id, chip(r.severity)),
-      title(o.title), text(r.rationale), fields({ Expected: o.expected, Current: o.current,
-        Applicability: o.applicability,
+      title(inline(o.title)), prose(r.rationale), fields({ Expected: prose(o.expected), Current: prose(o.current),
+        Applicability: prose(o.applicability),
         'Deployment dependent': o.deploymentDependent == null ? 'Unknown' : o.deploymentDependent ? 'Yes' : 'No',
-        Mitigations: lines(o.mitigations), Limitations: lines(o.limitations),
-        Recommendation: o.recommendation, Verification: o.verification })),
+        Mitigations: narratives(o.mitigations), Limitations: narratives(o.limitations),
+        Recommendation: prose(o.recommendation), Verification: prose(o.verification) })),
       card(title('Evidence'), evidence(entries.flatMap(e => e.evidenceIds)), fields({
         Chapters: [...new Set(entries.flatMap(e => e.chapters))].map(chapterLink),
         Register: o.registerIds.map(key => link('#register', key)),
@@ -208,7 +202,7 @@ function renderReport(report) {
     if (chapters.includes(route)) {
       const chapter = docs[route];
       return card(title(chapterName(route)), text(assessed(route) ? 'Assessed' : 'Unassessed'),
-        fields({ Strengths: lines(chapter.strengths), Limitations: lines(chapter.limitations),
+        fields({ Strengths: narratives(chapter.strengths), Limitations: narratives(chapter.limitations),
           Register: register.entries.filter(e => e.chapters.includes(route)).map(e => link('#register', e.id)) }),
         evidence(chapter.evidenceIds));
     }
@@ -221,24 +215,24 @@ function renderReport(report) {
         return card(title('Observations'), text(`${summary.observations} canonical · ${summary.duplicates} duplicates`),
           index.items.map(({ observation: o, rating: r }) => el('article', 'action',
             el('div', 'row', observationLink(o.id), chip(r.severity)),
-            el('h3', '', link(`#observations/${o.id}`, o.title, icon('arrow'))), text(r.rationale))),
-          index.relationships.map(r => text(`${r.source} ${label(r.kind)} ${r.target}: ${r.rationale}`)));
+            el('h3', '', link(`#observations/${o.id}`, inline(o.title), icon('arrow'))), prose(r.rationale, 4))),
+          index.relationships.map(r => el('div', '', `${r.source} ${label(r.kind)} ${r.target}: `, prose(r.rationale))));
       case 'groups': return card(title('Groups'), groups.groups.length ? groups.groups.map(group =>
-        fields({ [group.id]: group.goal, Members: group.members.map(observationLink) })) : text('No grouped observations.'),
+        fields({ [group.id]: prose(group.goal), Members: group.members.map(observationLink) })) : text('No grouped observations.'),
         fields({ Ungrouped: groups.ungrouped.map(observationLink) }));
-      case 'progress': return [card(title('Assessment progress'), lines(progress.missing),
+      case 'progress': return [card(title('Assessment progress'), progress.missing.map(text),
         fields({ 'Next step': progress.nextStep }), chapters.map(key => el('div', 'check', chapterLink(key),
           el('span', '', assessed(key) ? 'Assessed' : 'Unassessed')))),
         card(title('Review details'), fields({ Commit: progress.request.repository.commit,
           Provider: progress.request.config.provider, Model: progress.request.config.model,
           'Prompt revision': progress.promptRevision, 'Knowledge base': progress.knowledgeBase, Stage: progress.stage }))];
       case 'register': return card(title('Observation register'), register.entries.length ? register.entries.map(e =>
-        el('article', 'action', el('h3', '', `${e.id} · ${e.concern}`), e.limitation && text(e.limitation),
+        el('article', 'action', el('h3', '', `${e.id} · `, inline(e.concern)), prose(e.limitation, 4),
           fields({ Chapters: e.chapters.map(chapterLink) }), evidence(e.evidenceIds))) : text('No concerns recorded.'),
         more('reconciliation', 'View reconciliation'));
       case 'reconciliation': return card(title('Reconciliation'), reconciliation.rows.length ? reconciliation.rows.map(row =>
-        fields({ [row.registerId]: label(row.disposition), Rationale: row.rationale,
-          Observations: row.observationIds.map(observationLink), 'Follow-up': row.followUp })) : text('No concerns to reconcile.'));
+        fields({ [row.registerId]: label(row.disposition), Rationale: prose(row.rationale),
+          Observations: row.observationIds.map(observationLink), 'Follow-up': prose(row.followUp) })) : text('No concerns to reconcile.'));
       case 'validation': return card(title('Report checks'), text('These checks verify the report records. They do not establish security or full coverage.'),
         validation.checks.map(c => fields({ [label(c.category)]: label(c.result), Method: c.method, Checked: c.checked })),
         more('progress', 'View coverage'));

@@ -23,6 +23,10 @@ jobs:
       - run: uv run --locked ruff check .
       - run: uv run --locked ty check --error-on-warning
       - run: uv run --locked pytest
+      - name: Check offline Markdown rendering
+        run: |
+          google-chrome --headless --allow-file-access-from-files --dump-dom \
+            "file://$PWD/integration/markdown.html" | grep -F '<title>Passed</title>'
       - run: docker compose up -d --wait mongo
       - run: uv run --locked pytest integration/test_storage.py integration/test_api.py
       - run: docker compose up -d --wait temporal
