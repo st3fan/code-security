@@ -31,6 +31,7 @@ from codesec.report import Register
 from codesec.review import Observations, OutputRule
 from codesec.scripted import CHECK, DRAFT, MODELS, RATING
 from codesec.snapshot import Pin, Snapshot
+from codesec.sol import SolCall
 from codesec.storage import Database, create_scan, load_scan
 from examples.hosted import submit, worker
 from examples.inventory import regular
@@ -70,6 +71,9 @@ SOL = Job(
     plan=HostedPlan.model_validate({**PLAN.model_dump(), **OPENAI_SOL._asdict()}),
 )
 DEV = Job(project=JOB.project, plan=PLAN.model_copy(update={"budget": "development"}))
+SOL_DEV = Job(
+    project=SOL.project, plan=SOL.plan.model_copy(update={"budget": "development"})
+)
 FILES = (
     regular("policy.txt", b"Unapproved line\nExports omit email addresses.\n"),
     regular("checks.txt", b"Export checks: column order only."),
@@ -132,6 +136,8 @@ class Double:
             return httpx2.Response(503, text=SECRET)
         if self.failure == "transport":
             raise httpx2.ConnectError(SECRET)
+        if self.failure == "timeout":
+            raise httpx2.ReadTimeout(SOL_SECRET)
         if self.failure == "schema":
             return httpx2.Response(
                 400, json={"error": {"param": "tools[0]", "message": SECRET}}
@@ -460,6 +466,12 @@ async def test_offline_provider_and_api(
     assert await steps.run(REF, job) == REF
     assert len(provider.requests) == 5
     for stage, request in zip(STAGES, provider.requests, strict=True):
+        assert request.extensions["timeout"] == {
+            "connect": 60,
+            "read": 300 if job == SOL else 60,
+            "write": 60,
+            "pool": 60,
+        }
         key, other = (SOL_SECRET, SECRET) if job == SOL else (SECRET, SOL_SECRET)
         assert request.headers["authorization"] == "Bearer " + key
         assert all(other not in value for value in request.headers.values())
@@ -1066,6 +1078,7 @@ async def test_default_development_review_corrects_invalid_native_output(
         ("http", "HTTP 503"),
         ("echo", "invalid output"),
         ("transport", "request failed"),
+        ("timeout", "Provider request timed out"),
         ("rate", "HTTP 429"),
         ("context", "context window"),
         ("schema", "rejected the output schema"),
@@ -1102,6 +1115,43 @@ async def test_sol_failure_stops_without_fallback(
         )
     for secret in (SECRET, SOL_SECRET, GITHUB_SECRET):
         assert secret not in str(error.value) + caplog.text + state.model_dump_json()
+
+
+@pytest.mark.parametrize("job", [SOL_DEV, SOL], ids=["request", "review"])
+async def test_sol_deadline_keeps_assessment_without_retry(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, job: Job
+) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", "OPENAI")
+    if job == SOL_DEV:
+        expected = "Provider request timed out"
+    else:
+        budget = BUDGET.model_copy(update={"seconds": 2})
+        job = Job(
+            project=SOL.project, plan=SOL.plan.model_copy(update={"budget": budget})
+        )
+        expected = "Review deadline or source timeout reached"
+    monkeypatch.setitem(HOSTED, job.project, job.plan)
+    steps = provider.steps(db)
+    await steps.run_stage(REF, job, "assess")
+    saved = (await load_scan(db, REF)).documents
+    assert saved
+    if job == SOL_DEV:
+        monkeypatch.setattr(SolCall, "read_timeout", 0.2)
+    provider.failure = "block"
+    async with asyncio.timeout(5):
+        with pytest.raises(ProviderFailure, match=expected):
+            await steps.run(REF, job)
+    assert provider.blocked.is_set()
+    state = await execution(db, REF)
+    assert state and state.problem == expected and state.completed == 1
+    assert len(state.attempts) == len(provider.requests) == 2
+    attempt = state.attempts[-1]
+    assert (
+        attempt.stage == "observe"
+        and attempt.usage is None
+        and attempt.rejection is None
+    )
+    assert (await load_scan(db, REF)).documents == saved
 
 
 async def test_legacy_plan_is_readable_but_never_switches_protocol(
@@ -1289,11 +1339,12 @@ async def test_development_does_not_resend_an_unconfirmed_request(
     assert len(provider.requests) == 1
 
 
-@pytest.mark.parametrize("job", [JOB, DEV])
+@pytest.mark.parametrize("job", [JOB, DEV, SOL_DEV])
 async def test_temporal_history_and_cancellation(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, job: Job
 ) -> None:
     monkeypatch.setitem(HOSTED, job.project, job.plan)
+    monkeypatch.setenv("LLM_PROVIDER", job.plan.provider.upper())
     client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
     async with asyncio.timeout(40), worker(client, provider.steps(db), db.name):
         handle = await submit(client, job, db.name)
@@ -1307,8 +1358,24 @@ async def test_temporal_history_and_cancellation(
             events = (await run.fetch_history()).events
             history = b"".join(event.SerializeToString() for event in events)
             assert SECRET.encode() not in history
+            assert SOL_SECRET.encode() not in history
             assert GITHUB_SECRET.encode() not in history
             assert b"Exports omit email addresses." not in history
+            stages = [
+                event.activity_task_scheduled_event_attributes
+                for event in events
+                if event.activity_task_scheduled_event_attributes.activity_type.name
+                == "hosted_stage"
+            ]
+            assert len(stages) == (5 if run is handle else 1)
+            for stage in stages:
+                assert stage.heartbeat_timeout.seconds == 10
+                if job.plan.budget == "development":
+                    assert stage.start_to_close_timeout.seconds == (
+                        1800 if job == SOL_DEV else 180
+                    )
+                else:
+                    assert stage.schedule_to_close_timeout.seconds == BUDGET.seconds
         provider.failure = "block"
         blocked = await submit(client, job, db.name)
         await provider.blocked.wait()

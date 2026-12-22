@@ -6,7 +6,11 @@ from copy import deepcopy
 
 import httpx2
 from pydantic_ai import Agent, NativeOutput, ToolOutput, UsageLimits
-from pydantic_ai.exceptions import OutputRetriesExceeded
+from pydantic_ai.exceptions import (
+    ModelRequestTimeout,
+    ModelTimeoutError,
+    OutputRetriesExceeded,
+)
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ObjectJsonSchema
@@ -41,6 +45,7 @@ class ProviderCall(ABC):
     selection: ModelSelection
     endpoint: str
     base_url: str
+    read_timeout: float = 60
 
     def __init__(
         self, budget: ReviewBudget, transport: httpx2.AsyncBaseTransport | None
@@ -158,7 +163,7 @@ class ProviderCall(ABC):
                 transport=self.transport,
                 trust_env=False,
                 follow_redirects=False,
-                timeout=60,
+                timeout=httpx2.Timeout(60, read=self.read_timeout),
                 event_hooks={"request": [before], "response": [after]},
             ) as http:
                 model, settings, result_type = self.configure(http, key, ids, output)
@@ -180,6 +185,8 @@ class ProviderCall(ABC):
                 return result.output
         except RejectedOutput:
             raise
+        except ModelRequestTimeout, ModelTimeoutError:
+            raise ProviderFailure("Provider request timed out") from None
         except OutputRetriesExceeded as exc:
             if self.usage is not None and exc.last_cause == "validation_error":
                 raise RejectedOutput(OutputRule.SCHEMA) from None
