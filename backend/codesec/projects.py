@@ -4,10 +4,25 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, Field, NonNegativeInt, PositiveInt, model_validator
 
-from codesec.domain import Identifier, ScanConfig, ScanRef, ScanRequest, ScanValue
+from codesec.domain import (
+    Identifier,
+    Repository,
+    ScanConfig,
+    ScanRef,
+    ScanRequest,
+    ScanValue,
+)
 from codesec.fixtures import REQUEST
 from codesec.snapshot import Pin
 from codesec.storage import Database, _payload
+
+OMLX_GATEWAY = Pin(
+    repository=Repository(
+        name="st3fan/omlx-gateway", commit="15392743e577298bfee8a47f785a8095bd0e44bb"
+    ),
+    repository_id=1503344359,
+    tree="e4c7f903b7e66c5f1b3b00713195fa503d080596",
+)
 
 
 class Excerpt(ScanValue):
@@ -93,5 +108,6 @@ async def execution(db: Database, ref: ScanRef) -> Execution | None:
 def projects() -> dict[str, str]:
     return {
         "orders": REQUEST.repository.name,
+        "omlx-gateway": OMLX_GATEWAY.repository.name,
         **{key: plan.pin.repository.name for key, plan in HOSTED.items()},
     }

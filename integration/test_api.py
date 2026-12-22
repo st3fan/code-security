@@ -40,7 +40,8 @@ async def test_read_only_origin_and_static_files(client: AsyncClient) -> None:
     assert (await client.get("/backend/codesec/api.py")).status_code == 404
     path = "/v1/projects"
     assert (await client.get(path)).json() == [
-        {"id": "orders", "repository": "demo/orders"}
+        {"id": "orders", "repository": "demo/orders"},
+        {"id": "omlx-gateway", "repository": "st3fan/omlx-gateway"},
     ]
     for headers in ({"Host": "other.test:8080"}, {"Origin": "https://other.test"}):
         assert (await client.get(path, headers=headers)).status_code == 403
@@ -63,6 +64,7 @@ async def test_project_history_and_interruption(
     assert (await client.get("/v1/runs/hidden")).status_code == 404
     await create_scan(db, REF, REQUEST, START)
     await create_scan(db, ScanRef(run_id="a"), REQUEST, START + timedelta(seconds=1))
+    assert (await client.get("/v1/projects/omlx-gateway/runs")).json() == []
     scans = TypeAdapter(list[Scan]).validate_json((await client.get(path)).content)
     assert [scan.run_id for scan in scans] == ["a", "example"]
     assert scans[1].state == "queued"
