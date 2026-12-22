@@ -14,7 +14,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel as Script
 
 from codesec.domain import ScanValue
-from codesec.report import Index, Reconciliation, Summary, reconcile
+from codesec.report import Groups, Index, Reconciliation, Summary, reconcile
 from codesec.review import (
     Assessment,
     AssessmentDraft,
@@ -24,11 +24,12 @@ from codesec.review import (
     ConcernDraft,
     Consolidated,
     ConsolidationDraft,
+    Equivalence,
     Exclusion,
     GroupProposal,
+    Link,
     ObservationDraft,
     Observations,
-    Relationship,
     ReportDraft,
     ReportProposal,
     ReviewInput,
@@ -86,6 +87,7 @@ async def test_resume_each_stage_with_only_saved_records() -> None:
                 update={
                     "register_ids": ("REG-002",),
                     "limitations": ("Checklist date unknown.",),
+                    "mitigations": ("A second reviewer signs off.",),
                 }
             ),
             CHECK.model_copy(
@@ -128,23 +130,20 @@ async def test_resume_each_stage_with_only_saved_records() -> None:
         ("OBS-003", "high", "large"),
     ]
     grouping = ConsolidationDraft(
+        equivalents=(
+            Equivalence(members=("OBS-002", "OBS-001"), rationale="Same check."),
+        ),
         relationships=(
-            Relationship(
-                kind="duplicate-of",
-                source="OBS-002",
-                target="OBS-001",
-                rationale="Same check.",
-            ),
-            Relationship(
+            Link(
                 kind="related",
-                source="OBS-001",
+                source="OBS-002",
                 target="OBS-003",
                 rationale="Separate documentation decision.",
             ),
         ),
         groups=(
             GroupProposal(
-                goal="Maintain export checks", members=("OBS-001", "OBS-003")
+                goal="Maintain export checks", members=("OBS-003", "OBS-002")
             ),
         ),
     )
@@ -183,10 +182,14 @@ async def test_resume_each_stage_with_only_saved_records() -> None:
         "Checklist date unknown.",
     ]
     assert [r["observationId"] for r in reporting["ratings"]] == ["OBS-001", "OBS-003"]
-    assert reporting["relationships"] == [
-        grouping.relationships[1].model_dump(mode="json")
+    assert reporting["items"][0]["mitigations"] == [
+        *CHECK.mitigations,
+        "A second reviewer signs off.",
     ]
-    assert reporting["groups"] == grouping.model_dump(mode="json")["groups"]
+    assert reporting["relationships"] == [
+        {**grouping.relationships[0].model_dump(mode="json"), "source": "OBS-001"}
+    ]
+    assert reporting["groups"][0]["members"] == ["OBS-001", "OBS-003"]
     assert reporting["exclusions"] == decisions.model_dump(mode="json")["exclusions"]
     assert reporting["assessment"] == assessment.model_dump(mode="json")
 
@@ -219,11 +222,12 @@ async def test_resume_each_stage_with_only_saved_records() -> None:
             consolidated,
             scripted(ReportDraft(summary="Missing action", recommendations=(ACTION,))),
         )
-    with pytest.raises(ValidationError, match="primary group"):
+    with pytest.raises(ValueError, match="primary group"):
         await consolidate(
             classified,
             scripted(
                 ConsolidationDraft(
+                    equivalents=grouping.equivalents,
                     relationships=grouping.relationships,
                     groups=(
                         GroupProposal(goal="Incorrect", members=("OBS-001", "OBS-002")),
@@ -247,7 +251,8 @@ async def test_no_actions_preserves_limitations_and_test_gaps() -> None:
     )
     classified = await classify(observations, scripted(ClassificationDraft(ratings={})))
     grouped = await consolidate(
-        classified, scripted(ConsolidationDraft(relationships=(), groups=()))
+        classified,
+        scripted(ConsolidationDraft(equivalents=(), relationships=(), groups=())),
     )
     result = await report(
         grouped,
@@ -346,3 +351,53 @@ async def test_untrusted_text_is_data_and_oversized_input_never_reaches_model() 
     source["request"]["config"]["provider"] = "hosted"
     with pytest.raises(ValidationError, match="fixture/scripted"):
         ReviewInput.model_validate(source)
+
+
+@pytest.mark.asyncio
+async def test_group_indexes_and_conflicts_after_alias_resolution() -> None:
+    assessment = await assess(SOURCE, scripted(DRAFT))
+    observations = await observe(
+        assessment, scripted(ObservationDraft(decisions=(CHECK,) * 6, exclusions=()))
+    )
+    ids = tuple(item.id for item in observations.items)
+    a, b, c, d, e, f = ids
+    classified = ClassificationDraft(ratings=dict.fromkeys(ids, RATING)).bind(
+        observations
+    )
+    equivalent = Equivalence(members=(f, b), rationale="Same action")
+    link = Link(kind="depends-on", source=d, target=f, rationale="Check first")
+    group = GroupProposal(goal="Checks", members=(f, a))
+    draft = ConsolidationDraft(
+        equivalents=(equivalent,),
+        relationships=(link,),
+        groups=(GroupProposal(goal="Docs", members=(d, c)), group),
+    )
+    result = await consolidate(classified, scripted(draft))
+    assert result == draft.bind(
+        Classified.model_validate_json(classified.model_dump_json())
+    )
+    proposal = ReportProposal(
+        consolidated=result,
+        summary="Two groups",
+        recommendations=tuple(
+            ACTION.model_copy(update={"observation_id": i}) for i in ids[:-1]
+        ),
+    )
+    records = {doc.ref.key: doc.content for doc in reconcile(assessment, proposal)}
+    groups, index = records["10-groups"], records["11-observation-index"]
+    assert isinstance(groups, Groups) and groups.ungrouped == (e,)
+    assert [(g.id, g.members) for g in groups.groups] == [
+        ("GRP-001", (a, b)),
+        ("GRP-002", (c, d)),
+    ]
+    assert isinstance(index, Index) and index.items[3].depends_on == (b,)
+    assert not index.items[1].depends_on
+    for change in (
+        {"equivalents": (equivalent, Equivalence(members=(a, b), rationale="Overlap"))},
+        {"relationships": (link, link.model_copy(update={"source": b, "target": d}))},
+        {"relationships": (link.model_copy(update={"target": "OBS-999"}),)},
+        {"relationships": (link, link.model_copy(update={"target": b}))},
+        {"groups": (group, GroupProposal(goal="Overlap", members=(b, c)))},
+    ):
+        with pytest.raises(ValueError):
+            draft.model_copy(update=change).bind(classified)

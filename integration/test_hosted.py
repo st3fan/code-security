@@ -277,7 +277,7 @@ async def test_empty_review_constrains_lists_and_keeps_summary(
         {**DRAFT.model_dump(mode="json"), "concerns": []},
         {"decisions": [], "exclusions": []},
         {"ratings": {}},
-        {"groups": [], "relationships": []},
+        {"equivalents": [], "groups": [], "relationships": []},
         {"summary": "No actions proposed.", "recommendations": []},
     ]
     await provider.steps(db).run(REF, JOB)
@@ -310,12 +310,18 @@ async def test_self_link_needs_correction_and_reporting_omits_duplicate_ids(
     job = with_spares(monkeypatch)
     decision = CHECK.model_dump(mode="json")
     rating = RATING.model_dump(mode="json")
-    link = {"kind": "duplicate-of", "source": "OBS-002", "rationale": "Same check."}
+    equivalent = {"members": ["OBS-002", "OBS-001"], "rationale": "Same check."}
+    link = {
+        "kind": "related",
+        "source": "OBS-002",
+        "target": "OBS-001",
+        "rationale": "Same check.",
+    }
     provider.outputs[1:4] = [
         {"decisions": [decision, decision], "exclusions": []},
         {"ratings": {"OBS-002": rating, "OBS-001": rating}},
-        {"relationships": [{**link, "target": "OBS-002"}], "groups": []},
-        {"relationships": [{**link, "target": "OBS-001"}], "groups": []},
+        {"equivalents": [equivalent], "relationships": [link], "groups": []},
+        {"equivalents": [equivalent], "relationships": [], "groups": []},
     ]
     await provider.steps(db).run(REF, job)
     state = await execution(db, REF)
@@ -338,7 +344,8 @@ async def test_self_link_needs_correction_and_reporting_omits_duplicate_ids(
         assert defs["Identifier"]["enum"] == ["OBS-001", "OBS-002"]
         ref = {"$ref": "#/$defs/Identifier"}
         for field in ("source", "target"):
-            assert defs["Relationship"]["properties"][field] == ref
+            assert defs["Link"]["properties"][field] == ref
+        assert defs["Equivalence"]["properties"]["members"]["items"] == ref
         assert defs["GroupProposal"]["properties"]["members"]["items"] == ref
     report = json.loads(provider.requests[-1].content)
     assert report["text"]["format"]["schema"]["$defs"]["Identifier"]["enum"] == [

@@ -1,5 +1,6 @@
 """Immutable V4 proposals. A saved stage includes its validated inputs, not a chat."""
 
+import graphlib
 import json
 from enum import StrEnum, auto
 from typing import Annotated, Literal, Self, get_args
@@ -53,8 +54,8 @@ _FEEDBACK = {
     OutputRule.MISSING_LIMITATION: "An unsupported concern needs a limitation",
     OutputRule.REGISTER: "Every register entry needs a decision or exclusion, never both",
     OutputRule.RATINGS: "Provide one rating per observation",
-    OutputRule.TARGET: "Link distinct observations and use a canonical target",
-    OutputRule.DUPLICATE: "Point each duplicate directly to an earlier item once",
+    OutputRule.TARGET: "Link distinct decisions once and avoid dependency cycles",
+    OutputRule.DUPLICATE: "Use disjoint equivalence sets of known observations",
     OutputRule.CANONICAL: "Use canonical IDs on both sides of non-duplicate relationships",
     OutputRule.GROUP: "Assign each canonical ID to at most one primary group",
     OutputRule.RECOMMENDATIONS: "Provide one recommendation per canonical observation",
@@ -390,14 +391,102 @@ class GroupProposal(ScanValue):
     members: tuple[Identifier, ...] = Field(min_length=2)
 
 
-class ConsolidationDraft(ScanValue):
+class ConsolidationProposal(ScanValue):
     relationships: tuple[Relationship, ...]
     groups: tuple[GroupProposal, ...]
 
 
+class Equivalence(ScanValue):
+    members: tuple[Identifier, ...] = Field(min_length=2)
+    rationale: Text
+
+
+class Link(ScanValue):
+    kind: Literal["related", "depends-on"]
+    source: Identifier
+    target: Identifier
+    rationale: Text
+
+
+class ConsolidationDraft(ScanValue):
+    equivalents: tuple[Equivalence, ...]
+    relationships: tuple[Link, ...]
+    groups: tuple[GroupProposal, ...]
+
+    def bind(self, classified: Classified) -> Consolidated:
+        order = {item.id: i for i, item in enumerate(classified.observations.items)}
+        representatives = {key: key for key in order}
+        assigned: set[str] = set()
+        links: list[Relationship] = []
+        for equivalent in self.equivalents:
+            members = _unique(equivalent.members)
+            if members & assigned or not members <= order.keys():
+                raise RejectedOutput(OutputRule.DUPLICATE)
+            assigned.update(members)
+            first, *aliases = sorted(members, key=order.__getitem__)
+            for alias in aliases:
+                representatives[alias] = first
+                links.append(
+                    Relationship(
+                        kind="duplicate-of",
+                        source=alias,
+                        target=first,
+                        rationale=equivalent.rationale,
+                    )
+                )
+
+        seen: set[tuple[str, str, str]] = set()
+        dependencies = graphlib.TopologicalSorter[str]()
+        for link in self.relationships:
+            if link.source not in order or link.target not in order:
+                raise RejectedOutput(OutputRule.TARGET)
+            source, target = representatives[link.source], representatives[link.target]
+            if link.kind == "related" and order[source] > order[target]:
+                source, target = target, source
+            edge = (link.kind, source, target)
+            if source == target or edge in seen:
+                raise RejectedOutput(OutputRule.TARGET)
+            seen.add(edge)
+            if link.kind == "depends-on":
+                dependencies.add(source, target)
+            links.append(
+                Relationship(
+                    kind=link.kind,
+                    source=source,
+                    target=target,
+                    rationale=link.rationale,
+                )
+            )
+        try:
+            dependencies.prepare()
+        except graphlib.CycleError:
+            raise RejectedOutput(OutputRule.TARGET) from None
+
+        groups: list[GroupProposal] = []
+        for group in self.groups:
+            if not _unique(group.members) <= order.keys():
+                raise RejectedOutput(OutputRule.GROUP)
+            canonical = {representatives[m] for m in group.members}
+            if len(canonical) < 2:
+                raise RejectedOutput(OutputRule.GROUP)
+            groups.append(
+                GroupProposal(
+                    goal=group.goal,
+                    members=tuple(sorted(canonical, key=order.__getitem__)),
+                )
+            )
+        groups.sort(key=lambda g: order[g.members[0]])
+        return Consolidated(
+            classified=classified,
+            proposal=ConsolidationProposal(
+                relationships=tuple(links), groups=tuple(groups)
+            ),
+        )
+
+
 class Consolidated(ScanValue):
     classified: Classified
-    proposal: ConsolidationDraft
+    proposal: ConsolidationProposal
 
     @property
     def aliases(self) -> dict[str, str]:
