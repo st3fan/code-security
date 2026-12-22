@@ -5,6 +5,12 @@ const nav = document.querySelector('nav');
 const menu = document.querySelector('#menu');
 const projects = document.querySelector('#projects');
 const fixture = document.querySelector('#fixture');
+const newRun = document.querySelector('#new-run');
+const activeRun = document.querySelector('#active-run');
+const dialog = document.querySelector('#confirm-run');
+const cancelRun = document.querySelector('#cancel-run');
+const queueRun = document.querySelector('#queue-run');
+const runStatus = document.querySelector('#run-status');
 const params = new URLSearchParams(location.search);
 
 function link(href, ...children) {
@@ -20,6 +26,7 @@ const paths = {
   down: 'm7 10 5 5 5-5',
   flask: 'M9 3h6M10 3v7L4 20q0 1 1 1h14q1 0 1-1l-6-10V3M8 14h8',
   history: 'M3 5v5h5M3 10a9 9 0 1 1 1 7M12 7v5l3 2',
+  plus: 'M12 5v14M5 12h14',
   summary: 'M4 3h6v7H4zM14 3h6v4h-6zM4 14h6v7H4zM14 11h6v10h-6z',
   actions: 'M9 18h6m-5 3h4M9 15c0-3-4-3-4-7a7 6.5 0 0 1 14 0c0 4-4 4-4 7Z',
   observations: 'M2 12Q12-3 22 12 12 27 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0',
@@ -53,6 +60,8 @@ function icon(name) {
 document.querySelector('.project').prepend(icon('repo'));
 document.querySelector('.project').append(icon('down'));
 document.querySelector('#history').prepend(icon('history'));
+newRun.prepend(icon('plus'));
+activeRun.prepend(icon('progress'));
 fixture.prepend(icon('flask'));
 menu.append(icon('menu'));
 
@@ -311,6 +320,66 @@ function renderReport(report, scan, usage) {
 const active = scan => ['queued', 'running'].includes(scan.state);
 const urlFor = run => `?${new URLSearchParams({ project: projects.value, run })}`;
 
+let manual;
+let pendingRun;
+function runControls(pending) {
+  pendingRun = pending?.runId;
+  newRun.hidden = !manual || !!pending;
+  activeRun.hidden = !manual || !pending;
+  if (pending) activeRun.href = `${urlFor(pending.runId)}#progress`;
+}
+
+cancelRun.onclick = () => dialog.close();
+dialog.oncancel = event => { if (queueRun.disabled) event.preventDefault(); };
+newRun.onclick = () => {
+  toggleMenu(false);
+  const { enabled, provider, model } = manual;
+  const name = provider === 'openai' ? 'OpenAI' : 'DeepSeek';
+  const repository = projects.selectedOptions[0].text;
+  document.querySelector('#run-title').textContent = enabled ? 'Start a full review?' : 'Manual runs unavailable';
+  const details = document.querySelector('#run-details');
+  if (enabled) {
+    details.replaceChildren(fields({ Repository: repository, Revision: 'Latest commit on the default branch', Model: `${name} · ${model}` }),
+      el('p', 'notice', icon('gap'), el('span', '', `This sends source code to ${name}. `,
+        el('strong', '', 'API charges have no spending cap.'))));
+  } else {
+    details.replaceChildren(text(`Manual runs are off for ${repository}. Enable this project on the development server and worker to start a review.`));
+  }
+  cancelRun.textContent = enabled ? 'Cancel' : 'Close';
+  cancelRun.disabled = queueRun.disabled = false;
+  queueRun.hidden = !enabled;
+  queueRun.textContent = 'Queue run';
+  runStatus.hidden = true;
+  dialog.showModal();
+  if (!enabled) return;
+  const key = crypto.randomUUID();
+  queueRun.onclick = async () => {
+    cancelRun.disabled = queueRun.disabled = true;
+    queueRun.textContent = 'Preparing…';
+    runStatus.hidden = false;
+    runStatus.textContent = 'Reading the latest commit from GitHub…';
+    try {
+      const response = await fetch(`/v1/projects/${projects.value}/runs`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key, 'If-Match': `"${model}"` },
+        body: JSON.stringify({ scope: 'full' }), signal: AbortSignal.timeout(75000),
+      });
+      const body = await response.json();
+      if (response.ok) {
+        dialog.close();
+        location.href = `${urlFor(body.runId)}#progress`;
+        return;
+      }
+      runStatus.textContent = typeof body.detail === 'string' ? body.detail : 'Could not queue the run.';
+    } catch {
+      runStatus.textContent = 'Could not confirm submission. Retry to check the same request without starting a duplicate.';
+    }
+    cancelRun.disabled = queueRun.disabled = false;
+    cancelRun.textContent = 'Close';
+    queueRun.textContent = 'Retry';
+    queueRun.focus();
+  };
+};
+
 let development = false;
 
 function rawDetails(scan, execution, previous) {
@@ -411,11 +480,12 @@ function renderReview({ scan, report, execution, usage }) {
     renderReport(report, scan, usage);
   } else if (!debug) {
     const message = {
-      queued: 'Waiting for the scan to start.', running: 'Waiting for the review to finish.',
+      queued: 'Queued. Waiting for the review worker.', running: 'Waiting for the review to finish.',
       partial: 'Review interrupted before publication.', failed: 'The scan failed before publication.',
       skipped: 'The scan was skipped.', complete: 'This scan has no published report.',
     };
     main.append(el('div', 'stack', card(title(message[scan.state]), execution?.problem && text(execution.problem),
+      scan.state === 'queued' && manual ? text(`If the run stays queued, check Temporal and the ${scan.request.config.model} worker.`) : null,
       text(`Run ${scan.runId} · ${scan.documents.length} saved records`),
       active(scan) ? text('Checking for updates every 5 seconds.') : more('history', 'Run history')),
       costCard(scan, usage)));
@@ -456,15 +526,17 @@ async function load() {
       if (request !== generation) return;
       projects.replaceChildren(...options.map(p => new Option(p.repository, p.id)));
       if (params.has('project')) projects.value = params.get('project');
+      manual = options[projects.selectedIndex]?.manual;
     }
     if (!projects.value) throw new Error(projects.length ? 'Project not found.' : 'No projects configured.');
     const showHistory = location.hash === '#history';
     let run = params.get('run');
-    if (showHistory || !run) {
+    if (showHistory || !run || (manual && !current)) {
       const runs = await get(`projects/${projects.value}/runs`);
       if (request !== generation) return;
+      runControls(runs.find(active));
       retry = 5000;
-      if (showHistory || !runs.length) {
+      if (showHistory || (!run && !runs.length)) {
         polling = runs.some(active);
         menu.hidden = true;
         nav.replaceChildren();
@@ -480,10 +552,12 @@ async function load() {
         }) : text('Awaiting first scan.')));
         return;
       }
-      polling = active(runs[0]);
-      run = runs[0].runId;
-      params.set('run', run);
-      window.history.replaceState(null, '', urlFor(run) + location.hash);
+      if (!run) {
+        polling = active(runs[0]);
+        run = runs[0].runId;
+        params.set('run', run);
+        window.history.replaceState(null, '', urlFor(run) + location.hash);
+      }
     }
     if (!current || current.scan.runId !== run || active(current.scan)) {
       const review = await get(`runs/${encodeURIComponent(run)}`);
@@ -492,6 +566,7 @@ async function load() {
       current = review;
     }
     polling = active(current.scan);
+    if (polling || pendingRun === run) runControls(polling ? current.scan : null);
     retry = 5000;
     renderReview(current);
   } catch (error) {

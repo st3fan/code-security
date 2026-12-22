@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
@@ -52,6 +53,62 @@ async def test_read_only_origin_and_static_files(client: AsyncClient) -> None:
         assert (await client.get(path, headers=headers)).status_code == 403
     for method in ("POST", "PATCH", "DELETE"):
         assert (await client.request(method, path)).status_code == 405
+
+
+async def test_manual_run_boundary(
+    db: Database, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = "/v1/projects/hello-web/runs"
+    headers = {
+        "Origin": "http://127.0.0.1:8080",
+        "Idempotency-Key": str(uuid4()),
+        "If-Match": '"gpt-6.2-sol"',
+    }
+    full = {"scope": "full"}
+    monkeypatch.setenv("CODESEC_DEVELOPMENT", "1")
+    monkeypatch.delenv("CODESEC_MANUAL_PROJECTS", raising=False)
+    assert (await client.post(path, headers=headers, json=full)).status_code == 405
+    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "hello-web")
+    monkeypatch.setenv("LLM_PROVIDER", "OPENAI")
+    monkeypatch.setenv("LLM_MODEL_OPENAI", "gpt-6.2-sol")
+    options = (await client.get("/v1/projects")).json()
+    assert options[0]["manual"] == {
+        "enabled": True,
+        "provider": "openai",
+        "model": "gpt-6.2-sol",
+    }
+    assert not options[1]["manual"]["enabled"]
+    assert (await client.post(path, json=full)).status_code == 403
+    for invalid in (
+        {"Origin": "https://other.test"},
+        {"Sec-Fetch-Site": "cross-site"},
+        {"Host": "localhost:8080"},
+    ):
+        assert (
+            await client.post(path, headers=headers | invalid, json=full)
+        ).status_code == 403
+    for other in ("eero-mcp", "unknown"):
+        assert (
+            await client.post(f"/v1/projects/{other}/runs", headers=headers, json=full)
+        ).status_code == 403
+    assert (
+        await client.post("/v1/projects", headers=headers, json=full)
+    ).status_code == 405
+    assert (await client.post(path, headers=headers, content="{}")).status_code == 415
+    assert (
+        await client.post(
+            path, headers=headers | {"If-Match": '"deepseek-flash"'}, json=full
+        )
+    ).status_code == 412
+    for invalid in (
+        {"scope": "changed"},
+        full | {"ref": "main"},
+        full | {"model": "other"},
+    ):
+        assert (
+            await client.post(path, headers=headers, json=invalid)
+        ).status_code == 422
+    assert await db.runs.count_documents({}) == 0
 
 
 async def test_catalog_isolates_histories_and_hides_saved_fixtures(

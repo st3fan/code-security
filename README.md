@@ -63,11 +63,23 @@ Select an evidence ID in the executive summary or a source reference in a chapte
 
 The reader formats Markdown in report prose. It shows model-provided link labels and image descriptions as text, never loads embedded content and leaves paths literal. The [renderer](frontend/content.js) uses only the lexer from [Marked 18.4.2](https://www.npmjs.com/package/marked/v/18.4.2). Its `lib/marked.esm.js` and [license](frontend/vendor/marked-LICENSE.txt) ship in `frontend/vendor/` so reading reports needs no CDN or build step.
 
-The read-only [API](backend/codesec/api.py) and UI share one origin and read `codesec_example` in MongoDB. Set `CODESEC_DATABASE` to the database containing your reviews if needed. Keep the server on loopback: it has no authentication. Neither Temporal nor inference is required.
+The [API](backend/codesec/api.py) and UI share one origin and read `codesec_example` in MongoDB. Set `CODESEC_DATABASE` to the database containing your reviews if needed. Keep the server on loopback: it has no authentication. The default reader is read-only and needs neither Temporal nor inference.
 
 For **DEBUG → Raw scan details**, start the reader with `CODESEC_DEVELOPMENT=1`. Select a run and expand its metadata, saved documents, execution details or model calls. Open a prompt and raw response together to compare them. The reader fetches each body only when opened. **Export JSON** never includes these captures.
 
 To capture new calls, also set `CODESEC_DEVELOPMENT=1` on the hosted worker or direct runner before scanning. A development request budget alone does not enable capture. Older runs cannot recover missing calls. Prompts can contain source code. Protect the local `debug_captures` collection like the review itself: it persists for the scan’s lifetime, with no independent expiry. Disabling the flag stops capture or access without erasing saved data. When manually removing a scan, remove its captures by `_id.runId` too. Each JSON body is limited to 12 MiB. Headers, HTTP error bodies and bodies containing detected credentials are excluded.
+
+### Queue a one-off review during development
+
+**Only enable this on a trusted machine.** Anyone who can reach the enabled UI can send the selected projects’ source to the configured provider and incur API charges without an application spending cap. Leave `CODESEC_MANUAL_PROJECTS` unset for read-only operation. DEBUG does not enable runs.
+
+Start MongoDB and Temporal with `docker compose up -d --wait`. In both terminals set `CODESEC_MANUAL_PROJECTS` to a comma-separated list of approved project IDs, for example `hello-web,eero-mcp`. Use the same `CODESEC_DATABASE` and [model selection](#choose-one-provider-for-all-five-stages) in both. The optional public-read `CODESEC_GITHUB_TOKEN` can be used in both processes. Only the worker needs the provider API key.
+
+1. Start the reader as above and run `uv run --locked python -m examples.hosted manual-worker` in the second terminal.
+2. Select **New run** beside **Run history**. Check the repository, model and cost warning. **Queue run** selects the latest commit on the default branch, even when the catalog lists an older revision. The server verifies the repository identity and prepares the full review using the usual snapshot limits. If preparation fails, it never falls back to the old commit.
+3. Follow **Progress**. The API saves the queued scan, exact plan and request receipt together in MongoDB. If the response is lost, **Retry** reuses that request. A second tab opens the outstanding run. Once it finishes, a new request checks the branch again.
+
+If a run stays queued, check Temporal and start or restart the matching manual worker. It checks for pending work every five seconds and reuses `review:<runId>` after an uncertain start. Closing the browser does not cancel an accepted run. Disabling new submissions does not erase queued work. The separate command-line runner still uses the explicit `HOSTED` plans below.
 
 ## Run a scan step offline
 

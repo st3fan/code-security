@@ -1,13 +1,14 @@
-"""Local, read-only review browser. No worker or model connection."""
+"""Local review browser. No worker or model connection needed to read reports."""
 
 import os
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
+from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
@@ -17,7 +18,14 @@ from starlette.middleware.base import RequestResponseEndpoint
 
 from codesec.debug import Capture, Part, capture_key, development
 from codesec.domain import Identifier, Scan, ScanRef, ScanValue
-from codesec.projects import AttemptLog, Execution, execution
+from codesec.manual import PreparationError, enqueue, manual_projects
+from codesec.projects import (
+    AttemptLog,
+    Execution,
+    ProviderFailure,
+    development_model,
+    execution,
+)
 from codesec.projects import projects as configured_projects
 from codesec.publication import load_report, read_record
 from codesec.report import ReportDocument
@@ -29,9 +37,22 @@ if preview := os.environ.get("CODESEC_PREVIEW_ORIGIN"):
     ORIGINS.add(preview.rstrip("/"))
 
 
+class ManualRun(ScanValue):
+    enabled: bool
+    provider: str
+    model: str
+
+
+class FullReview(ScanValue):
+    scope: Literal["full"]
+
+
 class Project(ScanValue):
     id: Identifier
     repository: str
+    manual: ManualRun | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class HistoryEntry(Scan):
@@ -80,7 +101,15 @@ async def local_only(request: Request, call_next: RequestResponseEndpoint) -> Re
         urlsplit(url).netloc == host and origin in (None, url) for url in ORIGINS
     ):
         return Response(status_code=403)
-    if request.method not in ("GET", "HEAD"):
+    if request.method == "POST" and manual_projects():
+        if (
+            not origin
+            or request.headers.get("sec-fetch-site", "same-origin") != "same-origin"
+        ):
+            return Response(status_code=403)
+        if request.headers.get("content-type", "").split(";")[0] != "application/json":
+            return Response(status_code=415)
+    elif request.method not in ("GET", "HEAD"):
         return Response(status_code=405, headers={"Allow": "GET, HEAD"})
     response = await call_next(request)
     response.headers["Content-Security-Policy"] = (
@@ -108,9 +137,50 @@ async def inconsistent(request: Request, error: ValueError) -> JSONResponse:
 
 @app.get("/v1/projects")
 async def projects() -> list[Project]:
+    enabled = manual_projects()
+    try:
+        selection = development_model() if enabled else None
+    except ProviderFailure:
+        selection = None
     return [
-        Project(id=key, repository=name) for key, name in configured_projects().items()
+        Project(
+            id=key,
+            repository=name,
+            manual=ManualRun(
+                enabled=key in enabled,
+                provider=selection.provider,
+                model=selection.model,
+            )
+            if selection
+            else None,
+        )
+        for key, name in configured_projects().items()
     ]
+
+
+@app.post("/v1/projects/{project}/runs", status_code=202)
+async def new_run(
+    project: Identifier,
+    body: FullReview,
+    db: DB,
+    response: Response,
+    idempotency_key: Annotated[UUID, Header()],
+    if_match: Annotated[str, Header()],
+) -> Scan:
+    if project not in manual_projects():
+        raise HTTPException(403, "Manual runs are not enabled for this project.")
+    try:
+        if if_match != f'"{development_model().model}"':
+            raise HTTPException(412, "The model changed. Reload before starting a run.")
+        scan = await enqueue(db, project, idempotency_key)
+    except ProviderFailure:
+        raise HTTPException(503, "Check the configured review model.") from None
+    except PreparationError:
+        raise HTTPException(
+            502, "Could not prepare the latest commit from GitHub. No run started."
+        ) from None
+    response.headers["Location"] = f"/v1/runs/{scan.run_id}"
+    return scan
 
 
 @app.get("/v1/projects/{project}/runs")

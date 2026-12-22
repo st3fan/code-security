@@ -24,11 +24,16 @@ class Pin(ScanValue):
     tree: GitId
 
 
+class DefaultBranch(ScanValue):
+    repository_id: PositiveInt
+
+
 class _Metadata(BaseModel):
     id: PositiveInt
     full_name: RepositoryName
     visibility: Literal["public"]
     private: Literal[False]
+    default_branch: str | None = None
 
 
 class _Object(BaseModel):
@@ -173,15 +178,12 @@ async def _files(client: httpx2.AsyncClient, pin: Pin, tree: _Tree) -> tuple[Fil
 
 async def snapshot(
     name: str,
-    revision: str | Pin,
+    revision: str | Pin | DefaultBranch,
     *,
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> Snapshot:
     """Pass the previous Pin, not a moving branch, when retrying a run."""
     name = TypeAdapter(RepositoryName).validate_python(name)
-    ref = revision.repository.commit if isinstance(revision, Pin) else revision
-    if not ref or len(ref) > 255 or any(s in ("", ".", "..") for s in ref.split("/")):
-        raise ValueError("Invalid revision")
     base = f"https://api.github.com/repos/{name}"
     async with (
         asyncio.timeout(60),
@@ -195,9 +197,21 @@ async def snapshot(
     ):
         meta = _Metadata.model_validate_json(await _get(client, base, 65536))
         if meta.full_name.lower() != name.lower() or (
-            isinstance(revision, Pin) and revision.repository_id != meta.id
+            not isinstance(revision, str) and revision.repository_id != meta.id
         ):
             raise ValueError("Repository identity changed")
+        if isinstance(revision, DefaultBranch):
+            if not meta.default_branch:
+                raise ValueError("Missing default branch")
+            ref = f"heads/{meta.default_branch}"
+        else:
+            ref = revision.repository.commit if isinstance(revision, Pin) else revision
+        if (
+            not ref
+            or len(ref) > 255
+            or any(s in ("", ".", "..") for s in ref.split("/"))
+        ):
+            raise ValueError("Invalid revision")
         commit = _Commit.model_validate_json(
             await _get(client, f"{base}/commits/{quote(ref, safe='')}", 2 * 1024 * 1024)
         )

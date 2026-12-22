@@ -1,6 +1,7 @@
 """Prepare a single hosted proposal from approved evidence for the selected adapter."""
 
 import json
+from collections.abc import Awaitable, Callable
 
 import httpx2
 from pydantic_ai import Agent
@@ -8,7 +9,7 @@ from pydantic_ai import Agent
 from codesec.citations import ReadContext, verify_citations
 from codesec.deepseek import DeepSeekCall
 from codesec.domain import DEEPSEEK_FLASH, OPENAI_SOL, ScanValue
-from codesec.projects import HOSTED, Job, ProviderFailure, Usage
+from codesec.projects import Job, ProviderFailure, Usage
 from codesec.provider import ProviderCall
 from codesec.review import (
     Assessment,
@@ -69,6 +70,7 @@ class HostedCall:
         context: ReadContext,
         transport: httpx2.AsyncBaseTransport | None = None,
         *,
+        approved: Callable[[], Awaitable[bool]],
         correction: OutputRule | None = None,
     ) -> None:
         plan = job.plan
@@ -86,7 +88,7 @@ class HostedCall:
             )
             for i, s in enumerate(spans, 1)
         )
-        self.job = job
+        self.approved = approved
         self.source = verify_citations(context, plan.request, refs)
         self.correction = correction
         self.adapter: ProviderCall
@@ -104,7 +106,7 @@ class HostedCall:
     async def generate[T: ScanValue](
         self, agent: Agent[None, str], inputs: ScanValue, task: str, output: type[T]
     ) -> T:
-        if HOSTED.get(self.job.project) != self.job.plan:
+        if not await self.approved():
             raise ProviderFailure("Hosted review approval changed")
         data = _outbound(inputs, self.source)
         if self.correction:

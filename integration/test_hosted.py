@@ -3,6 +3,8 @@
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
+from functools import partial
+from uuid import uuid4
 
 import httpx2
 import pytest
@@ -11,9 +13,10 @@ from temporalio import activity
 from temporalio.client import Client, WorkflowFailureError
 
 from codesec.api import Review, app, database
-from codesec.domain import OPENAI_SOL, Repository, ScanRef
+from codesec.domain import OPENAI_SOL, Repository, Scan, ScanRef
 from codesec.hosted import HostedSteps
 from codesec.projects import (
+    CATALOG,
     HOSTED,
     STAGES,
     Budget,
@@ -29,11 +32,11 @@ from codesec.publication import load_report
 from codesec.report import Register
 from codesec.review import Observations, OutputRule
 from codesec.scripted import CHECK, DRAFT, MODELS, RATING
-from codesec.snapshot import Pin, Snapshot
+from codesec.snapshot import Pin, Snapshot, snapshot
 from codesec.sol import SolCall
 from codesec.storage import Database, create_scan, load_scan
 from codesec.usage import summarize
-from examples.hosted import submit, worker
+from examples.hosted import dispatch, submit, worker
 from examples.inventory import regular
 
 pytestmark = pytest.mark.asyncio
@@ -97,6 +100,7 @@ def github(request: httpx2.Request) -> httpx2.Response:
                 "private": False,
                 "id": 17,
                 "full_name": repo.name,
+                "default_branch": "stable",
             },
         )
     if url == f"{base}/commits/{repo.commit}":
@@ -275,6 +279,113 @@ def provider(monkeypatch: pytest.MonkeyPatch) -> Double:
     monkeypatch.setenv("LLM_API_KEY", "unused-legacy-key")
     monkeypatch.setenv("OPENAI_API_KEY", "unused-sdk-key")
     return Double()
+
+
+async def test_manual_run_freezes_latest_and_recovers_dispatch(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delitem(HOSTED, JOB.project)
+    old = Repository(name=PIN.repository.name, commit="a" * 40)
+    monkeypatch.setitem(
+        CATALOG, JOB.project, PIN.model_copy(update={"repository": old})
+    )
+    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", JOB.project)
+    monkeypatch.setitem(app.dependency_overrides, database, lambda: db)
+    head = ""
+    lookups = 0
+
+    def latest(request: httpx2.Request) -> httpx2.Response:
+        nonlocal lookups
+        if request.url.path.endswith("/commits/heads/stable"):
+            lookups += 1
+            if not head:
+                return httpx2.Response(503)
+            return httpx2.Response(
+                200, json={"sha": head, "commit": {"tree": {"sha": PIN.tree}}}
+            )
+        return github(request)
+
+    monkeypatch.setattr(
+        "codesec.manual.snapshot",
+        partial(snapshot, transport=httpx2.MockTransport(latest)),
+    )
+    origin = "http://127.0.0.1:8080"
+    path = "/v1/projects/handbook/runs"
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=app), base_url=origin
+    ) as http:
+
+        async def start(key: str) -> httpx2.Response:
+            return await http.post(
+                path,
+                headers={
+                    "Origin": origin,
+                    "Idempotency-Key": key,
+                    "If-Match": '"deepseek-flash"',
+                },
+                json={"scope": "full"},
+            )
+
+        first, second = str(uuid4()), str(uuid4())
+        assert (await start(first)).status_code == 502
+        assert (await http.get(path)).json() == []
+        head = PIN.repository.commit
+        responses = await asyncio.gather(start(first), start(second), start(first))
+        scan = Scan.model_validate_json(responses[0].content)
+        for response in responses:
+            assert response.status_code == 202
+            assert response.headers["Location"] == f"/v1/runs/{scan.run_id}"
+            assert Scan.model_validate_json(response.content) == scan
+        assert scan.request.repository == PIN.repository and scan.state == "queued"
+        assert (await http.get(path)).json() == [scan.model_dump(mode="json")]
+        assert not provider.requests
+        head = "e" * 40
+        before = lookups
+        assert (await start(str(uuid4()))).json()["runId"] == scan.run_id
+        item = await db.manual_queue.find_one({"_id": JOB.project})
+        assert item and not item["dispatched"]
+        job = Job.model_validate(item["job"])
+        steps = provider.steps(db)
+        with pytest.raises(ValueError, match="approval"):
+            await steps.run_stage(REF, job, "assess")
+        with pytest.raises(ValueError, match="approval"):
+            await steps.run_stage(scan.ref, DEV, "assess")
+
+        client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
+        with monkeypatch.context() as disabled:
+            disabled.delenv("CODESEC_MANUAL_PROJECTS")
+            await dispatch(client, db, db.name)
+            with pytest.raises(ValueError, match="approval"):
+                await steps.run_stage(scan.ref, job, "assess")
+        with monkeypatch.context() as offline:
+
+            async def unavailable(*args: object, **kwargs: object) -> None:
+                raise TimeoutError
+
+            offline.setattr("examples.hosted.submit", unavailable)
+            with pytest.raises(TimeoutError):
+                await dispatch(client, db, db.name)
+        assert await db.manual_queue.count_documents({"dispatched": False}) == 1
+        assert await load_scan(db, scan.ref) == scan
+        # Simulate a lost acknowledgement after Temporal accepted the start.
+        handle = await submit(client, job, db.name, run_id=scan.run_id)
+        await dispatch(client, db, db.name)
+        assert await db.manual_queue.count_documents({"dispatched": True}) == 1
+        async with asyncio.timeout(40), worker(client, steps, db.name):
+            assert await handle.result() == scan.ref
+        assert len(provider.requests) == 5
+        assert len(await load_report(db, scan.ref)) == 15
+        for key in (first, second):
+            assert (await start(key)).json()["runId"] == scan.run_id
+        assert lookups == before
+        new_repo = Repository(name=PIN.repository.name, commit=head)
+        monkeypatch.setattr(
+            f"{__name__}.PIN", PIN.model_copy(update={"repository": new_repo})
+        )
+        next_scan = Scan.model_validate_json((await start(str(uuid4()))).content)
+        assert next_scan.request.repository == new_repo and next_scan.ref != scan.ref
+        assert (await start(first)).json()["runId"] == scan.run_id
+        assert lookups == before + 1
 
 
 @pytest.fixture

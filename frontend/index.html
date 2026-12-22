@@ -16,7 +16,18 @@
     <label class="project"><select id="projects" aria-label="Project"></select></label>
     <span id="fixture" hidden>Synthetic data</span>
     <a href="#history" id="history" class="button" aria-label="Run history"><span>Run history</span></a>
+    <button hidden id="new-run" class="button primary" aria-haspopup="dialog">New run</button>
+    <a hidden id="active-run" class="button">Progress</a>
   </header>
+  <dialog id="confirm-run" aria-labelledby="run-title">
+    <h2 id="run-title">Start a full review?</h2>
+    <div id="run-details"></div>
+    <p id="run-status" role="status" hidden></p>
+    <div class="row">
+      <button class="button" id="cancel-run" autofocus>Cancel</button>
+      <button class="button primary" id="queue-run">Queue run</button>
+    </div>
+  </dialog>
   <nav id="nav" aria-label="Review documents"></nav>
   <main id="main" tabindex="-1" aria-live="polite"><p>Loading review…</p></main>
   <noscript>Enable JavaScript to read the review.</noscript>
