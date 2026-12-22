@@ -15,12 +15,13 @@ from pymongo import AsyncMongoClient
 from pymongo.errors import PyMongoError
 from starlette.middleware.base import RequestResponseEndpoint
 
+from codesec.debug import Capture, Part, capture_key, development
 from codesec.domain import Identifier, Scan, ScanRef, ScanValue
 from codesec.projects import Execution, execution
 from codesec.projects import projects as configured_projects
-from codesec.publication import load_report
+from codesec.publication import load_report, read_record
 from codesec.report import ReportDocument
-from codesec.storage import MONGO_URI, Database, Record, list_scans, load_scan
+from codesec.storage import MONGO_URI, Database, Record, _payload, list_scans, load_scan
 
 ORIGINS: set[str] = {"http://127.0.0.1:8080", "http://localhost:8080"}
 if preview := os.environ.get("CODESEC_PREVIEW_ORIGIN"):
@@ -112,15 +113,58 @@ async def history(project: Identifier, db: DB) -> list[Scan]:
     return await list_scans(db, configured[project])
 
 
-@app.get("/v1/runs/{run_id}")
-async def review(run_id: Identifier, db: DB) -> Review:
-    ref = ScanRef(run_id=run_id)
+async def visible_scan(ref: ScanRef, db: Database) -> Scan:
     try:
         scan = await load_scan(db, ref)
     except LookupError:
         raise HTTPException(404, "Run not found.") from None
     if scan.request.repository.name not in configured_projects().values():
         raise HTTPException(404, "Run not found.")
+    return scan
+
+
+async def debug_scan(run_id: Identifier, db: DB) -> Scan:
+    if not development():
+        raise HTTPException(404, "Not found.")
+    return await visible_scan(ScanRef(run_id=run_id), db)
+
+
+DebugScan = Annotated[Scan, Depends(debug_scan)]
+
+
+@app.get("/v1/debug/{run_id}/documents/{key}", include_in_schema=False)
+async def raw_document(scan: DebugScan, key: Identifier, db: DB) -> ReportDocument:
+    for ref in scan.documents:
+        if ref.key == key and ref.run_id == scan.run_id:
+            try:
+                return await read_record(db, ref)
+            except LookupError:
+                break
+    raise HTTPException(404, "No saved report document available.")
+
+
+@app.get("/v1/debug/{run_id}/calls/{slot}/{part}", include_in_schema=False)
+async def raw_call(scan: DebugScan, slot: int, part: Part, db: DB) -> Capture:
+    ref = ScanRef(run_id=scan.run_id)
+    details = await execution(db, ref)
+    if (
+        not details
+        or details.job.plan.request != scan.request
+        or not 0 <= slot < len(details.attempts)
+    ):
+        raise HTTPException(404, "Attempt not found.")
+    record = await db.debug_captures.find_one({"_id": capture_key(ref, slot, part)})
+    if not record:
+        raise HTTPException(404, "No capture available for this attempt.")
+    return Capture.model_validate(_payload(record))
+
+
+@app.get("/v1/runs/{run_id}")
+async def review(run_id: Identifier, db: DB, response: Response) -> Review:
+    ref = ScanRef(run_id=run_id)
+    scan = await visible_scan(ref, db)
+    if development():
+        response.headers["X-Codesec-Development"] = "1"
     report = None
     if any(doc.key == "13-validation" for doc in scan.documents) or (
         scan.finished_at is not None

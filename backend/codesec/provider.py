@@ -15,6 +15,7 @@ from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ObjectJsonSchema
 
+from codesec.debug import Capture, Part, capture, development
 from codesec.domain import ModelSelection, ScanValue
 from codesec.projects import ProviderFailure, ReviewBudget, Usage, development_model
 from codesec.review import OutputRule, RejectedOutput
@@ -53,6 +54,7 @@ class ProviderCall(ABC):
         self.budget = budget
         self.transport = transport
         self.usage: Usage | None = None
+        self.captures: dict[Part, Capture] = {}
 
     @abstractmethod
     def configure[T: ScanValue](
@@ -119,6 +121,8 @@ class ProviderCall(ABC):
             ):
                 failure = "Provider input budget exceeded"
                 raise ProviderFailure()
+            if development():
+                self.captures["prompt"] = capture(request.content, secrets)
             sent = True
 
         async def after(response: httpx2.Response) -> None:
@@ -144,6 +148,8 @@ class ProviderCall(ABC):
             raw = await response.aread()
             if any(s.encode() in raw for s in secrets):
                 raise ProviderFailure()
+            if development():
+                self.captures["response"] = capture(raw, secrets)
             problem = self.check_response(response, output.__name__)
             if problem:
                 failure = problem

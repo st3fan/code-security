@@ -96,6 +96,8 @@ For integration, publish each valid case to MongoDB, stop the worker and Tempora
 | **Operational data** | Keep retry state until work settles. Retain routine diagnostics for 30 days and request replay keys for 24 hours. Store review results separately so cleanup cannot erase a decision or its evidence. |
 | **Source and prompts** | Discard working copies after use. Keep repository IDs, commits, paths, lines and digests. Do not archive source trees or raw conversations in reports. Protect [Activity payloads](06-agent-led-security-review.md#durable-agent-execution) and limit closed Workflow retention independently. |
 
+Local development exception ([#72](https://github.com/st3fan/code-security/issues/72)): with `CODESEC_DEVELOPMENT=1`, the hosted worker or direct runner can save provider request and response bodies separately in MongoDB for the lifetime of the scan. Only the development reader exposes them. Keep these records out of reports, exports, diagnostics and workflow history.
+
 ### What the infrastructure operator owns
 
 The operator protects [MongoDB backups](https://www.mongodb.com/docs/manual/core/backups/) and Temporal persistence separately. For a coordinated backup, pause dispatch, stop accepting writes and drain workers before taking snapshots. Restore with workers stopped. Compare open Workflows with unfinished MongoDB runs before resuming. Resolve mismatched generations and missing starts using the [recovery rules](05-scheduling-and-recovery.md#which-run-is-allowed-to-write). Never reissue a completed review to rebuild history. The application provides no backup API.

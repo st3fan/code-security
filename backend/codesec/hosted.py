@@ -7,6 +7,7 @@ import httpx2
 from pydantic import ValidationError
 
 from codesec.citations import ReadContext
+from codesec.debug import save_captures
 from codesec.domain import ScanRef, ScanValue
 from codesec.inference import HostedCall
 from codesec.inventory import inventory
@@ -263,6 +264,8 @@ class HostedSteps:
                     {"_id": ref.run_id},
                     {"$set": {f"attempts.{slot}": attempt.model_dump()}},
                 )
+                if model.adapter.captures:
+                    await save_captures(self.db, ref, slot, model.adapter.captures)
             if rejection is None:
                 break
             attempts += (attempt,)

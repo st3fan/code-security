@@ -14,6 +14,7 @@ function link(href, ...children) {
 }
 
 const paths = {
+  debug: 'm8 6-6 6 6 6m8-12 6 6-6 6m-3-14-2 16',
   menu: 'M3 5h18M3 12h18M3 19h18',
   repo: 'M6 2h13v20H6a3 3 0 0 1-3-3V5a3 3 0 0 1 3-3ZM3 19q0-3 3-3h13M8 6v6',
   down: 'm7 10 5 5 5-5',
@@ -147,6 +148,7 @@ function renderReport(report) {
   }));
   section('Records', [['progress', 'Progress'], ['register', 'Observation register'],
     ['reconciliation', 'Reconciliation'], ['validation', 'Validation']]);
+  if (route === 'debug' && development) return;
 
   function evidence(ids) {
     return register.source.evidence.filter(e => ids.includes(e.id)).map(e =>
@@ -245,7 +247,83 @@ function renderReport(report) {
 const active = scan => ['queued', 'running'].includes(scan.state);
 const urlFor = run => `?${new URLSearchParams({ project: projects.value, run })}`;
 
+let development = false;
+
+function rawDetails(scan, execution, previous) {
+  const route = location.hash.slice(1);
+  const root = el('section', 'card raw');
+  root.dataset.route = route;
+  const saved = new Map();
+  if (previous?.dataset.route === route) {
+    for (const node of previous.querySelectorAll('details')) saved.set(node.dataset.key, node);
+  }
+  function section(key, name, note, ...children) {
+    const suffix = el('small', typeof note === 'number' ? 'count' : '', note);
+    const node = el('details', '', el('summary', '', icon('down'), name, suffix), ...children);
+    node.dataset.key = key;
+    node.open = saved.get(key)?.open ?? (route === `debug/${key}` || route.startsWith(`debug/${key}/`));
+    return node;
+  }
+  function body(key, name, read) {
+    const old = saved.get(key);
+    if (old && key.includes('/') && !old.querySelector('button')) return old;
+    const content = el('div', 'raw-body');
+    const node = section(key, name, '', content);
+    async function show() {
+      if (!node.open || content.childNodes.length) return;
+      content.append(text('Loading…'));
+      try {
+        const value = await read();
+        content.replaceChildren(el('pre', '', JSON.stringify(value, null, 2)));
+      } catch (error) {
+        const retry = el('button', 'button', 'Retry');
+        retry.onclick = () => { content.replaceChildren(); show(); };
+        content.replaceChildren(el('div', 'row', text(error.message), retry));
+      }
+    }
+    node.ontoggle = show;
+    return node;
+  }
+  const path = `debug/${scan.runId}`;
+  function part(slot, key, name) {
+    const id = `calls/${slot}/${key}`;
+    return body(id, name, async () => {
+      const capture = await get(`${path}/${id}`);
+      if (capture.reason) throw new Error(capture.reason);
+      return JSON.parse(capture.body);
+    });
+  }
+  const docs = scan.documents.map(({ key }) => {
+    const id = `documents/${key}`;
+    const doc = body(id, key, () => get(`${path}/${id}`));
+    if (!doc.querySelector('a')) doc.append(more(`debug/${id}`, 'Link to document'));
+    return doc;
+  });
+  const stages = new Map();
+  const attempts = execution?.attempts ?? [];
+  attempts.forEach(({ stage, rejection, usage }, slot) => {
+    if (!stages.has(stage)) stages.set(stage, []);
+    const group = stages.get(stage);
+    const tokens = usage ? ` · ${(usage.prompt_tokens + usage.completion_tokens).toLocaleString()} tokens` : '';
+    const accepted = stages.size <= execution.completed && attempts[slot + 1]?.stage !== stage;
+    let state = active(scan) && slot === attempts.length - 1 ? 'Pending' : 'Incomplete';
+    if (rejection) state = `Rejected: ${rejection}`;
+    else if (accepted) state = 'Accepted';
+    const id = `calls/${stage}/${slot}`;
+    group.push(section(id, `Attempt ${group.length + 1}`, state + tokens,
+      part(slot, 'prompt', 'Prompt'), part(slot, 'response', 'Raw response'), more(`debug/${id}`, 'Link to attempt')));
+  });
+  root.append(body('scan', 'Scan metadata', () => scan),
+    section('documents', 'Review documents', docs.length, docs.length ? docs : text('No saved documents yet.')),
+    execution ? body('execution', 'Execution details', () => execution) : section('execution', 'Execution details', '', text('No execution details recorded.')),
+    section('calls', 'Model calls', attempts.length, attempts.length ? Array.from(stages, ([stage, calls]) =>
+      section(`calls/${stage}`, label(stage), calls.length, calls)) : text('No model calls recorded.')));
+  main.append(el('div', 'stack', el('div', 'row', el('code', '', scan.runId), more('summary', 'Back to review')), root));
+}
+
 function renderReview({ scan, report, execution }) {
+  const previous = main.querySelector('.raw');
+  const debug = development && location.hash.split('/')[0] === '#debug';
   const details = metadata(scan);
   if (execution) {
     const { model } = scan.request.config;
@@ -256,7 +334,7 @@ function renderReview({ scan, report, execution }) {
       : `${count} of ${budget.requests} attempts`;
     details.append(el('span', '', icon('progress'), `${model} · ${attempts}`));
   }
-  const heading = el('div', 'heading', el('div', '', el('div', 'row', el('h1', '', 'Security review'),
+  const heading = el('div', 'heading', el('div', '', el('div', 'row', el('h1', '', debug ? 'Raw scan details' : 'Security review'),
     chip(scan.state)), details));
   main.replaceChildren(heading);
   nav.replaceChildren();
@@ -267,7 +345,7 @@ function renderReview({ scan, report, execution }) {
     download.className = 'button';
     heading.append(download);
     renderReport(report);
-  } else {
+  } else if (!debug) {
     const message = {
       queued: 'Waiting for the scan to start.', running: 'Waiting for the review to finish.',
       partial: 'Review interrupted before publication.', failed: 'The scan failed before publication.',
@@ -277,11 +355,20 @@ function renderReview({ scan, report, execution }) {
       text(`Run ${scan.runId} · ${scan.documents.length} saved records`),
       active(scan) ? text('Checking for updates every 5 seconds.') : more('history', 'Run history')));
   }
-  menu.hidden = !report;
+  if (development) {
+    const item = link('#debug', icon('debug'), 'Raw scan details');
+    nav.append(title('DEBUG'), item);
+    if (debug) {
+      item.setAttribute('aria-current', 'page');
+      rawDetails(scan, execution, previous);
+    }
+  }
+  menu.hidden = !report && !development;
 }
 
 async function get(path) {
   const response = await fetch(`/v1/${path}`);
+  if (path.startsWith('runs/')) development = response.headers.get('X-Codesec-Development') === '1';
   if (!response.ok) {
     const body = await response.json().catch(() => null);
     throw new Error(typeof body?.detail === 'string' ? body.detail : `Could not read the review (${response.status}).`);
