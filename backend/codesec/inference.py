@@ -1,16 +1,15 @@
 """Prepare a single hosted proposal from approved evidence for the selected adapter."""
 
 import json
-from copy import deepcopy
 
 import httpx2
 from pydantic_ai import Agent
-from pydantic_ai.tools import ObjectJsonSchema
 
-from codesec import projects
 from codesec.citations import ReadContext, verify_citations
-from codesec.domain import DEEPSEEK_FLASH, ScanValue
-from codesec.projects import HostedPlan, Usage
+from codesec.deepseek import DeepSeekCall
+from codesec.domain import DEEPSEEK_FLASH, OPENAI_SOL, ScanValue
+from codesec.projects import HOSTED, Job, ProviderFailure, Usage
+from codesec.provider import ProviderCall
 from codesec.review import (
     Assessment,
     CanonicalSet,
@@ -20,17 +19,7 @@ from codesec.review import (
     OutputRule,
     ReviewInput,
 )
-
-
-class ProviderFailure(Exception):
-    pass
-
-
-def check_selection(plan: HostedPlan) -> None:
-    if plan.selection != projects.DEVELOPMENT_MODEL:
-        raise ProviderFailure(
-            "Model selection changed. Review requires its original worker"
-        )
+from codesec.sol import SolCall
 
 
 def _stage_ids(inputs: ScanValue) -> list[str]:
@@ -44,27 +33,6 @@ def _stage_ids(inputs: ScanValue) -> list[str]:
     if isinstance(inputs, Observations | CanonicalSet):
         return [item.id for item in inputs.items]
     raise TypeError("Unknown hosted stage input")
-
-
-def stage_schema(schema: ObjectJsonSchema, ids: list[str]) -> ObjectJsonSchema:
-    schema = deepcopy(schema)
-    slots = {"ratings": "RatingDraft", "recommendations": "ActionDraft"}
-    for field, definition in slots.items():
-        if field not in schema["properties"]:
-            continue
-        schema["properties"][field] = {
-            "type": "object",
-            "properties": {key: {"$ref": f"#/$defs/{definition}"} for key in ids},
-            "required": ids,
-            "additionalProperties": False,
-        }
-    if "Identifier" in schema["$defs"] and ids:
-        schema["$defs"]["Identifier"] = {"type": "string", "enum": ids}
-    elif not ids:
-        for prop in schema["properties"].values():
-            if prop.get("type") == "array":
-                prop["maxItems"] = 0
-    return schema
 
 
 def _outbound(inputs: ScanValue, source: ReviewInput) -> str:
@@ -97,12 +65,13 @@ def _outbound(inputs: ScanValue, source: ReviewInput) -> str:
 class HostedCall:
     def __init__(
         self,
-        plan: HostedPlan,
+        job: Job,
         context: ReadContext,
         transport: httpx2.AsyncBaseTransport | None = None,
         *,
         correction: OutputRule | None = None,
     ) -> None:
+        plan = job.plan
         spans = context.log.spans
         if context.expected.pin != plan.pin or any(
             (part.path, part.start, part.end) != (span.path, span.start, span.end)
@@ -117,14 +86,14 @@ class HostedCall:
             )
             for i, s in enumerate(spans, 1)
         )
-        check_selection(plan)
-        self.plan = plan
+        self.job = job
         self.source = verify_citations(context, plan.request, refs)
         self.correction = correction
+        self.adapter: ProviderCall
         if plan.selection == DEEPSEEK_FLASH:
-            from codesec.deepseek import DeepSeekCall
-
             self.adapter = DeepSeekCall(plan.budget, transport)
+        elif plan.selection == OPENAI_SOL:
+            self.adapter = SolCall(plan.budget, transport)
         else:
             raise ProviderFailure("Unsupported hosted model selection")
 
@@ -135,7 +104,8 @@ class HostedCall:
     async def generate[T: ScanValue](
         self, agent: Agent[None, str], inputs: ScanValue, task: str, output: type[T]
     ) -> T:
-        check_selection(self.plan)
+        if HOSTED.get(self.job.project) != self.job.plan:
+            raise ProviderFailure("Hosted review approval changed")
         data = _outbound(inputs, self.source)
         if self.correction:
             task += (

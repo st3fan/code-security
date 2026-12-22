@@ -37,9 +37,9 @@ class ScanConfig(ScanValue):
     model: str = Field(pattern=r"^\S+$")
 
 
-type HostedProvider = Literal["deepseek"]
-type HostedModel = Literal["deepseek-flash"]
-type HostedProtocol = Literal["responses", "beta-strict"]
+type HostedProvider = Literal["deepseek", "openai"]
+type HostedModel = Literal["deepseek-flash", "gpt-6.2-sol"]
+type HostedProtocol = Literal["responses", "beta-strict", "responses-strict"]
 
 
 class ModelSelection(NamedTuple):
@@ -49,6 +49,7 @@ class ModelSelection(NamedTuple):
 
 
 DEEPSEEK_FLASH = ModelSelection("deepseek", "deepseek-flash", "beta-strict")
+OPENAI_SOL = ModelSelection("openai", "gpt-6.2-sol", "responses-strict")
 
 
 class ScanRequest(ScanValue):

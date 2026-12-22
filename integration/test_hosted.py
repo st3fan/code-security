@@ -10,11 +10,9 @@ from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
 from temporalio import activity
 from temporalio.client import Client, WorkflowFailureError
 
-from codesec import projects
 from codesec.api import Review, app, database
-from codesec.domain import Repository, ScanRef
+from codesec.domain import OPENAI_SOL, Repository, ScanRef
 from codesec.hosted import HostedSteps
-from codesec.inference import ProviderFailure
 from codesec.projects import (
     HOSTED,
     STAGES,
@@ -22,6 +20,7 @@ from codesec.projects import (
     Excerpt,
     HostedPlan,
     Job,
+    ProviderFailure,
     Stage,
     Usage,
     execution,
@@ -38,6 +37,7 @@ from examples.inventory import regular
 
 pytestmark = pytest.mark.asyncio
 SECRET = "fake-credential-for-local-tests"
+SOL_SECRET = "fake-openai-credential"
 GITHUB_SECRET = "fake-github-token-for-tests"
 REF = ScanRef(run_id="private-run-id")
 PIN = Pin(
@@ -65,6 +65,10 @@ PLAN = HostedPlan(
     budget=BUDGET,
 )
 JOB = Job(project="handbook", plan=PLAN)
+SOL = Job(
+    project=JOB.project,
+    plan=HostedPlan.model_validate({**PLAN.model_dump(), **OPENAI_SOL._asdict()}),
+)
 DEV = Job(project=JOB.project, plan=PLAN.model_copy(update={"budget": "development"}))
 FILES = (
     regular("policy.txt", b"Unapproved line\nExports omit email addresses.\n"),
@@ -146,6 +150,8 @@ class Double:
             await asyncio.Event().wait()
         args = self.outputs[(len(self.requests) - 1) % len(self.outputs)]
         text = args if isinstance(args, str) else json.dumps(args)
+        if request.url.host == "api.openai.com":
+            return self.responses_api(text)
         name = json.loads(request.content)["tools"][0]["function"]["name"]
         call = {
             "id": "call_1",
@@ -187,6 +193,54 @@ class Double:
             },
         )
 
+    def responses_api(self, text: str) -> httpx2.Response:
+        message = {
+            "type": "message",
+            "role": "assistant",
+            "id": "msg_1",
+            "status": "completed",
+            "content": [{"type": "refusal", "refusal": "No"}]
+            if self.failure == "refuse"
+            else [{"type": "output_text", "text": text, "annotations": []}],
+        }
+        items: list[object] = [
+            {"type": "reasoning", "id": "rs_1", "summary": []},
+            message,
+        ]
+        if self.failure == "multiple":
+            items.append(message)
+        if self.failure == "tool":
+            items.append({"type": "function_call", "name": "unexpected"})
+        tokens = 8193 if self.failure == "tokens" else 123
+        incomplete = self.failure in ("length", "unknown")
+        return httpx2.Response(
+            200,
+            json={
+                "id": "resp_1",
+                "object": "response",
+                "created_at": 1,
+                "model": "other" if self.failure == "model" else SOL.plan.model,
+                "status": "incomplete" if incomplete else "completed",
+                "incomplete_details": {
+                    "reason": "max_output_tokens"
+                    if self.failure == "length"
+                    else "other"
+                }
+                if incomplete
+                else None,
+                "output": items,
+                "usage": None
+                if self.failure == "usage"
+                else {
+                    "input_tokens": 321,
+                    "output_tokens": tokens,
+                    "total_tokens": 321 + tokens,
+                    "input_tokens_details": {"cached_tokens": 10},
+                    "output_tokens_details": {"reasoning_tokens": 71},
+                },
+            },
+        )
+
     def steps(self, db: Database) -> HostedSteps:
         return HostedSteps(
             db,
@@ -199,10 +253,15 @@ class Double:
 def provider(monkeypatch: pytest.MonkeyPatch) -> Double:
     monkeypatch.setitem(HOSTED, JOB.project, PLAN)
     monkeypatch.setenv("CODESEC_GITHUB_TOKEN", GITHUB_SECRET)
-    monkeypatch.setenv("LLM_BASE_URL", "https://api.deepseek.com")
-    monkeypatch.setenv("LLM_PROVIDER", PLAN.provider)
-    monkeypatch.setenv("LLM_MODEL", PLAN.model)
-    monkeypatch.setenv("LLM_API_KEY", SECRET)
+    monkeypatch.setenv("LLM_PROVIDER", "DEEPSEEK")
+    monkeypatch.setenv("LLM_BASE_URL_DEEPSEEK", "https://api.deepseek.com")
+    monkeypatch.setenv("LLM_MODEL_DEEPSEEK", "deepseek-flash")
+    monkeypatch.setenv("LLM_API_KEY_DEEPSEEK", SECRET)
+    monkeypatch.setenv("LLM_BASE_URL_OPENAI", "https://api.openai.com/v1")
+    monkeypatch.setenv("LLM_MODEL_OPENAI", "gpt-6.2-sol")
+    monkeypatch.setenv("LLM_API_KEY_OPENAI", SOL_SECRET)
+    monkeypatch.setenv("LLM_API_KEY", "unused-legacy-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "unused-sdk-key")
     return Double()
 
 
@@ -385,22 +444,28 @@ async def test_whole_review_never_falls_back_to_a_sample(
     assert not provider.requests
 
 
+@pytest.mark.parametrize("job", [JOB, SOL], ids=["deepseek", "sol"])
 async def test_offline_provider_and_api(
-    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, job: Job
 ) -> None:
+    monkeypatch.setitem(HOSTED, job.project, job.plan)
+    monkeypatch.setenv("LLM_PROVIDER", job.plan.provider.upper())
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://unapproved.invalid/")
     monkeypatch.setenv("OPENAI_ORG_ID", "unrelated-organization")
     monkeypatch.setenv("OPENAI_PROJECT_ID", "unrelated-project")
     steps = provider.steps(db)
-    assert await steps.run(REF, JOB) == REF
+    assert await steps.run(REF, job) == REF
     assert len(provider.requests) == 5
     for stage, request in zip(STAGES, provider.requests, strict=True):
-        assert request.headers["authorization"] == "Bearer " + SECRET
+        key, other = (SOL_SECRET, SECRET) if job == SOL else (SECRET, SOL_SECRET)
+        assert request.headers["authorization"] == "Bearer " + key
+        assert all(other not in value for value in request.headers.values())
         assert "openai-organization" not in request.headers
         assert "openai-project" not in request.headers
-        assert str(request.url) == "https://api.deepseek.com/beta/chat/completions"
         text = request.content.decode()
         for local in (
             SECRET,
+            SOL_SECRET,
             REF.run_id,
             "Unapproved line",
             "not-approved.txt",
@@ -410,8 +475,7 @@ async def test_offline_provider_and_api(
             assert local not in text
         assert "Exports omit email addresses." in text
         data = json.loads(text)
-        payload = json.loads(data["messages"][-1]["content"])
-        (tool,) = data["tools"]
+        assert data["model"] == job.plan.model
         name = {
             "assess": "AssessmentDraft",
             "observe": "ObservationDraft",
@@ -419,11 +483,33 @@ async def test_offline_provider_and_api(
             "consolidate": "ConsolidationDraft",
             "report": "ReportDraft",
         }[stage]
-        assert tool["type"] == "function" and tool["function"]["strict"] is True
-        assert tool["function"]["name"] == name
-        assert data["tool_choice"] == {"type": "function", "function": {"name": name}}
-        assert data["parallel_tool_calls"] is False
-        schema = tool["function"]["parameters"]
+        if job == SOL:
+            assert str(request.url) == "https://api.openai.com/v1/responses"
+            assert data["store"] is False and "previous_response_id" not in data
+            assert not data.get("tools") and "tool_choice" not in data
+            assert data["max_output_tokens"] == BUDGET.output_tokens
+            assert data.get("reasoning", {}).get("effort") != "none"
+            payload = json.loads(data["input"][-1]["content"])
+            fmt = data["text"]["format"]
+            assert fmt["type"] == "json_schema" and fmt["strict"] is True
+            assert fmt["name"] == name
+            schema = fmt["schema"]
+        else:
+            assert str(request.url) == "https://api.deepseek.com/beta/chat/completions"
+            payload = json.loads(data["messages"][-1]["content"])
+            (tool,) = data["tools"]
+            assert tool["type"] == "function" and tool["function"]["strict"] is True
+            assert tool["function"]["name"] == name
+            assert data["tool_choice"] == {
+                "type": "function",
+                "function": {"name": name},
+            }
+            assert data["parallel_tool_calls"] is False
+            schema = tool["function"]["parameters"]
+            assert data["max_tokens"] == BUDGET.output_tokens
+            assert data["thinking"] == {"type": "disabled"}
+            assert "reasoning_effort" not in data
+            assert "response_format" not in data
         ids = {"assess": ["E1", "E2"], "observe": ["REG-001"]}.get(stage, ["OBS-001"])
         if stage in ("classify", "report"):
             name = "ratings" if stage == "classify" else "recommendations"
@@ -444,12 +530,9 @@ async def test_offline_provider_and_api(
             assert payload["ratings"] == [
                 {"observationId": "OBS-001", **RATING.model_dump(exclude={"rationale"})}
             ]
-        assert data["max_tokens"] == BUDGET.output_tokens
-        assert data["model"] == PLAN.model
-        assert data["thinking"] == {"type": "disabled"}
-        assert "reasoning_effort" not in data
-        assert "response_format" not in data
-    monkeypatch.delenv("LLM_API_KEY")
+    monkeypatch.delenv("LLM_API_KEY_OPENAI")
+    monkeypatch.delenv("LLM_API_KEY_DEEPSEEK")
+    monkeypatch.setenv("LLM_PROVIDER", "DEEPSEEK" if job == SOL else "OPENAI")
     monkeypatch.setitem(app.dependency_overrides, database, lambda: db)
     async with httpx2.AsyncClient(
         transport=httpx2.ASGITransport(app=app), base_url="http://127.0.0.1:8080"
@@ -462,7 +545,7 @@ async def test_offline_provider_and_api(
             "runId"
         ] == REF.run_id
         response = await client.get(f"/v1/runs/{REF.run_id}")
-    assert SECRET not in response.text
+    assert SECRET not in response.text and SOL_SECRET not in response.text
     assert RATING.rationale in response.text
     review = Review.model_validate_json(response.content)
     assert review.report and len(review.report) == 15 and review.scan.state == "partial"
@@ -470,6 +553,7 @@ async def test_offline_provider_and_api(
     assert isinstance(register, Register) and register.source.provenance
     assert register.source.provenance.reads.scope.pin == PIN
     assert review.execution and review.execution.simulated
+    assert review.execution.job == job and review.scan.request == job.plan.request
     assert review.execution.completed == 5
     assert [a.stage for a in review.execution.attempts] == list(STAGES)
     assert all(
@@ -478,21 +562,27 @@ async def test_offline_provider_and_api(
     )
 
 
-def with_spares(monkeypatch: pytest.MonkeyPatch, count: int = 1) -> Job:
+def with_spares(
+    monkeypatch: pytest.MonkeyPatch, count: int = 1, *, base: Job = JOB
+) -> Job:
     budget = Budget(
         requests=5 + count,
         input_tokens=BUDGET.input_tokens,
         output_tokens=BUDGET.output_tokens,
         seconds=BUDGET.seconds,
     )
-    plan = PLAN.model_copy(update={"budget": budget})
-    monkeypatch.setitem(HOSTED, JOB.project, plan)
-    return Job(project=JOB.project, plan=plan)
+    plan = base.plan.model_copy(update={"budget": budget})
+    monkeypatch.setitem(HOSTED, base.project, plan)
+    monkeypatch.setenv("LLM_PROVIDER", plan.provider.upper())
+    return Job(project=base.project, plan=plan)
 
 
+@pytest.mark.parametrize("job", [JOB, SOL], ids=["deepseek", "sol"])
 async def test_empty_review_constrains_lists_and_keeps_summary(
-    db: Database, provider: Double
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, job: Job
 ) -> None:
+    monkeypatch.setitem(HOSTED, job.project, job.plan)
+    monkeypatch.setenv("LLM_PROVIDER", job.plan.provider.upper())
     provider.outputs = [
         {**DRAFT.model_dump(mode="json"), "concerns": []},
         {"decisions": [], "exclusions": []},
@@ -500,10 +590,15 @@ async def test_empty_review_constrains_lists_and_keeps_summary(
         {"equivalents": [], "groups": [], "relationships": []},
         {"summary": "No actions proposed.", "recommendations": {}},
     ]
-    await provider.steps(db).run(REF, JOB)
+    await provider.steps(db).run(REF, job)
     assert len(await load_report(db, REF)) == 15
     for request in provider.requests[1:]:
-        schema = json.loads(request.content)["tools"][0]["function"]["parameters"]
+        data = json.loads(request.content)
+        schema = (
+            data["text"]["format"]["schema"]
+            if job == SOL
+            else data["tools"][0]["function"]["parameters"]
+        )
         assert "enum" not in schema["$defs"].get("Identifier", {})
         for name, field in schema["properties"].items():
             if name in ("ratings", "recommendations"):
@@ -514,13 +609,16 @@ async def test_empty_review_constrains_lists_and_keeps_summary(
                 assert field["maxItems"] == 0
 
 
+@pytest.mark.parametrize("job", [JOB, SOL], ids=["deepseek", "sol"])
 async def test_duplicate_rating_keys_are_not_overwritten(
-    db: Database, provider: Double
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, job: Job
 ) -> None:
+    monkeypatch.setitem(HOSTED, job.project, job.plan)
+    monkeypatch.setenv("LLM_PROVIDER", job.plan.provider.upper())
     pair = '"OBS-001":' + RATING.model_dump_json()
     provider.outputs[2] = '{"ratings":{' + pair + "," + pair + "}}"
     with pytest.raises(ProviderFailure, match=r"classify \[repeated_id\].*No spare"):
-        await provider.steps(db).run(REF, JOB)
+        await provider.steps(db).run(REF, job)
     assert len(provider.requests) == 3
 
 
@@ -687,7 +785,8 @@ async def test_lost_correction_is_not_repeated_on_redelivery(
     [
         ("private", "Source"),
         ("revoked", "approval changed"),
-        ("model", "original worker"),
+        ("model", "approval changed"),
+        ("provider", "original worker"),
     ],
 )
 async def test_correction_rechecks_source_and_approval(
@@ -706,11 +805,13 @@ async def test_correction_rechecks_source_and_approval(
             if change == "private":
                 return httpx2.Response(200, json={**response.json(), "private": True})
             if change == "model":
-                monkeypatch.setattr(
-                    projects,
-                    "DEVELOPMENT_MODEL",
-                    PLAN.selection._replace(protocol="responses"),
+                monkeypatch.setitem(
+                    HOSTED,
+                    JOB.project,
+                    SOL.plan.model_copy(update={"budget": job.plan.budget}),
                 )
+            elif change == "provider":
+                monkeypatch.setenv("LLM_PROVIDER", "OPENAI")
             else:
                 monkeypatch.delitem(HOSTED, JOB.project)
         return response
@@ -807,10 +908,11 @@ async def test_bad_replacement_stops_even_with_extra_budget(
     assert scan.state == "partial" and len(scan.documents) == 8
 
 
+@pytest.mark.parametrize("base", [JOB, SOL], ids=["deepseek", "sol"])
 async def test_worker_replay_after_checkpoint(
-    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, base: Job
 ) -> None:
-    job = with_spares(monkeypatch)
+    job = with_spares(monkeypatch, base=base)
     provider.outputs.insert(0, invalid_assessment("untrusted-id"))
     saved = asyncio.Event()
 
@@ -839,8 +941,9 @@ async def test_worker_replay_after_checkpoint(
     original, retry, *rest = provider.requests
     assert OutputRule.UNKNOWN_EVIDENCE.feedback.encode() in retry.content
     first_body, retry_body = json.loads(original.content), json.loads(retry.content)
-    assert first_body["messages"][-1] == retry_body["messages"][-1]
-    assert first_body["tools"] == retry_body["tools"]
+    messages, schema = ("input", "text") if base == SOL else ("messages", "tools")
+    assert first_body[messages][-1] == retry_body[messages][-1]
+    assert first_body[schema] == retry_body[schema]
     assert all(b"Previous proposal rejected" not in r.content for r in rest)
     assert len(await load_report(db, ref)) == 15
     state = await execution(db, ref)
@@ -855,7 +958,13 @@ async def test_worker_replay_after_checkpoint(
     history = b"".join(
         e.SerializeToString() for e in (await handle.fetch_history()).events
     )
-    for marker in (b"untrusted-id", b"Rejected private text"):
+    for marker in (
+        b"untrusted-id",
+        b"Rejected private text",
+        SOL_SECRET.encode(),
+        SECRET.encode(),
+        GITHUB_SECRET.encode(),
+    ):
         assert marker not in history
         assert all(marker not in r.content for r in provider.requests)
 
@@ -880,13 +989,116 @@ async def test_no_request_without_exact_approval(
         await steps.run(REF, other)
     with pytest.raises(ValueError, match="approval"):
         await steps.run(REF, DEV)
+    with pytest.raises(ValueError, match="approval"):
+        await steps.run(REF, SOL)
     assert await db.runs.count_documents({}) == 0
     await steps.run_stage(REF, JOB, "assess")
+    monkeypatch.setitem(HOSTED, SOL.project, SOL.plan)
+    with pytest.raises(ProviderFailure, match="original worker"):
+        await steps.run_stage(REF, SOL, "observe")
+    monkeypatch.setenv("LLM_PROVIDER", "OPENAI")
+    with pytest.raises(ValueError, match="Conflicting hosted plan"):
+        await steps.run_stage(REF, SOL, "observe")
+    monkeypatch.setenv("LLM_PROVIDER", "DEEPSEEK")
     monkeypatch.setitem(HOSTED, JOB.project, changed)
     with pytest.raises(ValueError, match="Conflicting hosted plan"):
         await steps.run(REF, other)
     assert (await load_scan(db, REF)).state == "running"
     assert len(provider.requests) == 1
+
+
+@pytest.mark.parametrize("credential", [None, "  ", SECRET, GITHUB_SECRET])
+async def test_sol_never_uses_a_different_credential(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    credential: str | None,
+) -> None:
+    monkeypatch.setitem(HOSTED, SOL.project, SOL.plan)
+    monkeypatch.setenv("LLM_PROVIDER", "OPENAI")
+    if credential is None:
+        monkeypatch.delenv("LLM_API_KEY_OPENAI")
+    else:
+        monkeypatch.setenv("LLM_API_KEY_OPENAI", credential)
+    with pytest.raises(ProviderFailure, match="credential"):
+        await provider.steps(db).run(REF, SOL)
+    assert not provider.requests
+
+
+async def test_default_development_review_corrects_invalid_native_output(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for field in (
+        "LLM_API_KEY_DEEPSEEK",
+        "LLM_PROVIDER",
+        "LLM_BASE_URL_DEEPSEEK",
+        "LLM_MODEL_DEEPSEEK",
+    ):
+        monkeypatch.delenv(field)
+    plan = whole_repository_plan(Snapshot(PIN, FILES), "development")
+    monkeypatch.setitem(HOSTED, JOB.project, plan)
+    provider.outputs.insert(0, {})
+    await provider.steps(db).run(REF, Job(project=JOB.project, plan=plan))
+    state = await execution(db, REF)
+    assert state and state.completed == 5 and state.job.plan.selection == OPENAI_SOL
+    assert len(state.attempts) == len(provider.requests) == 6
+    assert state.attempts[0].rejection == OutputRule.SCHEMA
+    assert OutputRule.SCHEMA.feedback.encode() in provider.requests[1].content
+    for request in provider.requests:
+        assert request.url.host == "api.openai.com"
+        assert "max_output_tokens" not in json.loads(request.content)
+
+
+@pytest.mark.parametrize(
+    "failure,expected",
+    [
+        ("refuse", "refused"),
+        ("unknown", "did not complete"),
+        ("length", "token limit"),
+        ("tokens", "token limit"),
+        ("multiple", "one structured response"),
+        ("tool", "one structured response"),
+        ("usage", "did not complete"),
+        ("model", "Unexpected provider model"),
+        ("http", "HTTP 503"),
+        ("echo", "invalid output"),
+        ("transport", "request failed"),
+        ("rate", "HTTP 429"),
+        ("context", "context window"),
+        ("schema", "rejected the output schema"),
+    ],
+)
+async def test_sol_failure_stops_without_fallback(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    expected: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    job = with_spares(monkeypatch, base=SOL)
+    provider.failure = failure
+    with pytest.raises(ProviderFailure, match=expected) as error:
+        await provider.steps(db).run(REF, job)
+    state = await execution(db, REF)
+    assert state and state.problem and expected in state.problem
+    assert len(state.attempts) == len(provider.requests) == 1
+    assert provider.requests[0].url.host == "api.openai.com"
+    assert state.attempts[0].rejection is None
+    if failure in (
+        "refuse",
+        "unknown",
+        "length",
+        "tokens",
+        "multiple",
+        "tool",
+        "model",
+    ):
+        assert state.attempts[0].usage == Usage(
+            prompt_tokens=321, completion_tokens=8193 if failure == "tokens" else 123
+        )
+    for secret in (SECRET, SOL_SECRET, GITHUB_SECRET):
+        assert secret not in str(error.value) + caplog.text + state.model_dump_json()
 
 
 async def test_legacy_plan_is_readable_but_never_switches_protocol(
@@ -911,19 +1123,31 @@ async def test_legacy_plan_is_readable_but_never_switches_protocol(
     assert await execution(db, REF) == state
 
 
-@pytest.mark.parametrize(
-    "case", ["url", "provider", "model", "credential", "input", "deadline"]
-)
+@pytest.mark.parametrize("job", [JOB, SOL], ids=["deepseek", "sol"])
+@pytest.mark.parametrize("field", ["BASE_URL", "MODEL"])
+async def test_incorrect_provider_settings_never_dispatch(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    job: Job,
+    field: str,
+) -> None:
+    suffix = job.plan.provider.upper()
+    monkeypatch.setenv("LLM_PROVIDER", suffix)
+    monkeypatch.setitem(HOSTED, job.project, job.plan)
+    monkeypatch.setenv(f"LLM_{field}_{suffix}", "https://unapproved.invalid")
+    with pytest.raises(ProviderFailure, match="configuration mismatch"):
+        await provider.steps(db).run(REF, job)
+    assert not provider.requests
+
+
+@pytest.mark.parametrize("case", ["credential", "input", "deadline"])
 async def test_preflight_limits(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     job = JOB
-    if case in ("url", "provider", "model"):
-        field = "BASE_URL" if case == "url" else case.upper()
-        monkeypatch.setenv(f"LLM_{field}", "https://api.deepseek.com.invalid")
-        expected = "configuration mismatch"
-    elif case == "credential":
-        monkeypatch.delenv("LLM_API_KEY")
+    if case == "credential":
+        monkeypatch.delenv("LLM_API_KEY_DEEPSEEK")
         monkeypatch.setenv("DEEPSEEK_API_KEY", "no-fallback")
         expected = "credential"
     elif case == "input":

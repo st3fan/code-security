@@ -1,14 +1,15 @@
 import pytest
 
-from codesec import projects
 from codesec.projects import (
     HELLO_WEB,
     Budget,
     Excerpt,
     HostedPlan,
+    ProviderFailure,
     whole_repository_plan,
 )
 from codesec.snapshot import Snapshot
+from examples.hosted import hosted_queue
 from examples.inventory import regular
 
 
@@ -27,14 +28,30 @@ def test_hosted_budget_only_checks_cost_with_an_explicit_ceiling() -> None:
 
 
 def test_plan_freezes_local_model_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("LLM_PROVIDER", raising=False)
+    monkeypatch.setenv("LLM_MODEL_OPENAI", "gpt-6.2-sol")
+    monkeypatch.setenv("LLM_MODEL_DEEPSEEK", "deepseek-flash")
     tree = Snapshot(HELLO_WEB, (regular("README.md", b"test"),))
     plan = whole_repository_plan(tree, "development")
-    assert plan.selection == ("deepseek", "deepseek-flash", "beta-strict")
+    assert plan.selection == ("openai", "gpt-6.2-sol", "responses-strict")
+    assert hosted_queue() == "codesec-hosted-v4-sol"
     saved = plan.model_dump_json()
-    changed = plan.selection._replace(protocol="responses")
-    monkeypatch.setattr(projects, "DEVELOPMENT_MODEL", changed)
-    assert whole_repository_plan(tree, "development").selection == changed
+    monkeypatch.setenv("LLM_PROVIDER", "DEEPSEEK")
+    other = whole_repository_plan(tree, "development")
+    assert hosted_queue() == "codesec-hosted-v4-strict"
+    assert other.selection == ("deepseek", "deepseek-flash", "beta-strict")
+    monkeypatch.setenv("LLM_PROVIDER", "UNKNOWN")
+    with pytest.raises(ProviderFailure, match="LLM_PROVIDER"):
+        whole_repository_plan(tree, "development")
     assert HostedPlan.model_validate_json(saved).selection == plan.selection
+    assert HostedPlan.model_validate_json(other.model_dump_json()) == other
+    for field in ("provider", "model", "protocol"):
+        with pytest.raises(ValueError, match="combination"):
+            HostedPlan.model_validate(
+                {**plan.model_dump(), field: other.model_dump()[field]}
+            )
+    with pytest.raises(ValueError, match="combination"):
+        HostedPlan.model_validate(plan.model_dump(exclude={"protocol"}))
     for field in ("provider", "model", "protocol", "baseUrl", "fallback"):
         with pytest.raises(ValueError, match=field):
             HostedPlan.model_validate({**plan.model_dump(), field: "unapproved"})
