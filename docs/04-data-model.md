@@ -243,7 +243,7 @@ U-3 records the inconclusive answer as FV-92. Its required supporting read faile
 | :---- | :---- |
 | `ReviewUnit` | Use `runId` and `unitId` as the key. Save the plan revision, kind, subject, question, input digest, required inputs and state. Start pending. A finished unit has a validated result. A gap requires a reason. |
 | `ReviewCoverage` | Each `ReviewCount` holds nonnegative completed and required counts. Sum components, rechecks and independent checks. At finalization require one `ReviewGap` per unfinished unit. Disabled checks count as 0/0. |
-| `ReviewBudget` | Freeze deadline and limits for source bytes, calls, tokens and cost on first execution. Reserve capacity before parallel work. A retry shares the remaining allowance. |
+| `ReviewBudget` | Freeze the deadline, source byte, call and token limits, and any optional dollar ceiling on first execution. Reserve capacity before parallel work. A retry shares the remaining allowance. |
 | `Usage` **and** `Progress` | Measure bytes, calls, tokens, elapsed milliseconds and cost by run. Use null when cost is unknown. An event carries run, optional unit, time and kind. Derive progress from durable results after restart. |
 
 **R-92** · Components 2/2, rechecks 0/1 and checks 1/1 give [3/4](09-web-interface-and-api.md#reading-coverage-from-the-api). Before planning, after a planning failure, on a skipped run or during reassessment, coverage is null.

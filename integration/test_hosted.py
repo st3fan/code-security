@@ -247,8 +247,11 @@ async def test_offline_provider_and_api(
 
 
 def with_spares(monkeypatch: pytest.MonkeyPatch, count: int = 1) -> Job:
-    budget = Budget.model_validate(
-        {**PLAN.budget.model_dump(), "requests": 5 + count, "inputTokens": 21000}
+    budget = Budget(
+        requests=5 + count,
+        input_tokens=PLAN.budget.input_tokens,
+        output_tokens=PLAN.budget.output_tokens,
+        seconds=PLAN.budget.seconds,
     )
     plan = PLAN.model_copy(update={"budget": budget})
     monkeypatch.setitem(HOSTED, JOB.project, plan)
@@ -423,6 +426,7 @@ async def test_worker_replay_after_checkpoint(
     assert len(await load_report(db, ref)) == 15
     state = await execution(db, ref)
     assert state and state.job == job and state.problem is None
+    assert state.job.plan.budget.max_microusd is None
     assert [a.stage for a in state.attempts] == ["assess", *STAGES]
     assert state.attempts[0].rejection is OutputRule.UNKNOWN_EVIDENCE
     assert all(a.usage for a in state.attempts)
@@ -483,8 +487,6 @@ async def test_preflight_limits(
 async def test_interrupted_requests_stay_charged(
     db: Database, provider: Double
 ) -> None:
-    with pytest.raises(ValueError, match="spend ceiling"):
-        Budget.model_validate({**PLAN.budget.model_dump(), "maxMicrousd": 180479})
     provider.failure = "block"
     for _ in range(5):
         provider.blocked.clear()

@@ -158,7 +158,9 @@ A hosted entry requires a public repository pin, exact inclusive line ranges, pr
 
 Classification and consolidation use the observations, register and cited excerpts without repeating chapter prose. Reporting gets the chapters back to summarize strengths and gaps. Consolidation and reporting receive the structured ratings without the earlier model’s rationale. MongoDB keeps the full records. If a request still exceeds the budget, the runner stops rather than truncating evidence.
 
-The budget covers five stages plus any allowed retries. Set `nanodollars_per_token` at or above the higher current input or output rate (1,000 means $1 per million tokens). The plan rejects reservations above `max_microusd` (100,000 means $0.10). The runner estimates input tokens conservatively from request bytes plus framing, limits output tokens and checks returned usage. This estimate depends on the supplied prices and provider behavior. It is not a provider billing cap.
+Hosted reviews have **no dollar ceiling by default**. For example, `Budget(requests=6, input_tokens=36000, output_tokens=4096, seconds=600)` allows six requests in ten minutes. The token limits apply to each request. The runner estimates input tokens from request bytes plus framing, limits output tokens and records reported usage.
+
+To set a dollar ceiling, supply `max_microusd` (100,000 means $0.10) and set `nanodollars_per_token` at or above the higher input or output rate (1,000 means $1 per million tokens). The app rejects plans whose worst-case estimate exceeds that ceiling. Provider billing depends on actual prices and usage.
 
 Only after outbound approval, supply `LLM_PROVIDER=deepseek`, `LLM_BASE_URL=https://api.deepseek.com`, `LLM_MODEL=deepseek-flash` and a secret `LLM_API_KEY` to the worker or direct process. The UI and submitter need no credential. Choose **one** path, replacing `PROJECT` with the configured ID. Each submission starts a separate, potentially billable run.
 
@@ -167,7 +169,7 @@ Only after outbound approval, supply `LLM_PROVIDER=deepseek`, `LLM_BASE_URL=http
 
 Both return a scan reference. The [hosted runner](backend/codesec/hosted.py) reserves attempts in MongoDB before inference. A lost response leaves usage unknown and still consumes an attempt. A saved checkpoint can finish publication without another model call. Temporal Activities keep source text and model results out of workflow history.
 
-**Five requests leave no room for corrections.** The runner keeps one request for each remaining stage. With six requests, it can ask for one replacement across the whole run. Even with more spare requests, it allows only one correction per stage, including after a worker restart. Corrections share the original deadline, token limits and spend ceiling.
+**Five requests leave no room for corrections.** The runner keeps one request for each remaining stage. With six requests, it can ask for one replacement across the whole run. Even with more spare requests, it allows only one correction per stage, including after a worker restart. Corrections share the original budget and deadline.
 
 When a proposal fails validation, the runner saves the stage and a rule code such as `unknown_evidence` or `chapter_evidence`. It discards the rejected text. For a correction, it rechecks approval and the public source, then sends the same model the approved input and a fixed explanation of the rule. The replacement must pass the same checks. Refusals, transport failures, token limits and invalid checkpoints never trigger corrections.
 
