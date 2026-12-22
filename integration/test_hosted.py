@@ -127,7 +127,8 @@ class Double:
             self.blocked.set()
             await asyncio.Event().wait()
         args = self.outputs[(len(self.requests) - 1) % len(self.outputs)]
-        content = {"type": "output_text", "text": json.dumps(args), "annotations": []}
+        text = args if isinstance(args, str) else json.dumps(args)
+        content = {"type": "output_text", "text": text, "annotations": []}
         if self.failure == "refuse":
             content = {"type": "refusal", "refusal": "No"}
         incomplete = self.failure in ("content_filter", "max_output_tokens", "unknown")
@@ -206,7 +207,13 @@ async def test_offline_provider_and_api(
         fmt = data["text"]["format"]
         assert fmt["type"] == "json_schema" and fmt["strict"] is True
         ids = {"assess": ["E1", "E2"], "observe": ["REG-001"]}.get(stage, ["OBS-001"])
-        assert fmt["schema"]["$defs"]["Identifier"] == {"type": "string", "enum": ids}
+        if stage == "classify":
+            assert fmt["schema"]["properties"]["ratings"]["required"] == ids
+        else:
+            assert fmt["schema"]["$defs"]["Identifier"] == {
+                "type": "string",
+                "enum": ids,
+            }
         if stage in ("classify", "consolidate", "report"):
             decisions = payload["observations"] if stage == "consolidate" else payload
             assessment = decisions["assessment"]
@@ -215,7 +222,9 @@ async def test_offline_provider_and_api(
             assert decisions["items"][0]["registerIds"] == ["REG-001"]
             assert decisions["items"][0]["verification"]
         if stage in ("consolidate", "report"):
-            assert payload["ratings"] == [RATING.model_dump(exclude={"rationale"})]
+            assert payload["ratings"] == [
+                {"observationId": "OBS-001", **RATING.model_dump(exclude={"rationale"})}
+            ]
         assert data["max_output_tokens"] == PLAN.budget.output_tokens
         assert data["model"] == PLAN.model
         assert data["reasoning"] == {"effort": "none"}
@@ -267,7 +276,7 @@ async def test_empty_review_constrains_lists_and_keeps_summary(
     provider.outputs = [
         {**DRAFT.model_dump(mode="json"), "concerns": []},
         {"decisions": [], "exclusions": []},
-        {"ratings": []},
+        {"ratings": {}},
         {"groups": [], "relationships": []},
         {"summary": "No actions proposed.", "recommendations": []},
     ]
@@ -275,12 +284,24 @@ async def test_empty_review_constrains_lists_and_keeps_summary(
     assert len(await load_report(db, REF)) == 15
     for request in provider.requests[1:]:
         schema = json.loads(request.content)["text"]["format"]["schema"]
-        assert "enum" not in schema["$defs"]["Identifier"]
+        assert "enum" not in schema["$defs"].get("Identifier", {})
         for name, field in schema["properties"].items():
-            if name == "summary":
+            if name == "ratings":
+                assert field["properties"] == {} and not field["additionalProperties"]
+            elif name == "summary":
                 assert "maxItems" not in field
             else:
                 assert field["maxItems"] == 0
+
+
+async def test_duplicate_rating_keys_are_not_overwritten(
+    db: Database, provider: Double
+) -> None:
+    pair = '"OBS-001":' + RATING.model_dump_json()
+    provider.outputs[2] = '{"ratings":{' + pair + "," + pair + "}}"
+    with pytest.raises(ProviderFailure, match=r"classify \[repeated_id\].*No spare"):
+        await provider.steps(db).run(REF, JOB)
+    assert len(provider.requests) == 3
 
 
 async def test_self_link_needs_correction_and_reporting_omits_duplicate_ids(
@@ -292,13 +313,25 @@ async def test_self_link_needs_correction_and_reporting_omits_duplicate_ids(
     link = {"kind": "duplicate-of", "source": "OBS-002", "rationale": "Same check."}
     provider.outputs[1:4] = [
         {"decisions": [decision, decision], "exclusions": []},
-        {"ratings": [rating, {**rating, "observationId": "OBS-002"}]},
+        {"ratings": {"OBS-002": rating, "OBS-001": rating}},
         {"relationships": [{**link, "target": "OBS-002"}], "groups": []},
         {"relationships": [{**link, "target": "OBS-001"}], "groups": []},
     ]
     await provider.steps(db).run(REF, job)
     state = await execution(db, REF)
     assert state and state.completed == 5 and len(provider.requests) == 6
+    batch = provider.requests[2].content
+    assert len(batch) + 1024 <= job.plan.budget.input_tokens
+    schema = json.loads(batch)["text"]["format"]["schema"]
+    assert schema["properties"]["ratings"] == {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["OBS-001", "OBS-002"],
+        "properties": {
+            key: {"$ref": "#/$defs/RatingDraft"} for key in ("OBS-001", "OBS-002")
+        },
+    }
+    assert "observationId" not in schema["$defs"]["RatingDraft"]["properties"]
     assert state.attempts[3].rejection is OutputRule.TARGET
     for request in provider.requests[3:5]:
         defs = json.loads(request.content)["text"]["format"]["schema"]["$defs"]

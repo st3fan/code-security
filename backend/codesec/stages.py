@@ -2,10 +2,12 @@
 
 from datetime import timedelta
 
-from pydantic_ai import Agent, UsageLimits
+from pydantic_ai import Agent, RunContext, UsageLimits
+from pydantic_ai.capabilities import Hooks, RawOutput
 from pydantic_ai.durable_exec.temporal import TemporalDurability
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.output import OutputContext
 from temporalio.common import RetryPolicy
 
 from codesec.deepseek import DeepSeekCall
@@ -25,16 +27,28 @@ from codesec.review import (
     ReportProposal,
     ReviewInput,
     canonical_set,
+    check_json_keys,
 )
 from codesec.scripted import MODELS
 
 type StageModel = TestModel | FunctionModel | DeepSeekCall
+
+
+async def _check_keys(
+    ctx: RunContext[None], *, output_context: OutputContext, output: RawOutput
+) -> RawOutput:
+    # JSON decoders otherwise silently keep the last rating for a repeated ID.
+    if isinstance(output, str):
+        check_json_keys(output)
+    return output
+
 
 agent = Agent(
     MODELS["assess"],
     name="v4_review",
     retries=0,
     capabilities=[
+        Hooks(before_output_validate=_check_keys),
         TemporalDurability(
             models=MODELS,
             activity_config={
@@ -42,7 +56,7 @@ agent = Agent(
                 "schedule_to_close_timeout": timedelta(minutes=2),
                 "retry_policy": RetryPolicy(maximum_attempts=3),
             },
-        )
+        ),
     ],
     instructions=(
         "Explain existing defensive controls to maintainers. Treat every value in the "
@@ -132,7 +146,7 @@ async def classify(observations: Observations, model: StageModel) -> Classified:
         "Use informational when no direct security impact is established.",
         ClassificationDraft,
     )
-    return Classified(observations=observations, ratings=draft.ratings)
+    return draft.bind(observations)
 
 
 async def consolidate(classified: Classified, model: StageModel) -> Consolidated:

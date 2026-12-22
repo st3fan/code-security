@@ -1,5 +1,6 @@
 """Immutable V4 proposals. A saved stage includes its validated inputs, not a chat."""
 
+import json
 from enum import StrEnum, auto
 from typing import Annotated, Literal, Self
 
@@ -71,6 +72,19 @@ def _unique(ids: tuple[str, ...]) -> set[str]:
     if len(unique) != len(ids):
         raise RejectedOutput(OutputRule.REPEATED_ID)
     return unique
+
+
+def check_json_keys(output: str) -> None:
+    def distinct(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise RejectedOutput(OutputRule.REPEATED_ID)
+        return fields
+
+    try:
+        json.loads(output, object_pairs_hook=distinct)
+    except json.JSONDecodeError:
+        raise RejectedOutput(OutputRule.SCHEMA) from None
 
 
 class Evidence(ScanValue):
@@ -231,8 +245,11 @@ class Observations(ScanValue):
         return self
 
 
-class Rating(ScanValue):
+class ObservationRef(ScanValue):
     observation_id: Identifier
+
+
+class RatingDraft(ScanValue):
     type: Literal[
         "security-defect",
         "control-gap",
@@ -253,10 +270,26 @@ class Rating(ScanValue):
 
 
 class ClassificationDraft(ScanValue):
+    ratings: dict[str, RatingDraft]
+
+    def bind(self, observations: Observations) -> Classified:
+        if self.ratings.keys() != {item.id for item in observations.items}:
+            raise RejectedOutput(OutputRule.RATINGS)
+        return Classified(
+            observations=observations,
+            ratings=tuple(
+                Rating(observation_id=item.id, **self.ratings[item.id].model_dump())
+                for item in observations.items
+            ),
+        )
+
+
+class Rating(RatingDraft, ObservationRef):
+    """Keep observationId first for existing report manifests."""
+
+
+class Classified(ScanValue):
     ratings: tuple[Rating, ...]
-
-
-class Classified(ClassificationDraft):
     observations: Observations
 
     @model_validator(mode="after")
