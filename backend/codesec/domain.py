@@ -118,6 +118,15 @@ def transition(scan: Scan, state: Literal["running"] | Outcome, at: datetime) ->
     )
 
 
+def interrupt(scan: Scan, at: datetime) -> Scan:
+    """Close unfinished work according to what actually committed."""
+    if scan.state == "queued":
+        return transition(scan, "skipped", at)
+    if scan.state == "running":
+        return transition(scan, "partial" if scan.documents else "failed", at)
+    return scan
+
+
 def link_document(scan: Scan, document: DocumentRef) -> Scan:
     """Link a saved output once, even if its acknowledgment was lost."""
     if document in scan.documents:

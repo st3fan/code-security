@@ -2,49 +2,17 @@
 
 from datetime import UTC, datetime, timedelta
 
-from codesec.domain import (
-    DocumentRef,
-    Repository,
-    Scan,
-    ScanConfig,
-    ScanDocument,
-    ScanRequest,
-    link_document,
-    transition,
-)
-
-
-def inventory(run_id: str, document_id: str, paths: tuple[str, ...]) -> ScanDocument:
-    return ScanDocument(
-        ref=DocumentRef(
-            run_id=run_id, key="02-source-inventory", document_id=document_id
-        ),
-        entries=tuple(sorted(paths)),
-    )
-
-
-def register(run_id: str, document_id: str, concerns: tuple[str, ...]) -> ScanDocument:
-    return ScanDocument(
-        ref=DocumentRef(
-            run_id=run_id, key="observation-register", document_id=document_id
-        ),
-        entries=concerns,
-    )
+from codesec.domain import Scan, link_document, transition
+from codesec.fixtures import REQUEST, STEPS, fixture_document
 
 
 def main() -> None:
-    request = ScanRequest(
-        repository=Repository(name="demo/orders", commit="a" * 40),
-        config=ScanConfig(scope="full", provider="fixture", model="scripted"),
-    )
     now = datetime(2026, 12, 20, 3, tzinfo=UTC)
-    queued = Scan(run_id="example", request=request, requested_at=now)
-    running = transition(queued, "running", now)
-    files = inventory(running.run_id, "D-1", ("orders.py", "README.md"))
-    with_files = link_document(running, files.ref)
-    concerns = register(running.run_id, "D-2", ())
-    linked = link_document(with_files, concerns.ref)
-    finished = transition(linked, "complete", now + timedelta(seconds=1))
+    queued = Scan(run_id="example", request=REQUEST, requested_at=now)
+    scan = transition(queued, "running", now)
+    for step in STEPS:
+        scan = link_document(scan, fixture_document(scan.ref, step).ref)
+    finished = transition(scan, "complete", now + timedelta(seconds=1))
     print(finished.ref.model_dump_json())
 
 

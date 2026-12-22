@@ -1,5 +1,6 @@
 """Async MongoDB operations for scans and their immutable outputs."""
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -15,6 +16,7 @@ from codesec.domain import (
     ScanDocument,
     ScanRef,
     ScanRequest,
+    interrupt,
     link_document,
     transition,
 )
@@ -79,15 +81,13 @@ async def create_scan(
     return ref
 
 
-async def transition_scan(
-    db: Database, ref: ScanRef, state: Literal["running"] | Outcome, at: datetime
+async def _update_scan(
+    db: Database, ref: ScanRef, change: Callable[[Scan], Scan]
 ) -> ScanRef:
-    """Apply a transition once, retaining the committed timestamp on redelivery."""
-
     async def apply(session: AsyncClientSession) -> None:
         scan = await load_scan(db, ref, session=session)
-        if scan.state != state:
-            updated = transition(scan, state, at)
+        updated = change(scan)
+        if updated != scan:
             await db.runs.replace_one(
                 {"_id": ref.run_id}, _scan_record(updated), session=session
             )
@@ -95,6 +95,32 @@ async def transition_scan(
     async with db.client.start_session() as session:
         await session.with_transaction(apply)
     return ref
+
+
+async def transition_scan(
+    db: Database, ref: ScanRef, state: Literal["running"] | Outcome, at: datetime
+) -> ScanRef:
+    """Apply a transition once, retaining the committed timestamp on redelivery."""
+    return await _update_scan(
+        db,
+        ref,
+        lambda scan: scan if scan.state == state else transition(scan, state, at),
+    )
+
+
+async def interrupt_scan(
+    db: Database, ref: ScanRef, request: ScanRequest, at: datetime
+) -> None:
+    """Do not close another request if creation failed on a conflicting ID."""
+    try:
+        await _update_scan(
+            db,
+            ref,
+            lambda scan: interrupt(scan, at) if scan.request == request else scan,
+        )
+    except LookupError:
+        # Cancellation may have prevented the initial insert.
+        return
 
 
 async def store_document(

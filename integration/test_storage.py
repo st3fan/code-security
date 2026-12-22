@@ -3,13 +3,9 @@
 import asyncio
 import subprocess
 import sys
-from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta, timezone
-from uuid import uuid4
 
 import pytest
-import pytest_asyncio
-from pymongo import AsyncMongoClient
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.errors import OperationFailure
 
@@ -17,45 +13,26 @@ from codesec.domain import (
     Outcome,
     Repository,
     Scan,
-    ScanConfig,
     ScanDocument,
     ScanRef,
     ScanRequest,
 )
+from codesec.fixtures import REQUEST, inventory, register
 from codesec.storage import (
     Database,
-    Record,
     create_scan,
     load_document,
     load_scan,
     store_document,
     transition_scan,
 )
-from examples.mongo_scan import MONGO_URI
-from examples.scan import inventory, register
 
 pytestmark = pytest.mark.asyncio
 
-REQUEST = ScanRequest(
-    repository=Repository(name="demo/orders", commit="a" * 40),
-    config=ScanConfig(scope="full", provider="fixture", model="scripted"),
-)
 REF = ScanRef(run_id="R-1")
 FILES = inventory(REF.run_id, "D-1", ("orders.py",))
 START = datetime(2026, 12, 20, 3, tzinfo=UTC)
 END = START + timedelta(seconds=10)
-
-
-@pytest_asyncio.fixture
-async def db() -> AsyncIterator[Database]:
-    async with AsyncMongoClient[Record](
-        MONGO_URI, serverSelectionTimeoutMS=5000
-    ) as client:
-        database = client[f"codesec_test_{uuid4().hex}"]
-        try:
-            yield database
-        finally:
-            await client.drop_database(database.name)
 
 
 async def start(db: Database, ref: ScanRef = REF) -> None:

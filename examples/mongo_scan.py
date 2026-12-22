@@ -7,7 +7,8 @@ from uuid import uuid4
 
 from pymongo import AsyncMongoClient
 
-from codesec.domain import Repository, ScanConfig, ScanRef, ScanRequest
+from codesec.domain import ScanRef
+from codesec.fixtures import REQUEST, STEPS, fixture_document
 from codesec.storage import (
     Database,
     Record,
@@ -17,22 +18,16 @@ from codesec.storage import (
     store_document,
     transition_scan,
 )
-from examples.scan import inventory, register
 
 MONGO_URI = "mongodb://127.0.0.1:27017/?replicaSet=rs0&directConnection=true"
 
 
 async def write_example(db: Database) -> ScanRef:
-    request = ScanRequest(
-        repository=Repository(name="demo/orders", commit="a" * 40),
-        config=ScanConfig(scope="full", provider="fixture", model="scripted"),
-    )
     ref = ScanRef(run_id=uuid4().hex)
-    await create_scan(db, ref, request, datetime.now(UTC))
+    await create_scan(db, ref, REQUEST, datetime.now(UTC))
     await transition_scan(db, ref, "running", datetime.now(UTC))
-    files = inventory(ref.run_id, "D-1", ("orders.py", "README.md"))
-    await store_document(db, ref, files)
-    await store_document(db, ref, register(ref.run_id, "D-2", ()))
+    for step in STEPS:
+        await store_document(db, ref, fixture_document(ref, step))
     return await transition_scan(db, ref, "complete", datetime.now(UTC))
 
 
