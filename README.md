@@ -53,6 +53,8 @@ Open [Code Security](http://127.0.0.1:8080/). The reader starts on `st3fan/hello
 
 Select a recommendation to see the evidence and verification steps. **View coverage** shows any gaps. Bookmark any document or use **Export JSON** for the scan and its 15 verified records. Unpublished runs only show their state and saved record count. The UI checks active runs every five seconds while visible.
 
+The reader formats Markdown in report prose. It shows link labels and image descriptions as text, never loads embedded content and leaves source excerpts and paths literal. JSON exports keep the original Markdown. The [renderer](frontend/content.js) uses only the lexer from [Marked 18.4.2](https://www.npmjs.com/package/marked/v/18.4.2). Its `lib/marked.esm.js` and [license](frontend/vendor/marked-LICENSE.txt) ship in `frontend/vendor/` so reading reports needs no CDN or build step.
+
 The read-only [API](backend/codesec/api.py) and UI share one origin and read `codesec_example` in MongoDB. Set `CODESEC_DATABASE` to the database containing your reviews if needed. Keep the server on loopback: it has no authentication. Neither Temporal nor inference is required.
 
 ## Run a scan step offline

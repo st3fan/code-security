@@ -117,7 +117,7 @@ main > * { max-width: 1220px; margin-inline: auto; }
 .card { padding: 24px 26px; min-width: 0; background: white; border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 2px 4px #26345504; }
 .card > * + * { margin-top: 16px; }
 .card a { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; }
-.card h3 a { color: var(--ink); font-size: 16px; font-weight: 620; }
+.card h3 a { max-width: 100%; color: var(--ink); font-size: 16px; font-weight: 620; }
 .card h3 a:hover { color: var(--link); }
 .card h3 a .arrow { color: var(--link); }
 .overview { padding: 0; overflow: hidden; }
@@ -127,17 +127,18 @@ main > * { max-width: 1220px; margin-inline: auto; }
   border-bottom: 1px solid #dfdff7;
 }
 .hero h2 { font-size: 22px; margin-bottom: 12px; }
-.hero p { font-size: 15px; line-height: 1.65; color: #333c58; }
+.hero .prose { font-size: 15px; line-height: 1.65; color: #333c58; }
 .notes { display: grid; grid-template-columns: 1fr 1fr; margin: 0; padding: 26px 28px; }
+.notes > div, dd, .inline { min-width: 0; }
 .notes > div:first-child { padding-right: 24px; }
 .notes > div + div { border-left: 1px solid var(--line); padding-left: 24px; }
 .notes h3 { margin-bottom: 12px; }
-.notes p { font-size: 13.5px; line-height: 1.6; }
-.notes p + p { margin-top: 10px; }
+.notes p, .notes .prose { font-size: 13.5px; line-height: 1.6; }
+.notes p + p, .notes .prose + .prose { margin-top: 10px; }
 .notes .validation { color: var(--green); }
 .gap { color: #bb7408; }
 .action, dl { border-top: 1px solid var(--line); padding-top: 18px; }
-.action h3 { margin: 10px 0 5px; }
+.action > h3 { margin: 10px 0 5px; }
 .action .row { gap: 10px; }
 .action .row a { font-size: 12px; letter-spacing: .025em; font-weight: 650; }
 .action dl { margin-top: 16px; }
@@ -159,9 +160,36 @@ aside .check + a { margin-top: 22px; }
 dl { display: grid; grid-template-columns: minmax(135px, 21%) 1fr; gap: 13px 20px; }
 dt { font-weight: 550; }
 dd a { margin-right: 16px; }
-blockquote { margin: 18px 0 0; background: #f5f6fc; border-left: 3px solid #8f89f5; padding: 14px 18px; }
-blockquote code { color: var(--muted); font-size: 13px; }
-pre { margin-top: 6px; white-space: pre-wrap; }
+.card > blockquote, .action > blockquote { margin: 18px 0 0; background: #f5f6fc; border-left: 3px solid #8f89f5; padding: 14px 18px; }
+blockquote > code { color: var(--muted); font-size: 13px; }
+blockquote > pre { margin-top: 6px; white-space: pre-wrap; }
+
+.prose { color: #424c64; }
+.prose p { color: inherit; }
+.prose :where(h3, h4, h5, h6, ul, ol, blockquote, hr) { margin: 0; }
+.prose :is(h3, h4, h5, h6) { color: var(--ink); font-size: 1.05em; font-weight: 650; }
+.prose :is(h5, h6) { font-size: 1em; }
+.prose :is(ul, ol) { padding-left: 1.6em; }
+.prose li + li { margin-top: .25em; }
+.prose blockquote { padding-left: 1em; border-left: 3px solid #c6ccdc; color: var(--muted); }
+.prose hr { border: 0; border-top: 1px solid var(--line); }
+:is(.prose, .inline) code {
+  font: .92em/1.5 ui-monospace, 'SFMono-Regular', Consolas, monospace;
+  padding: .1em .32em;
+  border-radius: 4px;
+  background: #5954a810;
+  color: #403990;
+}
+.prose pre { padding: 12px 16px; background: #f5f6fc; border-radius: 8px; white-space: pre; }
+.prose pre code { background: none; color: var(--ink); padding: 0; }
+.prose pre, .table-scroll { overflow-x: auto; }
+.prose table { width: 100%; border-collapse: collapse; font-size: .95em; text-align: left; }
+.prose th { background: #f5f6fc; color: var(--ink); }
+.prose :is(th, td) { min-width: 7em; padding: 7px 10px; border: 1px solid var(--line); vertical-align: top; }
+.prose > * + *, .prose blockquote > * + *, .prose li > p + p { margin-top: .65em; }
+.prose > * + :is(h3, h4, h5, h6) { margin-top: 1em; }
+dd .prose + .prose { margin-top: 6px; }
+
 .card .run { display: flex; gap: 18px; padding: 14px; border-radius: 9px; }
 .run:hover { background: #f6f6ff; text-decoration: none; }
 .run > div { margin-right: auto; }
@@ -210,7 +238,7 @@ pre { margin-top: 6px; white-space: pre-wrap; }
 @media (max-width: 520px) {
   .hero { padding: 22px 20px; background-size: 90px auto, cover; background-position: right top, center; }
   .hero h2 { font-size: 18px; margin: 0 60px 22px 0; }
-  .hero p { font-size: 14px; }
+  .hero .prose { font-size: 14px; }
   .notes, dl { grid-template-columns: 1fr; gap: 6px; }
   .notes > div:first-child { padding: 0 0 12px; }
   .notes > div + div { padding: 18px 0 0; border: 0; border-top: 1px solid var(--line); }
