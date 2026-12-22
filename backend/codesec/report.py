@@ -154,13 +154,13 @@ def assessment_documents(assessment: Assessment) -> tuple[ReportDocument, ...]:
 
 def _disposition(
     entry: RegisterEntry,
-    items: tuple[Observation, ...],
+    links: dict[str, list[str]],
     aliases: dict[str, Relationship],
     exclusions: dict[str, Exclusion],
 ) -> Disposition:
     if entry.id in exclusions:
         return Disposition(**exclusions[entry.id].model_dump(), observation_ids=())
-    linked = [item.id for item in items if entry.id in item.register_ids]
+    linked = links[entry.id]
     targets = tuple(
         dict.fromkeys(aliases[i].target if i in aliases else i for i in linked)
     )
@@ -262,8 +262,9 @@ def reconcile(
         r.source: r for r in stage.proposal.relationships if r.kind == "duplicate-of"
     }
     exclusions = {e.register_id: e for e in observations.exclusions}
+    links = observations.by_register
     rows = tuple(
-        _disposition(entry, observations.items, aliases, exclusions)
+        _disposition(entry, links, aliases, exclusions)
         for entry in original.register_entries
     )
     summary = Summary(

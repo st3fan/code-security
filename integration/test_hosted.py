@@ -27,7 +27,7 @@ from codesec.projects import (
 )
 from codesec.publication import load_report
 from codesec.report import Register
-from codesec.review import OutputRule
+from codesec.review import Observations, OutputRule
 from codesec.scripted import CHECK, DRAFT, MODELS, RATING
 from codesec.snapshot import Pin
 from codesec.storage import Database, create_scan, load_scan
@@ -422,6 +422,51 @@ async def test_invalid_checkpoint_is_not_a_rejected_proposal(
     state = await execution(db, REF)
     assert state and state.completed == 1 and len(provider.requests) == 1
     assert all(a.rejection is None for a in state.attempts)
+
+
+async def test_register_splits_and_combinations_survive_checkpoint(
+    db: Database, provider: Double
+) -> None:
+    draft = DRAFT.model_dump(mode="json")
+    first = draft["concerns"][0]
+    draft["concerns"].extend(
+        [{**first, "concern": "Policy source?"}, {**first, "concern": "Other exports?"}]
+    )
+    decision = CHECK.model_dump(mode="json")
+    provider.outputs[:2] = [
+        draft,
+        {
+            "decisions": [
+                decision,
+                {
+                    **decision,
+                    "title": "Link policy",
+                    "registerIds": ["REG-002", "REG-001"],
+                },
+            ],
+            "exclusions": [
+                {
+                    "registerId": "REG-003",
+                    "disposition": "out-of-scope",
+                    "rationale": "Only one export supplied.",
+                    "followUp": "Request examples.",
+                }
+            ],
+        },
+    ]
+    steps = provider.steps(db)
+    for stage in ("assess", "observe", "observe"):
+        await steps.run_stage(REF, JOB, stage)
+    assert len(provider.requests) == 2
+    saved = await db.hosted_runs.find_one({"_id": REF.run_id})
+    assert saved
+    observations = Observations.model_validate(saved["checkpoint"])
+    assert observations.by_register == {
+        "REG-001": ["OBS-001", "OBS-002"],
+        "REG-002": ["OBS-002"],
+    }
+    assert observations.exclusions[0].register_id == "REG-003"
+    assert observations.assessment.register_entries[1].evidence_ids == ("E1", "E2")
 
 
 async def test_bad_replacement_stops_even_with_extra_budget(
