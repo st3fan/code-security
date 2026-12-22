@@ -1,4 +1,4 @@
-import { coverageGaps, el, inline, prose } from './content.js';
+import { coverageGaps, el, evidenceList, evidenceReferences, inline, prose } from './content.js';
 
 const main = document.querySelector('main');
 const nav = document.querySelector('nav');
@@ -218,10 +218,8 @@ function renderReport(report, scan, usage) {
     ['reconciliation', 'Reconciliation'], ['validation', 'Validation']]);
   if (route === 'debug' && development) return;
 
-  function evidence(ids) {
-    return register.source.evidence.filter(e => ids.includes(e.id)).map(e =>
-      el('blockquote', '', el('code', '', `${e.id} · ${e.path}:${e.line}`), el('pre', '', e.excerpt)));
-  }
+  const references = evidenceReferences(scan, register.source);
+  const evidence = ids => evidenceList(references, ids);
 
   function action(rec) {
     const { observation, rating } = itemFor(rec.observationId);
@@ -235,9 +233,9 @@ function renderReport(report, scan, usage) {
   function overview() {
     const strengths = chapters.flatMap(key => docs[key].strengths);
     const intro = el('section', 'card overview',
-      el('div', 'hero', title('Executive summary'), prose(summary.summary)),
+      el('div', 'hero', title('Executive summary'), prose(summary.summary, 3, references)),
       el('div', 'notes', el('div', '', el('h3', '', icon('validation'), 'Strengths'),
-        strengths.length ? narratives(strengths, 4) : text('No strengths recorded.')),
+        strengths.length ? strengths.map(s => prose(s, 4, references)) : text('No strengths recorded.')),
       el('div', '', el('h3', '', icon('gap'), 'Coverage gaps'), coverageGaps(progress, register.source))));
     const actions = card(el('div', 'spread', title('Recommendations'), more('actions', 'View all')),
       backlog.recommendations.length ? backlog.recommendations.slice(0, 3).map(action) : text('No recommendations recorded.'));

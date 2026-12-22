@@ -175,9 +175,20 @@ aside .check + a { margin-top: 22px; }
 dl { display: grid; grid-template-columns: minmax(135px, 21%) 1fr; gap: 13px 20px; }
 dt { font-weight: 550; }
 dd a { margin-right: 16px; }
-.card > blockquote, .action > blockquote { margin: 18px 0 0; background: #f5f6fc; border-left: 3px solid #8f89f5; padding: 14px 18px; }
-blockquote > code { color: var(--muted); font-size: 13px; }
-blockquote > pre { margin-top: 6px; white-space: pre-wrap; }
+.evidence { display: flex; flex-wrap: wrap; gap: 8px; list-style: none; padding: 0; margin: 16px 0 0; }
+.evidence li { min-width: 0; }
+.evidence li > * {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  font-size: 13px;
+}
+.evidence code { color: var(--muted); font-size: 12px; }
+.evidence a::after { content: '↗'; }
+.prose a.source-link { display: inline; font-size: inherit; text-decoration: underline; text-underline-offset: 2px; }
 
 .prose { color: #424c64; }
 .prose p { color: inherit; }
