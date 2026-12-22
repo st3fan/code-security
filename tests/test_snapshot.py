@@ -5,6 +5,7 @@ import httpx2
 import pytest
 
 from codesec.domain import Repository
+from codesec.inventory import inventory
 from codesec.snapshot import MAX_BLOB, Pin, snapshot
 
 pytestmark = pytest.mark.asyncio
@@ -73,7 +74,9 @@ async def test_retry_reads_only_committed_blobs(
     git("commit", "-qam", "move branch")
     path.write_text("dirty")
     pin = Pin.model_validate_json(first.pin.model_dump_json())
-    assert await snapshot(NAME, pin, transport=transport) == first
+    retried = await snapshot(NAME, pin, transport=transport)
+    assert retried == first
+    assert inventory(retried).model_dump_json() == inventory(first).model_dump_json()
     assert len(calls) == 8 and calls[0] == calls[4]
 
 
