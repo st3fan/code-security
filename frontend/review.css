@@ -206,9 +206,27 @@ blockquote > pre { margin-top: 6px; white-space: pre-wrap; }
 .prose > * + :is(h3, h4, h5, h6) { margin-top: 1em; }
 dd .prose + .prose { margin-top: 6px; }
 
-.card .run { display: flex; gap: 18px; padding: 14px; border-radius: 9px; }
+.cost-note, .cost-stats span, .cost-table thead, .run-cost small, .cost-table small {
+  color: var(--muted); font-size: 12px; font-weight: 500;
+}
+.cost-stats, .cost-table, .run-cost { font-variant-numeric: tabular-nums; }
+.cost-stats { display: grid; grid-template-columns: 1.35fr repeat(3, 1fr); gap: 14px; padding: 16px 20px; border-radius: 10px; background: #f5f6fc; }
+.cost-stats strong { display: block; margin-top: 3px; font-size: 21px; font-weight: 620; letter-spacing: -.025em; }
+.cost-stats > :first-child strong { color: var(--link); }
+.cost-stats + .spread { margin-top: 22px; }
+.spread + .table-scroll { margin-top: 6px; }
+.cost-table { border-collapse: collapse; width: 100%; text-align: right; font-size: 13px; white-space: nowrap; }
+.cost-table :is(td, th) { padding: 9px 4px; }
+.cost-table th { font-weight: 550; }
+.cost-table th:first-child { text-align: left; padding-left: 0; }
+.cost-table tr > :last-child { padding-right: 0; }
+.cost-table tbody tr { border-top: 1px solid var(--line); }
+.cost-table small { display: block; font-size: 11px; }
+.card .run { display: grid; grid-template-columns: 1fr auto 96px auto; gap: 18px; padding: 14px; border-radius: 9px; }
 .run:hover { background: #f6f6ff; text-decoration: none; }
-.run > div { margin-right: auto; }
+.run .chip { justify-self: end; }
+.run-cost { text-align: right; color: var(--ink); }
+.run-cost small { display: block; }
 
 @media (max-width: 1130px) {
   :root { --gap: 16px; --pad: 22px; --side: 233px; }
@@ -220,6 +238,7 @@ dd .prose + .prose { margin-top: 6px; }
   .notes > div + div { padding-left: 16px; }
 }
 @media (max-width: 980px) {
+  .cost-stats { grid-template-columns: 1.3fr 1fr; }
   .layout { grid-template-columns: 1fr; }
   aside.stack { grid-template-columns: 1fr 1fr; }
   .heading { align-items: start; }
@@ -248,10 +267,16 @@ dd .prose + .prose { margin-top: 6px; }
   .heading .button { height: 33px; font-size: 12px; padding-inline: 10px; }
   .meta { font-size: 12px; }
   .meta span + span { margin-left: 8px; padding-left: 8px; }
-  .run { flex-wrap: wrap; }
-  .card .run { padding: 6px; }
+  .card .run { grid-template-columns: 1fr auto auto; gap: 10px; padding: 6px; }
+  .run > div { grid-column: 1 / -1; }
+  .run-cost { text-align: left; }
+  .run + .run { border-top: 1px solid var(--line); padding-top: 18px; border-radius: 0; }
 }
 @media (max-width: 520px) {
+  .cost-stats { padding: 12px; gap: 12px 6px; grid-template-columns: 1.45fr 1fr; }
+  .cost-stats strong { font-size: 18px; }
+  .cost-stats span { font-size: 11px; }
+  .cost-table { font-size: 12px; }
   .hero { padding: 22px 20px; background-size: 90px auto, cover; background-position: right top, center; }
   .hero h2 { font-size: 18px; margin: 0 60px 22px 0; }
   .hero .prose { font-size: 14px; }

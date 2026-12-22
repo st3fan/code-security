@@ -9,7 +9,8 @@ from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModel
 from pydantic_ai.providers.openai import OpenAIProvider
 
 from codesec.domain import OPENAI_SOL, ScanValue
-from codesec.projects import ProviderFailure, Usage
+from codesec.pricing import sol_usage
+from codesec.projects import ProviderFailure
 from codesec.provider import ProviderCall, stage_schema
 
 ORIGIN = "https://api.openai.com/v1"
@@ -60,14 +61,12 @@ class SolCall(ProviderCall):
     def check_response(self, response: httpx2.Response, name: str) -> str | None:
         body = response.json()
         if (usage := body.get("usage")) is not None:
-            # Responses includes reasoning tokens in output_tokens already.
-            self.usage = Usage.model_validate(
-                {
-                    "prompt_tokens": usage["input_tokens"],
-                    "completion_tokens": usage["output_tokens"],
-                },
-                strict=True,
+            tier = (
+                body.get("service_tier")
+                if body.get("model") == self.selection.model
+                else None
             )
+            self.usage = sol_usage(usage, tier)
         if body["model"] != self.selection.model:
             return "Unexpected provider model"
         reason = (body.get("incomplete_details") or {}).get("reason")
