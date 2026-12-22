@@ -10,7 +10,8 @@ from pydantic_ai.providers.deepseek import DeepSeekModelProfile, DeepSeekProvide
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
 
 from codesec.domain import DEEPSEEK_FLASH, ScanValue
-from codesec.projects import ProviderFailure, Usage
+from codesec.pricing import flash_usage
+from codesec.projects import ProviderFailure
 from codesec.provider import ProviderCall, stage_schema
 
 ENDPOINT = "https://api.deepseek.com"
@@ -67,7 +68,12 @@ class DeepSeekCall(ProviderCall):
     def check_response(self, response: httpx2.Response, name: str) -> str | None:
         body = response.json()
         if body.get("usage") is not None:
-            self.usage = Usage.model_validate(body["usage"], strict=True)
+            created = (
+                body.get("created")
+                if body.get("model") == self.selection.model
+                else None
+            )
+            self.usage = flash_usage(body["usage"], created)
         if body["model"] != self.selection.model:
             return "Unexpected provider model"
         if body.get("error") or len(body["choices"]) != 1:

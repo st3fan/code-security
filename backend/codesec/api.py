@@ -17,11 +17,12 @@ from starlette.middleware.base import RequestResponseEndpoint
 
 from codesec.debug import Capture, Part, capture_key, development
 from codesec.domain import Identifier, Scan, ScanRef, ScanValue
-from codesec.projects import Execution, execution
+from codesec.projects import AttemptLog, Execution, execution
 from codesec.projects import projects as configured_projects
 from codesec.publication import load_report, read_record
 from codesec.report import ReportDocument
 from codesec.storage import MONGO_URI, Database, Record, _payload, list_scans, load_scan
+from codesec.usage import Cost, UsageSummary, cost, summarize
 
 ORIGINS: set[str] = {"http://127.0.0.1:8080", "http://localhost:8080"}
 if preview := os.environ.get("CODESEC_PREVIEW_ORIGIN"):
@@ -33,10 +34,17 @@ class Project(ScanValue):
     repository: str
 
 
+class HistoryEntry(Scan):
+    cost: Cost | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
 class Review(ScanValue):
     scan: Scan
     report: tuple[ReportDocument, ...] | None
     execution: Execution | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    usage: UsageSummary | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 
@@ -106,11 +114,21 @@ async def projects() -> list[Project]:
 
 
 @app.get("/v1/projects/{project}/runs")
-async def history(project: Identifier, db: DB) -> list[Scan]:
+async def history(project: Identifier, db: DB) -> list[HistoryEntry]:
     configured = configured_projects()
     if project not in configured:
         raise HTTPException(404, "Project not found.")
-    return await list_scans(db, configured[project])
+    scans = await list_scans(db, configured[project])
+    ids = [s.run_id for s in scans if s.request.config.provider != "fixture"]
+    costs: dict[str, Cost] = {}
+    if ids:
+        async for record in db.hosted_runs.find(
+            {"_id": {"$in": ids}}, {"storageVersion": 1, "simulated": 1, "attempts": 1}
+        ):
+            run_id = str(record["_id"])
+            log = AttemptLog.model_validate(_payload(record))
+            costs[run_id] = cost(log.attempts, log.simulated)
+    return [HistoryEntry(**s.model_dump(), cost=costs.get(s.run_id)) for s in scans]
 
 
 async def visible_scan(ref: ScanRef, db: Database) -> Scan:
@@ -179,7 +197,12 @@ async def review(run_id: Identifier, db: DB, response: Response) -> Review:
     details = (
         await execution(db, ref) if scan.request.config.provider != "fixture" else None
     )
-    return Review(scan=scan, report=report, execution=details)
+    return Review(
+        scan=scan,
+        report=report,
+        execution=details,
+        usage=summarize(details) if details else None,
+    )
 
 
 frontend = Path(__file__).resolve().parents[2] / "frontend"

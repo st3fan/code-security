@@ -204,9 +204,20 @@ class Job(ScanValue):
     plan: HostedPlan
 
 
+class Estimate(ScanValue):
+    nanodollars: NonNegativeInt
+    rate_revision: str
+    basis: str
+
+
 class Usage(BaseModel, frozen=True):
     prompt_tokens: NonNegativeInt
     completion_tokens: NonNegativeInt
+    cached_tokens: NonNegativeInt | None = None
+    cache_write_tokens: NonNegativeInt | None = None
+    cache_write_12h_tokens: NonNegativeInt | None = None
+    reasoning_tokens: NonNegativeInt | None = None
+    estimate: Estimate | None = None
 
 
 class Attempt(ScanValue):
@@ -215,10 +226,13 @@ class Attempt(ScanValue):
     rejection: OutputRule | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
-class Execution(ScanValue):
-    job: Job
+class AttemptLog(ScanValue):
     simulated: bool
     attempts: tuple[Attempt, ...] = ()
+
+
+class Execution(AttemptLog):
+    job: Job
     completed: int = 0
     problem: str | None = None
 

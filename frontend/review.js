@@ -120,7 +120,75 @@ function coverage(unassessed) {
     more('progress', 'View coverage'));
 }
 
-function renderReport(report) {
+const tokens = count => count == null ? '—' : count.toLocaleString('en-US');
+const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 4 });
+
+function price(cost) {
+  const amount = cost.estimatedNanodollars;
+  if (amount == null) return '—';
+  return amount > 0 && amount < 100000 ? '<$0.0001' : usd.format(amount / 1e9);
+}
+
+function costLabel(scan, cost) {
+  if (scan.request.config.provider === 'fixture' || cost?.simulated) return 'Simulated';
+  if (cost?.estimatedNanodollars == null) return active(scan) ? 'Pending' : 'Unavailable';
+  const subtotal = cost.pricedAttempts < cost.attempts;
+  if (subtotal) return active(scan) ? 'Known subtotal so far' : 'Known subtotal';
+  return active(scan) ? 'Cost so far' : 'Estimated cost';
+}
+
+function costCard(scan, usage) {
+  const { provider, model } = scan.request.config;
+  const totals = usage?.totals;
+  const cost = totals?.cost;
+  const status = costLabel(scan, cost);
+  const name = { openai: 'OpenAI', deepseek: 'DeepSeek' }[provider] ?? provider;
+  const heading = el('div', 'spread', title('Cost'), el('span', 'cost-note', `${name} · ${model}`));
+  if (!cost?.attempts) return card(heading, text(status === 'Simulated' ? 'Simulated scan.' :
+    active(scan) ? 'Waiting for the first model request.' : 'No model usage recorded.'));
+
+  const { attempts, pricedAttempts, simulated } = cost;
+  const { reportedAttempts, cachedTokens, cacheWriteTokens, reasoningTokens } = totals;
+  const notes = [];
+  if (reportedAttempts < attempts) {
+    notes.push(reportedAttempts ? `Token subtotals cover ${reportedAttempts} of ${attempts} attempts.` :
+      'No attempt has reported token usage.');
+  }
+  if (!simulated && pricedAttempts < reportedAttempts) {
+    notes.push(pricedAttempts ? `Pricing details are available for ${pricedAttempts} of ${attempts} attempts.` :
+      'The saved usage lacks the cache or pricing details needed to estimate cost.');
+  }
+  const inputs = [];
+  if (cachedTokens != null) inputs.push(`${tokens(cachedTokens)} tokens read from cache`);
+  if (cacheWriteTokens != null) inputs.push(`${tokens(cacheWriteTokens)} written to cache`);
+  if (inputs.length) notes.push(`Input includes ${inputs.join(' and ')}.`);
+  if (reasoningTokens != null) notes.push(`Output includes ${tokens(reasoningTokens)} reasoning tokens.`);
+
+  const metric = (key, value) => el('div', '', el('span', '', key), el('strong', '', value));
+  const rows = Object.entries(usage.stages).map(([stage, group]) => {
+    const count = group.cost.attempts;
+    const partial = group.reportedAttempts < count;
+    const subtotal = group.cost.pricedAttempts > 0 && group.cost.pricedAttempts < count;
+    return el('tr', '', el('th', '', label(stage), count > 1 ? el('small', '', `${count} attempts`) : null),
+      el('td', '', tokens(group.inputTokens), partial && group.reportedAttempts ? el('small', '', 'Subtotal') : null),
+      el('td', '', tokens(group.outputTokens), partial && group.reportedAttempts ? el('small', '', 'Subtotal') : null),
+      el('td', '', price(group.cost), subtotal ? el('small', '', 'Subtotal') : null));
+  });
+  const caption = pricedAttempts && (active(scan) || pricedAttempts < attempts)
+    ? `${status} (USD)` : 'Estimated API cost (USD)';
+  return card(heading, el('div', 'cost-stats',
+    metric(caption, cost.estimatedNanodollars == null ? status : price(cost)),
+    metric('Input tokens', tokens(totals.inputTokens)), metric('Output tokens', tokens(totals.outputTokens)),
+    metric('Total tokens', tokens(totals.totalTokens))),
+    el('div', 'spread', el('h3', '', 'By stage'), el('span', 'cost-note',
+      `${attempts} ${attempts === 1 ? 'attempt' : 'attempts'}`)),
+    el('div', 'table-scroll', el('table', 'cost-table',
+      el('thead', '', el('tr', '', ['Stage', 'Input', 'Output', 'Est. cost'].map(key => el('th', '', key)))),
+      el('tbody', '', rows))),
+    notes.length ? el('p', 'cost-note', notes.join(' ')) : null);
+}
+
+function renderReport(report, scan, usage) {
   const docs = Object.fromEntries(report.map(doc => [doc.ref.key, doc.content]));
   const { '09-executive-summary': summary, '00-progress': progress, '08-recommendations': backlog,
     '10-groups': groups, '11-observation-index': index, 'observation-register': register,
@@ -222,7 +290,7 @@ function renderReport(report) {
       case 'groups': return card(title('Groups'), groups.groups.length ? groups.groups.map(group =>
         fields({ [group.id]: prose(group.goal), Members: group.members.map(observationLink) })) : text('No grouped observations.'),
         fields({ Ungrouped: groups.ungrouped.map(observationLink) }));
-      case 'progress': return [card(title('Assessment progress'), progress.missing.map(text),
+      case 'progress': return [costCard(scan, usage), card(title('Assessment progress'), progress.missing.map(text),
         fields({ 'Next step': progress.nextStep }), chapters.map(key => el('div', 'check', chapterLink(key),
           el('span', '', assessed(key) ? 'Assessed' : 'Unassessed')))),
         card(title('Review details'), fields({ Commit: progress.request.repository.commit,
@@ -321,7 +389,7 @@ function rawDetails(scan, execution, previous) {
   main.append(el('div', 'stack', el('div', 'row', el('code', '', scan.runId), more('summary', 'Back to review')), root));
 }
 
-function renderReview({ scan, report, execution }) {
+function renderReview({ scan, report, execution, usage }) {
   const previous = main.querySelector('.raw');
   const debug = development && location.hash.split('/')[0] === '#debug';
   const details = metadata(scan);
@@ -344,16 +412,17 @@ function renderReview({ scan, report, execution }) {
     download.download = `${scan.runId}.json`;
     download.className = 'button';
     heading.append(download);
-    renderReport(report);
+    renderReport(report, scan, usage);
   } else if (!debug) {
     const message = {
       queued: 'Waiting for the scan to start.', running: 'Waiting for the review to finish.',
       partial: 'Review interrupted before publication.', failed: 'The scan failed before publication.',
       skipped: 'The scan was skipped.', complete: 'This scan has no published report.',
     };
-    main.append(card(title(message[scan.state]), execution?.problem && text(execution.problem),
+    main.append(el('div', 'stack', card(title(message[scan.state]), execution?.problem && text(execution.problem),
       text(`Run ${scan.runId} · ${scan.documents.length} saved records`),
-      active(scan) ? text('Checking for updates every 5 seconds.') : more('history', 'Run history')));
+      active(scan) ? text('Checking for updates every 5 seconds.') : more('history', 'Run history')),
+      costCard(scan, usage)));
   }
   if (development) {
     const item = link('#debug', icon('debug'), 'Raw scan details');
@@ -405,7 +474,11 @@ async function load() {
         nav.replaceChildren();
         fixture.hidden = !runs.length || !runs.every(s => s.request.config.provider === 'fixture');
         main.replaceChildren(el('h1', '', 'Run history'), card(runs.length ? runs.map(scan => {
-          const a = link(urlFor(scan.runId), el('div', '', scan.runId, metadata(scan)), chip(scan.state), icon('arrow'));
+          const cost = scan.cost;
+          const status = costLabel(scan, cost);
+          const amount = el('span', 'run-cost', cost?.estimatedNanodollars == null ?
+            `Cost: ${status.toLowerCase()}` : [el('small', '', status), price(cost)]);
+          const a = link(urlFor(scan.runId), el('div', '', scan.runId, metadata(scan)), amount, chip(scan.state), icon('arrow'));
           a.className = 'run';
           return a;
         }) : text('Awaiting first scan.')));

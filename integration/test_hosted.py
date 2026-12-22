@@ -22,7 +22,6 @@ from codesec.projects import (
     Job,
     ProviderFailure,
     Stage,
-    Usage,
     execution,
     whole_repository_plan,
 )
@@ -33,6 +32,7 @@ from codesec.scripted import CHECK, DRAFT, MODELS, RATING
 from codesec.snapshot import Pin, Snapshot
 from codesec.sol import SolCall
 from codesec.storage import Database, create_scan, load_scan
+from codesec.usage import summarize
 from examples.hosted import submit, worker
 from examples.inventory import regular
 
@@ -189,10 +189,12 @@ class Double:
                 "id": "chatcmpl_test",
                 "object": "chat.completion",
                 "model": "other" if self.failure == "model" else PLAN.model,
-                "created": 1,
+                "created": 1797966000,
                 "choices": [choice, choice] if self.failure == "choices" else [choice],
                 "usage": {
                     "prompt_tokens": 321,
+                    "prompt_cache_hit_tokens": 21,
+                    "prompt_cache_miss_tokens": 300,
                     "completion_tokens": 8193 if self.failure == "tokens" else 123,
                     "total_tokens": 444,
                 },
@@ -225,6 +227,7 @@ class Double:
                 "id": "resp_1",
                 "object": "response",
                 "created_at": 1,
+                "service_tier": "default",
                 "model": "other" if self.failure == "model" else SOL.plan.model,
                 "status": "incomplete" if incomplete else "completed",
                 "incomplete_details": {
@@ -241,7 +244,10 @@ class Double:
                     "input_tokens": 321,
                     "output_tokens": tokens,
                     "total_tokens": 321 + tokens,
-                    "input_tokens_details": {"cached_tokens": 10},
+                    "input_tokens_details": {
+                        "cached_tokens": 10,
+                        "cache_write_tokens": 11,
+                    },
                     "output_tokens_details": {"reasoning_tokens": 71},
                 },
             },
@@ -556,9 +562,8 @@ async def test_offline_provider_and_api(
             "id": JOB.project,
             "repository": PIN.repository.name,
         }
-        assert (await client.get("/v1/projects/handbook/runs")).json()[0][
-            "runId"
-        ] == REF.run_id
+        entry = (await client.get("/v1/projects/handbook/runs")).json()[0]
+        assert entry["runId"] == REF.run_id
         response = await client.get(f"/v1/runs/{REF.run_id}")
     assert SECRET not in response.text and SOL_SECRET not in response.text
     assert RATING.rationale in response.text
@@ -571,10 +576,60 @@ async def test_offline_provider_and_api(
     assert review.execution.job == job and review.scan.request == job.plan.request
     assert review.execution.completed == 5
     assert [a.stage for a in review.execution.attempts] == list(STAGES)
-    assert all(
-        a.usage == Usage(prompt_tokens=321, completion_tokens=123)
-        for a in review.execution.attempts
+    for attempt in review.execution.attempts:
+        usage = attempt.usage
+        assert usage and (usage.prompt_tokens, usage.completion_tokens) == (321, 123)
+        assert usage.estimate and usage.estimate.rate_revision == "2026-12-22"
+        assert usage.estimate.nanodollars == (1_858_500 if job == SOL else 118_863)
+    assert review.usage and review.usage.totals.total_tokens == 2220
+    assert review.usage.totals.cached_tokens == (50 if job == SOL else 105)
+    assert review.usage.totals.cache_write_tokens == (55 if job == SOL else None)
+    assert review.usage.totals.reasoning_tokens == (355 if job == SOL else None)
+    assert entry["cost"] == review.usage.totals.cost.model_dump()
+    assert entry["cost"]["simulated"] and entry["cost"]["estimatedNanodollars"] is None
+
+
+async def test_history_and_export_use_saved_estimates(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(app.dependency_overrides, database, lambda: db)
+    # Seed the disposable reader database with current and pre-pricing records.
+    for name in ("priced", "older", "interrupted"):
+        ref = ScanRef(run_id=name)
+        await provider.steps(db).run_stage(ref, JOB, "assess")
+        provider.requests.clear()
+        await db.hosted_runs.update_one({"_id": name}, {"$set": {"simulated": False}})
+    await db.hosted_runs.update_one(
+        {"_id": "older"},
+        {"$set": {"attempts.0.usage": {"prompt_tokens": 41, "completion_tokens": 8}}},
     )
+    await db.hosted_runs.update_one(
+        {"_id": "interrupted"},
+        {"$set": {"attempts.0.usage.estimate.nanodollars": 3}},
+    )
+    await db.hosted_runs.update_one(
+        {"_id": "interrupted"},
+        {"$push": {"attempts": {"stage": "observe", "usage": None}}},
+    )
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=app), base_url="http://127.0.0.1:8080"
+    ) as client:
+        entries = (await client.get("/v1/projects/handbook/runs")).json()
+        costs = {row["runId"]: row["cost"] for row in entries}
+        assert costs["priced"]["estimatedNanodollars"] == 118_863
+        assert costs["older"]["estimatedNanodollars"] is None
+        assert costs["interrupted"] == {
+            "attempts": 2,
+            "pricedAttempts": 1,
+            "estimatedNanodollars": 3,
+            "simulated": False,
+        }
+        for name, cost in costs.items():
+            result = (await client.get(f"/v1/runs/{name}")).json()
+            assert result["report"] is None
+            totals = result["usage"]["totals"]
+            assert totals["cost"] == cost and totals["reportedAttempts"] == 1
+            assert totals["totalTokens"] == (49 if name == "older" else 444)
 
 
 def with_spares(
@@ -810,7 +865,8 @@ async def test_no_spare_reports_safe_rule(
     assert state and state.completed == 0 and state.problem == str(error.value)
     assert len(provider.requests) == len(state.attempts) == 1
     assert state.attempts[0].rejection is OutputRule(code)
-    assert state.attempts[0].usage == Usage(prompt_tokens=321, completion_tokens=123)
+    usage = state.attempts[0].usage
+    assert usage and usage.estimate and usage.estimate.nanodollars == 118_863
     record = await db.hosted_runs.find_one({"_id": REF.run_id})
     assert record and "checkpoint" not in record
     for marker in ("untrusted-id", "Rejected private text"):
@@ -1023,7 +1079,10 @@ async def test_worker_replay_after_checkpoint(
     )
     assert [a.stage for a in state.attempts] == ["assess", *STAGES]
     assert state.attempts[0].rejection is OutputRule.UNKNOWN_EVIDENCE
-    assert all(a.usage for a in state.attempts)
+    assert all(a.usage and a.usage.estimate for a in state.attempts)
+    summary = summarize(state)
+    assert summary.totals.total_tokens == 2664
+    assert summary.stages["assess"].total_tokens == 888
     history = b"".join(
         e.SerializeToString() for e in (await handle.fetch_history()).events
     )
@@ -1164,9 +1223,10 @@ async def test_sol_failure_stops_without_fallback(
         "tool",
         "model",
     ):
-        assert state.attempts[0].usage == Usage(
-            prompt_tokens=321, completion_tokens=8193 if failure == "tokens" else 123
-        )
+        usage = state.attempts[0].usage
+        assert usage and usage.prompt_tokens == 321 and usage.reasoning_tokens == 71
+        assert usage.completion_tokens == (8193 if failure == "tokens" else 123)
+        assert (usage.estimate is None) == (failure == "model")
     for secret in (SECRET, SOL_SECRET, GITHUB_SECRET):
         assert secret not in str(error.value) + caplog.text + state.model_dump_json()
 
@@ -1336,9 +1396,10 @@ async def test_failure_never_retries_sdk_or_leaks_key(
     assert metadata and metadata.problem and expected in metadata.problem
     assert metadata.attempts[-1].rejection is None
     if failure not in ("http", "transport", "schema", "echo"):
-        assert metadata.attempts[-1].usage == Usage(
-            prompt_tokens=321, completion_tokens=8193 if failure == "tokens" else 123
-        )
+        usage = metadata.attempts[-1].usage
+        assert usage and usage.prompt_tokens == 321 and usage.cached_tokens == 21
+        assert usage.completion_tokens == (8193 if failure == "tokens" else 123)
+        assert (usage.estimate is None) == (failure == "model")
     for collection in await db.list_collection_names():
         async for record in db[collection].find({}):
             assert SECRET not in str(record)
