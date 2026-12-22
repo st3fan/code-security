@@ -13,6 +13,7 @@ from codesec.domain import (
     ScanValue,
 )
 from codesec.fixtures import REQUEST
+from codesec.review import OutputRule
 from codesec.snapshot import Pin
 from codesec.storage import Database, _payload
 
@@ -97,6 +98,7 @@ class Usage(BaseModel, frozen=True):
 class Attempt(ScanValue):
     stage: Stage
     usage: Usage | None = None
+    rejection: OutputRule | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class Execution(ScanValue):

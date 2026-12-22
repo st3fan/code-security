@@ -1,5 +1,6 @@
 """Immutable V4 proposals. A saved stage includes its validated inputs, not a chat."""
 
+from enum import StrEnum, auto
 from typing import Annotated, Literal, Self
 
 from pydantic import Field, PositiveInt, model_validator
@@ -20,10 +21,55 @@ type Chapter = Literal[
 type Level = Literal["low", "medium", "high"]
 
 
+class OutputRule(StrEnum):
+    """Persist the code independently of the wording sent to the model."""
+
+    SCHEMA = auto()
+    REPEATED_ID = auto()
+    UNKNOWN_EVIDENCE = auto()
+    UNASSESSED = auto()
+    CHAPTER_EVIDENCE = auto()
+    MISSING_LIMITATION = auto()
+    REGISTER = auto()
+    RATINGS = auto()
+    TARGET = auto()
+    DUPLICATE = auto()
+    CANONICAL = auto()
+    GROUP = auto()
+    RECOMMENDATIONS = auto()
+
+    @property
+    def feedback(self) -> str:
+        return _FEEDBACK[self]
+
+
+_FEEDBACK = {
+    OutputRule.SCHEMA: "Return all required fields with the types in the output schema",
+    OutputRule.REPEATED_ID: "Repeated ID: use each ID only once in its list",
+    OutputRule.UNKNOWN_EVIDENCE: "Use only supplied evidence IDs in each section",
+    OutputRule.UNASSESSED: "An unassessed section needs a limitation, not claims",
+    OutputRule.CHAPTER_EVIDENCE: "A concern cannot cite evidence outside its chapters",
+    OutputRule.MISSING_LIMITATION: "An unsupported concern needs a limitation",
+    OutputRule.REGISTER: "Every register entry needs a decision or exclusion, never both",
+    OutputRule.RATINGS: "Provide one rating per observation",
+    OutputRule.TARGET: "Link distinct observations and use a canonical target",
+    OutputRule.DUPLICATE: "Point each duplicate directly to an earlier item once",
+    OutputRule.CANONICAL: "Use canonical IDs on both sides of non-duplicate relationships",
+    OutputRule.GROUP: "Assign each canonical ID to at most one primary group",
+    OutputRule.RECOMMENDATIONS: "Provide one recommendation per canonical observation",
+}
+
+
+class RejectedOutput(ValueError):
+    def __init__(self, rule: OutputRule) -> None:
+        super().__init__(rule.feedback)
+        self.rule = rule
+
+
 def _unique(ids: tuple[str, ...]) -> set[str]:
     unique = set(ids)
     if len(unique) != len(ids):
-        raise ValueError("Repeated ID")
+        raise RejectedOutput(OutputRule.REPEATED_ID)
     return unique
 
 
@@ -116,11 +162,11 @@ class Assessment(ScanValue):
         chapters = _unique(tuple(s.chapter for s in self.sections))
         for section in self.sections:
             if not _unique(section.evidence_ids) <= known:
-                raise ValueError("Unknown section evidence")
+                raise RejectedOutput(OutputRule.UNKNOWN_EVIDENCE)
             if not section.evidence_ids and (
                 section.strengths or not section.limitations
             ):
-                raise ValueError("An unassessed section needs a limitation, not claims")
+                raise RejectedOutput(OutputRule.UNASSESSED)
         for index, entry in enumerate(self.register_entries, 1):
             if entry.id != f"REG-{index:03}" or not _unique(entry.chapters) <= chapters:
                 raise ValueError("Invalid register ID or source chapter")
@@ -131,9 +177,9 @@ class Assessment(ScanValue):
                 for e in s.evidence_ids
             }
             if not _unique(entry.evidence_ids) <= cited:
-                raise ValueError("Concern cites evidence outside its chapters")
+                raise RejectedOutput(OutputRule.CHAPTER_EVIDENCE)
             if not entry.evidence_ids and not entry.limitation:
-                raise ValueError("An unsupported concern needs a limitation")
+                raise RejectedOutput(OutputRule.MISSING_LIMITATION)
         return self
 
 
@@ -181,7 +227,7 @@ class Observations(ScanValue):
                 raise ValueError("Invalid observation ID")
             documented.update(_unique(item.register_ids))
         if documented & excluded or documented | excluded != known:
-            raise ValueError("Every register entry needs a decision or exclusion")
+            raise RejectedOutput(OutputRule.REGISTER)
         return self
 
 
@@ -218,7 +264,7 @@ class Classified(ClassificationDraft):
         if _unique(tuple(r.observation_id for r in self.ratings)) != {
             item.id for item in self.observations.items
         }:
-            raise ValueError("Expected one rating per observation")
+            raise RejectedOutput(OutputRule.RATINGS)
         return self
 
 
@@ -265,18 +311,18 @@ class Consolidated(ScanValue):
                 or link.source not in order
                 or link.source == link.target
             ):
-                raise ValueError("Invalid relationship target")
+                raise RejectedOutput(OutputRule.TARGET)
             if link.kind == "duplicate-of":
                 if link.source in seen or order[link.source] < order[link.target]:
-                    raise ValueError("Duplicates must point once to an earlier item")
+                    raise RejectedOutput(OutputRule.DUPLICATE)
                 seen.add(link.source)
             elif link.source not in canonical:
-                raise ValueError("Use canonical relationships")
+                raise RejectedOutput(OutputRule.CANONICAL)
         grouped: set[str] = set()
         for group in self.proposal.groups:
             members = _unique(group.members)
             if not members <= canonical or members & grouped:
-                raise ValueError("Invalid primary group membership")
+                raise RejectedOutput(OutputRule.GROUP)
             grouped.update(members)
         return self
 
@@ -345,5 +391,5 @@ class ReportProposal(ReportDraft):
             _unique(tuple(r.observation_id for r in self.recommendations))
             != known - self.consolidated.aliases.keys()
         ):
-            raise ValueError("Expected one recommendation per canonical observation")
+            raise RejectedOutput(OutputRule.RECOMMENDATIONS)
         return self

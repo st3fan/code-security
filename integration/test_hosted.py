@@ -27,7 +27,8 @@ from codesec.projects import (
 )
 from codesec.publication import load_report
 from codesec.report import Register
-from codesec.scripted import MODELS, RATING
+from codesec.review import OutputRule
+from codesec.scripted import DRAFT, MODELS, RATING
 from codesec.snapshot import Pin
 from codesec.storage import Database, create_scan, load_scan
 from examples.hosted import submit, worker
@@ -110,6 +111,7 @@ def github(request: httpx2.Request) -> httpx2.Response:
 class Double:
     def __init__(self) -> None:
         self.requests: list[httpx2.Request] = []
+        self.outputs: list[object] = [MODELS[s].custom_output_args for s in STAGES]
         self.blocked = asyncio.Event()
         self.failure: str | None = None
 
@@ -127,7 +129,7 @@ class Double:
         if self.failure == "block":
             self.blocked.set()
             await asyncio.Event().wait()
-        args = MODELS[STAGES[(len(self.requests) - 1) % 5]].custom_output_args
+        args = self.outputs[(len(self.requests) - 1) % len(self.outputs)]
         message = {
             "role": "assistant",
             "tool_calls": [
@@ -244,7 +246,149 @@ async def test_offline_provider_and_api(
     )
 
 
-async def test_worker_replay_after_checkpoint(db: Database, provider: Double) -> None:
+def with_spares(monkeypatch: pytest.MonkeyPatch, count: int = 1) -> Job:
+    budget = Budget.model_validate(
+        {**PLAN.budget.model_dump(), "requests": 5 + count, "inputTokens": 21000}
+    )
+    plan = PLAN.model_copy(update={"budget": budget})
+    monkeypatch.setitem(HOSTED, JOB.project, plan)
+    return Job(project=JOB.project, plan=plan)
+
+
+def invalid_assessment(evidence: str) -> dict[str, object]:
+    draft = DRAFT.model_dump(mode="json")
+    draft["sections"][3]["evidenceIds"] = [evidence]
+    draft["sections"][3]["strengths"] = ["Rejected private text"]
+    return draft
+
+
+@pytest.mark.parametrize(
+    "output,code",
+    [
+        (invalid_assessment("untrusted-id"), "unknown_evidence"),
+        (invalid_assessment("E2"), "chapter_evidence"),
+        ({"untrusted-id": "Rejected private text"}, "schema"),
+    ],
+)
+async def test_no_spare_reports_safe_rule(
+    db: Database,
+    provider: Double,
+    output: object,
+    code: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    provider.outputs[0] = output
+    with pytest.raises(ProviderFailure, match=rf"assess \[{code}\].*No spare") as error:
+        await provider.steps(db).run(REF, JOB)
+    state = await execution(db, REF)
+    assert state and state.completed == 0 and state.problem == str(error.value)
+    assert len(provider.requests) == len(state.attempts) == 1
+    assert state.attempts[0].rejection is OutputRule(code)
+    assert state.attempts[0].usage == Usage(prompt_tokens=321, completion_tokens=123)
+    record = await db.hosted_runs.find_one({"_id": REF.run_id})
+    assert record and "checkpoint" not in record
+    for marker in ("untrusted-id", "Rejected private text"):
+        assert marker not in str(record) + caplog.text
+
+
+async def test_lost_correction_is_not_repeated_on_redelivery(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = with_spares(monkeypatch, 2)
+    provider.outputs.insert(0, invalid_assessment("unknown"))
+
+    async def block_second(request: httpx2.Request) -> httpx2.Response:
+        if provider.requests:
+            provider.failure = "block"
+        return await provider.respond(request)
+
+    steps = HostedSteps(
+        db,
+        github=httpx2.MockTransport(github),
+        provider=httpx2.MockTransport(block_second),
+    )
+    task = asyncio.create_task(steps.run_stage(REF, job, "assess"))
+    await asyncio.wait_for(provider.blocked.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    provider.failure = None
+    with pytest.raises(ProviderFailure, match="unknown_evidence.*already attempted"):
+        await provider.steps(db).run(REF, job)
+    state = await execution(db, REF)
+    assert state and len(state.attempts) == len(provider.requests) == 2
+    assert state.attempts[0].rejection is OutputRule.UNKNOWN_EVIDENCE
+    assert state.attempts[1].usage is None and state.completed == 0
+
+
+@pytest.mark.parametrize("change", ["private", "revoked"])
+async def test_correction_rechecks_source_and_approval(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    job = with_spares(monkeypatch)
+    provider.outputs.insert(0, {})
+
+    def changed(request: httpx2.Request) -> httpx2.Response:
+        response = github(request)
+        if provider.requests and request.url.path == f"/repos/{PIN.repository.name}":
+            if change == "private":
+                return httpx2.Response(200, json={**response.json(), "private": True})
+            monkeypatch.delitem(HOSTED, JOB.project)
+        return response
+
+    steps = HostedSteps(
+        db,
+        github=httpx2.MockTransport(changed),
+        provider=httpx2.MockTransport(provider.respond),
+    )
+    reason = "Source" if change == "private" else "approval changed"
+    with pytest.raises(ProviderFailure, match=reason):
+        await steps.run(REF, job)
+    state = await execution(db, REF)
+    assert state and len(state.attempts) == len(provider.requests) == 1
+    assert state.attempts[0].rejection is OutputRule.SCHEMA
+
+
+async def test_invalid_checkpoint_is_not_a_rejected_proposal(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = with_spares(monkeypatch)
+    steps = provider.steps(db)
+    await steps.run_stage(REF, job, "assess")
+    await db.hosted_runs.update_one(
+        {"_id": REF.run_id},
+        {"$set": {"checkpoint.sections.3.evidenceIds": ["unknown"]}},
+    )
+    with pytest.raises(ProviderFailure, match="observe: .*checkpoint"):
+        await steps.run(REF, job)
+    state = await execution(db, REF)
+    assert state and state.completed == 1 and len(provider.requests) == 1
+    assert all(a.rejection is None for a in state.attempts)
+
+
+async def test_bad_replacement_stops_even_with_extra_budget(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = with_spares(monkeypatch, 2)
+    provider.outputs[1:2] = [{"decisions": [], "exclusions": []}, {}]
+    with pytest.raises(ProviderFailure, match=r"observe \[schema\].*already attempted"):
+        await provider.steps(db).run(REF, job)
+    state = await execution(db, REF)
+    assert state and state.completed == 1 and len(provider.requests) == 3
+    assert [a.rejection for a in state.attempts] == [
+        None,
+        OutputRule.REGISTER,
+        OutputRule.SCHEMA,
+    ]
+    scan = await load_scan(db, REF)
+    assert scan.state == "partial" and len(scan.documents) == 8
+
+
+async def test_worker_replay_after_checkpoint(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = with_spares(monkeypatch)
+    provider.outputs.insert(0, invalid_assessment("untrusted-id"))
     saved = asyncio.Event()
 
     class LostAcknowledgement(HostedSteps):
@@ -261,17 +405,33 @@ async def test_worker_replay_after_checkpoint(db: Database, provider: Double) ->
     )
     async with asyncio.timeout(45):
         async with worker(client, first, db.name):
-            handle = await submit(client, JOB, db.name)
+            handle = await submit(client, job, db.name)
             await saved.wait()
         ref = ScanRef(run_id=handle.id.removeprefix("review:"))
         assert len((await load_scan(db, ref)).documents) == 8
         async with worker(client, provider.steps(db), db.name):
             assert await handle.result() == ref
-    assert await provider.steps(db).run(ref, JOB) == ref
-    assert len(provider.requests) == 5
+    assert await provider.steps(db).run(ref, job) == ref
+    assert len(provider.requests) == 6
+    original, retry, *rest = provider.requests
+    assert OutputRule.UNKNOWN_EVIDENCE.feedback.encode() in retry.content
+    assert (
+        json.loads(original.content)["messages"][-1]
+        == json.loads(retry.content)["messages"][-1]
+    )
+    assert all(b"Previous proposal rejected" not in r.content for r in rest)
     assert len(await load_report(db, ref)) == 15
     state = await execution(db, ref)
-    assert state and state.job == JOB and len(state.attempts) == 5
+    assert state and state.job == job and state.problem is None
+    assert [a.stage for a in state.attempts] == ["assess", *STAGES]
+    assert state.attempts[0].rejection is OutputRule.UNKNOWN_EVIDENCE
+    assert all(a.usage for a in state.attempts)
+    history = b"".join(
+        e.SerializeToString() for e in (await handle.fetch_history()).events
+    )
+    for marker in (b"untrusted-id", b"Rejected private text"):
+        assert marker not in history
+        assert all(marker not in r.content for r in provider.requests)
 
 
 async def test_no_request_without_exact_approval(
@@ -357,11 +517,13 @@ async def test_failure_never_retries_sdk_or_leaks_key(
     failure: str,
     expected: str,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    await provider.steps(db).run_stage(REF, JOB, "assess")
+    job = with_spares(monkeypatch)
+    await provider.steps(db).run_stage(REF, job, "assess")
     provider.failure = failure
     with pytest.raises(ProviderFailure, match=expected) as error:
-        await provider.steps(db).run(REF, JOB)
+        await provider.steps(db).run(REF, job)
     assert len(provider.requests) == 2 and SECRET not in str(error.value) + caplog.text
     scan = await load_scan(db, REF)
     assert scan.state == "partial" and len(scan.documents) == 8

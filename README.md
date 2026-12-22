@@ -165,7 +165,13 @@ Only after outbound approval, supply `LLM_PROVIDER=deepseek`, `LLM_BASE_URL=http
 - Direct: `uv run --locked python -m examples.hosted direct PROJECT`.
 - Temporal: start `uv run --locked python -m examples.hosted worker`, then run `uv run --locked python -m examples.hosted submit PROJECT` in another terminal.
 
-Both return a scan reference. The [hosted runner](backend/codesec/hosted.py) reserves attempts in MongoDB before inference. A lost response leaves usage unknown and still consumes an attempt. A saved checkpoint can finish publication without another model call. Temporal Activities keep source text and model results out of workflow history. Refusals and invalid outputs stop the review without switching models. Open the project in the [review UI](#open-the-local-review-ui) to see the result or failure reason. The JSON export includes the plan, attempts and available token counts.
+Both return a scan reference. The [hosted runner](backend/codesec/hosted.py) reserves attempts in MongoDB before inference. A lost response leaves usage unknown and still consumes an attempt. A saved checkpoint can finish publication without another model call. Temporal Activities keep source text and model results out of workflow history.
+
+**Five requests leave no room for corrections.** The runner keeps one request for each remaining stage. With six requests, it can ask for one replacement across the whole run. Even with more spare requests, it allows only one correction per stage, including after a worker restart. Corrections share the original deadline, token limits and spend ceiling.
+
+When a proposal fails validation, the runner saves the stage and a rule code such as `unknown_evidence` or `chapter_evidence`. It discards the rejected text. For a correction, it rechecks approval and the public source, then sends the same model the approved input and a fixed explanation of the rule. The replacement must pass the same checks. Refusals, transport failures, token limits and invalid checkpoints never trigger corrections.
+
+Open the project in the [review UI](#open-the-local-review-ui) to see the result or failure reason. `GET /v1/runs/{run_id}` returns the plan, attempts, rejection codes and available token counts even when the run stopped before publication.
 
 ## Local development
 
