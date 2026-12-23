@@ -15,13 +15,11 @@ from codesec.inventory import inventory
 from codesec.manual import approved
 from codesec.projects import (
     HOSTED,
-    STAGES,
     Attempt,
     Execution,
     HostedPlan,
     Job,
     ProviderFailure,
-    ReviewBudget,
     Stage,
     execution,
     whole_repository_plan,
@@ -34,6 +32,7 @@ from codesec.review import (
     RejectedOutput,
     ReportProposal,
 )
+from codesec.review_contract import ReviewEngine
 from codesec.snapshot import MAX_BYTES, snapshot
 from codesec.stages import FIXED_ENGINE
 from codesec.storage import (
@@ -55,7 +54,7 @@ async def read_approved(
     scope = Scope(scan=ref, reader="assessment", pin=plan.pin)
     limits = DEFAULT_LIMITS
     if plan.whole_repository_digest is not None:
-        if whole_repository_plan(tree, plan.budget) != plan:
+        if whole_repository_plan(tree, plan.budget, engine=plan.engine) != plan:
             raise ProviderFailure("Whole-repository manifest differs from approval")
         if plan.budget != "development":
             # Reject oversized input before allocating line-level provenance.
@@ -79,8 +78,9 @@ async def read_approved(
 
 
 def _correction(
-    stage: Stage, attempts: tuple[Attempt, ...], budget: ReviewBudget
+    stage: Stage, attempts: tuple[Attempt, ...], plan: HostedPlan
 ) -> OutputRule | None:
+    budget = plan.budget
     # A reservation after a rejection counts even if its worker disappeared.
     prior = [a for a in attempts if a.stage == stage]
     rejected = [a.rejection for a in prior if a.rejection is not None]
@@ -95,7 +95,7 @@ def _correction(
     if budget == "development":
         if len(rejected) > 3:
             raise ProviderFailure(f"{detail} Three corrections exhausted.")
-    elif budget.requests - len(attempts) < len(STAGES) - STAGES.index(stage):
+    elif budget.requests - len(attempts) < len(plan.stages) - plan.stages.index(stage):
         raise ProviderFailure(f"{detail} No spare request for correction.")
     return rule
 
@@ -107,12 +107,16 @@ class HostedSteps:
         *,
         github: httpx2.AsyncBaseTransport | None = None,
         provider: httpx2.AsyncBaseTransport | None = None,
+        engines: tuple[ReviewEngine, ...] = (FIXED_ENGINE,),
     ) -> None:
         if (github is None) != (provider is None):
             raise ValueError("Simulate both GitHub and the provider or neither")
         self.db = db
         self.github = github
         self.provider = provider
+        self.engines = {engine.pin: engine for engine in engines}
+        if len(self.engines) != len(engines):
+            raise ValueError("Duplicate engine pin")
 
     async def _approved(self, ref: ScanRef, job: Job) -> bool:
         return HOSTED.get(job.project) == job.plan or await approved(self.db, ref, job)
@@ -122,6 +126,11 @@ class HostedSteps:
             raise ValueError("No matching hosted review approval")
         plan = job.plan
         plan.check_selection()
+        route = plan.engine or FIXED_ENGINE.route
+        engine = self.engines.get(route.pin)
+        if engine is None or engine.route != route:
+            raise ProviderFailure("Review requires its original engine build and route")
+        index = route.stages.index(stage)
         simulated = self.provider is not None
         runs = self.db.hosted_runs
         key = {"_id": ref.run_id}
@@ -141,6 +150,8 @@ class HostedSteps:
         current = Execution.model_validate(state)
         if current.job != job or current.simulated != simulated:
             raise ValueError("Conflicting hosted plan")
+        if current.interrupted:
+            raise ProviderFailure(current.problem or "Review was interrupted")
         if stage == "assess":
             await create_scan(self.db, ref, plan.request, datetime.now(UTC))
         scan = await load_scan(self.db, ref)
@@ -153,7 +164,6 @@ class HostedSteps:
             return
         if scan.state == "queued":
             await transition_scan(self.db, ref, "running", datetime.now(UTC))
-        index = STAGES.index(stage)
         pending_write = stage == "report" or (stage == "assess" and not scan.documents)
         if current.completed > index and not pending_write:
             return
@@ -169,7 +179,7 @@ class HostedSteps:
             async with asyncio.timeout(remaining):
                 if current.completed == index:
                     checkpoint, context = await self._advance(
-                        ref, current, stage, checkpoint
+                        ref, current, stage, checkpoint, engine
                     )
                 else:
                     context = await read_approved(ref, plan, self.github)
@@ -202,7 +212,10 @@ class HostedSteps:
             problem = f"{stage}: Source, checkpoint or publication validation failed"
         else:
             return
-        await runs.update_one(key, {"$set": {"problem": problem}})
+        await runs.update_one(
+            {**key, "interrupted": {"$ne": True}, "completed": current.completed},
+            {"$set": {"problem": problem}},
+        )
         raise ProviderFailure(problem)
 
     async def _advance(
@@ -211,15 +224,16 @@ class HostedSteps:
         current: Execution,
         stage: Stage,
         previous: object,
+        engine: ReviewEngine,
     ) -> tuple[ScanValue, ReadContext]:
         job = current.job
         plan = job.plan
         runs = self.db.hosted_runs
-        index = STAGES.index(stage)
-        key = {"_id": ref.run_id, "completed": index}
+        index = current.completed
+        key = {"_id": ref.run_id, "completed": index, "interrupted": {"$ne": True}}
         attempts = current.attempts
         while True:
-            correction = _correction(stage, attempts, plan.budget)
+            correction = _correction(stage, attempts, plan)
             slot = len(attempts)
             if plan.budget != "development" and slot >= plan.budget.requests:
                 raise ProviderFailure("Request budget exhausted")
@@ -242,8 +256,9 @@ class HostedSteps:
             if not reserved.matched_count:
                 raise ProviderFailure("Attempt already reserved or stage advanced")
             rejection = None
+            result = None
             try:
-                result = await FIXED_ENGINE.advance(
+                result = await engine.advance(
                     stage, model.source if stage == "assess" else previous, model.infer
                 )
             except RejectedOutput as exc:
@@ -256,21 +271,22 @@ class HostedSteps:
                 rejection = error.rule
             finally:
                 attempt = Attempt(stage=stage, usage=model.usage, rejection=rejection)
-                await runs.update_one(
-                    {"_id": ref.run_id},
-                    {"$set": {f"attempts.{slot}": attempt.model_dump()}},
+                changes: dict[str, object] = {f"attempts.{slot}": attempt.model_dump()}
+                if result is not None:
+                    changes.update(completed=index + 1, checkpoint=result.model_dump())
+                # Only the latest reservation may acknowledge work. Save its usage
+                # and checkpoint together, even if the worker dies before publication.
+                updated = await runs.update_one(
+                    {**key, f"attempts.{slot + 1}": {"$exists": False}},
+                    {"$set": changes},
                 )
-                if model.adapter.captures:
+                if updated.matched_count and model.adapter.captures:
                     await save_captures(self.db, ref, slot, model.adapter.captures)
-            if rejection is None:
-                break
+            if not updated.matched_count:
+                raise ProviderFailure("Stale or interrupted attempt")
+            if result is not None:
+                return result, context
             attempts += (attempt,)
-        updated = await runs.update_one(
-            key, {"$set": {"completed": index + 1, "checkpoint": result.model_dump()}}
-        )
-        if not updated.matched_count:
-            raise ValueError("Stage advanced concurrently")
-        return result, context
 
     async def interrupt(self, ref: ScanRef, job: Job) -> None:
         state = await execution(self.db, ref)
@@ -279,11 +295,16 @@ class HostedSteps:
                 return
         elif state.job != job or state.simulated != (self.provider is not None):
             return
+        elif state.completed < len(job.plan.stages):
+            await self.db.hosted_runs.update_one(
+                {"_id": ref.run_id, "completed": {"$lt": len(job.plan.stages)}},
+                {"$set": {"interrupted": True}},
+            )
         await interrupt_scan(self.db, ref, job.plan.request, datetime.now(UTC))
 
     async def run(self, ref: ScanRef, job: Job) -> ScanRef:
         try:
-            for stage in STAGES:
+            for stage in job.plan.stages:
                 await self.run_stage(ref, job, stage)
         except BaseException:
             await self.interrupt(ref, job)

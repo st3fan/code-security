@@ -10,7 +10,7 @@ from temporalio.exceptions import ActivityError, ApplicationError
 with workflow.unsafe.imports_passed_through():
     from codesec.domain import OPENAI_SOL, ScanRef
     from codesec.hosted import HostedSteps
-    from codesec.projects import STAGES, Job, Stage
+    from codesec.projects import Job, Stage
 
 
 class HostedActivities:
@@ -48,7 +48,7 @@ class HostedScan:
         # A Sol stage can read source and wait five minutes for each of four attempts.
         stage_timeout = timedelta(minutes=30 if job.plan.selection == OPENAI_SOL else 3)
         try:
-            for stage in STAGES:
+            for stage in job.plan.stages:
                 await workflow.execute_activity_method(
                     HostedActivities.hosted_stage,
                     args=[ref, job, stage],

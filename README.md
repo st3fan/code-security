@@ -370,6 +370,10 @@ With both services running, `uv run --locked pytest integration/test_workflow.py
 
 Run `uv run --locked pytest integration/test_hosted.py` with MongoDB and Temporal running. The tests use Pydantic AI's OpenAI and DeepSeek clients with simulated GitHub and model responses. They need no real key. They reopen all 15 records through the API, replace a worker after an unacknowledged assessment and check what remains after a refusal or cancellation.
 
+`whole_repository_plan` freezes the selected engine's ID, build, contract revision and ordered steps independently of the model. It defaults to `FIXED_ENGINE.route`. Set `engine=` in trusted Python configuration only. Workers check the exact route against installed code before inference. No engine field means the original five-stage V4 sequence, even if the default later changes. The two-step fixture is installed only by the tests.
+
+Upgrade workers and readers before submitting pinned plans. Keep the original builds installed until queued jobs, retries and in-flight work have drained. To roll back, stop new submissions first, finish pinned jobs with compatible workers and retain a reader that understands their plans. Never rewrite a saved job to select a different build. The worker saves usage and the checkpoint together. Redelivery reuses saved proposals; an unanswered request still consumes its reservation.
+
 The [fixed project list](backend/codesec/projects.py) pins six public repositories:
 
 - [st3fan/hello-web at 8882f74](https://github.com/st3fan/hello-web/tree/8882f748f98dc126e0edcb43728b332f2d532358)

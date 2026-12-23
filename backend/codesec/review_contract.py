@@ -19,6 +19,11 @@ class EnginePin(ScanValue):
     contract: PositiveInt
 
 
+class EngineRoute(ScanValue):
+    pin: EnginePin
+    stages: tuple[Stage, ...]
+
+
 class Infer(Protocol):
     async def __call__[T: ScanValue](
         self, inputs: ScanValue, task: str, output: type[T], /
@@ -60,6 +65,10 @@ class ReviewEngine:
     @property
     def stages(self) -> tuple[Stage, ...]:
         return tuple(s.stage for s in self.steps)
+
+    @property
+    def route(self) -> EngineRoute:
+        return EngineRoute(pin=self.pin, stages=self.stages)
 
     async def advance(self, stage: Stage, previous: object, infer: Infer) -> ScanValue:
         result = await self.steps[self.stages.index(stage)].run(previous, infer)

@@ -24,8 +24,9 @@ from codesec.fixtures import REQUEST
 from codesec.inventory import inventory
 from codesec.reader import DEFAULT_LIMITS, lines, source_files
 from codesec.review import OutputRule
-from codesec.review_contract import Stage
+from codesec.review_contract import EngineRoute, Stage
 from codesec.snapshot import MAX_READS, Pin, Snapshot
+from codesec.stages import FIXED_ENGINE
 from codesec.storage import Database, _payload
 
 HELLO_WEB = Pin(
@@ -122,6 +123,8 @@ def development_model() -> ModelSelection:
 
 class HostedPlan(ScanValue):
     pin: Pin
+    # Missing only on the original five-stage wire format.
+    engine: EngineRoute | None = Field(default=None, exclude_if=lambda v: v is None)
     provider: HostedProvider
     model: HostedModel
     # Saved and queued plans without a protocol predate strict tool calling.
@@ -133,6 +136,10 @@ class HostedPlan(ScanValue):
         default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None
     )
     budget: ReviewBudget
+
+    @property
+    def stages(self) -> tuple[Stage, ...]:
+        return self.engine.stages if self.engine else STAGES
 
     @property
     def selection(self) -> ModelSelection:
@@ -153,6 +160,13 @@ class HostedPlan(ScanValue):
 
     @model_validator(mode="after")
     def check_approval(self) -> Self:
+        if self.engine and (
+            not self.stages
+            or self.stages[0] != "assess"
+            or self.stages[-1] != "report"
+            or len(set(self.stages)) != len(self.stages)
+        ):
+            raise ValueError("Invalid engine route")
         if self.selection not in (
             OPENAI_SOL,
             DEEPSEEK_FLASH,
@@ -169,7 +183,12 @@ class HostedPlan(ScanValue):
         return self
 
 
-def whole_repository_plan(source: Snapshot, budget: ReviewBudget) -> HostedPlan:
+def whole_repository_plan(
+    source: Snapshot,
+    budget: ReviewBudget,
+    *,
+    engine: EngineRoute | None = FIXED_ENGINE.route,
+) -> HostedPlan:
     """Freeze exact ranges and the entire inventory, including gaps, for approval."""
     if source.resumed:
         raise ValueError("Hosted workers can only reproduce the first snapshot batch")
@@ -185,6 +204,7 @@ def whole_repository_plan(source: Snapshot, budget: ReviewBudget) -> HostedPlan:
         raise ValueError("No nonblank source evidence")
     return HostedPlan(
         pin=source.pin,
+        engine=engine,
         provider=selection.provider,
         model=selection.model,
         protocol=selection.protocol,
@@ -236,6 +256,7 @@ class AttemptLog(ScanValue):
 class Execution(AttemptLog):
     job: Job
     completed: int = 0
+    interrupted: bool = Field(default=False, exclude_if=lambda v: not v)
     problem: str | None = None
 
 
