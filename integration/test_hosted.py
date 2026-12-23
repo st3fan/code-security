@@ -4,6 +4,7 @@ import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from pathlib import Path
 from uuid import uuid4
 
 import httpx2
@@ -36,6 +37,8 @@ from codesec.snapshot import Pin, Snapshot, snapshot
 from codesec.sol import SolCall
 from codesec.storage import Database, create_scan, load_scan
 from codesec.usage import summarize
+from examples.evaluation.calibration import calibrate, plan
+from examples.evaluation.judge import RUBRIC
 from examples.hosted import dispatch, submit, worker
 from examples.inventory import regular
 
@@ -279,6 +282,101 @@ def provider(monkeypatch: pytest.MonkeyPatch) -> Double:
     monkeypatch.setenv("LLM_API_KEY", "unused-legacy-key")
     monkeypatch.setenv("OPENAI_API_KEY", "unused-sdk-key")
     return Double()
+
+
+@pytest.mark.parametrize("fault", [None, "wrong", "quote", "id", "timeout"])
+async def test_blind_calibration(
+    tmp_path: Path, provider: Double, fault: str | None
+) -> None:
+    manifest = await plan()
+    path = tmp_path / "private.json"
+    path.write_text(manifest.model_dump_json(indent=2) + "\n")
+    controls = {c.sample.model_dump_json(): c for c in manifest.controls.values()}
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content)
+        item = controls[body["messages"][-1]["content"]]
+        ref = item.sample.cited[0]
+        problem = fault if not provider.requests else None
+        provider.failure = "timeout" if problem == "timeout" else None
+        provider.outputs = [
+            {
+                "verdict": (
+                    "irrelevant" if item.expected == "supported" else "supported"
+                )
+                if problem == "wrong"
+                else item.expected,
+                "citation": {
+                    "evidenceId": "E99" if problem == "id" else ref.id,
+                    "quote": "fabricated" if problem == "quote" else ref.excerpt,
+                },
+                "explanation": "Synthetic judge reply.",
+            }
+        ]
+        return await provider.respond(request)
+
+    transport = httpx2.MockTransport(respond)
+    result = await calibrate(path, transport)
+    assert len(provider.requests) == len(controls) == 8
+    for request in provider.requests:
+        assert str(request.url) == "https://api.deepseek.com/beta/chat/completions"
+        body = json.loads(request.content)
+        assert body["model"] == "deepseek-flash"
+        assert body["max_tokens"] == 512
+        instructions, message = body["messages"]
+        assert instructions["content"] == RUBRIC
+        sample = controls.pop(message["content"]).sample
+        assert set(json.loads(message["content"])) == {
+            "statement",
+            "cited",
+            "assumptions",
+        }
+        (tool,) = body["tools"]
+        assert tool["function"]["strict"] and tool["function"]["name"] == "Judgment"
+        schema = tool["function"]["parameters"]
+        assert schema["$defs"]["Identifier"]["enum"] == [sample.cited[0].id]
+        assert all(key.encode() not in request.content for key in manifest.controls)
+    assert not controls
+    assert result.needs_review == (fault is not None)
+    assert result.wrong == int(fault == "wrong")
+    assert result.incomplete == int(fault in ("quote", "id", "timeout"))
+    assert sum(result.matched.values()) == (7 if fault else 8)
+    if fault == "timeout":
+        assert (
+            result.estimated_nanodollars
+            is result.input_tokens
+            is result.output_tokens
+            is None
+        )
+    else:
+        assert result.input_tokens == 8 * 321 and result.output_tokens == 8 * 123
+        assert result.estimated_nanodollars == 8 * (21 * 3 + 300 * 150 + 123 * 600)
+    saved = (tmp_path / "private.json.results.jsonl").read_text()
+    assert len(saved.splitlines()) == 9 and SECRET not in saved
+    assert json.loads(saved.splitlines()[-1]) == result.model_dump()
+    with pytest.raises(FileExistsError):
+        await calibrate(path, transport)
+    assert len(provider.requests) == 8
+
+
+async def test_calibration_requires_frozen_plan_and_explicit_judge(
+    tmp_path: Path, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "private.json"
+    frozen = (await plan()).model_dump_json(indent=2) + "\n"
+    transport = httpx2.MockTransport(provider.respond)
+    path.write_text(frozen.replace("4096", "8192"))
+    with pytest.raises(ValueError, match="Plan changed"):
+        await calibrate(path, transport)
+    path.write_text(frozen)
+    monkeypatch.setenv("LLM_PROVIDER", "OPENAI")
+    with pytest.raises(ValueError, match="DeepSeek"):
+        await calibrate(path, transport)
+    monkeypatch.setenv("LLM_PROVIDER", "DEEPSEEK")
+    monkeypatch.delenv("LLM_API_KEY_DEEPSEEK")
+    with pytest.raises(ValueError, match="DeepSeek"):
+        await calibrate(path, transport)
+    assert not provider.requests and list(tmp_path.iterdir()) == [path]
 
 
 async def test_manual_run_freezes_latest_and_recovers_dispatch(

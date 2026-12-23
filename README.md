@@ -206,6 +206,22 @@ The host counts each independent check once. A successful retry in `documented` 
 
 **Keep independent verification off.** These six scripted cases test the mechanics. The [blinded evaluation](docs/10-operations-and-evaluation.md#a-paired-experiment) still needs separate approval, held-out cases and human judgments. Require fewer unsupported statements than B, no lost supported conclusions and a measured benefit that justifies the cost.
 
+### Calibrate the evaluation judge
+
+Before asking DeepSeek Flash to grade Sol's reports, check how it handles statements with known answers. Prepare a **private plan offline** with the development dependencies installed:
+
+```sh
+uv run --locked --offline python -m examples.evaluation.calibration --plan "$HOME/judge-v1.json"
+```
+
+The plan freezes eight synthetic controls, the rubric, output schema, expected answers and limits. It makes no requests. There are two cases per verdict: supported, contradicted, insufficient evidence and irrelevant citation. For example, the same claim about a disabled setting should get opposite verdicts for `include_email = false` and `include_email = true`.
+
+**Only after approving the batch and charges**, run `LLM_PROVIDER=DEEPSEEK uv run --locked python -m examples.evaluation.calibration --approve "$HOME/judge-v1.json"` with the [DeepSeek settings](#choose-one-provider-for-all-five-stages) in the environment. This sends eight separate requests in random order, with no retries or Sol calls. Each allows 4,096 input tokens, 512 output tokens and 60 seconds. The $0.045 planning allowance prices every token at the peak Flash output rate. It is not a provider billing cap.
+
+The [judge](examples/evaluation/judge.py) sees only one statement, its cited text and labelled assumptions. Python checks the returned ID and exact quotation before Pydantic Evals compares the verdict with the private label. The runner refuses a changed plan or an existing `judge-v1.json.results.jsonl`. Keep both files private. Each result line records an attempt by sample digest, including usage when available. The last line summarizes the batch. A missing total means some usage or pricing was unavailable.
+
+Any wrong or incomplete answer requires human review and gives a nonzero exit status. Inspect the explanations even if all eight match. This pilot cannot establish judge reliability on unseen cases and never enables a checker in hosted reviews.
+
 ## Save a synthetic scan and follow its links
 
 The [MongoDB example](examples/mongo_scan.py) calls the [async storage functions](backend/codesec/storage.py) directly. Start only MongoDB, then write a new scan to the local `codesec_example` database. No Temporal worker or model is needed.
