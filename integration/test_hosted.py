@@ -15,7 +15,9 @@ from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
 from temporalio import activity
 from temporalio.client import Client, WorkflowFailureError
 
+from codesec import catalog
 from codesec.api import Review, app, database
+from codesec.discovery import manual_queue
 from codesec.domain import OPENAI_SOL, Repository, Scan, ScanRef
 from codesec.hosted import HostedSteps
 from codesec.projects import (
@@ -925,6 +927,119 @@ async def test_gateway_incomplete_keeps_attempts(
     assert SOL_SECRET not in result.model_dump_json()
 
 
+async def test_discovered_selection_is_checked_then_frozen(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await catalog.initialize(db)
+    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", JOB.project)
+    monkeypatch.setitem(CATALOG, JOB.project, PIN)
+    monkeypatch.delitem(HOSTED, JOB.project)
+    monkeypatch.setitem(app.dependency_overrides, database, lambda: db)
+    monkeypatch.setenv("LLM_API_KEY_HOMELAB", "local-simulated-key")
+    model = "Local/Model-3.1-Q4"
+    available = [model, model, "local/model-3.1-q4"]
+    discoveries = 0
+    answers = iter(provider.outputs)
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        nonlocal discoveries
+        assert request.headers["authorization"] == "Bearer local-simulated-key"
+        if request.method == "GET":
+            discoveries += 1
+            assert (
+                str(request.url) == "https://omlx.sateh.cloud/v1/models"
+                and not request.content
+            )
+            return httpx2.Response(
+                200,
+                json={"data": [{"id": item, "object": "model"} for item in available]},
+            )
+        assert str(request.url) == "https://omlx.sateh.cloud/v1/chat/completions"
+        assert json.loads(request.content)["model"] == model
+        return httpx2.Response(
+            200,
+            json={
+                "id": "chatcmpl_1",
+                "created": 1,
+                "object": "chat.completion",
+                "model": model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps(next(answers)),
+                        },
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 42,
+                    "completion_tokens": 5,
+                    "total_tokens": 47,
+                },
+            },
+        )
+
+    def latest(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path.endswith("/commits/heads/stable"):
+            return httpx2.Response(
+                200,
+                json={
+                    "sha": PIN.repository.commit,
+                    "commit": {"tree": {"sha": PIN.tree}},
+                },
+            )
+        return github(request)
+
+    monkeypatch.setattr(
+        "codesec.manual.snapshot",
+        partial(snapshot, transport=httpx2.MockTransport(latest)),
+    )
+    steps = HostedSteps(
+        db, github=httpx2.MockTransport(github), provider=httpx2.MockTransport(respond)
+    )
+    client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
+    origin = "http://127.0.0.1:8080"
+    async with (
+        worker(client, steps, manual_queue(db)),
+        httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app), base_url=origin
+        ) as http,
+    ):
+        providers = (await http.get("/v1/providers")).json()["providers"]
+        home = next(p for p in providers if p["name"] == "Homelab")
+        headers = {"Origin": origin, "If-Match": f'"{home["revision"]}"'}
+        path = f"/v1/providers/{home['id']}/discover"
+        listing = await http.post(path, json={}, headers=headers)
+        assert listing.status_code == 200, listing.text
+        assert listing.json()["models"] == [{"id": model}, {"id": model.lower()}]
+        available.clear()
+        assert (await http.post(path, json={}, headers=headers)).json()["models"] == []
+        run = f"/v1/projects/{JOB.project}/runs"
+        body = {"scope": "full", "providerId": home["id"], "model": model}
+        headers["Idempotency-Key"] = str(uuid4())
+        assert (await http.post(run, json=body, headers=headers)).status_code == 412
+        available.append(model)
+        accepted = await http.post(run, json=body, headers=headers)
+        assert accepted.status_code == 202, accepted.text
+        scan = Scan.model_validate_json(accepted.content)
+        assert scan.request.config.model == model
+        available.clear()
+        await db.providers.delete_one({"_id": home["id"]})
+        assert (
+            await http.post(run, json=body, headers=headers)
+        ).json() == accepted.json()
+        await dispatch(client, db, manual_queue(db))
+        async with asyncio.timeout(30):
+            await client.get_workflow_handle(f"review:{scan.run_id}").result()
+        detail = (await http.get(accepted.headers["Location"])).json()
+        assert len(detail["report"]) == 15
+        assert detail["scan"]["request"]["config"]["model"] == model
+        assert "local-simulated-key" not in json.dumps(detail)
+        assert discoveries == 4
+
+
 @pytest.mark.parametrize("engine", [FIXED_ENGINE, AGENT_ENGINE], ids=["fixed", "agent"])
 async def test_manual_run_freezes_latest_and_recovers_dispatch(
     db: Database,
@@ -961,21 +1076,31 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
     )
     origin = "http://127.0.0.1:8080"
     path = "/v1/projects/handbook/runs"
+    await catalog.initialize(db)
+    selected = await db.providers.find_one({"name": "DeepSeek"})
+    assert selected
     async with httpx2.AsyncClient(
         transport=httpx2.ASGITransport(app=app), base_url=origin
     ) as http:
 
         async def start(
-            key: str, choice: ReviewEngine | None = engine
+            key: str,
+            choice: ReviewEngine | None = engine,
+            model: str = "deepseek-flash",
         ) -> httpx2.Response:
             return await http.post(
                 path,
                 headers={
                     "Origin": origin,
                     "Idempotency-Key": key,
-                    "If-Match": '"deepseek-flash"',
+                    "If-Match": f'"{selected["revision"]}"',
                 },
-                json={"scope": "full", **({"engine": choice.pin.id} if choice else {})},
+                json={
+                    "scope": "full",
+                    "providerId": selected["_id"],
+                    "model": model,
+                    **({"engine": choice.pin.id} if choice else {}),
+                },
             )
 
         first, second = str(uuid4()), str(uuid4())
@@ -1001,10 +1126,17 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
         other = FIXED_ENGINE if engine == AGENT_ENGINE else AGENT_ENGINE
         assert (await start(str(uuid4()), other)).status_code == 409
         assert (await start(first, other)).status_code == 409
+        assert (await start(first, model="deepseek-v4-pro")).status_code == 409
+        assert (await start(str(uuid4()), model="deepseek-v4-pro")).status_code == 409
         item = await db.manual_queue.find_one({"_id": JOB.project})
         assert item and not item["dispatched"]
         job = Job.model_validate(item["job"])
         assert job.plan.engine == engine.route
+        # A queued job no longer depends on the catalog or CLI environment.
+        await db.providers.delete_one({"_id": selected["_id"]})
+        for var in ("LLM_MODEL_DEEPSEEK", "LLM_BASE_URL_DEEPSEEK", "LLM_PROVIDER"):
+            monkeypatch.delenv(var)
+        assert (await start(str(uuid4()))).status_code == 412
         steps = provider.steps(db)
         with pytest.raises(ValueError, match="approval"):
             await steps.run_stage(REF, job, "assess")
@@ -1038,6 +1170,7 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
         for key in (first, second):
             assert (await start(key)).json()["runId"] == scan.run_id
         assert lookups == before
+        await db.providers.insert_one(selected)
         new_repo = Repository(name=PIN.repository.name, commit=head)
         monkeypatch.setattr(
             f"{__name__}.PIN", PIN.model_copy(update={"repository": new_repo})

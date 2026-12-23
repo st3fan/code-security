@@ -8,7 +8,7 @@ from temporalio.common import RetryPolicy
 from temporalio.exceptions import ActivityError, ApplicationError
 
 with workflow.unsafe.imports_passed_through():
-    from codesec.domain import OPENAI_SOL, ScanRef
+    from codesec.domain import ScanRef
     from codesec.hosted import HostedSteps
     from codesec.projects import Job, Stage
 
@@ -45,8 +45,8 @@ class HostedScan:
             raise ApplicationError("Expected review:<runId>", non_retryable=True)
         ref = ScanRef(run_id=workflow_id.removeprefix("review:"))
         budget = job.plan.budget
-        # A Sol stage can read source and wait five minutes for each of four attempts.
-        stage_timeout = timedelta(minutes=30 if job.plan.selection == OPENAI_SOL else 3)
+        # Allow time for multiple five-minute responses on the slower adapters.
+        stage_timeout = timedelta(minutes=3 if job.plan.provider == "deepseek" else 30)
         try:
             for stage in job.plan.stages:
                 await workflow.execute_activity_method(

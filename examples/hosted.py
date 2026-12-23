@@ -15,6 +15,7 @@ from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.service import RPCError
 from temporalio.worker import Worker
 
+from codesec.discovery import DiscoveryActivity, manual_queue
 from codesec.domain import DEEPSEEK_FLASH, ScanRef
 from codesec.hosted import HostedSteps
 from codesec.hosted_workflow import HostedActivities, HostedScan
@@ -31,11 +32,16 @@ def hosted_queue() -> str:
 
 def worker(client: Client, steps: HostedSteps, queue: str | None = None) -> Worker:
     activities = HostedActivities(steps)
+    discovery = DiscoveryActivity(steps.db, steps.provider)
     return Worker(
         client,
         task_queue=queue or hosted_queue(),
         workflows=[HostedScan],
-        activities=[activities.hosted_stage, activities.interrupt_hosted],
+        activities=[
+            activities.hosted_stage,
+            activities.interrupt_hosted,
+            discovery.discover,
+        ],
     )
 
 
@@ -57,9 +63,9 @@ async def dispatch(client: Client, db: Database, queue: str) -> None:
     async for item in db.manual_queue.find(pending):
         job = Job.model_validate(item["job"])
         ref = ScanRef.model_validate({"runId": item["runId"]})
-        if job.plan.selection != development_model() or not await approved(
-            db, ref, job
-        ):
+        if job.plan.target is None and job.plan.selection != development_model():
+            continue
+        if not await approved(db, ref, job):
             continue
         scan = await load_scan(db, ref)
         if scan.state == "queued" and scan.request == job.plan.request:
@@ -75,7 +81,7 @@ async def dispatch(client: Client, db: Database, queue: str) -> None:
 
 
 async def manual_worker(client: Client, steps: HostedSteps) -> None:
-    queue = f"{hosted_queue()}-manual-{steps.db.name}"
+    queue = manual_queue(steps.db)
     async with worker(client, steps, queue):
         while True:
             try:
@@ -88,8 +94,6 @@ async def manual_worker(client: Client, steps: HostedSteps) -> None:
 
 
 async def main(command: str, project: str | None) -> None:
-    if command == "manual-worker" and not manual_projects():
-        raise SystemExit("Set CODESEC_MANUAL_PROJECTS to approved project IDs")
     if command not in ("worker", "manual-worker") and project not in HOSTED:
         raise SystemExit("Select a project with an approved hosted plan")
     async with AsyncMongoClient[Record](

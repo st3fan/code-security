@@ -55,7 +55,9 @@ a:hover { text-decoration: underline; text-underline-offset: 3px; }
 .button:hover, select:hover, #menu:hover { background: #f6f6ff; border-color: #b4afff; text-decoration: none; }
 .button.primary { color: white; background: var(--purple); border-color: var(--purple); }
 .button.primary:hover { background: var(--link); }
-.button:disabled { cursor: wait; opacity: .65; }
+.button:disabled, select:disabled { cursor: not-allowed; opacity: .65; }
+.button.danger { background: #ac2838; border-color: #ac2838; color: white; }
+.button.danger:hover { background: #901c2d; }
 dialog {
   width: min(460px, 100% - 32px);
   color: var(--ink);
@@ -69,7 +71,20 @@ dialog::backdrop { background: #131b3666; }
 dialog h2 { font-size: 21px; margin-bottom: 18px; }
 dialog dl { grid-template-columns: 90px 1fr; }
 dialog .row { justify-content: end; margin-top: 22px; gap: 10px; }
-#run-engine { border: 0; min-width: 0; padding: 0; margin: 20px 0 0; }
+dialog fieldset { border: 0; min-width: 0; padding: 0; margin: 20px 0 0; }
+#confirm-run { width: min(560px, 100% - 32px); }
+.picker-fields, .editor-fields { display: grid; gap: 14px; }
+.picker-fields { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
+:is(.picker-fields, .editor-fields) label { display: grid; min-width: 0; gap: 6px; font-weight: 550; }
+dialog select, .editor-fields input {
+  appearance: auto; padding: 0 10px; min-width: 0; width: 100%; height: 38px;
+  font: inherit; font-weight: 450; border: 1px solid #d9deea; border-radius: 8px; color: var(--ink);
+}
+.editor-fields small, .model-status { font-size: 13px; font-weight: 400; color: var(--muted); }
+.model-status:empty { display: none; }
+.editor-fields:enabled + .model-status { color: #a13030; }
+.editor-fields + .model-status, #run-picker > :not(:first-child, :empty), .discovery { margin-top: 12px; }
+#run-picker > .button { margin-top: 8px; }
 #run-engine legend { padding: 0; font-weight: 550; }
 #run-engine label {
   display: flex; align-items: start; gap: 10px; padding: 11px 12px; margin-top: 8px;
@@ -134,7 +149,7 @@ nav:empty + main { margin: auto; max-width: 1040px; }
 main > * { max-width: 1220px; margin-inline: auto; }
 .heading, main > h1 { margin-bottom: 26px; }
 .meta { color: var(--muted); font-size: 13px; margin-top: 9px; gap: 0; flex-wrap: wrap; row-gap: 9px; font-weight: 450; }
-.meta span { gap: 6px; line-height: 16px; }
+.meta span { gap: 6px; line-height: 16px; min-width: 0; }
 .meta span + span { padding-left: 14px; margin-left: 14px; border-left: 1px solid #d6dbe7; }
 .meta .icon, .arrow { width: 16px; height: 16px; }
 .chip { display: inline-flex; align-items: center; gap: 7px; padding: 3px 10px; border-radius: 20px; font-size: 12px; font-weight: 600; background: #eeedff; color: var(--link); }
@@ -148,6 +163,27 @@ main > * { max-width: 1220px; margin-inline: auto; }
 .layout { grid-template-columns: minmax(0, 1fr) clamp(300px, 24vw, 350px); }
 .card { padding: 24px 26px; min-width: 0; background: white; border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 2px 4px #26345504; }
 .card > * + * { margin-top: 16px; }
+.catalog > .button { justify-self: start; }
+.provider > .spread, .model-entry { flex-wrap: wrap; }
+.provider .row { gap: 8px; }
+.provider .button, .discovery .button { height: 33px; padding-inline: 11px; }
+.provider .row > .button { font-size: 12px; border-color: transparent; box-shadow: none; color: var(--link); }
+.provider .row > .button:last-child { color: #a13030; }
+.provider-details {
+  border: none; background: #f7f8fc; border-radius: 9px; padding: 12px 16px; font-size: 13px;
+  grid-template-columns: 1.5fr 1fr 1.3fr; grid-template-rows: auto auto; grid-auto-flow: column; gap: 3px 16px;
+}
+.provider-details dt { color: var(--muted); font-size: 12px; font-weight: 500; }
+.provider summary { display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 600; color: var(--link); }
+.provider summary::-webkit-details-marker { display: none; }
+.provider summary small { margin-left: auto; font-weight: 500; color: var(--muted); }
+.provider details:not([open]) .down { transform: rotate(-90deg); }
+.model-list { margin: 8px 0 0; padding: 0; list-style: none; }
+.model-entry { padding-top: 11px; border-top: 1px solid var(--line); }
+.model-entry + .model-entry { margin-top: 11px; }
+.model-entry strong { font-weight: 550; margin-right: 12px; }
+.model-entry code { color: var(--muted); font-size: 13px; }
+.model-warning { color: #975500; font-size: 13px; margin-top: 4px; }
 .raw > details + details { margin-top: 0; border-top: 1px solid var(--line); }
 .raw summary { display: flex; align-items: center; gap: 10px; padding: 14px 0; font-weight: 600; cursor: pointer; }
 .raw summary::-webkit-details-marker { display: none; }
@@ -324,6 +360,12 @@ dd .prose + .prose { margin-top: 6px; }
   .hero .prose { font-size: 14px; }
   dl, dialog dl { grid-template-columns: 1fr; gap: 6px; }
   dialog { padding: 20px; }
+  .picker-fields { grid-template-columns: 1fr; }
+  .provider-details { grid-template-columns: auto 1fr; grid-template-rows: none; grid-auto-flow: row; gap: 8px; padding: 12px; }
+  .provider-details dt:not(:first-child) { margin-top: 0; }
+  .model-entry code { display: block; }
+  .provider .row { gap: 4px; }
+  .provider .row > .button { padding-inline: 6px; }
   #new-run .icon, #active-run .icon { display: none; }
   .notes h3 { margin-bottom: 8px; }
   dt:not(:first-child) { margin-top: 10px; }

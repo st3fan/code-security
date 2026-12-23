@@ -1,4 +1,5 @@
 import { coverageGaps, el, evidenceList, evidenceReferences, inline, prose } from './content.js';
+import { modelLabel, modelPicker, renderCatalog } from './models.js';
 
 const main = document.querySelector('main');
 const nav = document.querySelector('nav');
@@ -8,6 +9,7 @@ const fixture = document.querySelector('#fixture');
 const newRun = document.querySelector('#new-run');
 const activeRun = document.querySelector('#active-run');
 const dialog = document.querySelector('#confirm-run');
+const picker = document.querySelector('#run-picker');
 const engines = document.querySelector('#run-engine');
 const runNotice = document.querySelector('#run-notice');
 const cancelRun = document.querySelector('#cancel-run');
@@ -28,6 +30,7 @@ const paths = {
   down: 'm7 10 5 5 5-5',
   flask: 'M9 3h6M10 3v7L4 20q0 1 1 1h14q1 0 1-1l-6-10V3M8 14h8',
   history: 'M3 5v5h5M3 10a9 9 0 1 1 1 7M12 7v5l3 2',
+  models: 'm12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10',
   plus: 'M12 5v14M5 12h14',
   summary: 'M4 3h6v7H4zM14 3h6v4h-6zM4 14h6v7H4zM14 11h6v10h-6z',
   actions: 'M9 18h6m-5 3h4M9 15c0-3-4-3-4-7a7 6.5 0 0 1 14 0c0 4-4 4-4 7Z',
@@ -100,6 +103,19 @@ const chapterName = key => label(key.slice(3));
 const chapterLink = key => link(`#${key}`, chapterName(key));
 const observationLink = id => link(`#observations/${id}`, id);
 
+function configurationNav() {
+  menu.hidden = false;
+  if (!nav.childElementCount) {
+    const history = link('#history', icon('history'), 'Run history');
+    if (location.hash !== '#models') history.setAttribute('aria-current', 'page');
+    nav.append(title('Review'), history);
+    if (params.has('run')) nav.append(link('#summary', icon('summary'), 'Selected review'));
+  }
+  const models = link('#models', icon('models'), 'Models');
+  if (location.hash === '#models') models.setAttribute('aria-current', 'page');
+  nav.append(title('Configuration'), models);
+}
+
 function fields(values) {
   const list = el('dl', '');
   for (const [key, value] of Object.entries(values)) {
@@ -123,7 +139,8 @@ function metadata(scan, engine) {
   commit.title = repository.commit;
   return el('div', 'meta', el('span', '', icon('clock'), date),
     el('span', '', icon('commit'), commit), el('span', '', icon('scope'), `${label(config.scope)} scan`),
-    engine ? el('span', '', icon('engine'), engineName(engine)) : null);
+    engine ? el('span', '', icon('engine'), engineName(engine)) : null,
+    el('span', '', icon('models'), `${config.provider} · ${config.model}`));
 }
 
 function coverage(unassessed) {
@@ -162,8 +179,7 @@ function costCard(scan, usage) {
   const totals = usage?.totals;
   const cost = totals?.cost;
   const status = costLabel(scan, cost);
-  const name = { openai: 'OpenAI', deepseek: 'DeepSeek' }[provider] ?? provider;
-  const heading = el('div', 'spread', title('Cost'), el('span', 'cost-note', `${name} · ${model}`));
+  const heading = el('div', 'spread', title('Cost'), el('span', 'cost-note', `${provider} · ${model}`));
   if (!cost?.attempts) return card(heading, text(status === 'Simulated' ? 'Simulated scan.' :
     active(scan) ? 'Waiting for the first model request.' : 'No model usage recorded.'));
 
@@ -341,41 +357,51 @@ function runControls(pending) {
 }
 
 cancelRun.onclick = () => dialog.close();
-dialog.oncancel = event => { if (queueRun.disabled) event.preventDefault(); };
+dialog.oncancel = event => { if (cancelRun.disabled) event.preventDefault(); };
+dialog.onclose = () => { if (!dialog.open) picker.replaceChildren(); };
 newRun.onclick = () => {
   toggleMenu(false);
-  const { enabled, provider, model } = manual;
-  const name = provider === 'openai' ? 'OpenAI' : 'DeepSeek';
+  const { enabled } = manual;
   const repository = projects.selectedOptions[0].text;
   document.querySelector('#run-title').textContent = enabled ? 'Start a full review?' : 'Manual runs unavailable';
   const details = document.querySelector('#run-details');
-  engines.hidden = runNotice.hidden = !enabled;
+  engines.hidden = picker.hidden = !enabled;
+  runNotice.hidden = true;
   if (enabled) {
-    engines.disabled = false;
+    engines.disabled = picker.disabled = false;
     engines.querySelector('[checked]').checked = true;
-    document.querySelector('#run-provider').textContent = name;
-    details.replaceChildren(fields({ Repository: repository, Revision: 'Latest commit on the default branch', Model: `${name} · ${model}` }));
+    details.replaceChildren(fields({ Repository: repository, Revision: 'Latest commit on the default branch' }));
   } else {
     details.replaceChildren(text(`Manual runs are off for ${repository}. Enable this project on the development server and worker to start a review.`));
   }
   cancelRun.textContent = enabled ? 'Cancel' : 'Close';
-  cancelRun.disabled = queueRun.disabled = false;
+  cancelRun.disabled = false;
+  queueRun.disabled = true;
   queueRun.hidden = !enabled;
   queueRun.textContent = 'Queue run';
   runStatus.hidden = true;
   dialog.showModal();
   if (!enabled) return;
+  let selection;
+  modelPicker(picker, (provider, model) => {
+    queueRun.disabled = runNotice.hidden = !model;
+    if (!model) return;
+    selection = { providerId: provider.id, revision: provider.revision, model };
+    document.querySelector('#run-provider').replaceChildren(el('strong', '', provider.name),
+      ` (${provider.endpoint}) using ${modelLabel(model)} (`, el('code', '', model), ')');
+  });
   const key = crypto.randomUUID();
   queueRun.onclick = async () => {
-    engines.disabled = cancelRun.disabled = queueRun.disabled = true;
+    engines.disabled = picker.disabled = cancelRun.disabled = queueRun.disabled = true;
+    const { providerId, revision, model } = selection;
     const engine = engines.querySelector(':checked').value;
     queueRun.textContent = 'Preparing…';
     runStatus.hidden = false;
     runStatus.textContent = 'Reading the latest commit from GitHub…';
     try {
       const response = await fetch(`/v1/projects/${projects.value}/runs`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key, 'If-Match': `"${model}"` },
-        body: JSON.stringify({ scope: 'full', engine }), signal: AbortSignal.timeout(75000),
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key, 'If-Match': `"${revision}"` },
+        body: JSON.stringify({ scope: 'full', engine, providerId, model }), signal: AbortSignal.timeout(75000),
       });
       const body = await response.json();
       if (response.ok) {
@@ -384,7 +410,10 @@ newRun.onclick = () => {
         return;
       }
       runStatus.textContent = typeof body.detail === 'string' ? body.detail : 'Could not queue the run.';
-      if (response.status === 409) queueRun.hidden = true;
+      if (response.status === 409 || response.status === 412) {
+        queueRun.hidden = true;
+        runStatus.textContent += ' Close and reopen to load the latest choices.';
+      }
     } catch {
       runStatus.textContent = 'Could not confirm submission. Retry to check the same request without starting a duplicate.';
     }
@@ -474,13 +503,12 @@ function renderReview({ scan, engine, report, execution, usage }) {
   const debug = development && location.hash.split('/')[0] === '#debug';
   const details = metadata(scan, engine);
   if (execution) {
-    const { model } = scan.request.config;
     const { budget } = execution.job.plan;
     const count = execution.attempts.length;
     const attempts = budget === 'development'
       ? `${count} ${count === 1 ? 'attempt' : 'attempts'}`
       : `${count} of ${budget.requests} attempts`;
-    details.append(el('span', '', icon('progress'), `${model} · ${attempts}`));
+    details.append(el('span', '', icon('progress'), attempts));
   }
   const heading = el('div', 'heading', el('div', '', el('div', 'row', el('h1', '', debug ? 'Raw scan details' : 'Security review'),
     chip(scan.state)), details));
@@ -500,11 +528,17 @@ function renderReview({ scan, engine, report, execution, usage }) {
       skipped: 'The scan was skipped.', complete: 'This scan has no published report.',
     };
     main.append(el('div', 'stack', card(title(message[scan.state]), execution?.problem && text(execution.problem),
-      scan.state === 'queued' && manual ? text(`If the run stays queued, check Temporal and the ${scan.request.config.model} worker.`) : null,
+      scan.state === 'queued' && manual ? text('If the run stays queued, check Temporal and the review worker.') : null,
       text(`Run ${scan.runId} · ${scan.documents.length} saved records`),
       active(scan) ? text('Checking for updates every 5 seconds.') : more('history', 'Run history')),
       costCard(scan, usage)));
   }
+  if (!report) {
+    const progress = link('#progress', icon('progress'), 'Progress');
+    if (!debug) progress.setAttribute('aria-current', 'page');
+    nav.append(title('Review'), progress);
+  }
+  configurationNav();
   if (development) {
     const item = link('#debug', icon('debug'), 'Raw scan details');
     nav.append(title('DEBUG'), item);
@@ -513,7 +547,6 @@ function renderReview({ scan, engine, report, execution, usage }) {
       rawDetails(scan, execution, previous);
     }
   }
-  menu.hidden = !report && !development;
 }
 
 async function get(path) {
@@ -543,6 +576,18 @@ async function load() {
       if (params.has('project')) projects.value = params.get('project');
       manual = options[projects.selectedIndex]?.manual;
     }
+    if (location.hash === '#models') {
+      polling = false;
+      fixture.hidden = true;
+      nav.replaceChildren();
+      configurationNav();
+      renderCatalog(main, icon);
+      if (manual && !current) {
+        const runs = await get(`projects/${projects.value}/runs`).catch(() => null);
+        if (request === generation && runs) runControls(runs.find(active));
+      }
+      return;
+    }
     if (!projects.value) throw new Error(projects.length ? 'Project not found.' : 'No projects configured.');
     const showHistory = location.hash === '#history';
     let run = params.get('run');
@@ -553,8 +598,8 @@ async function load() {
       retry = 5000;
       if (showHistory || (!run && !runs.length)) {
         polling = runs.some(active);
-        menu.hidden = true;
         nav.replaceChildren();
+        configurationNav();
         fixture.hidden = !runs.length || !runs.every(s => s.request.config.provider === 'fixture');
         main.replaceChildren(el('h1', '', 'Run history'), card(runs.length ? runs.map(scan => {
           const cost = scan.cost;
@@ -588,7 +633,7 @@ async function load() {
     if (request !== generation) return;
     retry = Math.min(60000, retry * 2);
     nav.replaceChildren();
-    menu.hidden = true;
+    configurationNav();
     const retryLink = link(location.href, 'Retry');
     retryLink.onclick = event => { event.preventDefault(); load(); };
     main.replaceChildren(card(title('Review unavailable'), text(error.message), retryLink));

@@ -37,9 +37,33 @@ class ScanConfig(ScanValue):
     model: str = Field(pattern=r"^\S+$")
 
 
-type HostedProvider = Literal["deepseek", "openai"]
-type HostedModel = Literal["deepseek-flash", "gpt-6.2-sol"]
-type HostedProtocol = Literal["responses", "beta-strict", "responses-strict"]
+type HostedProvider = Literal["deepseek", "openai", "kimi", "homelab"]
+type HostedModel = Annotated[str, Field(pattern=r"^[^\s\p{Cc}]+$", max_length=512)]
+type HostedProtocol = Literal[
+    "responses", "beta-strict", "responses-strict", "chat-strict"
+]
+
+
+class ProviderTarget(ScanValue):
+    endpoint: str
+    token_env: str
+
+
+# Editing a MongoDB document cannot authorize a new credential destination.
+TRUSTED_TARGETS: dict[str, ProviderTarget] = {
+    "openai": ProviderTarget(
+        endpoint="https://api.openai.com/v1", token_env="LLM_API_KEY_OPENAI"
+    ),
+    "deepseek": ProviderTarget(
+        endpoint="https://api.deepseek.com", token_env="LLM_API_KEY_DEEPSEEK"
+    ),
+    "kimi": ProviderTarget(
+        endpoint="https://api.moonshot.ai/v1", token_env="LLM_API_KEY_KIMI"
+    ),
+    "homelab": ProviderTarget(
+        endpoint="https://omlx.sateh.cloud/v1", token_env="LLM_API_KEY_HOMELAB"
+    ),
+}
 
 
 class ModelSelection(NamedTuple):
@@ -49,7 +73,19 @@ class ModelSelection(NamedTuple):
 
 
 DEEPSEEK_FLASH = ModelSelection("deepseek", "deepseek-flash", "beta-strict")
+DEEPSEEK_PRO = ModelSelection("deepseek", "deepseek-v4-pro", "beta-strict")
 OPENAI_SOL = ModelSelection("openai", "gpt-6.2-sol", "responses-strict")
+
+
+def supported_model(provider: str, model: str) -> ModelSelection | None:
+    if provider == "homelab":
+        return ModelSelection("homelab", model, "chat-strict")
+    if provider == "kimi" and model in ("kimi-k3", "kimi-k3.1-pro"):
+        return ModelSelection("kimi", model, "chat-strict")
+    for selection in (OPENAI_SOL, DEEPSEEK_FLASH, DEEPSEEK_PRO):
+        if (provider, model) == (selection.provider, selection.model):
+            return selection
+    return None
 
 
 class ScanRequest(ScanValue):

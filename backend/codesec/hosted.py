@@ -60,7 +60,16 @@ async def read_approved(
     scope = Scope(scan=ref, reader="assessment", pin=plan.pin)
     limits = DEFAULT_LIMITS
     if plan.whole_repository_digest is not None:
-        if whole_repository_plan(tree, plan.budget, engine=plan.engine) != plan:
+        if (
+            whole_repository_plan(
+                tree,
+                plan.budget,
+                engine=plan.engine,
+                selection=plan.selection,
+                target=plan.target,
+            )
+            != plan
+        ):
             raise ProviderFailure("Whole-repository manifest differs from approval")
         if "read" in plan.stages:
             log = session.log if session else ReadLog(scope=scope, spans=())

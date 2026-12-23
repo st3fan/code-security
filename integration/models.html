@@ -1,0 +1,159 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Model catalog checks</title>
+<body>
+<script>
+  function check(ok, message) {
+    if (!ok) throw new Error(message);
+  }
+  const find = selector => document.querySelector(selector);
+  const turn = () => new Promise(resolve => setTimeout(resolve));
+  const change = (node, value) => {
+    node.value = value;
+    node.dispatchEvent(new Event('change'));
+  };
+  async function navigate(hash) {
+    history.replaceState(null, '', `#${hash}`);
+    dispatchEvent(new HashChangeEvent('hashchange'));
+    await turn();
+  }
+
+  // Load the real shell before Chrome starts the fixture's virtual clock.
+  const shell = new XMLHttpRequest();
+  shell.open('GET', '../frontend/index.html', false);
+  shell.send();
+  const page = new DOMParser().parseFromString(shell.responseText, 'text/html');
+  page.querySelector('img').remove();
+  document.body.replaceChildren(...page.body.children);
+  const openai = {
+    id: 'opaque:01', revision: 'rev-A', name: 'OPENAI', endpoint: 'https://example.invalid/v1',
+    flavour: 'openai', tokenEnv: 'TEST_TOKEN', source: 'static', problem: null, unavailable: {},
+    models: [{ id: 'gpt-6.2-sol' }, { id: 'gpt_6.2_sol' }],
+  };
+  const dynamic = { ...openai, id: 'two', name: 'Local', source: 'dynamic', models: [] };
+  const restricted = { ...openai, id: 'three', name: 'Kimi', unavailable: { 'kimi-k3.2-flash': 'Special access' },
+    models: [{ id: 'constructor' }, { id: 'kimi-k3.2-flash' }] };
+  let providers = [openai, dynamic, restricted, { ...dynamic, id: 'four', name: 'Other', problem: 'Unsupported' }];
+  let editable = false;
+  let discoveryEnabled = false;
+  let discover;
+  const writes = [];
+  const runs = [];
+  function response(data, status = 200) {
+    return { status, ok: status < 400, headers: new Headers(), json: async () => structuredClone(data) };
+  }
+  window.fetch = async (url, options = {}) => {
+    if (url === '/v1/projects') return response([{ id: 'p', repository: 'a/b', manual: { enabled: true } }]);
+    if (url === '/v1/projects/p/runs' && !options.method) return response(runs);
+    if (url === '/v1/runs/old') return response({ scan: runs[0], report: null });
+    if (url === '/v1/providers' && options.method === 'GET') return response({ editable, discoveryEnabled, providers });
+    writes.push({ url, ...options });
+    if (url === '/v1/providers/two/discover') return new Promise(resolve => { discover = resolve; });
+    if (url === '/v1/projects/p/runs') return response({ detail: 'Stale selection' }, 412);
+    return response(null, 204);
+  };
+</script>
+<script type="module">
+  import { modelLabel } from '../frontend/models.js';
+  import '../frontend/review.js';
+
+  await turn();
+  check(find('nav a[href="#models"]') && find('main').textContent.includes('Awaiting first scan'), 'empty history');
+  check(modelLabel('kimi-k3') === 'Kimi K3' && modelLabel('gpt-6.2-sol') === 'GPT 6.2 Sol', 'labels');
+
+  await navigate('models');
+  check(!find('main button') && find('.provider'), 'read-only catalog');
+  check(!find('details') && !writes.length, 'discovery disabled');
+  discoveryEnabled = true;
+  await navigate('history');
+  await navigate('models');
+  check(document.querySelectorAll('details').length === 1 && !writes.length, 'only supported providers allow discovery');
+  const opened = new Promise(resolve => find('details').addEventListener('toggle', resolve, { once: true }));
+  find('details').open = true;
+  await opened;
+  check(writes[0].body === '{}' && writes[0].headers['If-Match'] === '"rev-A"', 'discovery request');
+  discover(response({ detail: 'Missing credential' }, 503));
+  await turn();
+  check(find('details').textContent.includes('Missing credential'), 'discovery error');
+  find('details button').click();
+  discover(response({ models: [{ id: '<img>' }], unavailable: { '<img>': 'Special access' } }));
+  await turn();
+  check(!find('details img, details li button') && find('details code').textContent === '<img>', 'literal, read-only ID');
+  check(find('details .model-warning').textContent === 'Special access', 'discovered restrictions');
+
+  find('#new-run').click();
+  await turn();
+  const [provider, model] = document.querySelectorAll('#run-picker select');
+  const queue = find('#queue-run');
+  check(provider.value === openai.id && model.value === 'gpt-6.2-sol' && !queue.disabled, 'preferred pair');
+  check(model.options[1].text !== model.options[2].text && provider.options[4].disabled, 'collisions and unsupported providers');
+  change(provider, dynamic.id);
+  check(model.disabled && queue.disabled, 'loading clears selection');
+  change(provider, restricted.id);
+  discover(response({ models: [{ id: 'stale' }] }));
+  await turn();
+  check(!model.value && !model.options[1].disabled && model.options[2].disabled, 'late response, prototype and restricted IDs');
+  change(provider, dynamic.id);
+  discover(response({ models: [{ id: 'old' }] }));
+  await turn();
+  change(model, 'old');
+  find('#run-picker button').click();
+  const exact = 'Vendor/Test-2.3-Q4_0';
+  discover(response({ models: [{ id: exact }, { id: 'blocked' }], unavailable: { blocked: 'Unsupported model' } }));
+  await turn();
+  check(!model.value && queue.disabled && !model.textContent.includes('old') && model.options[2].disabled, 'refresh replaces stale choices');
+  change(model, exact);
+  check(find('#run-provider').textContent.includes(exact), 'confirmation');
+  find('[value="conversation-v4"]').click();
+  queue.click();
+  await turn();
+  const run = writes.at(-1);
+  const payload = JSON.parse(run.body);
+  check(run.headers['If-Match'] === '"rev-A"' && run.headers['Idempotency-Key'] && payload.model === exact &&
+    payload.providerId === dynamic.id && payload.engine === 'conversation-v4' && queue.hidden, 'pinned request and stale response');
+  find('#cancel-run').click();
+  await turn();
+
+  providers = [restricted];
+  find('#new-run').click();
+  await turn();
+  const [other, otherModel] = document.querySelectorAll('#run-picker select');
+  check(!other.value && !otherModel.value && queue.disabled, 'never substitute a missing default');
+  change(other, restricted.id);
+  change(otherModel, 'constructor');
+  queue.click();
+  await turn();
+  const fixed = writes.at(-1);
+  check(JSON.parse(fixed.body).engine === 'fixed-v4', 'independent engine default');
+  find('#cancel-run').click();
+
+  editable = true;
+  providers = [openai];
+  await navigate('history');
+  await navigate('models');
+  find('[aria-label="Edit model gpt_6.2_sol for OPENAI"]').click();
+  const id = find('form input');
+  id.value = 'gpt-6.2-sol';
+  find('form').requestSubmit();
+  check(find('form').textContent.includes('already') && writes.at(-1) === fixed, 'duplicate rejected');
+  id.value = 'New-ID';
+  find('form').requestSubmit();
+  await turn();
+  const edit = writes.at(-1);
+  check(edit.url === '/v1/providers/opaque%3A01' && edit.method === 'PUT' && edit.headers['If-Match'] === '"rev-A"' &&
+    JSON.stringify(JSON.parse(edit.body).models) === '[{"id":"gpt-6.2-sol"},{"id":"New-ID"}]', 'sibling IDs preserved');
+  find('[aria-label="Delete provider OPENAI"]').click();
+  check(find('form').textContent.includes('next startup'), 'last provider warning');
+  providers = [];
+  find('form').requestSubmit();
+  await turn();
+  check(writes.at(-1).method === 'DELETE' && !writes.at(-1).body && !find('.provider'), 'delete and refresh');
+
+  runs.push({ runId: 'old', requestedAt: '2026-01-01T00:00:00Z', state: 'failed', documents: [], request: { repository: { name: 'a/b', commit: 'abc' },
+    config: { scope: 'full', provider: 'removed', model: exact } } });
+  await navigate('history');
+  check(find('.run').textContent.includes(`removed · ${exact}`), 'pinned history');
+  await navigate('progress');
+  check(find('.meta').textContent.includes(`removed · ${exact}`) && find('nav a[href="#models"]'), 'unpublished progress');
+  document.title = 'Passed';
+</script>

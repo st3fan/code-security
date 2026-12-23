@@ -1,8 +1,10 @@
 """One SDK dispatch per reserved attempt, with provider-specific wire checks."""
 
+import json
 import os
 from abc import ABC, abstractmethod
 from copy import deepcopy
+from dataclasses import replace
 
 import httpx2
 from pydantic_ai import Agent, NativeOutput, ToolOutput, UsageLimits
@@ -11,14 +13,45 @@ from pydantic_ai.exceptions import (
     ModelTimeoutError,
     OutputRetriesExceeded,
 )
-from pydantic_ai.models import Model
+from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ObjectJsonSchema
 
 from codesec.debug import Capture, Part, capture, development
-from codesec.domain import ModelSelection, ScanValue
+from codesec.domain import (
+    TRUSTED_TARGETS,
+    HostedProtocol,
+    ModelSelection,
+    ProviderTarget,
+    ScanValue,
+    supported_model,
+)
 from codesec.projects import ProviderFailure, ReviewBudget, Usage
 from codesec.review import OutputRule, RejectedOutput
+
+_TOKEN_NAMES = frozenset(target.token_env for target in TRUSTED_TARGETS.values())
+
+
+def secrets() -> tuple[str, ...]:
+    return tuple(
+        value
+        for field in (*_TOKEN_NAMES, "CODESEC_GITHUB_TOKEN")
+        if (value := os.getenv(field)) and value.strip()
+    )
+
+
+def credential(token_env: str) -> str:
+    # Never resolve an arbitrary catalog field, even for a discovery request.
+    key = os.getenv(token_env, "") if token_env in _TOKEN_NAMES else ""
+    if (
+        not key
+        or not key.isascii()
+        or not key.isprintable()
+        or " " in key
+        or secrets().count(key) != 1
+    ):
+        raise ProviderFailure("Missing or unsafe provider credential")
+    return key
 
 
 def stage_schema(schema: ObjectJsonSchema, ids: list[str]) -> ObjectJsonSchema:
@@ -42,15 +75,50 @@ def stage_schema(schema: ObjectJsonSchema, ids: list[str]) -> ObjectJsonSchema:
     return schema
 
 
+def native_schema(
+    params: ModelRequestParameters, ids: list[str]
+) -> ModelRequestParameters:
+    output = params.output_object
+    if (
+        not output
+        or not output.strict
+        or params.output_tools
+        or params.function_tools
+        or params.native_tools
+    ):
+        raise ProviderFailure("Expected a strict output schema without tools")
+    # Close the dynamic maps before the SDK enforces strict object schemas.
+    schema = stage_schema(output.json_schema, ids)
+    return replace(params, output_object=replace(output, json_schema=schema))
+
+
 class ProviderCall(ABC):
-    selection: ModelSelection
-    endpoint: str
-    base_url: str
+    default_selection: ModelSelection | None = None
+    protocol: HostedProtocol
+    path: str
     read_timeout: float = 60
 
     def __init__(
-        self, budget: ReviewBudget, transport: httpx2.AsyncBaseTransport | None
+        self,
+        budget: ReviewBudget,
+        transport: httpx2.AsyncBaseTransport | None,
+        *,
+        selection: ModelSelection | None = None,
+        target: ProviderTarget | None = None,
     ) -> None:
+        selection = selection or self.default_selection
+        if (
+            selection is None
+            or selection.protocol != self.protocol
+            or selection != supported_model(selection.provider, selection.model)
+            or (target is None and selection != self.default_selection)
+        ):
+            raise ProviderFailure("Unsupported hosted model selection")
+        self.selection = selection
+        self.target = TRUSTED_TARGETS[selection.provider]
+        self.legacy = target is None
+        if target is not None and target != self.target:
+            raise ProviderFailure("Hosted model configuration mismatch")
         self.budget = budget
         self.transport = transport
         self.usage: Usage | None = None
@@ -64,29 +132,17 @@ class ProviderCall(ABC):
     @abstractmethod
     def check_response(self, response: httpx2.Response, name: str) -> str | None: ...
 
-    def check_configuration(self, selected: ModelSelection) -> None:
+    def check_configuration(self, selected: ModelSelection) -> str:
         suffix = self.selection.provider.upper()
-        if (
-            selected != self.selection
-            or os.getenv(f"LLM_BASE_URL_{suffix}") != self.base_url
-            or os.getenv(f"LLM_MODEL_{suffix}") != self.selection.model
+        if selected != self.selection or (
+            self.legacy
+            and (
+                os.getenv(f"LLM_BASE_URL_{suffix}") != self.target.endpoint
+                or os.getenv(f"LLM_MODEL_{suffix}") != self.selection.model
+            )
         ):
             raise ProviderFailure("Hosted model configuration mismatch")
-        key = os.getenv(f"LLM_API_KEY_{suffix}", "")
-        if not key.strip() or self._secrets().count(key) != 1:
-            raise ProviderFailure("Missing or unsafe provider credential")
-
-    @staticmethod
-    def _secrets() -> tuple[str, ...]:
-        return tuple(
-            value
-            for field in (
-                "LLM_API_KEY_DEEPSEEK",
-                "LLM_API_KEY_OPENAI",
-                "CODESEC_GITHUB_TOKEN",
-            )
-            if (value := os.getenv(field)) and value.strip()
-        )
+        return credential(self.target.token_env)
 
     async def generate[T: ScanValue](
         self,
@@ -98,10 +154,9 @@ class ProviderCall(ABC):
         *,
         selected: ModelSelection,
     ) -> T:
-        self.check_configuration(selected)
-        key = os.environ[f"LLM_API_KEY_{self.selection.provider.upper()}"]
-        secrets = self._secrets()
-        if any(s in data for s in secrets):
+        key = self.check_configuration(selected)
+        sensitive = secrets()
+        if any(s in data or s in task or s in self.selection.model for s in sensitive):
             raise ProviderFailure("Missing or unsafe provider credential")
         budget = self.budget
         limits = UsageLimits(request_limit=1)
@@ -110,7 +165,12 @@ class ProviderCall(ABC):
 
         async def before(request: httpx2.Request) -> None:
             nonlocal sent, failure
-            if sent or str(request.url) != self.endpoint or request.method != "POST":
+            if (
+                sent
+                or str(request.url) != self.target.endpoint + self.path
+                or request.method != "POST"
+                or json.loads(request.content).get("model") != self.selection.model
+            ):
                 raise ProviderFailure()
             # Both SDKs can read ambient OpenAI account metadata.
             request.headers.pop("OpenAI-Organization", None)
@@ -118,7 +178,7 @@ class ProviderCall(ABC):
             if request.headers.get("authorization") != f"Bearer {key}" or any(
                 s.encode() in request.content
                 or (s != key and any(s in v for v in request.headers.values()))
-                for s in secrets
+                for s in sensitive
             ):
                 raise ProviderFailure()
             # Include the output schema and headroom for provider framing.
@@ -129,34 +189,37 @@ class ProviderCall(ABC):
                 failure = "Provider input budget exceeded"
                 raise ProviderFailure()
             if development():
-                self.captures["prompt"] = capture(request.content, secrets)
+                self.captures["prompt"] = capture(request.content, sensitive)
             sent = True
 
         async def after(response: httpx2.Response) -> None:
             nonlocal failure
             if response.status_code != 200:
                 failure = f"Provider returned HTTP {response.status_code}"
-                if response.status_code == 400:
+                if response.status_code in (400, 422):
                     await response.aread()
                     error = response.json().get("error") or {}
                     if error.get("code") == "context_length_exceeded":
-                        failure = "Provider context window exceeded (HTTP 400)"
+                        failure = f"Provider context window exceeded (HTTP {response.status_code})"
                     elif error.get("code") in (
                         "invalid_json_schema",
                         "invalid_function_parameters",
-                    ) or str(error.get("param")).startswith(("tools", "text.format")):
+                        "unsupported_response_format",
+                    ) or str(error.get("param")).startswith(
+                        ("tools", "text.format", "response_format")
+                    ):
                         kind = (
                             "tool"
                             if self.selection.protocol == "beta-strict"
                             else "output"
                         )
-                        failure = f"Provider rejected the {kind} schema (HTTP 400)"
+                        failure = f"Provider rejected the {kind} schema (HTTP {response.status_code})"
                 raise ProviderFailure()
             raw = await response.aread()
-            if any(s.encode() in raw for s in secrets):
+            if any(s.encode() in raw for s in sensitive):
                 raise ProviderFailure()
             if development():
-                self.captures["response"] = capture(raw, secrets)
+                self.captures["response"] = capture(raw, sensitive)
             problem = self.check_response(response, output.__name__)
             if problem:
                 failure = problem
@@ -193,7 +256,7 @@ class ProviderCall(ABC):
                     usage_limits=limits,
                 )
                 encoded = result.output.model_dump_json()
-                if self.usage is None or any(s in encoded for s in secrets):
+                if self.usage is None or any(s in encoded for s in sensitive):
                     raise ProviderFailure()
                 return result.output
         except RejectedOutput:

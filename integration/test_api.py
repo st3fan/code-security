@@ -1,7 +1,9 @@
-"""Exercise the read-only HTTP boundary against a disposable MongoDB database."""
+"""Exercise the local HTTP boundary against a disposable MongoDB database."""
 
+import asyncio
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -9,6 +11,7 @@ import pytest_asyncio
 from httpx2 import ASGITransport, AsyncClient
 from pydantic import TypeAdapter
 
+from codesec import catalog
 from codesec.api import Review, app, database
 from codesec.domain import Repository, Scan, ScanConfig, ScanRef, ScanRequest
 from codesec.fixtures import REQUEST
@@ -55,16 +58,100 @@ async def test_read_only_origin_and_static_files(client: AsyncClient) -> None:
         assert (await client.request(method, path)).status_code == 405
 
 
+async def test_seed_only_an_empty_catalog(db: Database, tmp_path: Path) -> None:
+    invalid = tmp_path / "invalid.json"
+    invalid.write_text(
+        catalog.DEFAULTS.read_text().rstrip()[:-1] + ', {"name":"incomplete"}]'
+    )
+    with pytest.raises(ValueError):
+        await catalog.initialize(db, invalid)
+    assert await db.providers.count_documents({}) == 0
+    await asyncio.gather(*(catalog.initialize(db) for _ in range(3)))
+    rows = {p["name"]: p async for p in db.providers.find()}
+    assert len(rows) == 4
+    assert rows["DeepSeek"]["models"] == [
+        {"id": "deepseek-flash"},
+        {"id": "deepseek-v4-pro"},
+    ]
+    assert rows["Homelab"]["source"] == "dynamic" and not rows["Homelab"]["models"]
+    await db.providers.delete_many({"source": "static"})
+    await catalog.initialize(db, invalid)
+    assert await db.providers.count_documents({}) == 1
+    await db.providers.delete_many({})
+    await catalog.initialize(db)
+    assert await db.providers.count_documents({}) == 4
+
+
+async def test_provider_crud(
+    db: Database, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await catalog.initialize(db)
+    path = "/v1/providers"
+    headers = {"Origin": "http://127.0.0.1:8080"}
+    record = {
+        "name": "Another",
+        "endpoint": "https://example.org/v1",
+        "tokenEnv": "LLM_API_KEY_OTHER",
+        "source": "static",
+        "flavour": "openai",
+        "models": [{"id": "gpt-6.2-sol"}],
+    }
+    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "hello-web")
+    monkeypatch.setenv("CODESEC_DEVELOPMENT", "1")
+    monkeypatch.delenv("CODESEC_EDIT_MODELS", raising=False)
+    assert not (await client.get(path)).json()["editable"]
+    assert (await client.post(path, headers=headers, json=record)).status_code == 405
+    monkeypatch.setenv("CODESEC_EDIT_MODELS", "1")
+    monkeypatch.delenv("CODESEC_MANUAL_PROJECTS")
+    assert (await client.post(path, json=record)).status_code == 403
+    assert (
+        await client.post(path, headers={"Origin": "https://other.test"}, json=record)
+    ).status_code == 403
+    for invalid in (
+        {"models": ["bare"]},
+        {"models": [{}]},
+        {"models": [{"id": "X"}, {"id": "X"}]},
+        {"source": "dynamic"},
+        {"endpoint": "https://user:do-not-echo@example.org"},
+        {"token": "do-not-echo"},
+    ):
+        result = await client.post(path, headers=headers, json=record | invalid)
+        assert result.status_code == 422 and "do-not-echo" not in result.text
+    added = await client.post(path, headers=headers, json=record)
+    assert added.status_code == 201 and added.json()["problem"]
+    assert (
+        await client.post(path, headers=headers, json=record | {"name": "another"})
+    ).status_code == 409
+    item = added.json()
+    url = f"{path}/{item['id']}"
+    match = headers | {"If-Match": f'"{item["revision"]}"'}
+    updated = await client.put(
+        url, headers=match, json=record | {"models": [{"id": "one"}, {"id": "two"}]}
+    )
+    assert updated.status_code == 200 and updated.json()["id"] == item["id"]
+    assert (await client.delete(url, headers=match)).status_code == 412
+    assert (await client.put(url, headers=match, json=record)).status_code == 412
+    await catalog.initialize(db)
+    providers = (await client.get(path)).json()
+    assert providers["editable"] and updated.json() in providers["providers"]
+    match["If-Match"] = f'"{updated.json()["revision"]}"'
+    assert (await client.delete(url, headers=match)).status_code == 204
+    assert await db.providers.count_documents({}) == 4
+
+
 async def test_manual_run_boundary(
     db: Database, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    await catalog.initialize(db)
+    choices = (await client.get("/v1/providers")).json()["providers"]
+    sol = next(p for p in choices if p["name"] == "OpenAI")
     path = "/v1/projects/hello-web/runs"
     headers = {
         "Origin": "http://127.0.0.1:8080",
         "Idempotency-Key": str(uuid4()),
-        "If-Match": '"gpt-6.2-sol"',
+        "If-Match": f'"{sol["revision"]}"',
     }
-    full = {"scope": "full"}
+    full = {"scope": "full", "providerId": sol["id"], "model": "gpt-6.2-sol"}
     monkeypatch.setenv("CODESEC_DEVELOPMENT", "1")
     monkeypatch.delenv("CODESEC_MANUAL_PROJECTS", raising=False)
     assert (await client.post(path, headers=headers, json=full)).status_code == 405
@@ -72,11 +159,7 @@ async def test_manual_run_boundary(
     monkeypatch.setenv("LLM_PROVIDER", "OPENAI")
     monkeypatch.setenv("LLM_MODEL_OPENAI", "gpt-6.2-sol")
     options = (await client.get("/v1/projects")).json()
-    assert options[0]["manual"] == {
-        "enabled": True,
-        "provider": "openai",
-        "model": "gpt-6.2-sol",
-    }
+    assert options[0]["manual"] == {"enabled": True}
     assert not options[1]["manual"]["enabled"]
     assert (await client.post(path, json=full)).status_code == 403
     for invalid in (
@@ -100,10 +183,21 @@ async def test_manual_run_boundary(
             path, headers=headers | {"If-Match": '"deepseek-flash"'}, json=full
         )
     ).status_code == 412
+    for provider, model in (
+        (sol, "other"),
+        (next(p for p in choices if p["name"] == "Kimi"), "kimi-k3.2-flash"),
+    ):
+        response = await client.post(
+            path,
+            headers=headers | {"If-Match": f'"{provider["revision"]}"'},
+            json=full | {"providerId": provider["id"], "model": model},
+        )
+        assert response.status_code == 412
     for invalid in (
-        {"scope": "changed"},
+        full | {"scope": "changed"},
         full | {"ref": "main"},
-        full | {"model": "other"},
+        full | {"endpoint": "https://other.test"},
+        {"scope": "full"},
         full | {"engine": "other"},
         full | {"engine": {"id": "conversation-v4", "build": "2"}},
         full | {"engine": None},

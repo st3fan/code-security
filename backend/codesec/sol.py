@@ -1,19 +1,14 @@
 """OpenAI Sol via stateless Responses with a strict native JSON schema."""
 
-from dataclasses import replace
-
 import httpx2
 from pydantic_ai import NativeOutput
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.providers.openai import OpenAIProvider
 
-from codesec.domain import OPENAI_SOL, ScanValue
+from codesec.domain import OPENAI_SOL, TRUSTED_TARGETS, ScanValue
 from codesec.pricing import sol_usage
-from codesec.projects import ProviderFailure
-from codesec.provider import ProviderCall, stage_schema
-
-ORIGIN = "https://api.openai.com/v1"
+from codesec.provider import ProviderCall, native_schema
 
 
 class _StageModel(OpenAIResponsesModel):
@@ -24,33 +19,25 @@ class _StageModel(OpenAIResponsesModel):
     def customize_request_parameters(
         self, model_request_parameters: ModelRequestParameters
     ) -> ModelRequestParameters:
-        params = model_request_parameters
-        output = params.output_object
-        if (
-            not output
-            or not output.strict
-            or params.output_tools
-            or params.function_tools
-            or params.native_tools
-        ):
-            raise ProviderFailure("Expected a strict output schema without tools")
-        # Close the dynamic maps before the SDK enforces strict object schemas.
-        schema = stage_schema(output.json_schema, self.ids)
         return super().customize_request_parameters(
-            replace(params, output_object=replace(output, json_schema=schema))
+            native_schema(model_request_parameters, self.ids)
         )
 
 
 class SolCall(ProviderCall):
-    selection = OPENAI_SOL
-    endpoint = ORIGIN + "/responses"
-    base_url = ORIGIN
+    default_selection = OPENAI_SOL
+    protocol = OPENAI_SOL.protocol
+    path = "/responses"
+    base_url = TRUSTED_TARGETS[OPENAI_SOL.provider].endpoint
+    endpoint = base_url + path
     read_timeout = 300
 
     def configure[T: ScanValue](
         self, http: httpx2.AsyncClient, key: str, ids: list[str], output: type[T]
     ) -> tuple[OpenAIResponsesModel, OpenAIResponsesModelSettings, NativeOutput[T]]:
-        provider = OpenAIProvider(api_key=key, base_url=ORIGIN, http_client=http)
+        provider = OpenAIProvider(
+            api_key=key, base_url=self.target.endpoint, http_client=http
+        )
         provider.client.max_retries = 0
         return (
             _StageModel(provider, ids),

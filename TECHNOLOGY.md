@@ -20,7 +20,9 @@ Run Code Security from a Git checkout. Keep the MVP project list and schedule de
 
 Serve a read-only UI by default with FastAPI, Uvicorn and plain HTML, CSS and JavaScript. Bind to loopback only. Show projects, run history, progress, coverage gaps and observations with their evidence. Open each review at its executive summary. Link the recommendations, supporting chapters and checks even when the review has no findings. The MVP has no accounts, authentication, project administration or triage actions.
 
-The only development exception is a same-origin request for one full review of an explicitly enabled project. Confirm remote processing and charges before submission. Resolve the latest default-branch commit at confirmation, then freeze the plan for the run. Keep this permission separate from DEBUG and keep model credentials in the worker.
+Allow two same-origin development actions by explicit, independent opt-in: editing the model catalog and requesting one full review of an enabled project. DEBUG grants neither permission. Confirm remote processing and charges before submission. Resolve the latest default-branch commit at confirmation, then freeze the plan, including the provider, endpoint, protocol and exact model ID.
+
+Store provider settings and static model IDs in MongoDB. Seed only an empty catalog at startup. Keep credentials in the worker. Catalog edits cannot authorize new credential destinations. For both discovery and inference the worker must verify the provider, HTTPS endpoint and token variable against trusted configuration and refuse redirects. Discovery sends no source code.
 
 ## Workflows and scheduling
 

@@ -9,15 +9,18 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 from pymongo import AsyncMongoClient
-from pymongo.errors import PyMongoError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 from starlette.middleware.base import RequestResponseEndpoint
 
+from codesec import catalog
 from codesec.debug import Capture, Part, capture_key, development
-from codesec.domain import Identifier, Scan, ScanRef, ScanValue
+from codesec.discovery import discover
+from codesec.domain import HostedModel, Identifier, Scan, ScanRef, ScanValue
 from codesec.manual import (
     EngineConflict,
     ManualEngine,
@@ -29,7 +32,6 @@ from codesec.projects import (
     AttemptLog,
     Execution,
     ProviderFailure,
-    development_model,
     execution,
 )
 from codesec.projects import projects as configured_projects
@@ -46,13 +48,13 @@ if preview := os.environ.get("CODESEC_PREVIEW_ORIGIN"):
 
 class ManualRun(ScanValue):
     enabled: bool
-    provider: str
-    model: str
 
 
 class FullReview(ScanValue):
     scope: Literal["full"]
     engine: ManualEngine = "fixed-v4"
+    provider_id: Identifier
+    model: HostedModel
 
 
 class Project(ScanValue):
@@ -92,6 +94,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         app.state.database = mongo[
             os.environ.get("CODESEC_DATABASE", "codesec_example")
         ]
+        await catalog.initialize(app.state.database)
         yield
 
 
@@ -107,6 +110,14 @@ def database(request: Request) -> Database:
 DB = Annotated[Database, Depends(database)]
 
 
+def editable() -> bool:
+    return os.getenv("CODESEC_EDIT_MODELS") == "1"
+
+
+def discovery_enabled() -> bool:
+    return editable() or bool(manual_projects())
+
+
 @app.middleware("http")
 async def local_only(request: Request, call_next: RequestResponseEndpoint) -> Response:
     host = request.headers.get("host")
@@ -115,16 +126,27 @@ async def local_only(request: Request, call_next: RequestResponseEndpoint) -> Re
         urlsplit(url).netloc == host and origin in (None, url) for url in ORIGINS
     ):
         return Response(status_code=403)
-    if request.method == "POST" and manual_projects():
+    if request.method not in ("GET", "HEAD"):
+        path = request.url.path
+        if path.startswith("/v1/providers/") and path.endswith("/discover"):
+            allowed = discovery_enabled() and request.method == "POST"
+        elif path.startswith("/v1/providers"):
+            allowed = editable() and request.method in ("POST", "PUT", "DELETE")
+        else:
+            allowed = request.method == "POST" and bool(manual_projects())
+        if not allowed:
+            return Response(status_code=405, headers={"Allow": "GET, HEAD"})
         if (
             not origin
             or request.headers.get("sec-fetch-site", "same-origin") != "same-origin"
         ):
             return Response(status_code=403)
-        if request.headers.get("content-type", "").split(";")[0] != "application/json":
+        if (
+            request.method != "DELETE"
+            and request.headers.get("content-type", "").split(";")[0]
+            != "application/json"
+        ):
             return Response(status_code=415)
-    elif request.method not in ("GET", "HEAD"):
-        return Response(status_code=405, headers={"Allow": "GET, HEAD"})
     response = await call_next(request)
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'"
@@ -132,6 +154,31 @@ async def local_only(request: Request, call_next: RequestResponseEndpoint) -> Re
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Cache-Control"] = "no-store"
     return response
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(
+    request: Request, error: RequestValidationError
+) -> JSONResponse:
+    # Never echo submitted values, including credentials pasted into the wrong field.
+    first = error.errors()[0]
+    field = ".".join(str(item) for item in first["loc"][1:]) or "Request"
+    return JSONResponse({"detail": f"{field}: {first['msg']}"}, status_code=422)
+
+
+@app.exception_handler(catalog.CatalogChanged)
+async def stale(request: Request, error: catalog.CatalogChanged) -> JSONResponse:
+    return JSONResponse(
+        {"detail": "The provider or model changed. Reload before continuing."},
+        status_code=412,
+    )
+
+
+@app.exception_handler(DuplicateKeyError)
+async def duplicate(request: Request, error: DuplicateKeyError) -> JSONResponse:
+    return JSONResponse(
+        {"detail": "A provider with this name already exists."}, status_code=409
+    )
 
 
 @app.exception_handler(PyMongoError)
@@ -149,24 +196,70 @@ async def inconsistent(request: Request, error: ValueError) -> JSONResponse:
     )
 
 
+@app.get("/v1/providers")
+async def providers(db: DB) -> Record:
+    entries = [catalog.saved(row).view() async for row in db.providers.find()]
+    return {
+        "editable": editable(),
+        "discoveryEnabled": discovery_enabled(),
+        "providers": entries,
+    }
+
+
+@app.post("/v1/providers", status_code=201)
+async def add_provider(body: catalog.Provider, db: DB) -> Record:
+    row = catalog.record(body)
+    await db.providers.insert_one(row)
+    return catalog.saved(row).view()
+
+
+def revision(if_match: Annotated[str, Header()]) -> str:
+    if not (if_match.startswith('"') and if_match.endswith('"')):
+        raise catalog.CatalogChanged
+    return if_match[1:-1]
+
+
+Revision = Annotated[str, Depends(revision)]
+
+
+@app.put("/v1/providers/{provider_id}")
+async def edit_provider(
+    provider_id: Identifier, body: catalog.Provider, db: DB, version: Revision
+) -> Record:
+    row = catalog.record(body, provider_id)
+    result = await db.providers.replace_one(
+        {"_id": provider_id, "revision": version}, row
+    )
+    if not result.matched_count:
+        raise catalog.CatalogChanged
+    return catalog.saved(row).view()
+
+
+@app.delete("/v1/providers/{provider_id}", status_code=204)
+async def remove_provider(provider_id: Identifier, db: DB, version: Revision) -> None:
+    result = await db.providers.delete_one({"_id": provider_id, "revision": version})
+    if not result.deleted_count:
+        raise catalog.CatalogChanged
+
+
+@app.post("/v1/providers/{provider_id}/discover")
+async def discover_models(provider_id: Identifier, db: DB, version: Revision) -> Record:
+    provider = await catalog.current(db, provider_id, version)
+    try:
+        models = await discover(db, provider)
+    except ProviderFailure as exc:
+        raise HTTPException(503, str(exc)) from None
+    return {"models": models, "unavailable": provider.unavailable(models)}
+
+
 @app.get("/v1/projects")
 async def projects() -> list[Project]:
     enabled = manual_projects()
-    try:
-        selection = development_model() if enabled else None
-    except ProviderFailure:
-        selection = None
     return [
         Project(
             id=key,
             repository=name,
-            manual=ManualRun(
-                enabled=key in enabled,
-                provider=selection.provider,
-                model=selection.model,
-            )
-            if selection
-            else None,
+            manual=ManualRun(enabled=key in enabled) if enabled else None,
         )
         for key, name in configured_projects().items()
     ]
@@ -179,20 +272,26 @@ async def new_run(
     db: DB,
     response: Response,
     idempotency_key: Annotated[UUID, Header()],
-    if_match: Annotated[str, Header()],
+    version: Revision,
 ) -> Scan:
     if project not in manual_projects():
         raise HTTPException(403, "Manual runs are not enabled for this project.")
     try:
-        if if_match != f'"{development_model().model}"':
-            raise HTTPException(412, "The model changed. Reload before starting a run.")
-        scan = await enqueue(db, project, idempotency_key, body.engine)
+        scan = await enqueue(
+            db,
+            project,
+            idempotency_key,
+            body.engine,
+            body.provider_id,
+            version,
+            body.model,
+        )
     except EngineConflict:
         raise HTTPException(
             409, "Another run took precedence. Reload to check its progress."
         ) from None
-    except ProviderFailure:
-        raise HTTPException(503, "Check the configured review model.") from None
+    except ProviderFailure as exc:
+        raise HTTPException(503, str(exc)) from None
     except PreparationError:
         raise HTTPException(
             502, "Could not prepare the latest commit from GitHub. No run started."
