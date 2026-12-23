@@ -12,7 +12,6 @@ import httpx2
 
 from codesec.citations import ReadContext
 from codesec.domain import OPENAI_SOL, Identifier, ScanRef, ScanValue
-from codesec.hosted import _generate
 from codesec.inference import HostedCall, outbound
 from codesec.inventory import inventory
 from codesec.projects import (
@@ -34,6 +33,7 @@ from codesec.review import (
     assemble_assessment,
 )
 from codesec.snapshot import MAX_BYTES, Snapshot
+from codesec.stages import FIXED_ENGINE
 from examples.evaluation import pilot
 from examples.evaluation.live_readers import STAGED_TASK, Reader
 from examples.evaluation.paired import UsageSummary, usage
@@ -275,7 +275,11 @@ class Review:
                 answer = None
                 try:
                     async with asyncio.timeout(MAIN.seconds):
-                        answer = await _generate(stage, previous, call)
+                        answer = await FIXED_ENGINE.advance(
+                            stage,
+                            call.source if stage == "assess" else previous,
+                            call.infer,
+                        )
                 finally:
                     self.record(
                         Attempt(

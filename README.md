@@ -138,6 +138,12 @@ This runs all five stages and [reconciles the proposals](backend/codesec/report.
 
 The result is **partial**. The checklist covers column order, but five chapters lack evidence. The report can pass structure, integrity and completeness checks because it accounts for these gaps. These checks compare structured records. They cannot detect a concern expressed only in prose or verify the model's judgment. To repeat the checks without inference, pass the original `Assessment` and saved `ReportProposal` to `reconcile`.
 
+## Swap the full review engine offline
+
+Run `uv run --locked --offline python -m examples.engine`. Both engines start with the same synthetic snapshot and assessment. Fixed V4 makes five proposals and documents one action. The two-step fixture goes straight from assessment to report, explicitly deferring the concern until test results are available. Both produce 15 reconciled records, including the missing deployment evidence.
+
+The [engine contract](backend/codesec/review_contract.py) pairs each step with a typed input and a host-supplied inference callback. The host saves the assessment separately and checks the final proposal against it. The example proves interchangeability, not review quality. The fixture is never installed for live use.
+
 ## Swap the assessment strategy offline
 
 ```sh

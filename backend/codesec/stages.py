@@ -12,7 +12,6 @@ from temporalio.common import RetryPolicy
 
 from codesec.assessment import FIXED_V4, AssessmentStrategy
 from codesec.domain import ScanValue
-from codesec.inference import HostedCall
 from codesec.review import (
     Assessment,
     AssessmentDraft,
@@ -30,9 +29,10 @@ from codesec.review import (
     canonical_set,
     check_json_keys,
 )
+from codesec.review_contract import EnginePin, Infer, ReviewEngine, Stage, step
 from codesec.scripted import MODELS
 
-type StageModel = TestModel | FunctionModel | HostedCall
+type StageModel = TestModel | FunctionModel | Infer
 
 SCRIPTED_INPUT_BYTES = 65536
 SCRIPTED_REQUESTS = 1
@@ -83,12 +83,16 @@ async def _propose[T: ScanValue](
     task: str,
     output: type[T],
 ) -> T:
-    if source.request.config.provider != "fixture":
-        if not isinstance(model, HostedCall):
-            raise TypeError("Hosted reviews cannot use scripted responses")
-        return await model.generate(agent, inputs, task, output)
     if not isinstance(model, (TestModel, FunctionModel)):
-        raise TypeError("This runner requires an explicit scripted model")
+        return await model(inputs, task, output)
+    if source.request.config.provider != "fixture":
+        raise TypeError("Hosted reviews cannot use scripted responses")
+    return await scripted_call(model, inputs, task, output)
+
+
+async def scripted_call[T: ScanValue](
+    model: TestModel | FunctionModel, inputs: ScanValue, task: str, output: type[T]
+) -> T:
     data = inputs.model_dump_json()
     if len(data.encode()) > SCRIPTED_INPUT_BYTES:
         raise ValueError("Stage input exceeds 64 KiB; refusing to truncate evidence")
@@ -102,6 +106,13 @@ async def _propose[T: ScanValue](
         ),
     )
     return result.output
+
+
+def scripted_inference(stage: Stage, *, model: TestModel | None = None) -> Infer:
+    async def infer[T: ScanValue](inputs: ScanValue, task: str, output: type[T]) -> T:
+        return await scripted_call(model or MODELS[stage], inputs, task, output)
+
+    return infer
 
 
 async def assess(
@@ -184,8 +195,17 @@ async def report(consolidated: Consolidated, model: StageModel) -> ReportProposa
     return draft.bind(consolidated)
 
 
+FIXED_ENGINE = ReviewEngine(
+    EnginePin(id="fixed-v4", build="1", contract=1),
+    (
+        step("assess", ReviewInput, assess),
+        step("observe", Assessment, observe),
+        step("classify", Observations, classify),
+        step("consolidate", Classified, consolidate),
+        step("report", Consolidated, report),
+    ),
+)
+
+
 async def propose(assessment: Assessment) -> ReportProposal:
-    observations = await observe(assessment, MODELS["observe"])
-    classified = await classify(observations, MODELS["classify"])
-    grouped = await consolidate(classified, MODELS["consolidate"])
-    return await report(grouped, MODELS["report"])
+    return await FIXED_ENGINE.finish(assessment, scripted_inference)
