@@ -169,6 +169,21 @@ Read support alongside omissions. The stand-in supports all five claims it makes
 
 Each [recording](examples/evaluation/exports-v1.json) maps a case ID and strategy revision to SHA-256 digests of the input and each simulated call (instructions, input JSON and scripted reply, separated by NUL). Missing, mismatched or unused steps stop replay. To revise the fixtures, update the cases and revision, review the answer key separately and use `uv run --locked --offline python -m examples.evaluation.record` to print candidate digests for a new recording. Keep the previous recording and results.
 
+### Compare fixed, staged and on-demand reading
+
+```sh
+uv run --locked --offline python -m examples.evaluation --readers --json readers.json
+```
+
+The [reader comparison](examples/evaluation/readers.py) reuses the six cases, pinned prompt revision, scripted model profile, limits, disabled knowledge base, downstream replies and scoring above. Read the results in two steps:
+
+1. **B versus A tests staging.** A replays the original fixed assessment, including deliberate mistakes. B reads the same bundle by component. The [script](examples/evaluation/staged.py) records each outcome and updates one question across the policy, example configuration and test chapters. Production settings and test results remain unknown.
+2. **C versus B tests delivery.** C runs the same script with a [bounded read callback](examples/evaluation/interactive.py) instead of the bundle. When the example enables email, the script checks the README again. B already has it. C requests it twice, so the host records four deliveries but only three distinct lines. Only delivered evidence IDs can appear in the assessment.
+
+All five finished cases tie between B and C. Both retain A's eleven supported facts and recover four more. The sixth case finishes the assessment but stops before observation, so it earns no report score. Coverage stays partial even when all available text was supplied. The JSON includes the synthetic excerpts, read attempts, delivered ranges, notes, exclusions, gaps and paired changes. `localSeconds` measures local preparation and replay after freezing the shared pool. It varies between runs.
+
+B and C construct drafts directly in Python. Only A uses a simulated model call for assessment. No arm uses a live model. **The scores and timings do not establish a quality or cost advantage.** That requires a separately approved, blinded comparison. Hosted reviews still use the fixed strategy. For a new fixture revision, `python -m examples.evaluation.record --readers` prints candidate [recordings](examples/evaluation/readers-v1.json) for B and C, including a digest of the ordered notes.
+
 ## Save a synthetic scan and follow its links
 
 The [MongoDB example](examples/mongo_scan.py) calls the [async storage functions](backend/codesec/storage.py) directly. Start only MongoDB, then write a new scan to the local `codesec_example` database. No Temporal worker or model is needed.

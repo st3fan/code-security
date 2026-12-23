@@ -57,6 +57,9 @@ class Grade(ScanValue):
     unsupported: tuple[str, ...]
     contradicted: tuple[str, ...]
 
+    def supported_facts(self, case_id: str) -> set[str]:
+        return set(EXPECTED[case_id]).difference(self.omitted, self.unsupported)
+
 
 def _action(case_id: str, proposal: ReportProposal) -> bool:
     observations = proposal.consolidated.classified.observations

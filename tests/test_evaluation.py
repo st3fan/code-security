@@ -3,13 +3,20 @@ from dataclasses import replace
 from hashlib import sha256
 
 import pytest
+from pydantic import ValidationError
 
 from codesec.assessment import FIXED_V4
+from codesec.reader import Limits
+from codesec.scripted import MODELS
+from codesec.stages import assess
 from examples.assessment import STAND_IN
 from examples.evaluation import Comparison, compare
-from examples.evaluation.cases import CASES, source_for
+from examples.evaluation.cases import CASES, source_for, tree_for
+from examples.evaluation.interactive import FixtureReader
+from examples.evaluation.readers import A, B, C, change, compare_readers
 from examples.evaluation.replay import recordings, replay, scripted_trial
 from examples.evaluation.scoring import Count, grade
+from examples.evaluation.staged import fixed_notes, staged
 
 pytestmark = pytest.mark.asyncio
 
@@ -137,3 +144,98 @@ async def test_bad_replay_cannot_fall_back_to_inference() -> None:
         await replay(case, source, FIXED_V4, {**steps, "classify": steps["observe"]})
     with pytest.raises(ValueError, match="Unused replay steps"):
         await replay(case, source, FIXED_V4, {**steps, "extra": steps["report"]})
+
+
+async def test_readers_separate_delivery_from_completed_work() -> None:
+    comparison = await compare_readers()
+    assert "offline-sentinel" not in comparison.model_dump_json()
+    assert comparison.totals[A] == (await compare()).totals[FIXED_V4.id]
+    assert comparison.totals[B] == comparison.totals[C]
+    assert comparison.totals[B]["supported"] == Count(numerator=15, denominator=15)
+    assert comparison.totals[B]["uncertainty"] == Count(numerator=10, denominator=10)
+    for name, case in comparison.cases.items():
+        a, b, c = (case.runs[key] for key in (A, B, C))
+        assert a.deliveries == b.deliveries
+        assert a.evidence == b.evidence
+        assert {e.id: e for e in c.evidence} == {e.id: e for e in a.evidence}
+        assert not a.on_demand_attempts and not b.on_demand_attempts
+        assert c.on_demand_attempts == tuple(s.path for s in c.deliveries)
+        assert b.notes == c.notes and b.grade == c.grade
+        assert a.simulated_calls == ("assess", *b.simulated_calls)
+        assert b.simulated_calls == c.simulated_calls
+        assert [len(n.open_question.support) for n in c.notes] == [1, 2, 2, 3]
+        assert c.notes[2].outcome == "unknown" and c.notes[2].claim is None
+        for run in (a, b, c):
+            assert run.local_seconds >= 0
+            assert run.coverage.available_lines == run.coverage.supplied_lines == 3
+            assert run.coverage.finished == 1 and not run.coverage.complete
+            assert run.missing == ("production.toml: unavailable",)
+            assert run.coverage.paths == a.coverage.paths
+            if name == "interrupted":
+                assert run.last_completed == "assess" and run.grade is None
+                assert case.staging is case.interactive is None
+            else:
+                assert (
+                    run.last_completed == "reconcile"
+                    and run.report_outcome == "partial"
+                )
+                assert case.interactive and len(case.interactive.retained) == 3
+                assert (
+                    case.staging
+                    and not case.staging.lost
+                    and not case.staging.regressed
+                )
+        if name != "conflict":
+            assert len(c.deliveries) == 3
+
+    conflict = comparison.cases["conflict"]
+    assert [s.path for s in conflict.runs[C].deliveries] == [
+        "README.md",
+        "export.example.toml",
+        "README.md",
+        "test_exports.py",
+    ]
+    assert conflict.staging and conflict.staging.gained == ("example-on",)
+    reverse = change("conflict", conflict.runs[B], conflict.runs[A])
+    assert reverse and reverse.lost == ("example-on",)
+    assert "contradictions" in reverse.regressed and "omissions" in reverse.regressed
+    empty = comparison.cases["empty"].runs[C]
+    assert empty.notes[-1].outcome == "omission-checked"
+    assert empty.exclusions[0].register_id == "REG-001"
+    assert empty.exclusions[0].disposition == "insufficient-evidence"
+
+
+async def test_on_demand_can_only_cite_delivered_approved_text() -> None:
+    case = CASES[0]
+    approved = await source_for(case)
+    reader = FixtureReader(tree_for(case), approved, Limits(calls=5))
+    for path in ("../README.md", "production.toml", "other.txt"):
+        with pytest.raises(ValueError, match="Outside the approved fixture"):
+            await reader.read(path)
+    first = await reader.read("README.md")
+    assert await reader.read("README.md") == first
+    with pytest.raises(ValueError, match="budget exhausted"):
+        await reader.read("test_exports.py")
+    assert len(reader.attempts) == 5
+    supplied = reader.supplied()
+    assert supplied.evidence == (first,)
+    assert "test_exports.py: unread" in supplied.missing
+    assert "export.example.toml: unread" in supplied.missing
+    # Valid IDs from the full approval must fail against the actual delivery.
+    with pytest.raises(ValidationError, match="only supplied evidence"):
+        await assess(
+            supplied, MODELS["assess"], strategy=staged(C, await fixed_notes(approved))
+        )
+
+
+async def test_reader_rejects_unapproved_paths_and_changed_text() -> None:
+    case, conflict = CASES[:2]
+    approved = await source_for(case)
+    restricted = FixtureReader(tree_for(case), approved, Limits(calls=1))
+    await restricted.read("README.md")
+    reader = FixtureReader(tree_for(case), restricted.supplied())
+    with pytest.raises(ValueError, match="Outside the approved fixture"):
+        await reader.read("test_exports.py")
+    changed = FixtureReader(tree_for(conflict), approved)
+    with pytest.raises(ValueError, match="differs from the approved text"):
+        await changed.read("export.example.toml")

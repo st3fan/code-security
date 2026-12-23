@@ -16,7 +16,8 @@ from codesec.review import (
     Strength,
 )
 from codesec.scripted import ACTION, CHECK, DRAFT, RATING
-from examples.assessment import example_source
+from codesec.snapshot import Snapshot
+from examples.assessment import example_source, example_tree
 
 REVISION = "exports-v1"
 
@@ -39,27 +40,34 @@ class Case:
 GROUPING = ConsolidationDraft(equivalents=(), relationships=(), groups=())
 
 
+def tree_for(case: Case) -> Snapshot:
+    if case.id == "conflict":
+        return example_tree(example="include_email = true")
+    if case.id == "empty":
+        return example_tree(check='assert "email" not in columns')
+    return example_tree()
+
+
 async def source_for(case: Case) -> ReviewInput:
     # The readable case name can give away the mistake being tested.
     run = sha256(f"{REVISION}:{case.id}".encode()).hexdigest()[:16]
-    if case.id == "conflict":
-        return await example_source(run_id=run, example="include_email = true")
-    if case.id == "empty":
-        return await example_source(run_id=run, check='assert "email" not in columns')
-    return await example_source(run_id=run)
+    return await example_source(run_id=run, tree=tree_for(case))
+
+
+LIMITATIONS = (
+    Limitation(chapter="01-project-overview", reason="Export example only."),
+    Limitation(chapter="02-source-inventory", reason="Partial snapshot."),
+    Limitation(chapter="03-security-architecture", reason="No data flows."),
+    Limitation(chapter="05-dependencies", reason="No manifests supplied."),
+    Limitation(chapter="06-deployment", reason="Production settings unknown."),
+    Limitation(chapter="07-test-coverage", reason="No test results supplied."),
+)
 
 
 def _assessment(*claims: Strength) -> AssessmentDraft:
     return AssessmentDraft(
         strengths=claims,
-        limitations=(
-            Limitation(chapter="01-project-overview", reason="Export example only."),
-            Limitation(chapter="02-source-inventory", reason="Partial snapshot."),
-            Limitation(chapter="03-security-architecture", reason="No data flows."),
-            Limitation(chapter="05-dependencies", reason="No manifests supplied."),
-            Limitation(chapter="06-deployment", reason="Production settings unknown."),
-            Limitation(chapter="07-test-coverage", reason="No test results supplied."),
-        ),
+        limitations=LIMITATIONS,
         concerns=DRAFT.concerns,
     )
 

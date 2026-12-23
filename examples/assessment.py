@@ -26,12 +26,11 @@ from codesec.stages import assess, propose
 from examples.inventory import regular
 
 
-async def example_source(
+def example_tree(
     *,
-    run_id: str = "swap",
     check: str = 'assert columns[0] == "order_id"',
     example: str = "include_email = false",
-) -> ReviewInput:
+) -> Snapshot:
     pin = Pin(repository=REQUEST.repository, repository_id=7, tree="b" * 40)
     files = (
         regular("README.md", b"Exports omit email addresses by default.\n"),
@@ -39,12 +38,19 @@ async def example_source(
         regular("export.example.toml", f"{example}\n".encode()),
     )
     unavailable = Entry(path="production.toml", mode="100644", size=20, sha="c" * 40)
-    tree = Snapshot(pin, (*files, File(unavailable, None)))
+    return Snapshot(pin, (*files, File(unavailable, None)))
+
+
+async def example_source(
+    *, run_id: str = "swap", tree: Snapshot | None = None
+) -> ReviewInput:
+    tree = tree or example_tree()
     plan = inventory(tree)
-    scope = Scope(scan=ScanRef(run_id=run_id), reader="assessment", pin=pin)
+    scope = Scope(scan=ScanRef(run_id=run_id), reader="assessment", pin=tree.pin)
     reader = SourceReader(tree, plan, scope)
-    for file in files:
-        await reader.read_lines(file.entry.path, 1, 1)
+    for file in tree.files:
+        if file.data is not None:
+            await reader.read_lines(file.entry.path, 1, 1)
     return verify_citations(
         ReadContext(tree, plan, scope, reader.log),
         REQUEST,
