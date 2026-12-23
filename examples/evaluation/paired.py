@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 from math import ceil
-from typing import Literal
+from typing import Literal, Protocol
 
 from codesec.domain import ScanValue
 from codesec.projects import Usage
@@ -44,9 +44,15 @@ class UsageSummary(ScanValue):
     p95_call_seconds: float | None
 
 
-def usage(
-    calls: Sequence[Call[AssessmentDraft] | Call[Decision] | Attempt],
-) -> UsageSummary:
+class Metered(Protocol):
+    @property
+    def usage(self) -> Usage | None: ...
+
+    @property
+    def seconds(self) -> float: ...
+
+
+def usage(calls: Sequence[Metered]) -> UsageSummary:
     reported = [call.usage for call in calls if call.usage]
     known = len(reported) == len(calls)
     prices = [u.estimate.nanodollars for u in reported if u.estimate]

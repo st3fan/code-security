@@ -4,6 +4,7 @@ import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
@@ -37,10 +38,10 @@ from codesec.snapshot import Pin, Snapshot, snapshot
 from codesec.sol import SolCall
 from codesec.storage import Database, create_scan, load_scan
 from codesec.usage import summarize
-from examples.evaluation import pilot
+from examples.evaluation import live_readers, pilot
 from examples.evaluation.calibration import calibrate, plan
 from examples.evaluation.cases import DOCUMENTED
-from examples.evaluation.judge import RUBRIC
+from examples.evaluation.judge import RECOGNITION, RUBRIC
 from examples.hosted import dispatch, submit, worker
 from examples.inventory import regular
 
@@ -523,12 +524,9 @@ async def test_pilot_pairs_and_blinds_real_sdk_calls(
     assert len(provider.requests) == drafts + checks + labels
 
 
-async def test_private_families_are_frozen_and_scored_separately(
-    tmp_path: Path, provider: Double
-) -> None:
-    cases = tmp_path / "families.json"
-    path = tmp_path / "held-out.json"
-    data = {
+@pytest.fixture
+def families() -> dict[str, list[dict[str, str]]]:
+    return {
         f"private-{i}": [
             {
                 "guide.md": f"Rule {i}",
@@ -539,6 +537,14 @@ async def test_private_families_are_frozen_and_scored_separately(
         ]
         for i in range(10)
     }
+
+
+async def test_private_families_are_frozen_and_scored_separately(
+    tmp_path: Path, provider: Double, families: dict[str, list[dict[str, str]]]
+) -> None:
+    cases = tmp_path / "families.json"
+    path = tmp_path / "held-out.json"
+    data = families
     cases.write_text(json.dumps(data))
     batch, _ = await pilot.prepare(cases)
     path.write_text(batch.model_dump_json(indent=2) + "\n")
@@ -589,6 +595,153 @@ async def test_private_families_are_frozen_and_scored_separately(
         )
         assert group["costs"]["judge"]["calls"] == expected
         assert group["costs"]["shared"]["calls"] == 3
+
+
+async def test_reader_comparison_limits_delivery_and_blinds_both_judgments(
+    tmp_path: Path, provider: Double, families: dict[str, list[dict[str, str]]]
+) -> None:
+    cases = tmp_path / "cases.json"
+    cases.write_text(json.dumps(families))
+    prior, _ = await pilot.prepare(cases)
+    references = live_readers.References(
+        manifest_sha256=sha256(
+            (prior.model_dump_json(indent=2) + "\n").encode()
+        ).hexdigest(),
+        scope="Never transmit this scope",
+        cases={name: "Hidden reference" for name in prior.cases},
+    )
+    notes = tmp_path / "spot-checks.json"
+    notes.write_text(references.model_dump_json())
+    path = tmp_path / "readers.json"
+    batch, _ = await live_readers.prepare(tmp_path)
+    assert batch.cases == prior.cases
+    assert (batch.sol_calls, batch.judge_calls) == (210, 810)
+    assert batch.estimated_max_usd_default_tier == 17.068032
+    assert (
+        batch.fixed.input_tokens,
+        batch.fixed.output_tokens,
+        batch.fixed.seconds,
+    ) == (24576, 4096, 180)
+    path.write_text(batch.model_dump_json(indent=2) + "\n")
+    counter = 0
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        nonlocal counter
+        assert (
+            b"private-" not in request.content
+            and b"Never transmit" not in request.content
+        )
+        body = json.loads(request.content)
+        if request.url.host == "api.openai.com":
+            assert not counter and b"Hidden reference" not in request.content
+            data = json.loads(body["input"][-1]["content"])
+            evidence = data.get("source", data)["evidence"]
+            rule = evidence[0]["excerpt"]
+            limited = len(evidence) < 3
+            if limited:
+                assert b"assert ready" not in request.content
+            if "inventory" in data:
+                assert body["max_output_tokens"] == 512
+                assert data["inventory"]["E3"] == "test.py"
+                if limited and not data["notes"]:
+                    assert len(evidence) == 1 and b"mode=" not in request.content
+                # Always revisit E2, leaving E3 unread in the on-demand arm.
+                provider.outputs = [
+                    {
+                        "observation": "Private scratch note",
+                        "openQuestion": None,
+                        "nextId": "E4" if limited and rule == "Rule 0" else "E2",
+                    }
+                ]
+            else:
+                draft = DOCUMENTED.model_dump(mode="json")
+                draft["strengths"] = draft["strengths"][:1]
+                if "notes" in data:
+                    assert len(data["notes"]) == 2 and body["max_output_tokens"] == 3072
+                    statement = "Short" if limited else "Detailed"
+                    if limited and rule == "Rule 1":
+                        draft["strengths"][0]["evidenceIds"] = ["E3"]
+                else:
+                    assert (
+                        body["max_output_tokens"] == 4096
+                        and body["input"][-1]["content"] in batch.cases.values()
+                    )
+                    statement = "Brief"
+                draft["strengths"][0]["statement"] = f"{statement} {rule}"
+                provider.outputs = [draft]
+        else:
+            counter += 1
+            assert b"Private scratch note" not in request.content
+            item = json.loads(body["messages"][-1]["content"])
+            if "reference" in item:
+                assert body["messages"][0]["content"] == RECOGNITION
+                assert (
+                    set(item) == {"reference", "passages"}
+                    and item["reference"] == "Hidden reference"
+                )
+                text = item["passages"]["P1"]
+                assert DOCUMENTED.concerns[0].concern in item["passages"].values()
+                assert DOCUMENTED.limitations[0].reason in item["passages"].values()
+                match = {"Brief": "missed", "Short": "partial", "Detailed": "direct"}[
+                    text.split()[0]
+                ]
+                quote = "invented" if text == "Short Rule 2" else text
+                provider.outputs = [
+                    {
+                        "verdict": match,
+                        "citations": []
+                        if match == "missed"
+                        else [{"evidenceId": "P1", "quote": quote}],
+                        "explanation": "Blind",
+                    }
+                ]
+            else:
+                assert (
+                    body["messages"][0]["content"] == RUBRIC
+                    and b"Hidden reference" not in request.content
+                )
+                assert set(item) == {"statement", "cited", "assumptions"}
+                provider.outputs = [
+                    {
+                        "verdict": "supported",
+                        "citation": {
+                            "evidenceId": "E1",
+                            "quote": item["cited"][0]["excerpt"],
+                        },
+                        "explanation": "Blind",
+                    }
+                ]
+        return await provider.respond(request)
+
+    transport = httpx2.MockTransport(respond)
+    cases.write_text(json.dumps(families).replace("Rule 0", "Changed"))
+    with pytest.raises(ValueError, match="References"):
+        await live_readers.run(tmp_path, path, transport)
+    cases.write_text(json.dumps(families))
+    notes.write_text(
+        references.model_dump_json().replace("Hidden reference", "Changed")
+    )
+    with pytest.raises(ValueError, match="Plan changed"):
+        await live_readers.run(tmp_path, path, transport)
+    assert not provider.requests
+    notes.write_text(references.model_dump_json())
+    summary = await live_readers.run(tmp_path, path, transport)
+    assert summary.paired_cases == 21 and len(summary.unscored) == 9
+    assert summary.staging == {"missed-to-direct": 21} and summary.on_demand == {
+        "direct-to-partial": 21
+    }
+    assert summary.scores["on-demand"].distinct_lines == 42
+    assert summary.scores["on-demand"].line_deliveries == 105
+    assert summary.scores["staged"].line_deliveries == 189
+    assert summary.scores["fixed"].claims == {"supported": 21}
+    assert summary.costs["on-demand"].calls == 84
+    assert summary.costs["judge"].calls == counter == 168
+    saved = json.loads((tmp_path / "readers.json.results/private.json").read_text())
+    assert saved["families"]["private-2"]["pairedCases"] == 0
+    assert saved["trials"]["private-1-1"]["on-demand"]["problem"]
+    with pytest.raises(FileExistsError):
+        await live_readers.run(tmp_path, path, transport)
+    assert len(provider.requests) == 204 + 168
 
 
 async def test_manual_run_freezes_latest_and_recovers_dispatch(
