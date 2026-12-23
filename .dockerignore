@@ -1,0 +1,14 @@
+*
+!pyproject.toml
+!uv.lock
+!backend/codesec/*.py
+!backend/codesec/models.json
+!examples/hosted.py
+!frontend/*.js
+!frontend/*.html
+!frontend/*.css
+!frontend/*.woff2
+!frontend/*.svg
+!frontend/*.txt
+!frontend/vendor/*.js
+!frontend/vendor/*.txt

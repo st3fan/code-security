@@ -51,7 +51,9 @@ For source-backed inputs, pass the independent `ReadContext` to both `save_asses
 
 ## Open the local review UI
 
-From the checkout, use [uv](https://docs.astral.sh/uv/getting-started/installation/) and Docker Compose to start MongoDB and the reader:
+From the checkout, run `docker compose up --build -d --wait`. [Compose](../compose.yaml) builds one local image for the API and manual worker, then starts them alongside MongoDB and Temporal. The API serves the UI. Check `docker compose ps` for four healthy services and `docker compose logs api worker` for startup errors.
+
+To run the reader on the host instead, stop the full stack with `docker compose down` first. Then use [uv](https://docs.astral.sh/uv/getting-started/installation/) and Docker Compose:
 
 ```sh
 uv sync --locked
@@ -100,9 +102,19 @@ Saving a provider does not authorize a new destination. Only [approved provider,
 
 **Only enable this on a trusted machine.** Anyone who can reach the enabled UI can send the selected projects’ source to the configured provider and incur API charges without an application spending cap. Leave `CODESEC_MANUAL_PROJECTS` unset for read-only operation. DEBUG does not enable runs.
 
-Start MongoDB and Temporal with `docker compose up -d --wait`. In both terminals set `CODESEC_MANUAL_PROJECTS` to a comma-separated list of approved project IDs, for example `hello-web,eero-mcp`. Use the same `CODESEC_DATABASE` in both. The optional public-read `CODESEC_GITHUB_TOKEN` can be used in both processes. Only the worker needs the provider API keys. New UI runs ignore `LLM_PROVIDER`, `LLM_MODEL_*` and `LLM_BASE_URL_*`.
+**With Compose**, load the [selected provider’s API key](#configure-providers-and-models) into your shell environment from a secret manager. For example, use `LLM_API_KEY_OPENAI` for OpenAI. Run this from the checkout to enable just `hello-web`:
 
-1. Start the reader as above and run `uv run --locked python -m examples.hosted manual-worker` in the second terminal.
+```sh
+CODESEC_MANUAL_PROJECTS=hello-web docker compose up --build -d --wait
+```
+
+Compose sets the same project list on the API and worker and passes provider keys only to the worker. Keep keys out of the checkout and avoid sharing `docker compose config` output. After the review finishes, remove the key from your shell and rerun the [default command](../README.md#give-it-a-try) with `CODESEC_MANUAL_PROJECTS` unset to return to read-only mode.
+
+**With host processes**, start [only the backing services](#local-development). In both terminals set `CODESEC_MANUAL_PROJECTS` to a comma-separated list of approved project IDs, for example `hello-web,eero-mcp`. Use the same `CODESEC_DATABASE` in both. The optional public-read `CODESEC_GITHUB_TOKEN` can be used in both processes. Only the worker needs the provider API keys. Start the reader as above and run `uv run --locked python -m examples.hosted manual-worker` in the second terminal.
+
+New UI runs ignore `LLM_PROVIDER`, `LLM_MODEL_*` and `LLM_BASE_URL_*`.
+
+1. Open [Code Security](http://127.0.0.1:8080/) and select an enabled project.
 2. Select **New run** beside **Run history**. Choose a provider and model, then a review engine. **Fixed V4** (the default) uses the same evidence in all five stages. **Conversational** lets the model [choose what to read](#how-the-optional-reading-phase-works) first. It can skip files and make extra paid calls.
 3. Check the repository, destination, exact model ID and cost warning. **Queue run** selects the latest commit on the default branch, even when the catalog lists an older revision. The server verifies the repository identity and prepares the full review using the usual snapshot limits. If preparation fails, it never falls back to the old commit.
 4. Follow **Progress**. The API saves the queued scan, exact plan and request receipt together in MongoDB. **Retry** reuses the same request after a lost response. A second tab with the same provider revision, model and engine opens the outstanding run. A different choice cannot replace it or start a second run. Catalog edits do not change accepted runs.
@@ -384,7 +396,7 @@ The [publication functions](../backend/codesec/publication.py) first save seven 
 To run the same stages durably, start the [local services](#local-development) and the scripted worker in one terminal:
 
 ```sh
-docker compose up -d --wait
+docker compose up -d --wait mongo temporal
 uv run --locked python -m examples.temporal_scan worker
 ```
 
@@ -494,10 +506,10 @@ Open the project in the [review UI](#open-the-local-review-ui) to see the result
 
 ## Local development
 
-From the checkout, start the two backing services with Docker and the Compose plugin. [Compose](../compose.yaml) starts MongoDB and the Temporal development server, including Temporal's own UI. Run the fixture worker and the [review UI](#open-the-local-review-ui) separately.
+For host development, stop the full stack with `docker compose down` before starting just MongoDB and Temporal. Otherwise the containerized API can occupy port 8080 and two manual workers can compete for the same queue. Run the worker and the [review UI](#open-the-local-review-ui) separately.
 
 ```sh
-docker compose up -d --wait
+docker compose up -d --wait mongo temporal
 docker compose ps
 ```
 

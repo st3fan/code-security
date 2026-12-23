@@ -1,5 +1,6 @@
 """Async MongoDB operations for scans and their immutable outputs."""
 
+import os
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Literal
@@ -24,7 +25,10 @@ from codesec.domain import (
 type Record = dict[str, object]
 type Database = AsyncDatabase[Record]
 
-MONGO_URI = "mongodb://127.0.0.1:27017/?replicaSet=rs0&directConnection=true"
+MONGO_URI = os.getenv(
+    "CODESEC_MONGO_URI",
+    "mongodb://127.0.0.1:27017/?replicaSet=rs0&directConnection=true",
+)
 _UTC: CodecOptions[Record] = CodecOptions(tz_aware=True, tzinfo=UTC)
 _VERSION = "1"
 

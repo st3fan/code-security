@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import logging
 import os
+from pathlib import Path
 from uuid import uuid4
 
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
@@ -15,7 +16,7 @@ from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.service import RPCError
 from temporalio.worker import Worker
 
-from codesec.discovery import DiscoveryActivity, manual_queue
+from codesec.discovery import TEMPORAL_ADDRESS, DiscoveryActivity, manual_queue
 from codesec.domain import DEEPSEEK_FLASH, ScanRef
 from codesec.hosted import HostedSteps
 from codesec.hosted_workflow import HostedActivities, HostedScan
@@ -82,10 +83,13 @@ async def dispatch(client: Client, db: Database, queue: str) -> None:
 
 async def manual_worker(client: Client, steps: HostedSteps) -> None:
     queue = manual_queue(steps.db)
+    ready_file = os.getenv("CODESEC_WORKER_READY_FILE")
     async with worker(client, steps, queue):
         while True:
             try:
                 await dispatch(client, steps.db, queue)
+                if ready_file:
+                    Path(ready_file).touch()
             except ConnectionFailure, RPCError, TimeoutError:
                 logging.getLogger(__name__).warning(
                     "Manual dispatch unavailable. Retrying queued runs."
@@ -104,7 +108,7 @@ async def main(command: str, project: str | None) -> None:
         )
         if command in ("worker", "manual-worker"):
             client = await Client.connect(
-                "127.0.0.1:7233", plugins=[PydanticAIPlugin()]
+                TEMPORAL_ADDRESS, plugins=[PydanticAIPlugin()]
             )
             if command == "manual-worker":
                 await manual_worker(client, steps)
@@ -117,7 +121,7 @@ async def main(command: str, project: str | None) -> None:
             result = await steps.run(ScanRef(run_id=uuid4().hex), job)
         else:
             client = await Client.connect(
-                "127.0.0.1:7233", plugins=[PydanticAIPlugin()]
+                TEMPORAL_ADDRESS, plugins=[PydanticAIPlugin()]
             )
             result = await (await submit(client, job)).result()
         print(result.model_dump_json())
