@@ -1,4 +1,5 @@
 import socket
+from collections import Counter
 from dataclasses import replace
 from hashlib import sha256
 from time import perf_counter
@@ -12,6 +13,7 @@ from codesec.scripted import MODELS
 from codesec.stages import assess
 from examples.assessment import STAND_IN
 from examples.evaluation import Comparison, compare
+from examples.evaluation.calibration import plan
 from examples.evaluation.cases import CASES, source_for, tree_for
 from examples.evaluation.checks import Checks, Question, Verdict, check, question
 from examples.evaluation.interactive import FixtureReader
@@ -38,6 +40,30 @@ def offline(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LLM_PROVIDER", "OPENAI")
     for key in ("LLM_API_KEY_OPENAI", "LLM_API_KEY_DEEPSEEK", "CODESEC_GITHUB_TOKEN"):
         monkeypatch.setenv(key, "offline-sentinel")
+
+
+async def test_calibration_plan_freezes_balanced_blind_controls_offline() -> None:
+    manifest = await plan()
+    assert (await plan()).model_dump_json() == manifest.model_dump_json()
+    assert "offline-sentinel" not in manifest.model_dump_json()
+    assert manifest.reviewer_calls == 0 and manifest.judge_model == "deepseek-flash"
+    assert manifest.budget.requests == len(manifest.controls) == 8
+    assert Counter(c.expected for c in manifest.controls.values()) == {
+        "supported": 2,
+        "insufficient": 2,
+        "irrelevant": 2,
+        "contradicted": 2,
+    }
+    for key, item in manifest.controls.items():
+        assert key == sha256(item.sample.model_dump_json().encode()).hexdigest()
+    assert {
+        (c.sample.cited[0].excerpt, c.expected)
+        for c in manifest.controls.values()
+        if c.sample.statement == "The example disables email."
+    } == {
+        ("include_email = false", "supported"),
+        ("include_email = true", "contradicted"),
+    }
 
 
 async def test_paired_replay_is_stable_and_keeps_incomplete_work_visible() -> None:
