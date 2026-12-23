@@ -281,6 +281,34 @@ DeepSeek Flash judges each strength against its citations. In a separate request
 
 Read `staging` (fixed to staged) and `onDemand` (staged to on demand) for changes in recognition on matched cases. Check the individual families too. `distinctLines` counts unique excerpts per case, while `lineDeliveries` counts them again on each request. Invalid drafts, duplicate claims, more than eight strengths or a missing judgment exclude the case from all three scores and produce a nonzero exit. Usage still includes all attempts, with judge costs separate.
 
+### Compare three complete Sol reports with manual OpenCode
+
+The [gateway pilot](examples/evaluation/gateway.py) compares existing defensive controls at [one omlx-gateway commit](https://github.com/st3fan/omlx-gateway/tree/15392743e577298bfee8a47f785a8095bd0e44bb). It never runs project code, starts a hosted scan or contacts a judge. Keep the entire batch outside Git. Before generating any reports, write a private `reference.md` with known behaviors, supporting lines, relationships, omissions and deployment uncertainties. Save the [pinned original prompt](https://raw.githubusercontent.com/st3fan/local-ai-code-review-results/498377af4798a6e926aa5fb108fd5bed5c2db2e1/REVIEW_PROMPT_V4.md) unchanged as `v4.md`.
+
+Use a trusted OpenCode executable (tested with 1.19.6). Planning reads public GitHub files and checks local model resolution and permissions with a placeholder key. It does not test API access or incur inference charges. `--check` needs no network. Use a new directory for each plan and the printed digest for `SHA256`.
+
+```sh
+batch="$HOME/gateway-v1"
+uv run --locked python -m examples.evaluation.gateway "$batch" --plan \
+  "$(command -v opencode)" "$HOME/v4.md" "$HOME/reference.md"
+uv run --locked --offline python -m examples.evaluation.gateway "$batch" --check SHA256
+```
+
+Inspect `plan.json` and agree on the different allowances **before either live step**. All three product readers get the same five Sol stages (262,144 input allowance, 8,192 output tokens per stage) and 30 minutes each. The input check conservatively counts serialized bytes plus headroom. Fixed takes the whole snapshot. Staged adds four component notes. On demand adds up to four file selections and four notes, counting revisits. Only files actually selected reach synthesis and later stages. Notes are leads, never citations. The estimate assumes full allowances at default-tier rates, not an invoice or billing cap.
+
+1. After separate approval, configure [OpenAI](#choose-one-provider-for-all-five-stages) and run `uv run --locked python -m examples.evaluation.gateway "$batch" --approve SHA256` once. The runner randomizes order and saves individual attempts and reports under `product/`. An interruption leaves the directory reserved. No retries or replacements.
+2. Give the operator **only `opencode.zip`**. Follow [START-HERE.md](examples/evaluation/opencode.md) in a fresh session. The handoff includes the approved text, original V4 prompt with read-only output instructions, configuration and session template. OpenCode controls its own request count. Its authoring process, context management and Markdown can differ even with the same model. Record unknown costs as unknown. Keep `report.md` and `session.json` in a private return folder.
+
+```sh
+uv run --locked --offline python -m examples.evaluation.gateway "$batch" --compare "$HOME/returned"
+# After the maintainer downloads a preference or tie from compare.html:
+uv run --locked --offline python -m examples.evaluation.gateway "$batch" --reveal "$HOME/Downloads/preference.json"
+```
+
+Share only `compare.html` with the maintainer. Check it for identifying prose first. Native formatting and participation in the manual run can give away the author. The importer checks document presence, declared counts and read bounds, not the truth of manual citations. Verify those against the pin. A complete report can describe gaps in coverage. Missing or interrupted reports cannot be scored.
+
+After recording the vote, use `private.json` for method names, coverage and cost. Compare the three readers first. Trace differences back to the assessment and notes in the JSONL logs and check the private reference. If on-demand read everything, it did not demonstrate selective reading. Report the four-way preference separately: OpenCode changes more than how the model reads. One pilot does not change the default.
+
 ## Save a synthetic scan and follow its links
 
 The [MongoDB example](examples/mongo_scan.py) calls the [async storage functions](backend/codesec/storage.py) directly. Start only MongoDB, then write a new scan to the local `codesec_example` database. No Temporal worker or model is needed.
