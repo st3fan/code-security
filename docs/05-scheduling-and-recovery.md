@@ -82,7 +82,7 @@ Keep orchestration deterministic. Use [durable agent execution](06-agent-led-sec
 
 ## Recovery tests
 
-**G1 verification pending.** Use [local services](../README.md#local-development), two workers and scripted inference. A failed case blocks release.
+**G1 verification pending.** Use [local services](guide.md#local-development), two workers and scripted inference. A failed case blocks release.
 
 1. Roll back acceptance. Require no run or deadline change. Then stop immediately after commit and before Workflow start. Race two dispatches and require one review under the original ID.
 2. Replace a worker after a recorded model response and during a tool retry. Require no repeat of the completed request. Interrupt an unacknowledged call separately and verify retry limits and budget accounting.

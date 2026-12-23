@@ -274,7 +274,7 @@ Exercise all 19 operations over HTTP. Run the [two-worker recovery tests](05-sch
 
 ## Delivery sequence
 
-The standalone harness supports engine development. The first application milestone includes [both local services](../README.md#local-development), scheduled reviews and the read-only report UI. The later stages add full v1 features.
+The standalone harness supports engine development. The first application milestone includes [both local services](guide.md#local-development), scheduled reviews and the read-only report UI. The later stages add full v1 features.
 
 | Stage | Deliverable | Exit test |
 | :---- | :---- | :---- |

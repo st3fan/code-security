@@ -6,7 +6,7 @@
 
 One Python workspace supports [standalone development](#run-the-engine-from-the-command-line) and hosted operation. The CLI and worker load the same engine and runtime. The browser talks only to the API. A trusted local provider may run on a separate machine.
 
-**First milestone** · Use [standalone tests](11-decisions-and-delivery-plan.md#first-milestone-and-acceptance-tests) to develop the engine offline. The first application uses [local Temporal and MongoDB](../README.md#local-development) for scheduled reviews and a read-only report UI. Manual commands and triage below belong to full v1.
+**First milestone** · Use [standalone tests](11-decisions-and-delivery-plan.md#first-milestone-and-acceptance-tests) to develop the engine offline. The first application uses [local Temporal and MongoDB](guide.md#local-development) for scheduled reviews and a read-only report UI. Manual commands and triage below belong to full v1.
 
 ### Decisions for v1
 
