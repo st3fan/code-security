@@ -144,6 +144,22 @@ Run `uv run --locked --offline python -m examples.engine`. Both engines start wi
 
 The [engine contract](backend/codesec/review_contract.py) pairs each step with a typed input and a host-supplied inference callback. The host saves the assessment separately and checks the final proposal against it. The example proves interchangeability, not review quality. The fixture is never installed for live use.
 
+### Compare the experimental reader offline
+
+Run `uv run --locked --offline python -m examples.evaluation.conversation`. Both engines use the same synthetic export project. The README says exports omit email by default, the example enables email, and the test checks column order. The deployment file is unavailable.
+
+The fixed script deliberately repeats a wrong assumption from the existing `conflict` fixture. The conversational script revisits the README and corrects the assumption. The scorer should find two of three claims supported in the first script and three in the second. Both recommend correcting the example and checking its setting. **The replies are scripted, so these scores test the scorer and the handoff. They do not establish that one engine is better.** The last two fields compare a short summary with a more explicit rewrite of the same saved proposal. No evidence or recommendations change in that comparison.
+
+The JSON records three reads and five calls for fixed V4, versus four reads (one repeated) and thirteen calls for the conversational engine. It measures local scripted call time. Tokens and costs are simulated using four UTF-8 bytes per token for the task, input and output, with uncached default Sol rates. These figures exclude provider framing and schemas. No model service, MongoDB, Temporal or OpenCode is needed.
+
+### How the optional reading phase works
+
+Fixed V4 remains the default, including for the browser button. To select the [experimental engine](backend/codesec/reading.py) in trusted host code, pass `engine=AGENT_ENGINE.route` to `whole_repository_plan` before approval. This requires approval of the entire inventory, including eligible filenames, rather than individual excerpts. The [standalone host](backend/codesec/standalone.py) takes a fresh `ReadingInput` for this engine.
+
+Pydantic AI proposes one action per turn: list eligible files, search for a literal, read a line range or finish. The host executes only these operations on the pinned snapshot. Listings and search hits supply no evidence. Only verified excerpts and the final register go into the five V4 proposals. Unread or partially read files stay visible as gaps. The model has no shell, filesystem, network or project execution tools.
+
+Each source operation uses the reader's per-turn limits. The conversation has at most 16 turns including finish. Capped plans reserve five more calls for V4, so a ten-request plan allows five reading turns. A stalled or interrupted conversation cannot publish. Each acknowledged turn saves its register, result, read ranges and usage together. Treat `hosted_runs.session` and any opt-in debug captures as private review data. The reader resumes from MongoDB; the conversation stays out of Temporal history and the normal report API.
+
 ## Swap the assessment strategy offline
 
 ```sh
@@ -385,7 +401,7 @@ The [fixed project list](backend/codesec/projects.py) pins six public repositori
 
 **Listing a project does not enable hosted inference.** Each project has its own run history. The `demo/orders` fixture remains available to scripted examples and tests only. Its saved runs do not appear in the reader.
 
-A hosted entry requires a public repository pin, exact inclusive line ranges, provider, model and an explicit choice of `"development"` or a `Budget`. Missing or null budgets are invalid. Review the excerpts for sensitive content before approving them. Each stage rechecks the pin and sends the chosen paths, line numbers and text, the gap count, knowledge base status and relevant prior proposals. The inventory, read log, run ID and other filenames stay local.
+A hosted entry requires a public repository pin, exact inclusive line ranges, provider, model and an explicit choice of `"development"` or a `Budget`. Missing or null budgets are invalid. Review the excerpts for sensitive content before approving them. Each fixed V4 stage rechecks the pin and sends the chosen paths, line numbers and text, the gap count, knowledge base status and relevant prior proposals. The [optional reading phase](#how-the-optional-reading-phase-works) also sends eligible paths, search locations and earlier turns to the approved provider. The host keeps the raw inventory, read log and run ID local.
 
 ### Choose one provider for all five stages
 
