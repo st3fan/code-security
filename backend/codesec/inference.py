@@ -10,6 +10,7 @@ from codesec.deepseek import DeepSeekCall
 from codesec.domain import DEEPSEEK_FLASH, OPENAI_SOL, ScanValue
 from codesec.projects import Job, ProviderFailure, Usage, development_model
 from codesec.provider import ProviderCall
+from codesec.reading import Session, View
 from codesec.review import (
     Assessment,
     CanonicalSet,
@@ -36,7 +37,9 @@ def _stage_ids(inputs: ScanValue) -> list[str]:
     raise TypeError("Unknown hosted stage input")
 
 
-def outbound(inputs: ScanValue, source: ReviewInput) -> str:
+def outbound(
+    inputs: ScanValue, source: ReviewInput, *, register: str | None = None
+) -> str:
     # The five stage inputs wrap the same source at different depths. Keep the
     # inventory, unapproved filenames, run identifiers and read log local.
     data = inputs.model_dump(mode="json")
@@ -52,6 +55,8 @@ def outbound(inputs: ScanValue, source: ReviewInput) -> str:
         coverageGaps=len(source.missing),
         knowledgeBase=source.knowledge_base,
     )
+    if register is not None:
+        record["readingNotes"] = register
     # Classification and grouping use decisions and their cited register entries.
     # Reporting needs the chapters again for the summary, even with no decisions.
     if isinstance(inputs, (Observations, Classified)):
@@ -72,25 +77,42 @@ class HostedCall:
         *,
         approved: Callable[[], Awaitable[bool]],
         correction: OutputRule | None = None,
+        session: Session | None = None,
     ) -> None:
         plan = job.plan
         spans = context.log.spans
-        if context.expected.pin != plan.pin or any(
-            (part.path, part.start, part.end) != (span.path, span.start, span.end)
-            for part, span in zip(plan.excerpts, spans, strict=True)
-        ):
+        if context.expected.pin != plan.pin:
             raise ValueError("Read outside the approved excerpts")
-        refs = tuple(
-            Citation(
-                id=f"E{i}",
-                span_id=s.id,
-                extent="file" if plan.whole_repository_digest is not None else "lines",
+        self.view: View | None = None
+        self.register: str | None = None
+        self._source: ReviewInput | None = None
+        if session is not None:
+            if not plan.whole_repository_digest or "read" not in plan.stages:
+                raise ValueError("No reading approval")
+            if session.finished:
+                self._source = session.source(context, plan.request)
+                self.register = session.history[-1].move.notes
+            else:
+                self.view = session.view(context, plan.request, plan.reading_turns)
+        else:
+            if "read" in plan.stages or any(
+                (part.path, part.start, part.end) != (span.path, span.start, span.end)
+                for part, span in zip(plan.excerpts, spans, strict=True)
+            ):
+                raise ValueError("Read outside the approved excerpts")
+            refs = tuple(
+                Citation(
+                    id=f"E{i}",
+                    span_id=s.id,
+                    extent="file"
+                    if plan.whole_repository_digest is not None
+                    else "lines",
+                )
+                for i, s in enumerate(spans, 1)
             )
-            for i, s in enumerate(spans, 1)
-        )
+            self._source = verify_citations(context, plan.request, refs)
         self.approved = approved
         self.called = False
-        self.source = verify_citations(context, plan.request, refs)
         self.correction = correction
         self.adapter: ProviderCall
         if plan.selection == DEEPSEEK_FLASH:
@@ -99,6 +121,12 @@ class HostedCall:
             self.adapter = SolCall(plan.budget, transport)
         else:
             raise ProviderFailure("Unsupported hosted model selection")
+
+    @property
+    def source(self) -> ReviewInput:
+        if self._source is None:
+            raise ValueError("Reading is incomplete")
+        return self._source
 
     @property
     def usage(self) -> Usage | None:
@@ -112,12 +140,19 @@ class HostedCall:
         self.called = True
         if not await self.approved():
             raise ProviderFailure("Hosted review approval changed")
-        data = outbound(inputs, self.source)
+        if self.view is not None:
+            if inputs != self.view:
+                raise ValueError("Unapproved reading context")
+            data = self.view.model_dump_json()
+            ids = [e.id for e in self.view.evidence]
+        else:
+            data = outbound(inputs, self.source, register=self.register)
+            ids = _stage_ids(inputs)
         if self.correction:
             task += (
                 f" Previous proposal rejected: {self.correction.feedback}. "
                 "Return a complete replacement using the supplied evidence."
             )
         return await self.adapter.generate(
-            agent, data, _stage_ids(inputs), task, output, selected=development_model()
+            agent, data, ids, task, output, selected=development_model()
         )

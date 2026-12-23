@@ -6,9 +6,9 @@ import asyncio
 from pydantic import TypeAdapter
 
 from codesec.report import ReportDocument
-from codesec.review_contract import review
 from codesec.scripted import MODELS, SOURCE
 from codesec.stages import FIXED_ENGINE, assess, scripted_inference
+from codesec.standalone import review
 
 
 async def main(report: bool) -> None:

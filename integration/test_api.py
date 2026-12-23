@@ -104,6 +104,9 @@ async def test_manual_run_boundary(
         {"scope": "changed"},
         full | {"ref": "main"},
         full | {"model": "other"},
+        full | {"engine": "other"},
+        full | {"engine": {"id": "conversation-v4", "build": "2"}},
+        full | {"engine": None},
     ):
         assert (
             await client.post(path, headers=headers, json=invalid)

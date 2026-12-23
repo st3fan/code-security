@@ -14,7 +14,7 @@ from codesec.reader import Limits
 from codesec.scripted import MODELS
 from codesec.stages import assess
 from examples.assessment import STAND_IN
-from examples.evaluation import Comparison, compare, pilot
+from examples.evaluation import Comparison, compare, conversation, pilot
 from examples.evaluation.calibration import plan
 from examples.evaluation.cases import CASES, source_for, tree_for
 from examples.evaluation.checks import Checks, Question, Verdict, check, question
@@ -42,6 +42,26 @@ def offline(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LLM_PROVIDER", "OPENAI")
     for key in ("LLM_API_KEY_OPENAI", "LLM_API_KEY_DEEPSEEK", "CODESEC_GITHUB_TOKEN"):
         monkeypatch.setenv(key, "offline-sentinel")
+
+
+async def test_conversation_distinguishes_repeated_reads_from_new_evidence() -> None:
+    result = await conversation.compare()
+    fixed, agent = result.fixed, result.conversation
+    assert agent.reads == (*fixed.reads, "README.md:1-1")
+    assert agent.missing == fixed.missing == ("production.toml: unavailable",)
+    assert agent.simulated_usage.calls == fixed.simulated_usage.calls + 8 == 13
+    assert agent.simulated_usage.estimated_nanodollars
+    assert fixed.metrics.contradicted == ("example-off",)
+    assert fixed.metrics.omitted == ("example-on",)
+    assert agent.metrics.scores["supported"] == Count(numerator=3, denominator=3)
+    assert agent.metrics.scores["uncertainty"] == Count(numerator=2, denominator=2)
+    assert fixed.next_step == agent.next_step == "Correct the example."
+    assert (
+        fixed.verification
+        == agent.verification
+        == "The example sets include_email to false."
+    )
+    assert result.original_summary != result.same_assessment_reworded
 
 
 async def test_pilot_prices_one_shared_draft_and_equal_followups_offline() -> None:

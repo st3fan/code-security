@@ -13,9 +13,10 @@ from codesec.review import (
     ReportDraft,
     ReportProposal,
 )
-from codesec.review_contract import EnginePin, Infer, ReviewEngine, Stage, review, step
+from codesec.review_contract import EnginePin, Infer, ReviewEngine, Stage, step
 from codesec.scripted import scripted
 from codesec.stages import FIXED_ENGINE, report, scripted_inference
+from codesec.standalone import review
 from examples.assessment import example_source
 
 

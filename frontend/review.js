@@ -8,6 +8,8 @@ const fixture = document.querySelector('#fixture');
 const newRun = document.querySelector('#new-run');
 const activeRun = document.querySelector('#active-run');
 const dialog = document.querySelector('#confirm-run');
+const engines = document.querySelector('#run-engine');
+const runNotice = document.querySelector('#run-notice');
 const cancelRun = document.querySelector('#cancel-run');
 const queueRun = document.querySelector('#queue-run');
 const runStatus = document.querySelector('#run-status');
@@ -40,6 +42,7 @@ const paths = {
   clock: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 7v5l3 2',
   commit: 'M2 12h5m10 0h5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0',
   scope: 'M3 8V3h5m8 0h5v5m0 8v5h-5m-8 0H3v-5M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0',
+  engine: 'M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3M19 9h3m-3 6h3',
   download: 'M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5',
   arrow: 'M4 12h16m-6-6 6 6-6 6',
   gap: 'M12 3 2 21h20zM12 10v4m0 3v.2',
@@ -61,6 +64,7 @@ document.querySelector('.project').prepend(icon('repo'));
 document.querySelector('.project').append(icon('down'));
 document.querySelector('#history').prepend(icon('history'));
 newRun.prepend(icon('plus'));
+runNotice.prepend(icon('gap'));
 activeRun.prepend(icon('progress'));
 fixture.prepend(icon('flask'));
 menu.append(icon('menu'));
@@ -104,7 +108,13 @@ function fields(values) {
   return list;
 }
 
-function metadata(scan) {
+function engineName(id) {
+  if (id === 'fixed-v4') return 'Fixed V4';
+  if (id === 'conversation-v4') return 'Conversational';
+  return id;
+}
+
+function metadata(scan, engine) {
   const date = new Date(scan.requestedAt).toLocaleString('en-US', {
     dateStyle: 'medium', timeStyle: 'short',
   });
@@ -112,7 +122,8 @@ function metadata(scan) {
   const commit = el('code', '', repository.commit.slice(0, 8));
   commit.title = repository.commit;
   return el('div', 'meta', el('span', '', icon('clock'), date),
-    el('span', '', icon('commit'), commit), el('span', '', icon('scope'), `${label(config.scope)} scan`));
+    el('span', '', icon('commit'), commit), el('span', '', icon('scope'), `${label(config.scope)} scan`),
+    engine ? el('span', '', icon('engine'), engineName(engine)) : null);
 }
 
 function coverage(unassessed) {
@@ -197,7 +208,7 @@ function costCard(scan, usage) {
     notes.length ? el('p', 'cost-note', notes.join(' ')) : null);
 }
 
-function renderReport(report, scan, usage) {
+function renderReport(report, scan, usage, engine) {
   const docs = Object.fromEntries(report.map(doc => [doc.ref.key, doc.content]));
   const { '09-executive-summary': summary, '00-progress': progress, '08-recommendations': backlog,
     '10-groups': groups, '11-observation-index': index, 'observation-register': register,
@@ -298,7 +309,7 @@ function renderReport(report, scan, usage) {
       case 'progress': return [costCard(scan, usage), card(title('Assessment progress'), progress.missing.map(text),
         fields({ 'Next step': progress.nextStep }), chapters.map(key => el('div', 'check', chapterLink(key),
           el('span', '', assessed(key) ? 'Assessed' : 'Unassessed')))),
-        card(title('Review details'), fields({ Commit: progress.request.repository.commit,
+        card(title('Review details'), fields({ Commit: progress.request.repository.commit, Engine: engineName(engine),
           Provider: progress.request.config.provider, Model: progress.request.config.model,
           'Prompt revision': progress.promptRevision, 'Knowledge base': progress.knowledgeBase, Stage: progress.stage }))];
       case 'register': return card(title('Observation register'), register.entries.length ? register.entries.map(e =>
@@ -338,10 +349,12 @@ newRun.onclick = () => {
   const repository = projects.selectedOptions[0].text;
   document.querySelector('#run-title').textContent = enabled ? 'Start a full review?' : 'Manual runs unavailable';
   const details = document.querySelector('#run-details');
+  engines.hidden = runNotice.hidden = !enabled;
   if (enabled) {
-    details.replaceChildren(fields({ Repository: repository, Revision: 'Latest commit on the default branch', Model: `${name} · ${model}` }),
-      el('p', 'notice', icon('gap'), el('span', '', `This sends source code to ${name}. `,
-        el('strong', '', 'API charges have no spending cap.'))));
+    engines.disabled = false;
+    engines.querySelector('[checked]').checked = true;
+    document.querySelector('#run-provider').textContent = name;
+    details.replaceChildren(fields({ Repository: repository, Revision: 'Latest commit on the default branch', Model: `${name} · ${model}` }));
   } else {
     details.replaceChildren(text(`Manual runs are off for ${repository}. Enable this project on the development server and worker to start a review.`));
   }
@@ -354,14 +367,15 @@ newRun.onclick = () => {
   if (!enabled) return;
   const key = crypto.randomUUID();
   queueRun.onclick = async () => {
-    cancelRun.disabled = queueRun.disabled = true;
+    engines.disabled = cancelRun.disabled = queueRun.disabled = true;
+    const engine = engines.querySelector(':checked').value;
     queueRun.textContent = 'Preparing…';
     runStatus.hidden = false;
     runStatus.textContent = 'Reading the latest commit from GitHub…';
     try {
       const response = await fetch(`/v1/projects/${projects.value}/runs`, {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key, 'If-Match': `"${model}"` },
-        body: JSON.stringify({ scope: 'full' }), signal: AbortSignal.timeout(75000),
+        body: JSON.stringify({ scope: 'full', engine }), signal: AbortSignal.timeout(75000),
       });
       const body = await response.json();
       if (response.ok) {
@@ -370,13 +384,14 @@ newRun.onclick = () => {
         return;
       }
       runStatus.textContent = typeof body.detail === 'string' ? body.detail : 'Could not queue the run.';
+      if (response.status === 409) queueRun.hidden = true;
     } catch {
       runStatus.textContent = 'Could not confirm submission. Retry to check the same request without starting a duplicate.';
     }
     cancelRun.disabled = queueRun.disabled = false;
     cancelRun.textContent = 'Close';
     queueRun.textContent = 'Retry';
-    queueRun.focus();
+    (queueRun.hidden ? cancelRun : queueRun).focus();
   };
 };
 
@@ -454,10 +469,10 @@ function rawDetails(scan, execution, previous) {
   main.append(el('div', 'stack', el('div', 'row', el('code', '', scan.runId), more('summary', 'Back to review')), root));
 }
 
-function renderReview({ scan, report, execution, usage }) {
+function renderReview({ scan, engine, report, execution, usage }) {
   const previous = main.querySelector('.raw');
   const debug = development && location.hash.split('/')[0] === '#debug';
-  const details = metadata(scan);
+  const details = metadata(scan, engine);
   if (execution) {
     const { model } = scan.request.config;
     const { budget } = execution.job.plan;
@@ -477,7 +492,7 @@ function renderReview({ scan, report, execution, usage }) {
     download.download = `${scan.runId}.json`;
     download.className = 'button';
     heading.append(download);
-    renderReport(report, scan, usage);
+    renderReport(report, scan, usage, engine);
   } else if (!debug) {
     const message = {
       queued: 'Queued. Waiting for the review worker.', running: 'Waiting for the review to finish.',
@@ -546,7 +561,7 @@ async function load() {
           const status = costLabel(scan, cost);
           const amount = el('span', 'run-cost', cost?.estimatedNanodollars == null ?
             `Cost: ${status.toLowerCase()}` : [el('small', '', status), price(cost)]);
-          const a = link(urlFor(scan.runId), el('div', '', scan.runId, metadata(scan)), amount, chip(scan.state), icon('arrow'));
+          const a = link(urlFor(scan.runId), el('div', '', scan.runId, metadata(scan, scan.engine)), amount, chip(scan.state), icon('arrow'));
           a.className = 'run';
           return a;
         }) : text('Awaiting first scan.')));

@@ -1,16 +1,15 @@
 """Trusted full-review implementations propose work. The host owns all effects."""
 
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
 from pydantic import PositiveInt
 
 from codesec.domain import Identifier, ScanValue
-from codesec.report import ReportDocument, reconcile
-from codesec.review import Assessment, ReportProposal, ReviewInput
+from codesec.review import Assessment, ReportProposal
 
-type Stage = Literal["assess", "observe", "classify", "consolidate", "report"]
+type Stage = Literal["read", "assess", "observe", "classify", "consolidate", "report"]
 
 
 class EnginePin(ScanValue):
@@ -22,6 +21,16 @@ class EnginePin(ScanValue):
 class EngineRoute(ScanValue):
     pin: EnginePin
     stages: tuple[Stage, ...]
+
+    def model_post_init(self, context: object) -> None:
+        names = self.stages
+        start = ("read", "assess") if "read" in names else ("assess",)
+        if (
+            names[: len(start)] != start
+            or names[-1:] != ("report",)
+            or len(set(names)) != len(names)
+        ):
+            raise ValueError("Invalid engine route")
 
 
 class Infer(Protocol):
@@ -51,24 +60,14 @@ def step[T: ScanValue](
 class ReviewEngine:
     pin: EnginePin
     steps: tuple[ReviewStep, ...]
+    route: EngineRoute = field(init=False)
 
     def __post_init__(self) -> None:
-        names = self.stages
-        if (
-            not names
-            or names[0] != "assess"
-            or names[-1] != "report"
-            or len(set(names)) != len(names)
-        ):
-            raise ValueError("Expected distinct steps from assessment to report")
+        object.__setattr__(self, "route", EngineRoute(pin=self.pin, stages=self.stages))
 
     @property
     def stages(self) -> tuple[Stage, ...]:
         return tuple(s.stage for s in self.steps)
-
-    @property
-    def route(self) -> EngineRoute:
-        return EngineRoute(pin=self.pin, stages=self.stages)
 
     async def advance(self, stage: Stage, previous: object, infer: Infer) -> ScanValue:
         result = await self.steps[self.stages.index(stage)].run(previous, infer)
@@ -83,16 +82,7 @@ class ReviewEngine:
         self, original: Assessment, inference: Callable[[Stage], Infer]
     ) -> ReportProposal:
         previous: ScanValue = original
-        for stage in self.stages[1:]:
+        for stage in self.stages[self.stages.index("assess") + 1 :]:
             previous = await self.advance(stage, previous, inference(stage))
         assert isinstance(previous, ReportProposal)
         return previous
-
-
-async def review(
-    engine: ReviewEngine, source: ReviewInput, inference: Callable[[Stage], Infer]
-) -> tuple[ReportDocument, ...]:
-    """Standalone host: keep the original assessment independent of later drafts."""
-    original = await engine.advance("assess", source, inference("assess"))
-    assert isinstance(original, Assessment)
-    return reconcile(original, await engine.finish(original, inference))

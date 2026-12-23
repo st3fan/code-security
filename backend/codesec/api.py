@@ -18,7 +18,13 @@ from starlette.middleware.base import RequestResponseEndpoint
 
 from codesec.debug import Capture, Part, capture_key, development
 from codesec.domain import Identifier, Scan, ScanRef, ScanValue
-from codesec.manual import PreparationError, enqueue, manual_projects
+from codesec.manual import (
+    EngineConflict,
+    ManualEngine,
+    PreparationError,
+    enqueue,
+    manual_projects,
+)
 from codesec.projects import (
     AttemptLog,
     Execution,
@@ -29,6 +35,7 @@ from codesec.projects import (
 from codesec.projects import projects as configured_projects
 from codesec.publication import load_report, read_record
 from codesec.report import ReportDocument
+from codesec.stages import FIXED_ENGINE
 from codesec.storage import MONGO_URI, Database, Record, _payload, list_scans, load_scan
 from codesec.usage import Cost, UsageSummary, cost, summarize
 
@@ -45,6 +52,7 @@ class ManualRun(ScanValue):
 
 class FullReview(ScanValue):
     scope: Literal["full"]
+    engine: ManualEngine = "fixed-v4"
 
 
 class Project(ScanValue):
@@ -56,11 +64,17 @@ class Project(ScanValue):
 
 
 class HistoryEntry(Scan):
+    engine: Identifier | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     cost: Cost | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class Review(ScanValue):
     scan: Scan
+    engine: Identifier | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     report: tuple[ReportDocument, ...] | None
     execution: Execution | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -172,7 +186,11 @@ async def new_run(
     try:
         if if_match != f'"{development_model().model}"':
             raise HTTPException(412, "The model changed. Reload before starting a run.")
-        scan = await enqueue(db, project, idempotency_key)
+        scan = await enqueue(db, project, idempotency_key, body.engine)
+    except EngineConflict:
+        raise HTTPException(
+            409, "Another run took precedence. Reload to check its progress."
+        ) from None
     except ProviderFailure:
         raise HTTPException(503, "Check the configured review model.") from None
     except PreparationError:
@@ -183,6 +201,19 @@ async def new_run(
     return scan
 
 
+async def requested_engines(db: Database, ids: list[str]) -> dict[str, str]:
+    # A manual run can wait or stop before the worker saves its execution.
+    # Receipts survive replacement of the project's queue slot.
+    if not ids:
+        return {}
+    return {
+        str(row["runId"]): str(row.get("engine", FIXED_ENGINE.pin.id))
+        async for row in db.manual_requests.find(
+            {"runId": {"$in": ids}}, {"runId": 1, "engine": 1}
+        )
+    }
+
+
 @app.get("/v1/projects/{project}/runs")
 async def history(project: Identifier, db: DB) -> list[HistoryEntry]:
     configured = configured_projects()
@@ -191,14 +222,28 @@ async def history(project: Identifier, db: DB) -> list[HistoryEntry]:
     scans = await list_scans(db, configured[project])
     ids = [s.run_id for s in scans if s.request.config.provider != "fixture"]
     costs: dict[str, Cost] = {}
+    engines: dict[str, str] = {}
     if ids:
         async for record in db.hosted_runs.find(
-            {"_id": {"$in": ids}}, {"storageVersion": 1, "simulated": 1, "attempts": 1}
+            {"_id": {"$in": ids}},
+            {
+                "storageVersion": 1,
+                "simulated": 1,
+                "attempts": 1,
+                "engine": "$job.plan.engine.pin.id",
+            },
         ):
             run_id = str(record["_id"])
+            engines[run_id] = str(record.pop("engine", FIXED_ENGINE.pin.id))
             log = AttemptLog.model_validate(_payload(record))
             costs[run_id] = cost(log.attempts, log.simulated)
-    return [HistoryEntry(**s.model_dump(), cost=costs.get(s.run_id)) for s in scans]
+    engines.update(await requested_engines(db, [i for i in ids if i not in engines]))
+    return [
+        HistoryEntry(
+            **s.model_dump(), engine=engines.get(s.run_id), cost=costs.get(s.run_id)
+        )
+        for s in scans
+    ]
 
 
 async def visible_scan(ref: ScanRef, db: Database) -> Scan:
@@ -264,11 +309,17 @@ async def review(run_id: Identifier, db: DB, response: Response) -> Review:
             raise HTTPException(
                 409, "The published report is missing a required record."
             ) from None
-    details = (
-        await execution(db, ref) if scan.request.config.provider != "fixture" else None
-    )
+    details = None
+    engine = None
+    if scan.request.config.provider != "fixture":
+        details = await execution(db, ref)
+        if details:
+            engine = (details.job.plan.engine or FIXED_ENGINE.route).pin.id
+        else:
+            engine = (await requested_engines(db, [run_id])).get(run_id)
     return Review(
         scan=scan,
+        engine=engine,
         report=report,
         execution=details,
         usage=summarize(details) if details else None,

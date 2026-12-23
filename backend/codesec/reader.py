@@ -112,13 +112,15 @@ class SourceReader:
         plan: Inventory,
         scope: Scope,
         limits: Limits = DEFAULT_LIMITS,
+        *,
+        previous: ReadLog | None = None,
     ) -> None:
-        if scope.pin != source.pin:
+        if scope.pin != source.pin or (previous and previous.scope != scope):
             raise ValueError("Reader belongs to a different snapshot")
         self._files = source_files(source, plan)
         self._missing = {f.path for f in plan.files if f.gap}
         self._scope = scope
-        self._spans: list[Span] = []
+        self._spans = list(previous.spans) if previous else []
         self._calls = limits.calls
         self._bytes = limits.bytes
         self._results = limits.results

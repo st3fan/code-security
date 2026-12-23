@@ -69,10 +69,22 @@ dialog::backdrop { background: #131b3666; }
 dialog h2 { font-size: 21px; margin-bottom: 18px; }
 dialog dl { grid-template-columns: 90px 1fr; }
 dialog .row { justify-content: end; margin-top: 22px; gap: 10px; }
+#run-engine { border: 0; min-width: 0; padding: 0; margin: 20px 0 0; }
+#run-engine legend { padding: 0; font-weight: 550; }
+#run-engine label {
+  display: flex; align-items: start; gap: 10px; padding: 11px 12px; margin-top: 8px;
+  border: 1px solid var(--line); border-radius: 9px; cursor: pointer; font-weight: 600;
+}
+#run-engine:enabled label:hover { border-color: #b4afff; }
+#run-engine label:has(:checked) { border-color: var(--purple); background: #f6f6ff; }
+#run-engine input { margin: 3px 0 0; width: 16px; height: 16px; flex: none; accent-color: var(--purple); cursor: inherit; }
+#run-engine small { display: block; color: var(--muted); font-size: 13px; font-weight: 400; }
+#run-engine:disabled label { cursor: default; }
+#run-engine:disabled label:not(:has(:checked)) { opacity: .65; }
 .notice { display: flex; gap: 10px; padding: 12px; margin-top: 20px; color: #784200; background: #fff6e1; border-radius: 9px; font-size: 13px; }
 .notice .icon { margin-top: 1px; }
 #run-status { margin-top: 16px; font-size: 13px; color: #a13030; }
-dialog:has(:disabled) #run-status { color: var(--muted); }
+dialog:has(#queue-run:disabled) #run-status { color: var(--muted); }
 header {
   position: sticky;
   top: 0;
@@ -261,6 +273,8 @@ dd .prose + .prose { margin-top: 6px; }
 @media (max-width: 1130px) {
   :root { --gap: 16px; --pad: 22px; --side: 233px; }
   nav { padding-inline: 8px; }
+  .meta { column-gap: 18px; }
+  .meta span + span { padding-left: 0; margin-left: 0; border: 0; }
   .layout { grid-template-columns: minmax(0, 1fr) 270px; }
   .card:not(.overview), .notes { padding: 20px; }
   .hero { padding: 22px 20px; }
@@ -295,8 +309,7 @@ dd .prose + .prose { margin-top: 6px; }
   h1 { font-size: 24px; }
   .heading { margin-bottom: 18px; flex-wrap: wrap; gap: 14px; }
   .heading .button { height: 33px; font-size: 12px; padding-inline: 10px; }
-  .meta { font-size: 12px; }
-  .meta span + span { margin-left: 8px; padding-left: 8px; }
+  .meta { font-size: 12px; column-gap: 14px; }
   .card .run { grid-template-columns: 1fr auto auto; gap: 10px; padding: 6px; }
   .run > div { grid-column: 1 / -1; }
   .run-cost { text-align: left; }

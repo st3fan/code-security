@@ -23,6 +23,7 @@ from codesec.domain import (
 from codesec.fixtures import REQUEST
 from codesec.inventory import inventory
 from codesec.reader import DEFAULT_LIMITS, lines, source_files
+from codesec.reading import MAX_TURNS
 from codesec.review import OutputRule
 from codesec.review_contract import EngineRoute, Stage
 from codesec.snapshot import MAX_READS, Pin, Snapshot
@@ -142,6 +143,12 @@ class HostedPlan(ScanValue):
         return self.engine.stages if self.engine else STAGES
 
     @property
+    def reading_turns(self) -> int:
+        if self.budget == "development":
+            return MAX_TURNS
+        return min(MAX_TURNS, self.budget.requests - len(self.stages) + 1)
+
+    @property
     def selection(self) -> ModelSelection:
         return ModelSelection(self.provider, self.model, self.protocol)
 
@@ -160,13 +167,10 @@ class HostedPlan(ScanValue):
 
     @model_validator(mode="after")
     def check_approval(self) -> Self:
-        if self.engine and (
-            not self.stages
-            or self.stages[0] != "assess"
-            or self.stages[-1] != "report"
-            or len(set(self.stages)) != len(self.stages)
-        ):
-            raise ValueError("Invalid engine route")
+        if "read" in self.stages and self.whole_repository_digest is None:
+            raise ValueError("Interactive reading requires a whole-repository approval")
+        if "read" in self.stages and self.reading_turns < 2:
+            raise ValueError("Reserve at least one read and a finish before assessment")
         if self.selection not in (
             OPENAI_SOL,
             DEEPSEEK_FLASH,
@@ -261,7 +265,9 @@ class Execution(AttemptLog):
 
 
 async def execution(db: Database, ref: ScanRef) -> Execution | None:
-    state = await db.hosted_runs.find_one({"_id": ref.run_id}, {"checkpoint": 0})
+    state = await db.hosted_runs.find_one(
+        {"_id": ref.run_id}, {"checkpoint": 0, "session": 0}
+    )
     return Execution.model_validate(_payload(state)) if state else None
 
 

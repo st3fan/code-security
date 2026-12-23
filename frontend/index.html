@@ -22,6 +22,18 @@
   <dialog id="confirm-run" aria-labelledby="run-title">
     <h2 id="run-title">Start a full review?</h2>
     <div id="run-details"></div>
+    <fieldset id="run-engine">
+      <legend>Review engine</legend>
+      <label>
+        <input type="radio" name="engine" value="fixed-v4" checked>
+        <span>Fixed V4<small>Reviews the same set of files in all five stages.</small></span>
+      </label>
+      <label>
+        <input type="radio" name="engine" value="conversation-v4">
+        <span>Conversational<small>Chooses what to search and read before the review. Extra model calls may cost more.</small></span>
+      </label>
+    </fieldset>
+    <p id="run-notice" class="notice"><span>This sends file names and source code to <span id="run-provider"></span>. <strong>API charges have no spending cap.</strong></span></p>
     <p id="run-status" role="status" hidden></p>
     <div class="row">
       <button class="button" id="cancel-run" autofocus>Cancel</button>

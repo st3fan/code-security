@@ -21,9 +21,9 @@ from codesec.review import (
     Section,
     assemble_assessment,
 )
-from codesec.review_contract import review
 from codesec.scripted import DRAFT, MODELS, SOURCE
 from codesec.stages import FIXED_ENGINE, assess, propose, scripted_inference
+from codesec.standalone import review
 from examples.assessment import example_source
 from examples.engine import STAND_IN, responses
 

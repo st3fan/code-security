@@ -63,6 +63,8 @@ Open [Code Security](http://127.0.0.1:8080/). The reader starts on `st3fan/hello
 
 Select a recommendation to see the evidence and verification steps. **View coverage** shows any gaps. Bookmark any document or use **Export JSON** for the scan, its 15 verified records and hosted usage. Unpublished runs show their state, saved record count and available usage. The UI checks active runs every five seconds while visible.
 
+**Run history** and the header on **Progress** show the review engine for each run. Queued runs use the manual request until the worker saves its plan. Older hosted plans without an engine ID used **Fixed V4**.
+
 **Progress → Cost** breaks down tokens and estimated API cost by stage. **Run history** shows the same USD estimate beside each run. Rejected responses and corrections count separately. Cache reads and writes are part of input, and reasoning tokens are part of output. A known subtotal covers only attempts with saved data. Older scans retain their token counts even when the cache breakdown needed to estimate cost is unavailable.
 
 The worker saves each estimate in billionths of a dollar with its [rate revision and pricing basis](backend/codesec/pricing.py). [Sol rates](https://developers.openai.com/api/docs/pricing#text-tokens) depend on service tier, request size and cache retention. [Flash rates](https://api-docs.deepseek.com/quick_start/pricing) depend on cache hits and the provider’s request time. Update the revision when rates change and extend the holiday calendar before 2028. The reader sums saved estimates before rounding, without repricing historical scans or contacting a billing API. These estimates do not determine invoices or enforce spending limits.
@@ -84,8 +86,9 @@ To capture new calls, also set `CODESEC_DEVELOPMENT=1` on the hosted worker or d
 Start MongoDB and Temporal with `docker compose up -d --wait`. In both terminals set `CODESEC_MANUAL_PROJECTS` to a comma-separated list of approved project IDs, for example `hello-web,eero-mcp`. Use the same `CODESEC_DATABASE` and [model selection](#choose-one-provider-for-all-five-stages) in both. The optional public-read `CODESEC_GITHUB_TOKEN` can be used in both processes. Only the worker needs the provider API key.
 
 1. Start the reader as above and run `uv run --locked python -m examples.hosted manual-worker` in the second terminal.
-2. Select **New run** beside **Run history**. Check the repository, model and cost warning. **Queue run** selects the latest commit on the default branch, even when the catalog lists an older revision. The server verifies the repository identity and prepares the full review using the usual snapshot limits. If preparation fails, it never falls back to the old commit.
-3. Follow **Progress**. The API saves the queued scan, exact plan and request receipt together in MongoDB. If the response is lost, **Retry** reuses that request. A second tab opens the outstanding run. Once it finishes, a new request checks the branch again.
+2. Select **New run** beside **Run history**. Choose a review engine for this run. **Fixed V4** (the default) uses the same evidence in all five stages. **Conversational** lets the model [choose what to read](#how-the-optional-reading-phase-works) first. It can skip files and make extra paid calls. Both use the configured model.
+3. Check the repository, model and cost warning. **Queue run** selects the latest commit on the default branch, even when the catalog lists an older revision. The server verifies the repository identity and prepares the full review using the usual snapshot limits. If preparation fails, it never falls back to the old commit.
+4. Follow **Progress**. The API saves the queued scan, exact plan and request receipt together in MongoDB. If the response is lost, **Retry** reuses that request and engine. A second tab requesting the same engine opens the outstanding run. A different choice cannot replace it or start a second run. Once it finishes, a new request checks the branch again.
 
 If a run stays queued, check Temporal and start or restart the matching manual worker. It checks for pending work every five seconds and reuses `review:<runId>` after an uncertain start. Closing the browser does not cancel an accepted run. Disabling new submissions does not erase queued work. The separate command-line runner still uses the explicit `HOSTED` plans below.
 
@@ -143,6 +146,22 @@ The result is **partial**. The checklist covers column order, but five chapters 
 Run `uv run --locked --offline python -m examples.engine`. Both engines start with the same synthetic snapshot and assessment. Fixed V4 makes five proposals and documents one action. The two-step fixture goes straight from assessment to report, explicitly deferring the concern until test results are available. Both produce 15 reconciled records, including the missing deployment evidence.
 
 The [engine contract](backend/codesec/review_contract.py) pairs each step with a typed input and a host-supplied inference callback. The host saves the assessment separately and checks the final proposal against it. The example proves interchangeability, not review quality. The fixture is never installed for live use.
+
+### Compare the experimental reader offline
+
+Run `uv run --locked --offline python -m examples.evaluation.conversation`. Both engines use the same synthetic export project. The README says exports omit email by default, the example enables email, and the test checks column order. The deployment file is unavailable.
+
+The fixed script deliberately repeats a wrong assumption from the existing `conflict` fixture. The conversational script revisits the README and corrects the assumption. The scorer should find two of three claims supported in the first script and three in the second. Both recommend correcting the example and checking its setting. **The replies are scripted, so these scores test the scorer and the handoff. They do not establish that one engine is better.** The last two fields compare a short summary with a more explicit rewrite of the same saved proposal. No evidence or recommendations change in that comparison.
+
+The JSON records three reads and five calls for fixed V4, versus four reads (one repeated) and thirteen calls for the conversational engine. It measures local scripted call time. Tokens and costs are simulated using four UTF-8 bytes per token for the task, input and output, with uncached default Sol rates. These figures exclude provider framing and schemas. No model service, MongoDB, Temporal or OpenCode is needed.
+
+### How the optional reading phase works
+
+Fixed V4 remains the default, including for the browser button. To select the [experimental engine](backend/codesec/reading.py) in trusted host code, pass `engine=AGENT_ENGINE.route` to `whole_repository_plan` before approval. This requires approval of the entire inventory, including eligible filenames, rather than individual excerpts. The [standalone host](backend/codesec/standalone.py) takes a fresh `ReadingInput` for this engine.
+
+Pydantic AI proposes one action per turn: list eligible files, search for a literal, read a line range or finish. The host executes only these operations on the pinned snapshot. Listings and search hits supply no evidence. Only verified excerpts and the final register go into the five V4 proposals. Unread or partially read files stay visible as gaps. The model has no shell, filesystem, network or project execution tools.
+
+Each source operation uses the reader's per-turn limits. The conversation has at most 16 turns including finish. Capped plans reserve five more calls for V4, so a ten-request plan allows five reading turns. A stalled or interrupted conversation cannot publish. Each acknowledged turn saves its register, result, read ranges and usage together. Treat `hosted_runs.session` and any opt-in debug captures as private review data. The reader resumes from MongoDB; the conversation stays out of Temporal history and the normal report API.
 
 ## Swap the assessment strategy offline
 
@@ -370,7 +389,7 @@ With both services running, `uv run --locked pytest integration/test_workflow.py
 
 Run `uv run --locked pytest integration/test_hosted.py` with MongoDB and Temporal running. The tests use Pydantic AI's OpenAI and DeepSeek clients with simulated GitHub and model responses. They need no real key. They reopen all 15 records through the API, replace a worker after an unacknowledged assessment and check what remains after a refusal or cancellation.
 
-`whole_repository_plan` freezes the selected engine's ID, build, contract revision and ordered steps independently of the model. It defaults to `FIXED_ENGINE.route`. Set `engine=` in trusted Python configuration only. Workers check the exact route against installed code before inference. No engine field means the original five-stage V4 sequence, even if the default later changes. The two-step fixture is installed only by the tests.
+`whole_repository_plan` freezes the selected engine's ID, build, contract revision and ordered steps independently of the model. It defaults to `FIXED_ENGINE.route`. The manual API accepts only `fixed-v4` (default) or `conversation-v4` as the `engine` ID. The server supplies the full route. Workers check the exact route against installed code before inference. No engine field on a saved plan means the original five-stage V4 sequence, even if the default later changes. The two-step fixture is installed only by the tests.
 
 Upgrade workers and readers before submitting pinned plans. Keep the original builds installed until queued jobs, retries and in-flight work have drained. To roll back, stop new submissions first, finish pinned jobs with compatible workers and retain a reader that understands their plans. Never rewrite a saved job to select a different build. The worker saves usage and the checkpoint together. Redelivery reuses saved proposals; an unanswered request still consumes its reservation.
 
@@ -385,7 +404,7 @@ The [fixed project list](backend/codesec/projects.py) pins six public repositori
 
 **Listing a project does not enable hosted inference.** Each project has its own run history. The `demo/orders` fixture remains available to scripted examples and tests only. Its saved runs do not appear in the reader.
 
-A hosted entry requires a public repository pin, exact inclusive line ranges, provider, model and an explicit choice of `"development"` or a `Budget`. Missing or null budgets are invalid. Review the excerpts for sensitive content before approving them. Each stage rechecks the pin and sends the chosen paths, line numbers and text, the gap count, knowledge base status and relevant prior proposals. The inventory, read log, run ID and other filenames stay local.
+A hosted entry requires a public repository pin, exact inclusive line ranges, provider, model and an explicit choice of `"development"` or a `Budget`. Missing or null budgets are invalid. Review the excerpts for sensitive content before approving them. Each fixed V4 stage rechecks the pin and sends the chosen paths, line numbers and text, the gap count, knowledge base status and relevant prior proposals. The [optional reading phase](#how-the-optional-reading-phase-works) also sends eligible paths, search locations and earlier turns to the approved provider. The host keeps the raw inventory, read log and run ID local.
 
 ### Choose one provider for all five stages
 
