@@ -17,13 +17,21 @@ The command prints a JSON `Pin` with the public GitHub repository ID, full commi
 
 The reader uses anonymous HTTPS by default. For a higher [GitHub REST quota](docs/10-operations-and-evaluation.md), set `CODESEC_GITHUB_TOKEN` in the worker or standalone reader’s secret environment. Use a fine-grained token limited to **public repositories (read-only)**. The reader sends it only to `api.github.com` for repository, commit and tree lookups. It ignores `GH_TOKEN` and `GITHUB_TOKEN`, rejects non-public repositories and stops on authentication failure. Raw file downloads stay anonymous.
 
-The reader checks every file used as evidence against its committed Git blob ID. It never checks out or runs project files. The small-project limits are 60 seconds, 10,000 tree entries, 128 file requests and 4 MiB of file content across the snapshot. Truncated trees fail. A pin identifies the revision, not coverage. No model, database or worker is needed.
+The reader checks every file used as evidence against its committed Git blob ID. It never checks out or runs project files. Each call allows 60 seconds, 10,000 tree entries, 128 file requests and 4 MiB of file content. Truncated trees fail. A pin identifies the revision, not coverage. No model, database or worker is needed.
 
 Add `--inventory` to print the sorted path list with its policy, Git object IDs and selection reasons. For an offline example with a mixed synthetic tree, run `uv run --locked python -m examples.inventory`.
 
 The `regular-utf8-v2` policy includes UTF-8 text without NUL bytes by default, regardless of its name or MIME type. This includes large lockfiles, generated text and SVG. For other content, the reader uses `puremagic` signatures to identify binary media. Binary files, symlinks and submodules stay in the inventory as exclusions. Unavailable files, text that cannot fit and undecodable files without a clear binary signature remain coverage gaps. **Eligible** means available to read. It does not imply a review occurred. Planning fails if no eligible files remain.
 
-The reader tries smaller files first. For files larger than 4 KiB, it checks the first 4 KiB and stops early for obvious binary content. If the whole file cannot fit, it requests only that prefix when the remaining limits allow. Samples count toward the snapshot limits and never become review evidence.
+The reader tries smaller files first. For files larger than 4 KiB, it checks the first 4 KiB and stops early for obvious binary content. If the whole file cannot fit, it requests only that prefix when the remaining limits allow. Samples count toward the batch limits and never become review evidence.
+
+## Continue a pinned read and measure coverage
+
+In standalone Python, `await snapshot(name, first.pin)` repeats the first batch. `await snapshot(name, first.pin, resume=first)` rechecks the public repository and pinned tree, keeps the earlier files in memory and fetches one more batch of deferred files. Failed reads stay unavailable. A single text file over 4 MiB still cannot fit. **Hosted and manual runs use only the first batch.** A resumed snapshot cannot become a hosted whole-repository plan.
+
+Freeze the inventory after acquisition. Give each approved assessment its own reader ID. Pass the exact approved inputs, the inputs actually supplied and the validated results to [coverage](backend/codesec/coverage.py). It counts overlapping lines once and shows which ranges each assessment received. If the fixed input cannot fit a request, record it as planned. The host never splits or clips it automatically.
+
+Run `uv run --locked python -m examples.coverage` offline. The example has eight available lines, supplies three and finishes one scripted assessment. Coverage stays incomplete because some lines were never supplied, some paths are unavailable and five chapters lack evidence. The summary lives in memory and does not change saved reports.
 
 ## Try bounded reads offline
 

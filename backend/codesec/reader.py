@@ -1,6 +1,7 @@
 """One host-owned budget and record of reads per review invocation."""
 
 import asyncio
+from collections.abc import Iterable
 from hashlib import sha256
 from time import monotonic
 from typing import Literal
@@ -39,6 +40,22 @@ class Span(ScanValue):
 class ReadLog(ScanValue):
     scope: Scope
     spans: tuple[Span, ...]
+
+
+type LineRanges = tuple[tuple[int, int], ...]
+
+
+def supplied_ranges(spans: Iterable[Span]) -> dict[str, LineRanges]:
+    """Union inclusive ranges without allocating one set entry per line."""
+    paths: dict[str, list[tuple[int, int]]] = {}
+    for span in sorted(spans, key=lambda s: (s.path, s.start, s.end)):
+        ranges = paths.setdefault(span.path, [])
+        if ranges and span.start <= ranges[-1][1] + 1:
+            start, end = ranges[-1]
+            ranges[-1] = start, max(end, span.end)
+        else:
+            ranges.append((span.start, span.end))
+    return {path: tuple(ranges) for path, ranges in paths.items()}
 
 
 class Location(ScanValue):

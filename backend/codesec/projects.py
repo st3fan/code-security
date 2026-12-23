@@ -170,6 +170,8 @@ class HostedPlan(ScanValue):
 
 def whole_repository_plan(source: Snapshot, budget: ReviewBudget) -> HostedPlan:
     """Freeze exact ranges and the entire inventory, including gaps, for approval."""
+    if source.resumed:
+        raise ValueError("Hosted workers can only reproduce the first snapshot batch")
     selection = development_model()
     files = inventory(source)
     eligible = source_files(source, files)

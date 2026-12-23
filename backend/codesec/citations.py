@@ -4,7 +4,14 @@ from dataclasses import dataclass
 
 from codesec.domain import ScanRequest
 from codesec.inventory import Inventory
-from codesec.reader import ReadLog, Scope, lines, source_files, span_for
+from codesec.reader import (
+    ReadLog,
+    Scope,
+    lines,
+    source_files,
+    span_for,
+    supplied_ranges,
+)
 from codesec.review import Citation, Evidence, Provenance, ReviewInput
 from codesec.snapshot import Snapshot
 
@@ -33,7 +40,6 @@ def verify_citations(
     ):
         raise ValueError("Read scope does not match the run, reader or repository pin")
     files = source_files(context.snapshot, context.inventory)
-    supplied: dict[str, set[int]] = {}
     excerpts: dict[str, str] = {}
     for ordinal, span in enumerate(context.log.spans, 1):
         if span.path not in files:
@@ -45,7 +51,6 @@ def verify_citations(
         if span != span_for(scope, ordinal, span.path, span.start, span.end, data):
             raise ValueError("Supplied span differs from the pinned read")
         excerpts[span.id] = data.decode()
-        supplied.setdefault(span.path, set()).update(range(span.start, span.end + 1))
 
     spans = {span.id: span for span in context.log.spans}
     if len({c.span_id for c in citations}) != len(citations):
@@ -68,6 +73,7 @@ def verify_citations(
             )
         )
 
+    supplied = supplied_ranges(context.log.spans)
     gaps: list[str] = []
     for item in context.inventory.files:
         if item.gap:
@@ -78,7 +84,7 @@ def verify_citations(
                 gaps.append(f"{item.path}: empty or whitespace only")
             elif not seen:
                 gaps.append(f"{item.path}: unread")
-            elif len(seen) < len(lines(files[item.path])):
+            elif seen != ((1, len(lines(files[item.path]))),):
                 gaps.append(f"{item.path}: partially read")
     if not evidence:
         gaps.append("No source evidence cited.")

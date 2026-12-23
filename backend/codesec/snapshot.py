@@ -71,8 +71,11 @@ class File:
     entry: Entry
     data: bytes | None = field(repr=False)
     exclusion: BinaryKind | None = None
+    deferred: Literal["requests", "bytes"] | None = None
 
     def __post_init__(self) -> None:
+        if self.deferred and (self.data is not None or self.exclusion):
+            raise ValueError("A deferred file cannot supply content or an exclusion")
         if self.data is not None:
             if self.exclusion is not None:
                 raise ValueError("An excluded prefix cannot supply file content")
@@ -86,6 +89,7 @@ class File:
 class Snapshot:
     pin: Pin
     files: tuple[File, ...]
+    resumed: bool = False
 
 
 async def _get(client: httpx2.AsyncClient, url: str, limit: int) -> bytes:
@@ -143,25 +147,32 @@ async def _blob(client: httpx2.AsyncClient, url: str, entry: Entry, limit: int) 
         return File(entry, None if sample_only else bytes(data))
 
 
-async def _files(client: httpx2.AsyncClient, pin: Pin, tree: _Tree) -> tuple[File, ...]:
+async def _files(
+    client: httpx2.AsyncClient, pin: Pin, tree: _Tree, resume: Snapshot | None
+) -> tuple[File, ...]:
     if tree.sha != pin.tree or len({e.path for e in tree.tree}) != len(tree.tree):
         raise ValueError("Inconsistent Git tree")
+    entries = {e.path: e for e in tree.tree if e.mode != "040000"}
+    previous = {f.entry.path: f for f in resume.files} if resume else {}
+    if resume and entries != {path: f.entry for path, f in previous.items()}:
+        raise ValueError("Pinned file inventory changed between batches")
     repo = pin.repository
     base = f"https://raw.githubusercontent.com/{repo.name}/{repo.commit}"
     files: list[File] = []
     remaining = MAX_BYTES
     reads = 0
     # Read smaller files first, before spending remaining requests on oversized probes.
-    for entry in sorted(tree.tree, key=lambda e: (e.size or 0, e.path)):
-        if entry.mode == "040000":
+    for entry in sorted(entries.values(), key=lambda e: (e.size or 0, e.path)):
+        prior = previous.get(entry.path)
+        if prior and not prior.deferred:
+            files.append(prior)
             continue
         file = File(entry, None)
-        if (
-            entry.mode in ("100644", "100755")
-            and entry.size is not None
-            and min(entry.size, SAMPLE_BYTES) <= remaining
-            and reads < MAX_READS
-        ):
+        if entry.mode in ("100644", "100755") and entry.size is not None:
+            if reads >= MAX_READS or min(entry.size, SAMPLE_BYTES) > remaining:
+                reason = "requests" if reads >= MAX_READS else "bytes"
+                files.append(File(entry, None, deferred=reason))
+                continue
             limit = entry.size if entry.size <= remaining else SAMPLE_BYTES
             remaining -= limit
             reads += 1
@@ -169,6 +180,9 @@ async def _files(client: httpx2.AsyncClient, pin: Pin, tree: _Tree) -> tuple[Fil
                 file = await _blob(client, f"{base}/{quote(entry.path)}", entry, limit)
                 if file.exclusion:
                     remaining += limit - SAMPLE_BYTES
+                elif limit < entry.size <= MAX_BYTES:
+                    # A probe is not a verified blob. Retry it in a fresh batch.
+                    file = File(entry, None, deferred="bytes")
             except httpx2.HTTPError:
                 # Missing files stay in the tree so planning can account for them.
                 pass
@@ -180,9 +194,12 @@ async def snapshot(
     name: str,
     revision: str | Pin | DefaultBranch,
     *,
+    resume: Snapshot | None = None,
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> Snapshot:
-    """Pass the previous Pin, not a moving branch, when retrying a run."""
+    """Read one bounded batch. Only an explicit resume advances beyond the first."""
+    if resume and revision != resume.pin:
+        raise ValueError("Continuation requires the original pin")
     name = TypeAdapter(RepositoryName).validate_python(name)
     base = f"https://api.github.com/repos/{name}"
     async with (
@@ -227,4 +244,5 @@ async def snapshot(
         tree = _Tree.model_validate_json(
             await _get(client, f"{base}/git/trees/{pin.tree}?recursive=1", MAX_BYTES)
         )
-        return Snapshot(pin, await _files(client, pin, tree))
+        files = await _files(client, pin, tree, resume)
+        return Snapshot(pin, files, resumed=resume is not None)
