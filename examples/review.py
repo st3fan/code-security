@@ -5,17 +5,18 @@ import asyncio
 
 from pydantic import TypeAdapter
 
-from codesec.report import ReportDocument, reconcile
+from codesec.report import ReportDocument
+from codesec.review_contract import review
 from codesec.scripted import MODELS, SOURCE
-from codesec.stages import assess, propose
+from codesec.stages import FIXED_ENGINE, assess, scripted_inference
 
 
 async def main(report: bool) -> None:
-    assessment = await assess(SOURCE, MODELS["assess"])
     if not report:
+        assessment = await assess(SOURCE, MODELS["assess"])
         print(assessment.model_dump_json(indent=2))
         return
-    docs = reconcile(assessment, await propose(assessment))
+    docs = await review(FIXED_ENGINE, SOURCE, scripted_inference)
     print(TypeAdapter(tuple[ReportDocument, ...]).dump_json(docs, indent=2).decode())
 
 

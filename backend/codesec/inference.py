@@ -4,7 +4,6 @@ import json
 from collections.abc import Awaitable, Callable
 
 import httpx2
-from pydantic_ai import Agent
 
 from codesec.citations import ReadContext, verify_citations
 from codesec.deepseek import DeepSeekCall
@@ -21,6 +20,7 @@ from codesec.review import (
     ReviewInput,
 )
 from codesec.sol import SolCall
+from codesec.stages import agent
 
 
 def _stage_ids(inputs: ScanValue) -> list[str]:
@@ -103,8 +103,8 @@ class HostedCall:
     def usage(self) -> Usage | None:
         return self.adapter.usage
 
-    async def generate[T: ScanValue](
-        self, agent: Agent[None, str], inputs: ScanValue, task: str, output: type[T]
+    async def infer[T: ScanValue](
+        self, inputs: ScanValue, task: str, output: type[T]
     ) -> T:
         if not await self.approved():
             raise ProviderFailure("Hosted review approval changed")

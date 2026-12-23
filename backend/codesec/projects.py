@@ -24,6 +24,7 @@ from codesec.fixtures import REQUEST
 from codesec.inventory import inventory
 from codesec.reader import DEFAULT_LIMITS, lines, source_files
 from codesec.review import OutputRule
+from codesec.review_contract import Stage
 from codesec.snapshot import MAX_READS, Pin, Snapshot
 from codesec.storage import Database, _payload
 
@@ -197,7 +198,6 @@ def whole_repository_plan(source: Snapshot, budget: ReviewBudget) -> HostedPlan:
 HOSTED: dict[str, HostedPlan] = {}
 
 
-type Stage = Literal["assess", "observe", "classify", "consolidate", "report"]
 STAGES: tuple[Stage, ...] = ("assess", "observe", "classify", "consolidate", "report")
 
 

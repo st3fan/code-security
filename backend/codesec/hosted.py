@@ -30,15 +30,12 @@ from codesec.publication import load_report, publish_review, save_assessment
 from codesec.reader import DEFAULT_LIMITS, Limits, Scope, SourceReader
 from codesec.review import (
     Assessment,
-    Classified,
-    Consolidated,
-    Observations,
     OutputRule,
     RejectedOutput,
     ReportProposal,
 )
 from codesec.snapshot import MAX_BYTES, snapshot
-from codesec.stages import assess, classify, consolidate, observe, report
+from codesec.stages import FIXED_ENGINE
 from codesec.storage import (
     _VERSION,
     Database,
@@ -79,20 +76,6 @@ async def read_approved(
         if read.status != "ok":
             raise ValueError("An approved excerpt is incomplete")
     return ReadContext(tree, files, scope, reader.log)
-
-
-async def _generate(stage: Stage, previous: object, model: HostedCall) -> ScanValue:
-    match stage:
-        case "assess":
-            return await assess(model.source, model)
-        case "observe":
-            return await observe(Assessment.model_validate(previous), model)
-        case "classify":
-            return await classify(Observations.model_validate(previous), model)
-        case "consolidate":
-            return await consolidate(Classified.model_validate(previous), model)
-        case "report":
-            return await report(Consolidated.model_validate(previous), model)
 
 
 def _correction(
@@ -260,7 +243,9 @@ class HostedSteps:
                 raise ProviderFailure("Attempt already reserved or stage advanced")
             rejection = None
             try:
-                result = await _generate(stage, previous, model)
+                result = await FIXED_ENGINE.advance(
+                    stage, model.source if stage == "assess" else previous, model.infer
+                )
             except RejectedOutput as exc:
                 rejection = exc.rule
             except ValidationError as exc:

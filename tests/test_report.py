@@ -21,8 +21,34 @@ from codesec.review import (
     Section,
     assemble_assessment,
 )
+from codesec.review_contract import review
 from codesec.scripted import DRAFT, MODELS, SOURCE
-from codesec.stages import assess, propose
+from codesec.stages import FIXED_ENGINE, assess, propose, scripted_inference
+from examples.assessment import example_source
+from examples.engine import STAND_IN, responses
+
+
+@pytest.mark.asyncio
+async def test_full_engine_swap_preserves_assessment_and_reconciles_deferred_work() -> (
+    None
+):
+    source = await example_source()
+    fixed = await review(FIXED_ENGINE, source, scripted_inference)
+    deferred = await review(STAND_IN, source, responses)
+    assert STAND_IN.stages == ("assess", "report")
+    assert [d.ref for d in fixed] == [d.ref for d in deferred]
+    assert fixed[:8] == deferred[:8]
+    assert len(deferred) == 15
+    docs = {d.ref.key: d.content for d in deferred}
+    links = docs["12-reconciliation"]
+    assert isinstance(links, Reconciliation)
+    assert links.rows[0].disposition == "insufficient-evidence"
+    summary = docs["09-executive-summary"]
+    assert isinstance(summary, Summary) and summary.observations == 0
+    progress = docs["00-progress"]
+    assert isinstance(progress, Progress) and progress.missing == (
+        "production.toml: unavailable",
+    )
 
 
 def empty(assessment: Assessment) -> ReportProposal:
@@ -107,7 +133,7 @@ async def test_recheck_saved_proposal_against_independent_register() -> None:
 @pytest.mark.parametrize("defect", ["total", "breakdown", "link", "row", "gap"])
 async def test_well_formed_records_can_still_fail_validation(defect: str) -> None:
     assessment = await assess(SOURCE, MODELS["assess"])
-    docs = reconcile(assessment, await propose(assessment))
+    docs = await review(FIXED_ENGINE, SOURCE, scripted_inference)
     values = {d.ref.key: d.model_dump(mode="json") for d in docs[:-1]}
     if defect == "total":
         values["09-executive-summary"]["content"]["observations"] = 2
