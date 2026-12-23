@@ -34,6 +34,10 @@ from codesec.scripted import MODELS
 
 type StageModel = TestModel | FunctionModel | HostedCall
 
+SCRIPTED_INPUT_BYTES = 65536
+SCRIPTED_REQUESTS = 1
+SCRIPTED_OUTPUT_TOKENS = 8192
+
 
 async def _check_keys(
     ctx: RunContext[None], *, output_context: OutputContext, output: RawOutput
@@ -84,14 +88,16 @@ async def _propose[T: ScanValue](
     if not isinstance(model, (TestModel, FunctionModel)):
         raise TypeError("This runner requires an explicit scripted model")
     data = inputs.model_dump_json()
-    if len(data.encode()) > 65536:
+    if len(data.encode()) > SCRIPTED_INPUT_BYTES:
         raise ValueError("Stage input exceeds 64 KiB; refusing to truncate evidence")
     result = await agent.run(
         data,
         instructions=task,
         model=model,
         output_type=output,
-        usage_limits=UsageLimits(request_limit=1, output_tokens_limit=8192),
+        usage_limits=UsageLimits(
+            request_limit=SCRIPTED_REQUESTS, output_tokens_limit=SCRIPTED_OUTPUT_TOKENS
+        ),
     )
     return result.output
 

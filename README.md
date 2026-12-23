@@ -151,6 +151,24 @@ Trusted Python code passes an [assessment strategy](backend/codesec/assessment.p
 
 The tests show that the strategies are interchangeable. They do not compare review quality. An unread reference fails validation, but a real assertion about column order can still be cited for a claim about production settings. A reviewer must check whether the evidence supports the claim.
 
+## Compare six scripted cases offline
+
+After `uv sync --locked`, run:
+
+```sh
+uv run --locked --offline python -m examples.evaluation --json comparison.json
+```
+
+Omit `--json` for the terminal summary alone. The command refuses to overwrite an existing file. It needs no network, provider credentials or running services. It keeps reports in memory and exports only the comparison. The JSON records the common input digest, revisions, model profile, limits, simulated calls, last completed stage, report outcome and scores. `null` for measured tokens, elapsed time and cost means unknown.
+
+The [cases](examples/evaluation/cases.py) pair `fixed-v4-v1` with `export-example-v1` on the same synthetic README, example configuration, test source and missing production file. The reference uses a scripted assessment. The stand-in reads the example directly. Both use the same scripted replies for the remaining stages of each case. `interrupted` stops after assessment and counts against completion. It earns no grade. A finished report can still have partial coverage.
+
+The [answer key](examples/evaluation/scoring.py) maps a small set of known phrasings to facts and supporting files. Only assessment strengths count as factual claims. A question in the register does not assert a fact. `miscited` mentions the right fact but cites the wrong file. `conflict` contradicts the example. In `missing`, neither a test assertion nor a sample setting establishes what ran in production. An explicit caveat only earns credit if the assessment avoids claiming the unknown as a fact.
+
+Read support alongside omissions. The stand-in supports all five claims it makes, but omits ten of fifteen expected facts. The reference deliberately includes errors to test the scorer. Totals sum numerators and denominators over finished cases. Lower contradiction and omission counts are better. A zero denominator means not applicable. Actions must match the expected next step and verification together. `empty` checks for a justified exclusion separately. **These checks cannot rank real reviewers.** New phrasing needs a label, and real claims and actions need a blinded human review.
+
+Each [recording](examples/evaluation/exports-v1.json) maps a case ID and strategy revision to SHA-256 digests of the input and each simulated call (instructions, input JSON and scripted reply, separated by NUL). Missing, mismatched or unused steps stop replay. To revise the fixtures, update the cases and revision, review the answer key separately and use `uv run --locked --offline python -m examples.evaluation.record` to print candidate digests for a new recording. Keep the previous recording and results.
+
 ## Save a synthetic scan and follow its links
 
 The [MongoDB example](examples/mongo_scan.py) calls the [async storage functions](backend/codesec/storage.py) directly. Start only MongoDB, then write a new scan to the local `codesec_example` database. No Temporal worker or model is needed.
