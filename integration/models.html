@@ -45,7 +45,10 @@
   window.fetch = async (url, options = {}) => {
     if (url === '/v1/projects') return response([{ id: 'p', repository: 'a/b', manual: { enabled: true } }]);
     if (url === '/v1/projects/p/runs' && !options.method) return response(runs);
-    if (url === '/v1/runs/old') return response({ scan: runs[0], report: null });
+    if (url === '/v1/runs/old') return response({ scan: runs[0], report: null, execution: {
+      job: { plan: { budget: 'development' } }, problem: 'Provider returned HTTP 524',
+      attempts: [{ stage: 'read' }, { stage: 'assess' }],
+    } });
     if (url === '/v1/providers' && options.method === 'GET') return response({ editable, discoveryEnabled, providers });
     writes.push({ url, ...options });
     if (url === '/v1/providers/two/discover') return new Promise(resolve => { discover = resolve; });
@@ -155,5 +158,8 @@
   check(find('.run').textContent.includes(`removed · ${exact}`), 'pinned history');
   await navigate('progress');
   check(find('.meta').textContent.includes(`removed · ${exact}`) && find('nav a[href="#models"]'), 'unpublished progress');
+  const failure = find('main .card');
+  check(failure.querySelector('h2').textContent === 'Gateway timeout during assessment (HTTP 524)', 'last attempt stage');
+  check(failure.textContent.includes('waiting for removed') && failure.textContent.includes('faster model'), 'pinned provider and next step');
   document.title = 'Passed';
 </script>

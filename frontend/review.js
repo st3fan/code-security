@@ -179,7 +179,7 @@ function costCard(scan, usage) {
   const totals = usage?.totals;
   const cost = totals?.cost;
   const status = costLabel(scan, cost);
-  const heading = el('div', 'spread', title('Cost'), el('span', 'cost-note', `${provider} · ${model}`));
+  const heading = el('div', 'row spread', title('Cost'), el('span', 'cost-note', `${provider} · ${model}`));
   if (!cost?.attempts) return card(heading, text(status === 'Simulated' ? 'Simulated scan.' :
     active(scan) ? 'Waiting for the first model request.' : 'No model usage recorded.'));
 
@@ -498,6 +498,27 @@ function rawDetails(scan, execution, previous) {
   main.append(el('div', 'stack', el('div', 'row', el('code', '', scan.runId), more('summary', 'Back to review')), root));
 }
 
+function progressMessage(scan, execution) {
+  if (execution?.problem === 'Provider returned HTTP 524') {
+    const stages = {
+      read: 'reading', assess: 'assessment', observe: 'observation', classify: 'classification',
+      consolidate: 'consolidation', report: 'report generation',
+    };
+    const stage = stages[execution.attempts.at(-1)?.stage];
+    const { provider } = scan.request.config;
+    const name = { homelab: 'Homelab', openai: 'OpenAI', deepseek: 'DeepSeek', kimi: 'Kimi' }[provider] ?? provider;
+    return [title(`Gateway timeout${stage ? ` during ${stage}` : ''} (HTTP 524)`),
+      text(`The gateway timed out waiting for ${name} to respond. The model may still be processing the request.`),
+      text('Check the inference server’s load and the gateway timeout settings, or choose a faster model for a new run.')];
+  }
+  const message = {
+    queued: 'Queued. Waiting for the review worker.', running: 'Waiting for the review to finish.',
+    partial: 'Review interrupted before publication.', failed: 'The scan failed before publication.',
+    skipped: 'The scan was skipped.', complete: 'This scan has no published report.',
+  };
+  return [title(message[scan.state]), execution?.problem && text(execution.problem)];
+}
+
 function renderReview({ scan, engine, report, execution, usage }) {
   const previous = main.querySelector('.raw');
   const debug = development && location.hash.split('/')[0] === '#debug';
@@ -522,12 +543,7 @@ function renderReview({ scan, engine, report, execution, usage }) {
     heading.append(download);
     renderReport(report, scan, usage, engine);
   } else if (!debug) {
-    const message = {
-      queued: 'Queued. Waiting for the review worker.', running: 'Waiting for the review to finish.',
-      partial: 'Review interrupted before publication.', failed: 'The scan failed before publication.',
-      skipped: 'The scan was skipped.', complete: 'This scan has no published report.',
-    };
-    main.append(el('div', 'stack', card(title(message[scan.state]), execution?.problem && text(execution.problem),
+    main.append(el('div', 'stack', card(progressMessage(scan, execution),
       scan.state === 'queued' && manual ? text('If the run stays queued, check Temporal and the review worker.') : null,
       text(`Run ${scan.runId} · ${scan.documents.length} saved records`),
       active(scan) ? text('Checking for updates every 5 seconds.') : more('history', 'Run history')),
