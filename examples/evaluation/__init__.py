@@ -34,7 +34,7 @@ class Pair(ScanValue):
     differences: tuple[str, ...]
 
 
-class Comparison(ScanValue):
+class Settings(ScanValue):
     fixture_revision: str = REVISION
     mode: str = "scripted-replay"
     model_profile: str = "fixture/scripted"
@@ -47,23 +47,23 @@ class Comparison(ScanValue):
     cost_usd: None = None
     elapsed_seconds: None = None
     human_review: str = "Not performed. Blind review is required for real-world relevance and usefulness."
+
+
+class Comparison(Settings):
     cases: dict[str, Pair]
     totals: dict[str, Scores]
 
 
-def _totals(cases: dict[str, Pair], strategy: str) -> Scores:
+def totals(results: list[Result]) -> Scores:
     measures: dict[str, list[Count]] = defaultdict(list)
-    for pair in cases.values():
-        result = pair.results[strategy]
+    for result in results:
         if result.grade:
             for key, count in result.grade.scores.items():
                 measures[key].append(count)
     return {
         "completed": Count(
-            numerator=sum(
-                p.results[strategy].grade is not None for p in cases.values()
-            ),
-            denominator=len(cases),
+            numerator=sum(result.grade is not None for result in results),
+            denominator=len(results),
         ),
         **{
             key: Count(
@@ -101,5 +101,8 @@ async def compare() -> Comparison:
             else (),
         )
     return Comparison(
-        cases=cases, totals={s.id: _totals(cases, s.id) for s in STRATEGIES}
+        cases=cases,
+        totals={
+            s.id: totals([p.results[s.id] for p in cases.values()]) for s in STRATEGIES
+        },
     )

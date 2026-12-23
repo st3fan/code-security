@@ -19,21 +19,22 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from codesec.assessment import AssessmentStrategy, InferAssessment
 from codesec.domain import ScanValue
 from codesec.report import Progress, reconcile
-from codesec.review import AssessmentDraft, ReportProposal, ReviewInput
+from codesec.review import Assessment, AssessmentDraft, ReportProposal, ReviewInput
 from codesec.stages import assess, classify, consolidate, observe, report
 from examples.evaluation.cases import GROUPING, REVISION, Case
 
 type Steps = dict[str, str]
 
 
-def recordings() -> dict[str, dict[str, Steps]]:
-    path = Path(__file__).with_name(f"{REVISION}.json")
+def recordings(revision: str = REVISION) -> dict[str, dict[str, Steps]]:
+    path = Path(__file__).with_name(f"{revision}.json")
     return TypeAdapter(dict[str, dict[str, Steps]]).validate_json(path.read_bytes())
 
 
 @dataclass(frozen=True)
 class Trial:
     draft: AssessmentDraft
+    assessment: Assessment
     calls: tuple[str, ...]
     proposal: ReportProposal | None
     progress: Progress | None
@@ -112,4 +113,4 @@ async def scripted_trial(
             docs = reconcile(assessment, proposal)
             progress = next(d.content for d in docs if isinstance(d.content, Progress))
     (draft,) = drafts
-    return Trial(draft, tuple(calls), proposal, progress)
+    return Trial(draft, assessment, tuple(calls), proposal, progress)
