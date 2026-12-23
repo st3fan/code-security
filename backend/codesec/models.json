@@ -29,7 +29,7 @@
   },
   {
     "name": "Homelab",
-    "endpoint": "https://omlx.sateh.dev/v1",
+    "endpoint": "https://omlx.sateh.cloud/v1",
     "flavour": "openai",
     "tokenEnv": "LLM_API_KEY_HOMELAB",
     "source": "dynamic"

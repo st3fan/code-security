@@ -61,7 +61,7 @@ TRUSTED_TARGETS: dict[str, ProviderTarget] = {
         endpoint="https://api.moonshot.ai/v1", token_env="LLM_API_KEY_KIMI"
     ),
     "homelab": ProviderTarget(
-        endpoint="https://omlx.sateh.dev/v1", token_env="LLM_API_KEY_HOMELAB"
+        endpoint="https://omlx.sateh.cloud/v1", token_env="LLM_API_KEY_HOMELAB"
     ),
 }
 

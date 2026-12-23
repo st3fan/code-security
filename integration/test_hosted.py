@@ -947,14 +947,14 @@ async def test_discovered_selection_is_checked_then_frozen(
         if request.method == "GET":
             discoveries += 1
             assert (
-                str(request.url) == "https://omlx.sateh.dev/v1/models"
+                str(request.url) == "https://omlx.sateh.cloud/v1/models"
                 and not request.content
             )
             return httpx2.Response(
                 200,
                 json={"data": [{"id": item, "object": "model"} for item in available]},
             )
-        assert str(request.url) == "https://omlx.sateh.dev/v1/chat/completions"
+        assert str(request.url) == "https://omlx.sateh.cloud/v1/chat/completions"
         assert json.loads(request.content)["model"] == model
         return httpx2.Response(
             200,

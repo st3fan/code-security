@@ -90,7 +90,7 @@ To edit the catalog, start the reader with `CODESEC_EDIT_MODELS=1` on a trusted 
 | OpenAI | `LLM_API_KEY_OPENAI` | `gpt-6.2-sol` (default) |
 | DeepSeek | `LLM_API_KEY_DEEPSEEK` | `deepseek-flash`, `deepseek-v4-pro` |
 | Kimi | `LLM_API_KEY_KIMI` | `kimi-k3`, `kimi-k3.1-pro`, `kimi-k3.2-flash` (special access, disabled) |
-| Homelab | `LLM_API_KEY_HOMELAB` | Discovered from `https://omlx.sateh.dev/v1/models` |
+| Homelab | `LLM_API_KEY_HOMELAB` | Discovered from `https://omlx.sateh.cloud/v1/models` |
 
 For dynamic providers, open **Discover models** or select the provider in **New run**. Discovery needs Temporal and the manual worker below, with either editing or manual runs enabled on the API. The worker sends no repository data. **Refresh** replaces the list. The server rechecks availability on confirmation. Discovery does not guarantee strict JSON output support. Kimi and Homelab use Chat Completions with a strict JSON schema. Homelab costs are unknown. Kimi estimates need cache read and write counts.
 

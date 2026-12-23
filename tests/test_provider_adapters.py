@@ -56,7 +56,7 @@ def keys(monkeypatch: pytest.MonkeyPatch) -> None:
 
 HOME = Provider(
     name="Homelab",
-    endpoint="https://omlx.sateh.dev/v1",
+    endpoint="https://omlx.sateh.cloud/v1",
     token_env="LLM_API_KEY_HOMELAB",
     flavour="openai",
     source="dynamic",
@@ -196,7 +196,7 @@ async def test_catalog_chat_uses_exact_model_native_schema_and_only_its_key(
     endpoint = (
         "https://api.moonshot.ai"
         if selection.provider == "kimi"
-        else "https://omlx.sateh.dev"
+        else "https://omlx.sateh.cloud"
     )
     assert str(request.url) == endpoint + "/v1/chat/completions"
     assert request.headers["authorization"] == f"Bearer secret-{selection.provider}"
