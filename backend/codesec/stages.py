@@ -10,6 +10,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import OutputContext
 from temporalio.common import RetryPolicy
 
+from codesec.assessment import FIXED_V4, AssessmentStrategy
 from codesec.domain import ScanValue
 from codesec.inference import HostedCall
 from codesec.review import (
@@ -95,19 +96,17 @@ async def _propose[T: ScanValue](
     return result.output
 
 
-async def assess(source: ReviewInput, model: StageModel) -> Assessment:
-    draft = await _propose(
-        model,
-        source,
-        source,
-        "Assess chapters 01–07. Cite each strength. Write its statement as a short "
-        "Markdown paragraph with backticks for identifiers and bold only for a key "
-        "phrase. Keep citations in evidenceIds. Record each concern or gap once, "
-        "listing support separately for each affected chapter. Where support is "
-        "missing, use an empty evidence list and explain the limitation. Give a "
-        "reason for every chapter without evidence.",
-        AssessmentDraft,
-    )
+async def assess(
+    source: ReviewInput, model: StageModel, *, strategy: AssessmentStrategy = FIXED_V4
+) -> Assessment:
+    # Hosted jobs don't yet pin a strategy across attempts and worker replacements.
+    if strategy is not FIXED_V4 and source.request.config.provider != "fixture":
+        raise ValueError("Only the fixed V4 strategy is approved for hosted reviews")
+
+    async def infer(task: str) -> AssessmentDraft:
+        return await _propose(model, source, source, task, AssessmentDraft)
+
+    draft = await strategy.propose(source, infer)
     return assemble_assessment(source, draft)
 
 
