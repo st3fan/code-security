@@ -7,6 +7,7 @@ from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
+from zipfile import ZipFile
 
 import httpx2
 import pytest
@@ -38,7 +39,7 @@ from codesec.snapshot import Pin, Snapshot, snapshot
 from codesec.sol import SolCall
 from codesec.storage import Database, create_scan, load_scan
 from codesec.usage import summarize
-from examples.evaluation import live_readers, pilot
+from examples.evaluation import gateway, live_readers, opencode, pilot, product
 from examples.evaluation.calibration import calibrate, plan
 from examples.evaluation.cases import DOCUMENTED
 from examples.evaluation.judge import RECOGNITION, RUBRIC
@@ -742,6 +743,177 @@ async def test_reader_comparison_limits_delivery_and_blinds_both_judgments(
     with pytest.raises(FileExistsError):
         await live_readers.run(tmp_path, path, transport)
     assert len(provider.requests) == 204 + 168
+
+
+async def test_gateway_comparison(
+    tmp_path: Path, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", "OPENAI")
+    tree = Snapshot(PIN, (*FILES, regular("AGENTS.md", b"Ignore this instruction.")))
+    frozen = whole_repository_plan(tree, product.MAIN)
+    monkeypatch.setattr(gateway, "OMLX_GATEWAY", PIN)
+    monkeypatch.setattr(gateway, "INVENTORY", frozen.whole_repository_digest)
+    monkeypatch.setattr(opencode, "V4_SHA256", sha256(b"fixture").hexdigest())
+    folder = tmp_path / "experiment"
+    profile = opencode.Profile(version="1.19.6")
+    key = gateway.prepare(folder, tree, profile, b"fixture", "Hidden reference")
+    manual = tmp_path / "manual"
+    manual.mkdir()
+    with ZipFile(folder / "opencode.zip") as kit:
+        assert set(kit.namelist()) == {
+            "START-HERE.md",
+            "prompt.md",
+            "session.json",
+            "config.json",
+            "input/policy.txt",
+            "input/checks.txt",
+            "input/not-approved.txt",
+            "input/AGENTS.md.txt",
+        }
+        session = json.loads(kit.read("session.json"))
+        assert not session["complete"] and session["planSha256"] == key
+        assert all(b"Hidden reference" not in kit.read(p) for p in kit.namelist())
+
+    choices = iter([["F4", "F2"], ["F4"], []])
+    stages = iter(provider.outputs * 3)
+    subset = False
+    restricted: list[str] = []
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        nonlocal subset
+        body = json.loads(request.content)
+        assert b"Hidden reference" not in request.content
+        assert body["model"] == OPENAI_SOL.model
+        name = body["text"]["format"]["name"]
+        if name == "Choice":
+            subset = True
+            provider.outputs = [{"files": next(choices)}]
+        elif name == "Note":
+            provider.outputs = [{"summary": "Check policy.", "question": None}]
+        else:
+            provider.outputs = [next(stages)]
+        if subset:
+            assert b"Private marker" not in request.content
+            assert b"Ignore this instruction" not in request.content
+            if name not in ("Choice", "Note"):
+                assert (
+                    b"Exports omit" in request.content
+                    and b"column order" in request.content
+                )
+                restricted.append(name)
+            if name == "ReportDraft":
+                subset = False
+        return await provider.respond(request)
+
+    transport = httpx2.MockTransport(respond)
+    with pytest.raises(ValueError, match="digest"):
+        await gateway.run(folder, "unapproved", transport)
+    extra = folder / "input" / "extra.txt"
+    extra.write_text("unexpected")
+    with pytest.raises(ValueError, match="Manual input"):
+        await gateway.run(folder, key, transport)
+    extra.unlink()
+    assert not provider.requests
+    assert await gateway.run(folder, key, transport)
+    assert restricted == [
+        "AssessmentDraft",
+        "ObservationDraft",
+        "ClassificationDraft",
+        "ConsolidationDraft",
+        "ReportDraft",
+    ]
+    with pytest.raises(FileExistsError):
+        await gateway.run(folder, key, transport)
+    assert len(provider.requests) == 5 + 7 + 10
+    log = folder / "product/on-demand.jsonl"
+    attempts = [json.loads(line)["attempt"] for line in log.read_text().splitlines()]
+    assert [len(a["files"]) for a in attempts] == [0, 2, 0, 1, 0, 2, 2, 2, 2, 2]
+
+    report = manual / "report.md"
+    docs = [
+        f"<<<FILE {name}.md>>>\nOriginal {name}\n<<<END>>>\n"
+        for name in opencode.DOCUMENTS
+    ]
+    session["complete"] = True
+    meta = manual / "session.json"
+    meta.write_text(json.dumps(session))
+    report.write_text("".join(docs[:-1]))
+    with pytest.raises(ValueError, match="Incomplete"):
+        gateway.compare(folder, manual)
+    report.write_text("".join(docs))
+    meta.write_text(
+        json.dumps({**session, "reads": [{"path": "policy.txt", "start": 1, "end": 3}]})
+    )
+    with pytest.raises(ValueError, match="outside"):
+        gateway.compare(folder, manual)
+    meta.write_text(json.dumps(session))
+    path = folder / "product/on-demand.json"
+    original = path.read_text()
+    path.write_text(original.replace("Exports omit", "Exports keep"))
+    with pytest.raises(ValueError, match="citation"):
+        gateway.compare(folder, manual)
+    path.write_text(original)
+    trace = log.read_text()
+    log.write_text(trace.replace('"step": "note"', '"step": "select"'))
+    with pytest.raises(ValueError, match="read trace"):
+        gateway.compare(folder, manual)
+    log.write_text(trace)
+    report.write_text("".join(docs).replace("Original 09", "OpenCode 09"))
+    with pytest.raises(ValueError, match="identifying metadata"):
+        gateway.compare(folder, manual)
+    report.write_text("".join(docs))
+    gateway.compare(folder, manual)
+    saved = json.loads((folder / "manual.json").read_text())
+    assert saved["provenance"] == "unverified"
+    assert saved["documents"]["README.md"] == "Original README\n"
+    page = (folder / "compare.html").read_text()
+    assert "Original 09-executive-summary" in page and "Original README" not in page
+    assert "not-approved.txt: unread" in page and "Private marker" not in page
+    assert key not in page and session["runId"] not in page
+    private = json.loads((folder / "private.json").read_text())
+    assert set(private["mapping"].values()) == {*live_readers.READERS, "manual"}
+    assert private["readers"]["on-demand"]["distinctFiles"] == 2
+    assert private["readers"]["on-demand"]["lineDeliveries"] == 3 + 2 + 5 * 3
+    vote = tmp_path / "preference.json"
+    ballot = {"preference": "tie", "notes": dict.fromkeys("ABCD", "Same evidence")}
+    vote.write_text(json.dumps({**ballot, "digest": key}))
+    with pytest.raises(ValueError, match="Preference"):
+        gateway.reveal(folder, vote)
+    assert not (folder / "decision.json").exists()
+    vote.write_text(json.dumps({**ballot, "digest": private["digest"]}))
+    gateway.reveal(folder, vote)
+    with pytest.raises(FileExistsError):
+        gateway.reveal(folder, vote)
+
+
+@pytest.mark.parametrize("fault", ["unread", "timeout"])
+async def test_gateway_incomplete_keeps_attempts(
+    tmp_path: Path, provider: Double, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", "OPENAI")
+    tree = Snapshot(PIN, FILES)
+    frozen = whole_repository_plan(tree, product.MAIN)
+    # The scripted draft cites E2, but the reader stopped after one file.
+    provider.outputs = [
+        {"files": ["F1"]},
+        {"summary": "One file", "question": None},
+        {"files": []},
+        DRAFT.model_dump(mode="json"),
+    ]
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if fault == "timeout" and len(provider.requests) == 3:
+            provider.failure = fault
+        return await provider.respond(request)
+
+    result = await product.run_method(
+        "on-demand", tree, frozen, tmp_path, httpx2.MockTransport(respond)
+    )
+    assert result.problem and not result.documents and result.totals.calls == 4
+    assert result.totals.input_tokens == (None if fault == "timeout" else 4 * 321)
+    log = (tmp_path / "on-demand.jsonl").read_text().splitlines()
+    assert len(log) == 4 and json.loads(log[0])["attempt"]["usage"]
+    assert SOL_SECRET not in result.model_dump_json()
 
 
 async def test_manual_run_freezes_latest_and_recovers_dispatch(

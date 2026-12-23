@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; script-src 'sha256-$script_hash' data:; style-src 'unsafe-inline'; font-src data:">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Blind report comparison</title>
+  <style>
+    /* $font_license */
+    @font-face { font-family: Inter; src: url(data:font/woff2;base64,$font); font-weight: 100 900; }
+    :root {
+      --ink: #171e35; --muted: #59657d; --line: #dfe3ef; --purple: #5549da;
+      font: 14px/1.55 Inter, system-ui, sans-serif; color: var(--ink); background: #f6f7fc;
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none; }
+    body, h1, h2, fieldset { margin: 0; }
+    body { height: 100dvh; display: flex; flex-direction: column; --pad: clamp(14px, 2vw, 36px); }
+    header, footer, fieldset, #pairs, button, h2 { display: flex; align-items: center; gap: 10px; }
+    header, footer { background: white; padding: 14px var(--pad); flex-wrap: wrap; gap: 16px; }
+    header { border-bottom: 1px solid var(--line); }
+    header svg { width: 28px; }
+    h1 { font-size: 20px; letter-spacing: -.04em; }
+    #set { font: 13px monospace; color: var(--muted); }
+    #pairs { margin-left: auto; gap: 4px; }
+    button, textarea { font: inherit; color: inherit; background: white; border: 1px solid #ced4e4; border-radius: 8px; }
+    button { padding: 7px 12px; font-weight: 570; cursor: pointer; }
+    button:hover, fieldset label:hover { background: #efeeff; }
+    button[aria-pressed=true], #download { background: var(--purple); color: white; border-color: transparent; }
+    #download:hover { background: #4034ba; }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    :focus-visible { outline: 3px solid #9089ff; outline-offset: 1px; }
+    #guide { margin: 14px var(--pad); color: #414c65; }
+    main { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; flex: 1; min-height: 300px; margin: 0 var(--pad) 18px; }
+    article { min-width: 0; display: grid; grid-template-rows: auto 1fr auto; overflow: hidden; background: white; border: 1px solid var(--line); border-radius: 14px; }
+    h2 { padding: 12px 22px; border-bottom: 1px solid var(--line); font-size: 16px; letter-spacing: -.02em; gap: 8px; }
+    h2 span { background: #eeedff; color: var(--purple); border-radius: 7px; width: 28px; text-align: center; line-height: 28px; }
+    .prose { overflow: auto; overflow-wrap: anywhere; padding: 18px 22px; color: #37415b; line-height: 1.65; }
+    .prose:focus-visible { outline-offset: -3px; }
+    .prose > * { margin: 0; }
+    .prose > * + * { margin-top: .7em; }
+    .prose :is(h3,h4,h5,h6) { font-size: 16px; color: var(--ink); letter-spacing: -.025em; line-height: 1.35; }
+    .prose h3 { font-size: 20px; }
+    .prose > * + :is(h3,h4,h5,h6) { margin-top: 1em; }
+    .prose :is(ul,ol) { padding-left: 1.5em; }
+    .prose li + li { margin-top: .35em; }
+    blockquote { padding-left: 1em; border-left: 3px solid #c6ccdc; color: var(--muted); }
+    hr { border: 0; border-top: 1px solid var(--line); }
+    code, pre, th { background: #f2f4fa; }
+    code { padding: 2px 4px; border-radius: 4px; font-size: .94em; }
+    pre { padding: 12px; border-radius: 8px; }
+    pre, .table-scroll { overflow-x: auto; }
+    table { border-collapse: collapse; text-align: left; }
+    td, th { min-width: 7em; border: 1px solid var(--line); padding: 6px 10px; vertical-align: top; }
+    label, fieldset { font-weight: 600; }
+    article label { padding: 10px 22px 16px; border-top: 1px solid var(--line); font-size: 13px; }
+    textarea { display: block; margin-top: 6px; padding: 8px 12px; width: 100%; font-weight: 420; resize: vertical; max-height: 30vh; }
+    footer { border-top: 1px solid var(--line); }
+    fieldset { border: 0; padding: 0; gap: 4px; flex-wrap: wrap; }
+    fieldset label { display: flex; align-items: center; gap: 6px; padding: 6px 10px; cursor: pointer; border-radius: 7px; }
+    fieldset label:has(:checked) { background: #eeedff; color: var(--purple); }
+    input { margin: 0; width: 16px; height: 16px; accent-color: var(--purple); }
+    #status { margin-left: auto; color: var(--muted); font-size: 13px; }
+    @media (max-width: 930px) {
+      #pairs { width: 100%; margin: 0; }
+      #pairs button { flex: 1; justify-content: center; padding: 7px 1px; font-size: 13px; }
+      #set { margin-left: auto; }
+      fieldset { width: 100%; }
+      #status { margin-left: 0; margin-right: auto; }
+    }
+    @media (max-width: 680px) {
+      main { grid-template-columns: 100%; flex: none; }
+      article { height: 72dvh; }
+      #set { display: none; }
+      #preference { width: 100%; }
+      fieldset label { flex: 1; padding: 6px; }
+      header, footer { gap: 10px; }
+    }
+  </style>
+</head>
+<body spellcheck="false">
+  <header>
+    $mark
+    <h1>Blind report comparison</h1>
+    <span id="set"></span>
+    <div role="group" aria-label="Compare reports" id="pairs"></div>
+  </header>
+  <p id="guide"><strong>Give examples.</strong> Are claims accurate and backed by evidence? Does each report explain how components interact, qualify uncertainty and suggest useful checks?</p>
+  <main></main>
+  <footer>
+    <fieldset disabled aria-labelledby="preference">
+      <span id="preference">Overall preference</span>
+      <label><input type="radio" name="preference" value="A">A</label>
+      <label><input type="radio" name="preference" value="B">B</label>
+      <label><input type="radio" name="preference" value="C">C</label>
+      <label><input type="radio" name="preference" value="D">D</label>
+      <label><input type="radio" name="preference" value="tie">Tie</label>
+    </fieldset>
+    <span role="status" id="status">0 of 4 notes</span>
+    <button id="download" disabled>
+      <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/>
+      </svg>Download preference
+    </button>
+  </footer>
+  <noscript>Enable JavaScript to compare these reports offline.</noscript>
+  <!-- $marked_license -->
+  <script id="data" type="application/json">$data</script>
+  <script type="module">$script</script>
+</body>
+</html>
