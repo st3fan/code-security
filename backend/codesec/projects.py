@@ -9,16 +9,19 @@ from pydantic import BaseModel, Field, NonNegativeInt, PositiveInt, model_valida
 from codesec.domain import (
     DEEPSEEK_FLASH,
     OPENAI_SOL,
+    TRUSTED_TARGETS,
     HostedModel,
     HostedProtocol,
     HostedProvider,
     Identifier,
     ModelSelection,
+    ProviderTarget,
     Repository,
     ScanConfig,
     ScanRef,
     ScanRequest,
     ScanValue,
+    supported_model,
 )
 from codesec.fixtures import REQUEST
 from codesec.inventory import inventory
@@ -128,6 +131,8 @@ class HostedPlan(ScanValue):
     engine: EngineRoute | None = Field(default=None, exclude_if=lambda v: v is None)
     provider: HostedProvider
     model: HostedModel
+    # Catalog plans freeze the trusted destination. Older CLI plans use local settings.
+    target: ProviderTarget | None = Field(default=None, exclude_if=lambda v: v is None)
     # Saved and queued plans without a protocol predate strict tool calling.
     protocol: HostedProtocol = Field(
         default="responses", exclude_if=lambda value: value == "responses"
@@ -153,7 +158,7 @@ class HostedPlan(ScanValue):
         return ModelSelection(self.provider, self.model, self.protocol)
 
     def check_selection(self) -> None:
-        if self.selection != development_model():
+        if self.target is None and self.selection != development_model():
             raise ProviderFailure(
                 "Model selection changed. Review requires its original worker"
             )
@@ -171,7 +176,12 @@ class HostedPlan(ScanValue):
             raise ValueError("Interactive reading requires a whole-repository approval")
         if "read" in self.stages and self.reading_turns < 2:
             raise ValueError("Reserve at least one read and a finish before assessment")
-        if self.selection not in (
+        if self.target is not None:
+            if self.target != TRUSTED_TARGETS[
+                self.provider
+            ] or self.selection != supported_model(self.provider, self.model):
+                raise ValueError("Unapproved provider target or model combination")
+        elif self.selection not in (
             OPENAI_SOL,
             DEEPSEEK_FLASH,
             DEEPSEEK_FLASH._replace(protocol="responses"),
@@ -192,11 +202,13 @@ def whole_repository_plan(
     budget: ReviewBudget,
     *,
     engine: EngineRoute | None = FIXED_ENGINE.route,
+    selection: ModelSelection | None = None,
+    target: ProviderTarget | None = None,
 ) -> HostedPlan:
     """Freeze exact ranges and the entire inventory, including gaps, for approval."""
     if source.resumed:
         raise ValueError("Hosted workers can only reproduce the first snapshot batch")
-    selection = development_model()
+    selection = selection or development_model()
     files = inventory(source)
     eligible = source_files(source, files)
     excerpts = tuple(
@@ -212,6 +224,7 @@ def whole_repository_plan(
         provider=selection.provider,
         model=selection.model,
         protocol=selection.protocol,
+        target=target,
         excerpts=excerpts,
         whole_repository_digest=sha256(files.model_dump_json().encode()).hexdigest(),
         budget=budget,

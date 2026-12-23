@@ -1,4 +1,4 @@
-"""DeepSeek Flash with one named strict output tool."""
+"""DeepSeek Flash and V4 Pro with one named strict output tool."""
 
 from dataclasses import replace
 
@@ -9,21 +9,18 @@ from pydantic_ai.models.deepseek import DeepSeekChatModel
 from pydantic_ai.providers.deepseek import DeepSeekModelProfile, DeepSeekProvider
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
 
-from codesec.domain import DEEPSEEK_FLASH, ScanValue
-from codesec.pricing import flash_usage
+from codesec.domain import DEEPSEEK_FLASH, TRUSTED_TARGETS, ScanValue
+from codesec.pricing import deepseek_usage
 from codesec.projects import ProviderFailure
 from codesec.provider import ProviderCall, stage_schema
 
-ENDPOINT = "https://api.deepseek.com"
-BETA = ENDPOINT + "/beta"
-
 
 class _StageModel(DeepSeekChatModel):
-    def __init__(self, provider: DeepSeekProvider, ids: list[str]) -> None:
+    def __init__(self, model: str, provider: DeepSeekProvider, ids: list[str]) -> None:
         profile = DeepSeekModelProfile(
             openai_chat_thinking_false_body={"thinking": {"type": "disabled"}}
         )
-        super().__init__(DEEPSEEK_FLASH.model, provider=provider, profile=profile)
+        super().__init__(model, provider=provider, profile=profile)
         self.ids = ids
 
     def customize_request_parameters(
@@ -44,14 +41,18 @@ class _StageModel(DeepSeekChatModel):
 
 
 class DeepSeekCall(ProviderCall):
-    selection = DEEPSEEK_FLASH
-    endpoint = BETA + "/chat/completions"
-    base_url = ENDPOINT
+    default_selection = DEEPSEEK_FLASH
+    protocol = DEEPSEEK_FLASH.protocol
+    path = "/beta/chat/completions"
+    base_url = TRUSTED_TARGETS[DEEPSEEK_FLASH.provider].endpoint
+    endpoint = base_url + path
 
     def configure[T: ScanValue](
         self, http: httpx2.AsyncClient, key: str, ids: list[str], output: type[T]
     ) -> tuple[DeepSeekChatModel, ModelSettings, ToolOutput[T]]:
-        provider = DeepSeekProvider(api_key=key, base_url=BETA, http_client=http)
+        provider = DeepSeekProvider(
+            api_key=key, base_url=self.target.endpoint + "/beta", http_client=http
+        )
         provider.client.max_retries = 0
         settings: ModelSettings = {
             "thinking": False,
@@ -60,7 +61,7 @@ class DeepSeekCall(ProviderCall):
             "parallel_tool_calls": False,
         }
         return (
-            _StageModel(provider, ids),
+            _StageModel(self.selection.model, provider, ids),
             settings,
             ToolOutput(output, name=output.__name__, strict=True),
         )
@@ -73,7 +74,7 @@ class DeepSeekCall(ProviderCall):
                 if body.get("model") == self.selection.model
                 else None
             )
-            self.usage = flash_usage(body["usage"], created)
+            self.usage = deepseek_usage(body["usage"], created, self.selection)
         if body["model"] != self.selection.model:
             return "Unexpected provider model"
         if body.get("error") or len(body["choices"]) != 1:

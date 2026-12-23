@@ -2,7 +2,8 @@ from datetime import UTC, datetime
 
 import pytest
 
-from codesec.pricing import flash_usage, sol_usage
+from codesec.domain import DEEPSEEK_FLASH, DEEPSEEK_PRO, ModelSelection
+from codesec.pricing import chat_usage, deepseek_usage, sol_usage
 from codesec.projects import Attempt, AttemptLog, Usage
 from codesec.usage import summarize
 
@@ -80,21 +81,21 @@ def test_bad_optional_details_keep_usage_without_a_price(details: object) -> Non
 
 
 @pytest.mark.parametrize(
-    "when,expected",
+    "when,flash,pro",
     [
-        ("2026-12-22T00:59", 1053),
-        ("2026-12-22T01:00", 2106),
-        ("2026-12-22T04:00", 1053),
-        ("2026-12-22T06:00", 2106),
-        ("2026-12-22T10:00", 1053),
-        ("2026-12-26T07:00", 1053),
-        ("2026-10-01T07:00", 1053),
-        ("2027-02-12T03:00", 1053),
-        ("2028-01-04T07:00", None),
+        ("2026-12-22T00:59", 1053, 3982),
+        ("2026-12-22T01:00", 2106, 7964),
+        ("2026-12-22T04:00", 1053, 3982),
+        ("2026-12-22T06:00", 2106, 7964),
+        ("2026-12-22T10:00", 1053, 3982),
+        ("2026-12-26T07:00", 1053, 3982),
+        ("2026-10-01T07:00", 1053, 3982),
+        ("2027-02-12T03:00", 1053, 3982),
+        ("2028-01-04T07:00", None, None),
     ],
 )
-def test_flash_uses_provider_time_and_chinese_holidays(
-    when: str, expected: int | None
+def test_deepseek_uses_provider_time_and_chinese_holidays(
+    when: str, flash: int | None, pro: int | None
 ) -> None:
     created = int(datetime.fromisoformat(when).replace(tzinfo=UTC).timestamp())
     raw = {
@@ -103,8 +104,53 @@ def test_flash_uses_provider_time_and_chinese_holidays(
         "prompt_cache_hit_tokens": 1,
         "prompt_cache_miss_tokens": 3,
     }
-    usage = flash_usage(raw, created)
-    assert (usage.estimate.nanodollars if usage.estimate else None) == expected
+    for model, expected in ((DEEPSEEK_FLASH, flash), (DEEPSEEK_PRO, pro)):
+        usage = deepseek_usage(raw, created, model)
+        assert (usage.estimate.nanodollars if usage.estimate else None) == expected
+
+
+@pytest.mark.parametrize(
+    "model,price", [("kimi-k3", 54_600), ("kimi-k3.1-pro", 36_400)]
+)
+def test_kimi_prices_disjoint_cache_reads_writes_and_ordinary_input(
+    model: str, price: int
+) -> None:
+    raw = {
+        "prompt_tokens": 10,
+        "completion_tokens": 2,
+        "prompt_tokens_details": {"cached_tokens": 2, "cache_write_tokens": 5},
+        "completion_tokens_details": {"reasoning_tokens": 1},
+    }
+    usage = chat_usage(raw, ModelSelection("kimi", model, "chat-strict"))
+    assert usage.estimate and usage.estimate.nanodollars == price
+    assert usage.estimate.basis == f"{model}-5m"
+    assert (usage.cached_tokens, usage.cache_write_tokens, usage.reasoning_tokens) == (
+        2,
+        5,
+        1,
+    )
+    local = chat_usage(raw, ModelSelection("homelab", model, "chat-strict"))
+    assert local.estimate is None and local.cached_tokens == 2
+    assert chat_usage(raw, None).estimate is None
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        None,
+        {"cached_tokens": 2},
+        {"cache_write_tokens": 0},
+        {"cached_tokens": True, "cache_write_tokens": 0},
+        {"cached_tokens": 7, "cache_write_tokens": 4},
+    ],
+)
+def test_incomplete_kimi_cache_breakdown_keeps_usage_unpriced(details: object) -> None:
+    usage = chat_usage(
+        {"prompt_tokens": 10, "completion_tokens": 2, "prompt_tokens_details": details},
+        ModelSelection("kimi", "kimi-k3", "chat-strict"),
+    )
+    assert (usage.prompt_tokens, usage.completion_tokens) == (10, 2)
+    assert usage.estimate is None
 
 
 def test_missing_prices_and_usage_are_not_zero() -> None:
@@ -114,12 +160,15 @@ def test_missing_prices_and_usage_are_not_zero() -> None:
         "prompt_cache_hit_tokens": 1,
         "prompt_cache_miss_tokens": 0,
     }
-    priced = flash_usage(raw, 1797966000)
+    priced = deepseek_usage(raw, 1797966000, DEEPSEEK_FLASH)
     assert priced.estimate and priced.estimate.nanodollars == 3
     assert (
-        flash_usage({**raw, "prompt_cache_miss_tokens": 1}, 1797966000).estimate is None
+        deepseek_usage(
+            {**raw, "prompt_cache_miss_tokens": 1}, 1797966000, DEEPSEEK_FLASH
+        ).estimate
+        is None
     )
-    assert flash_usage(raw, None).estimate is None
+    assert deepseek_usage(raw, None, DEEPSEEK_FLASH).estimate is None
     older = Usage(prompt_tokens=12, completion_tokens=2)
     log = AttemptLog(
         simulated=False,
@@ -138,8 +187,10 @@ def test_missing_prices_and_usage_are_not_zero() -> None:
     assert summary.stages["observe"].total_tokens is None
     assert summary.stages["observe"].cost.estimated_nanodollars is None
     assert summary.stages["observe"].cached_tokens is None
-    free = flash_usage(
-        {**raw, "prompt_tokens": 0, "prompt_cache_hit_tokens": 0}, 1797966000
+    free = deepseek_usage(
+        {**raw, "prompt_tokens": 0, "prompt_cache_hit_tokens": 0},
+        1797966000,
+        DEEPSEEK_FLASH,
     )
     assert free.estimate and free.estimate.nanodollars == 0
     zero = AttemptLog(simulated=False, attempts=(Attempt(stage="assess", usage=free),))

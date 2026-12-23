@@ -63,7 +63,7 @@ Open [Code Security](http://127.0.0.1:8080/). The reader starts on `st3fan/hello
 
 Select a recommendation to see the evidence and verification steps. **View coverage** shows any gaps. Bookmark any document or use **Export JSON** for the scan, its 15 verified records and hosted usage. Unpublished runs show their state, saved record count and available usage. The UI checks active runs every five seconds while visible.
 
-**Run history** and the header on **Progress** show the review engine for each run. Queued runs use the manual request until the worker saves its plan. Older hosted plans without an engine ID used **Fixed V4**.
+**Run history** and the header on **Progress** show the review engine, provider and exact model ID for each run, even after catalog changes. Queued runs use the manual request until the worker saves its plan. Older hosted plans without an engine ID used **Fixed V4**.
 
 **Progress → Cost** breaks down tokens and estimated API cost by stage. **Run history** shows the same USD estimate beside each run. Rejected responses and corrections count separately. Cache reads and writes are part of input, and reasoning tokens are part of output. A known subtotal covers only attempts with saved data. Older scans retain their token counts even when the cache breakdown needed to estimate cost is unavailable.
 
@@ -79,16 +79,33 @@ For **DEBUG → Raw scan details**, start the reader with `CODESEC_DEVELOPMENT=1
 
 To capture new calls, also set `CODESEC_DEVELOPMENT=1` on the hosted worker or direct runner before scanning. A development request budget alone does not enable capture. Older runs cannot recover missing calls. Prompts can contain source code. Protect the local `debug_captures` collection like the review itself: it persists for the scan’s lifetime, with no independent expiry. Disabling the flag stops capture or access without erasing saved data. When manually removing a scan, remove its captures by `_id.runId` too. Each JSON body is limited to 12 MiB. Headers, HTTP error bodies and bodies containing detected credentials are excluded.
 
+### Configure providers and models
+
+Open **Configuration → Models**. At startup the API initializes the `providers` collection from [models.json](backend/codesec/models.json) only if there are no provider records. It does not contact providers. Removing the last model from a provider leaves it empty. Removing the last provider restores the initial catalog on the next startup.
+
+To edit the catalog, start the reader with `CODESEC_EDIT_MODELS=1` on a trusted machine. This grants anyone with access to the UI permission to change the catalog, independently of DEBUG and manual runs. Save a static provider, then add individual model IDs. MongoDB stores a list of objects such as `[{"id":"kimi-k3"}]`. Labels are for display only. Enter only the **name** of a token variable. Set its value in the manual worker’s environment.
+
+| Provider | Worker secret | Initial models |
+| --- | --- | --- |
+| OpenAI | `LLM_API_KEY_OPENAI` | `gpt-6.2-sol` (default) |
+| DeepSeek | `LLM_API_KEY_DEEPSEEK` | `deepseek-flash`, `deepseek-v4-pro` |
+| Kimi | `LLM_API_KEY_KIMI` | `kimi-k3`, `kimi-k3.1-pro`, `kimi-k3.2-flash` (special access, disabled) |
+| Homelab | `LLM_API_KEY_HOMELAB` | Discovered from `https://omlx.sateh.dev/v1/models` |
+
+For dynamic providers, open **Discover models** or select the provider in **New run**. Discovery needs Temporal and the manual worker below, with either editing or manual runs enabled on the API. The worker sends no repository data. **Refresh** replaces the list. The server rechecks availability on confirmation. Discovery does not guarantee strict JSON output support. Kimi and Homelab use Chat Completions with a strict JSON schema. Homelab costs are unknown. Kimi estimates need cache read and write counts.
+
+Saving a provider does not authorize a new destination. Only [approved provider, endpoint and token variable combinations](backend/codesec/domain.py) with a supported adapter can run. Anthropic records and unsupported models remain visible but unavailable. No key or endpoint fallback occurs.
+
 ### Queue a one-off review during development
 
 **Only enable this on a trusted machine.** Anyone who can reach the enabled UI can send the selected projects’ source to the configured provider and incur API charges without an application spending cap. Leave `CODESEC_MANUAL_PROJECTS` unset for read-only operation. DEBUG does not enable runs.
 
-Start MongoDB and Temporal with `docker compose up -d --wait`. In both terminals set `CODESEC_MANUAL_PROJECTS` to a comma-separated list of approved project IDs, for example `hello-web,eero-mcp`. Use the same `CODESEC_DATABASE` and [model selection](#choose-one-provider-for-all-five-stages) in both. The optional public-read `CODESEC_GITHUB_TOKEN` can be used in both processes. Only the worker needs the provider API key.
+Start MongoDB and Temporal with `docker compose up -d --wait`. In both terminals set `CODESEC_MANUAL_PROJECTS` to a comma-separated list of approved project IDs, for example `hello-web,eero-mcp`. Use the same `CODESEC_DATABASE` in both. The optional public-read `CODESEC_GITHUB_TOKEN` can be used in both processes. Only the worker needs the provider API keys. New UI runs ignore `LLM_PROVIDER`, `LLM_MODEL_*` and `LLM_BASE_URL_*`.
 
 1. Start the reader as above and run `uv run --locked python -m examples.hosted manual-worker` in the second terminal.
-2. Select **New run** beside **Run history**. Choose a review engine for this run. **Fixed V4** (the default) uses the same evidence in all five stages. **Conversational** lets the model [choose what to read](#how-the-optional-reading-phase-works) first. It can skip files and make extra paid calls. Both use the configured model.
-3. Check the repository, model and cost warning. **Queue run** selects the latest commit on the default branch, even when the catalog lists an older revision. The server verifies the repository identity and prepares the full review using the usual snapshot limits. If preparation fails, it never falls back to the old commit.
-4. Follow **Progress**. The API saves the queued scan, exact plan and request receipt together in MongoDB. If the response is lost, **Retry** reuses that request and engine. A second tab requesting the same engine opens the outstanding run. A different choice cannot replace it or start a second run. Once it finishes, a new request checks the branch again.
+2. Select **New run** beside **Run history**. Choose a provider and model, then a review engine. **Fixed V4** (the default) uses the same evidence in all five stages. **Conversational** lets the model [choose what to read](#how-the-optional-reading-phase-works) first. It can skip files and make extra paid calls.
+3. Check the repository, destination, exact model ID and cost warning. **Queue run** selects the latest commit on the default branch, even when the catalog lists an older revision. The server verifies the repository identity and prepares the full review using the usual snapshot limits. If preparation fails, it never falls back to the old commit.
+4. Follow **Progress**. The API saves the queued scan, exact plan and request receipt together in MongoDB. **Retry** reuses the same request after a lost response. A second tab with the same provider revision, model and engine opens the outstanding run. A different choice cannot replace it or start a second run. Catalog edits do not change accepted runs.
 
 If a run stays queued, check Temporal and start or restart the matching manual worker. It checks for pending work every five seconds and reuses `review:<runId>` after an uncertain start. Closing the browser does not cancel an accepted run. Disabling new submissions does not erase queued work. The separate command-line runner still uses the explicit `HOSTED` plans below.
 
@@ -407,6 +424,8 @@ The [fixed project list](backend/codesec/projects.py) pins six public repositori
 A hosted entry requires a public repository pin, exact inclusive line ranges, provider, model and an explicit choice of `"development"` or a `Budget`. Missing or null budgets are invalid. Review the excerpts for sensitive content before approving them. Each fixed V4 stage rechecks the pin and sends the chosen paths, line numbers and text, the gap count, knowledge base status and relevant prior proposals. The [optional reading phase](#how-the-optional-reading-phase-works) also sends eligible paths, search locations and earlier turns to the approved provider. The host keeps the raw inventory, read log and run ID local.
 
 ### Choose one provider for all five stages
+
+These settings apply to command-line plans and evaluations. [UI runs use the catalog](#configure-providers-and-models). Finish existing manual runs on their original workers before upgrading to the per-database manual queue.
 
 Set `LLM_PROVIDER` to `OPENAI` (the default) or `DEEPSEEK` before planning. Use the same selection for the submitter and worker. Both sets of variables can coexist. The worker checks the selected model and base URL against the values below and uses only the matching secret. It never falls back to `LLM_API_KEY`, an SDK key or another provider.
 

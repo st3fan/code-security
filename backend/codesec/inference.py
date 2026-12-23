@@ -5,9 +5,10 @@ from collections.abc import Awaitable, Callable
 
 import httpx2
 
+from codesec.chat import ChatCall
 from codesec.citations import ReadContext, verify_citations
 from codesec.deepseek import DeepSeekCall
-from codesec.domain import DEEPSEEK_FLASH, OPENAI_SOL, ScanValue
+from codesec.domain import ScanValue
 from codesec.projects import Job, ProviderFailure, Usage, development_model
 from codesec.provider import ProviderCall
 from codesec.reading import Session, View
@@ -22,6 +23,10 @@ from codesec.review import (
 )
 from codesec.sol import SolCall
 from codesec.stages import agent
+
+_ADAPTERS: dict[str, type[ProviderCall]] = {
+    adapter.protocol: adapter for adapter in (DeepSeekCall, SolCall, ChatCall)
+}
 
 
 def _stage_ids(inputs: ScanValue) -> list[str]:
@@ -114,13 +119,11 @@ class HostedCall:
         self.approved = approved
         self.called = False
         self.correction = correction
-        self.adapter: ProviderCall
-        if plan.selection == DEEPSEEK_FLASH:
-            self.adapter = DeepSeekCall(plan.budget, transport)
-        elif plan.selection == OPENAI_SOL:
-            self.adapter = SolCall(plan.budget, transport)
-        else:
+        if plan.protocol not in _ADAPTERS:
             raise ProviderFailure("Unsupported hosted model selection")
+        self.adapter = _ADAPTERS[plan.protocol](
+            plan.budget, transport, selection=plan.selection, target=plan.target
+        )
 
     @property
     def source(self) -> ReviewInput:
@@ -153,6 +156,9 @@ class HostedCall:
                 f" Previous proposal rejected: {self.correction.feedback}. "
                 "Return a complete replacement using the supplied evidence."
             )
+        selected = (
+            development_model() if self.adapter.legacy else self.adapter.selection
+        )
         return await self.adapter.generate(
-            agent, data, ids, task, output, selected=development_model()
+            agent, data, ids, task, output, selected=selected
         )

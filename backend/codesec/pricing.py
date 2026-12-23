@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import NamedTuple
 
+from codesec.domain import DEEPSEEK_FLASH, DEEPSEEK_PRO, ModelSelection
 from codesec.projects import Estimate, Usage
 
 # Published USD per million tokens × 1,000 gives integer nanodollars per token.
@@ -22,8 +23,34 @@ class _SolRates(NamedTuple):
 _SHORT = _SolRates(2000, 100, 2500, 5000, 10_000)
 _LONG = _SolRates(4000, 200, 5000, 10_000, 15_000)
 _TIERS = {"default": 1, "priority": 2, "fast": 2, "ultrafast": 3}
-_FLASH_MISS = 150
-_FLASH_OUTPUT = 600
+
+
+class _DeepSeekRates(NamedTuple):
+    basis: str
+    hit: int
+    miss: int
+    output: int
+
+
+# https://api-docs.deepseek.com/quick_start/pricing (off-peak)
+_DEEPSEEK = {
+    DEEPSEEK_FLASH: _DeepSeekRates("flash", 3, 150, 600),
+    DEEPSEEK_PRO: _DeepSeekRates("pro", 22, 660, 1980),
+}
+
+
+class _KimiRates(NamedTuple):
+    ordinary: int
+    cached: int
+    write_5m: int
+    output: int
+
+
+# https://platform.kimi.ai/docs/pricing/chat (the adapter uses the default 5m TTL)
+_KIMI = {
+    "kimi-k3": _KimiRates(3000, 300, 3000, 15_000),
+    "kimi-k3.1-pro": _KimiRates(2000, 200, 2000, 10_000),
+}
 
 
 def pilot_estimate(
@@ -31,7 +58,8 @@ def pilot_estimate(
 ) -> float:
     """USD at full allowances, default short-context Sol and peak uncached Flash."""
     sol = sol_input * _SHORT.write_12h + sol_output * _SHORT.output
-    flash = 2 * (flash_input * _FLASH_MISS + flash_output * _FLASH_OUTPUT)
+    rates = _DEEPSEEK[DEEPSEEK_FLASH]
+    flash = 2 * (flash_input * rates.miss + flash_output * rates.output)
     return (sol + flash) / 1_000_000_000
 
 
@@ -142,7 +170,7 @@ def _peak(created: object) -> bool | None:
     return not any(start <= day <= end for start, end in _HOLIDAYS[at.year])
 
 
-def flash_usage(raw: Mapping[str, object], created: object) -> Usage:
+def _chat_totals(raw: Mapping[str, object]) -> Usage:
     totals = Usage.model_validate(
         {
             "prompt_tokens": raw["prompt_tokens"],
@@ -150,34 +178,71 @@ def flash_usage(raw: Mapping[str, object], created: object) -> Usage:
         },
         strict=True,
     )
-    hits = _count(raw, "prompt_cache_hit_tokens", totals.prompt_tokens)
-    misses = _count(raw, "prompt_cache_miss_tokens", totals.prompt_tokens)
     reasoning = _count(
         raw.get("completion_tokens_details"),
         "reasoning_tokens",
         totals.completion_tokens,
     )
+    return totals.model_copy(update={"reasoning_tokens": reasoning})
+
+
+def deepseek_usage(
+    raw: Mapping[str, object], created: object, selection: ModelSelection
+) -> Usage:
+    totals = _chat_totals(raw)
+    hits = _count(raw, "prompt_cache_hit_tokens", totals.prompt_tokens)
+    misses = _count(raw, "prompt_cache_miss_tokens", totals.prompt_tokens)
     peak = _peak(created)
+    rates = _DEEPSEEK.get(selection)
     estimate = None
     if hits is not None and misses is not None:
         if hits + misses != totals.prompt_tokens:
             hits = None
-        elif peak is not None:
-            # https://api-docs.deepseek.com/quick_start/pricing
+        elif peak is not None and rates:
             estimate = Estimate(
                 nanodollars=(
-                    hits * 3
-                    + misses * _FLASH_MISS
-                    + totals.completion_tokens * _FLASH_OUTPUT
+                    hits * rates.hit
+                    + misses * rates.miss
+                    + totals.completion_tokens * rates.output
                 )
                 * (2 if peak else 1),
                 rate_revision=RATE_REVISION,
-                basis="flash-peak" if peak else "flash-off-peak",
+                basis=f"{rates.basis}-{'peak' if peak else 'off-peak'}",
             )
-    return Usage(
-        prompt_tokens=totals.prompt_tokens,
-        completion_tokens=totals.completion_tokens,
-        cached_tokens=hits,
-        reasoning_tokens=reasoning,
-        estimate=estimate,
+    return totals.model_copy(update={"cached_tokens": hits, "estimate": estimate})
+
+
+def chat_usage(raw: Mapping[str, object], selection: ModelSelection | None) -> Usage:
+    totals = _chat_totals(raw)
+    inputs = raw.get("prompt_tokens_details")
+    cached = _count(inputs, "cached_tokens", totals.prompt_tokens)
+    writes = _count(inputs, "cache_write_tokens", totals.prompt_tokens)
+    estimate = None
+    if cached is not None and writes is not None:
+        # Reads, writes and ordinary input are disjoint, not extra input tokens.
+        # https://platform.kimi.ai/docs/guide/context-caching
+        ordinary = totals.prompt_tokens - cached - writes
+        if ordinary < 0:
+            cached = writes = None
+        elif (
+            selection
+            and selection.provider == "kimi"
+            and (rates := _KIMI.get(selection.model))
+        ):
+            estimate = Estimate(
+                nanodollars=(
+                    ordinary * rates.ordinary
+                    + cached * rates.cached
+                    + writes * rates.write_5m
+                    + totals.completion_tokens * rates.output
+                ),
+                rate_revision="2026-12-23",
+                basis=f"{selection.model}-5m",
+            )
+    return totals.model_copy(
+        update={
+            "cached_tokens": cached,
+            "cache_write_tokens": writes,
+            "estimate": estimate,
+        }
     )

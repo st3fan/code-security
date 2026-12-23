@@ -8,12 +8,11 @@ from typing import Annotated, Literal, Self, get_args
 from pydantic import Field, PositiveInt, model_validator
 
 from codesec.domain import (
-    DEEPSEEK_FLASH,
-    OPENAI_SOL,
     Identifier,
     ScanRef,
     ScanRequest,
     ScanValue,
+    supported_model,
 )
 from codesec.reader import ReadLog
 
@@ -131,10 +130,7 @@ class ReviewInput(ScanValue):
     @model_validator(mode="after")
     def check_source(self) -> Self:
         config = self.request.config
-        if (config.provider, config.model) in (
-            (DEEPSEEK_FLASH.provider, DEEPSEEK_FLASH.model),
-            (OPENAI_SOL.provider, OPENAI_SOL.model),
-        ):
+        if supported_model(config.provider, config.model) is not None:
             if (
                 self.provenance is None
                 or not self.evidence

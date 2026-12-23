@@ -9,8 +9,10 @@ import httpx2
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.errors import DuplicateKeyError
 
-from codesec.domain import Scan, ScanRef
-from codesec.projects import CATALOG, Job, whole_repository_plan
+from codesec import catalog
+from codesec.discovery import discover
+from codesec.domain import Scan, ScanRef, supported_model
+from codesec.projects import CATALOG, Job, ProviderFailure, whole_repository_plan
 from codesec.reading import AGENT_ENGINE
 from codesec.snapshot import DefaultBranch, snapshot
 from codesec.stages import FIXED_ENGINE
@@ -50,26 +52,51 @@ async def approved(db: Database, ref: ScanRef, job: Job) -> bool:
     return record is not None and Job.model_validate(record["job"]) == job
 
 
-async def enqueue(db: Database, project: str, key: UUID, engine: ManualEngine) -> Scan:
+async def enqueue(
+    db: Database,
+    project: str,
+    key: UUID,
+    engine: ManualEngine,
+    provider_id: str,
+    revision: str,
+    model: str,
+) -> Scan:
     """Concurrent confirmations share one run, including after a lost response."""
+    choice = {
+        "engine": engine,
+        "providerId": provider_id,
+        "revision": revision,
+        "model": model,
+    }
 
     def matching_run(record: Record) -> ScanRef:
-        # Receipts and plans from before engine selection always used fixed V4.
-        if record.get("engine", FIXED_ENGINE.pin.id) != engine:
+        if any(record.get(field) != value for field, value in choice.items()):
             raise EngineConflict
         return ScanRef.model_validate({"runId": record["runId"]})
 
-    catalog = CATALOG[project]
+    project_pin = CATALOG[project]
     receipt = {"_id": f"{project}:{key.hex}"}
     existing = await db.manual_requests.find_one(receipt, {"_id": 0})
     if existing:
         return await load_scan(db, matching_run(existing))
 
+    provider = await catalog.current(db, provider_id, revision)
+    if provider.problem:
+        raise ProviderFailure(provider.problem)
+    selection = supported_model(provider.name.lower(), model)
+    if not selection:
+        raise catalog.CatalogChanged
+    models = (
+        provider.models if provider.source == "static" else await discover(db, provider)
+    )
+    if not any(entry.id == model for entry in models):
+        raise catalog.CatalogChanged
+
     slot = {"_id": project}
-    projection = {"_id": 0, "runId": 1, "engine": "$job.plan.engine.pin.id"}
+    projection = {"_id": 0, "runId": 1, **dict.fromkeys(choice, 1)}
     previous = await db.manual_queue.find_one(slot, projection)
     active = {
-        "request.repository.name": catalog.repository.name,
+        "request.repository.name": project_pin.repository.name,
         "state": {"$in": ["queued", "running"]},
     }
     running = await db.runs.find_one(active, {"_id": 1})
@@ -77,10 +104,16 @@ async def enqueue(db: Database, project: str, key: UUID, engine: ManualEngine) -
     if not running:
         try:
             tree = await snapshot(
-                catalog.repository.name,
-                DefaultBranch(repository_id=catalog.repository_id),
+                project_pin.repository.name,
+                DefaultBranch(repository_id=project_pin.repository_id),
             )
-            plan = whole_repository_plan(tree, "development", engine=ENGINES[engine])
+            plan = whole_repository_plan(
+                tree,
+                "development",
+                engine=ENGINES[engine],
+                selection=selection,
+                target=provider.target,
+            )
             job = Job(project=project, plan=plan)
         except httpx2.HTTPError, TimeoutError, ValueError:
             raise PreparationError from None
@@ -90,6 +123,10 @@ async def enqueue(db: Database, project: str, key: UUID, engine: ManualEngine) -
         if saved:
             return matching_run(saved)
         # Recheck after GitHub I/O. A faster tab may even have finished by now.
+        if not await db.providers.find_one(
+            {"_id": provider_id, "revision": revision}, {"_id": 1}, session=session
+        ):
+            raise catalog.CatalogChanged
         current = await db.manual_queue.find_one(slot, projection, session=session)
         other = running or await db.runs.find_one(active, {"_id": 1}, session=session)
         if other:
@@ -112,6 +149,7 @@ async def enqueue(db: Database, project: str, key: UUID, engine: ManualEngine) -
                 {
                     **slot,
                     **ref.model_dump(),
+                    **choice,
                     "job": job.model_dump(),
                     "dispatched": False,
                 },
@@ -120,7 +158,7 @@ async def enqueue(db: Database, project: str, key: UUID, engine: ManualEngine) -
             )
             await db.runs.insert_one(_scan_record(scan), session=session)
         await db.manual_requests.insert_one(
-            {**receipt, **ref.model_dump(), "engine": engine}, session=session
+            {**receipt, **ref.model_dump(), **choice}, session=session
         )
         return ref
 
