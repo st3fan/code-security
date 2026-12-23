@@ -1,0 +1,162 @@
+"""One scoped source conversation. Only the host answers a proposed read."""
+
+from dataclasses import replace
+from typing import Literal
+
+from pydantic import Field, PositiveInt
+
+from codesec.citations import ReadContext, verify_citations
+from codesec.domain import ScanRequest, ScanValue
+from codesec.reader import Matches, ReadLog, SourceReader
+from codesec.review import Citation, Evidence, ReviewInput
+from codesec.review_contract import EnginePin, Infer, ReviewEngine, step
+from codesec.stages import FIXED_ENGINE
+
+MAX_TURNS = 16
+
+
+class ListFiles(ScanValue):
+    kind: Literal["list"]
+
+
+class Search(ScanValue):
+    kind: Literal["search"]
+    literal: str = Field(min_length=1, max_length=256)
+
+
+class Lines(ScanValue):
+    kind: Literal["read"]
+    path: str
+    start: PositiveInt
+    end: PositiveInt
+
+
+class Finish(ScanValue):
+    kind: Literal["finish"]
+
+
+class Move(ScanValue):
+    notes: str = Field(alias="register", min_length=1, max_length=2048)
+    action: ListFiles | Search | Lines | Finish
+
+
+class Turn(ScanValue):
+    move: Move
+    result: Matches | str
+
+
+class View(ScanValue):
+    turns_left: int
+    history: tuple[Turn, ...]
+    evidence: tuple[Evidence, ...]
+
+
+class Session(ScanValue):
+    log: ReadLog
+    history: tuple[Turn, ...] = Field(default=(), max_length=MAX_TURNS)
+
+    @property
+    def finished(self) -> bool:
+        return bool(self.history and isinstance(self.history[-1].move.action, Finish))
+
+    def source(self, context: ReadContext, request: ScanRequest) -> ReviewInput:
+        if context.log != self.log:
+            raise ValueError("Read session differs from host log")
+        return verify_citations(
+            context,
+            request,
+            tuple(
+                Citation(id=f"E{i}", span_id=s.id)
+                for i, s in enumerate(self.log.spans, 1)
+            ),
+        )
+
+    def view(
+        self, context: ReadContext, request: ScanRequest, limit: int = MAX_TURNS
+    ) -> View:
+        if self.finished or len(self.history) >= limit:
+            raise ValueError("Reading session closed or exhausted")
+        if (
+            self.log.scope != context.expected
+            or self.log != context.log
+            or context.snapshot.pin != context.expected.pin
+            or request.repository != context.expected.pin.repository
+        ):
+            raise ValueError("Mismatched reading session")
+        return View(
+            turns_left=limit - len(self.history),
+            history=self.history,
+            evidence=self.source(context, request).evidence if self.log.spans else (),
+        )
+
+    async def answer(self, context: ReadContext, move: Move) -> Session:
+        reader = SourceReader(
+            context.snapshot, context.inventory, context.expected, previous=self.log
+        )
+        result: Matches | str
+        match move.action:
+            case ListFiles():
+                result = await reader.list_files()
+            case Search(literal=literal):
+                result = await reader.search(literal)
+            case Lines(path=path, start=start, end=end):
+                read = await reader.read_lines(path, start, end)
+                if read.span and not read.excerpt.strip():
+                    return self._append(move, "blank", self.log)
+                result = read.status
+                if read.span:
+                    result += f" E{len(reader.log.spans)} through line {read.span.end}"
+            case Finish():
+                if not self.log.spans:
+                    raise ValueError("A listing or search alone is not evidence")
+                result = "finished"
+        return self._append(move, result, reader.log)
+
+    def _append(self, move: Move, result: Matches | str, log: ReadLog) -> Session:
+        return Session(log=log, history=(*self.history, Turn(move=move, result=result)))
+
+
+async def choose(view: View, infer: Infer) -> Move:
+    return await infer(
+        view,
+        "Document existing controls for the V4 assessment. List eligible files, search "
+        "for literal text or read inclusive line ranges starting at 1. Only E IDs from "
+        "reads count as evidence. Compare documentation, examples and tests. Maintain "
+        "a short register of supported facts, revisions and unresolved questions. "
+        "Correct earlier claims when evidence differs. Finish before turnsLeft runs out.",
+        Move,
+    )
+
+
+AGENT_ENGINE = ReviewEngine(
+    EnginePin(id="conversation-v4", build="1", contract=1),
+    (step("read", View, choose), *FIXED_ENGINE.steps),
+)
+
+
+async def read_turn(
+    engine: ReviewEngine,
+    session: Session,
+    context: ReadContext,
+    view: View,
+    infer: Infer,
+) -> Session:
+    move = await engine.advance("read", view, infer)
+    if not isinstance(move, Move):
+        raise TypeError("Expected a read proposal")
+    return await session.answer(context, move)
+
+
+async def explore(
+    engine: ReviewEngine, context: ReadContext, request: ScanRequest, infer: Infer
+) -> tuple[Session, ReviewInput]:
+    """Standalone host for the same turns the worker checkpoints individually."""
+    if context.log.spans:
+        raise ValueError("Start a new reading session without prior evidence")
+    session = Session(log=context.log)
+    while not session.finished:
+        session = await read_turn(
+            engine, session, context, session.view(context, request), infer
+        )
+        context = replace(context, log=session.log)
+    return session, session.source(context, request)

@@ -1,6 +1,7 @@
 """Run one approved V4 stage at a time, directly or inside a Temporal Activity."""
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 
@@ -25,7 +26,8 @@ from codesec.projects import (
     whole_repository_plan,
 )
 from codesec.publication import load_report, publish_review, save_assessment
-from codesec.reader import DEFAULT_LIMITS, Limits, Scope, SourceReader
+from codesec.reader import DEFAULT_LIMITS, Limits, ReadLog, Scope, SourceReader
+from codesec.reading import AGENT_ENGINE, Session, read_turn
 from codesec.review import (
     Assessment,
     OutputRule,
@@ -47,7 +49,11 @@ from codesec.storage import (
 
 
 async def read_approved(
-    ref: ScanRef, plan: HostedPlan, github: httpx2.AsyncBaseTransport | None = None
+    ref: ScanRef,
+    plan: HostedPlan,
+    github: httpx2.AsyncBaseTransport | None = None,
+    *,
+    session: Session | None = None,
 ) -> ReadContext:
     tree = await snapshot(plan.pin.repository.name, plan.pin, transport=github)
     files = inventory(tree)
@@ -56,6 +62,11 @@ async def read_approved(
     if plan.whole_repository_digest is not None:
         if whole_repository_plan(tree, plan.budget, engine=plan.engine) != plan:
             raise ProviderFailure("Whole-repository manifest differs from approval")
+        if "read" in plan.stages:
+            log = session.log if session else ReadLog(scope=scope, spans=())
+            if log.scope != scope:
+                raise ValueError("Reading session belongs to another scan")
+            return ReadContext(tree, files, scope, log)
         if plan.budget != "development":
             # Reject oversized input before allocating line-level provenance.
             paths = {part.path for part in plan.excerpts}
@@ -107,7 +118,7 @@ class HostedSteps:
         *,
         github: httpx2.AsyncBaseTransport | None = None,
         provider: httpx2.AsyncBaseTransport | None = None,
-        engines: tuple[ReviewEngine, ...] = (FIXED_ENGINE,),
+        engines: tuple[ReviewEngine, ...] = (FIXED_ENGINE, AGENT_ENGINE),
     ) -> None:
         if (github is None) != (provider is None):
             raise ValueError("Simulate both GitHub and the provider or neither")
@@ -134,7 +145,7 @@ class HostedSteps:
         simulated = self.provider is not None
         runs = self.db.hosted_runs
         key = {"_id": ref.run_id}
-        if stage == "assess":
+        if index == 0:
             await runs.update_one(
                 key,
                 {
@@ -147,12 +158,13 @@ class HostedSteps:
             )
         state = _payload(await runs.find_one(key))
         checkpoint = state.pop("checkpoint", None)
+        saved_session = state.pop("session", None)
         current = Execution.model_validate(state)
         if current.job != job or current.simulated != simulated:
             raise ValueError("Conflicting hosted plan")
         if current.interrupted:
             raise ProviderFailure(current.problem or "Review was interrupted")
-        if stage == "assess":
+        if index == 0:
             await create_scan(self.db, ref, plan.request, datetime.now(UTC))
         scan = await load_scan(self.db, ref)
         if scan.request != plan.request:
@@ -167,7 +179,9 @@ class HostedSteps:
         pending_write = stage == "report" or (stage == "assess" and not scan.documents)
         if current.completed > index and not pending_write:
             return
-        if current.completed < index or (index > 0 and not scan.documents):
+        if current.completed < index or (
+            stage not in ("read", "assess") and not scan.documents
+        ):
             raise ValueError("Missing prior stage")
         remaining = None
         if plan.budget != "development":
@@ -177,12 +191,25 @@ class HostedSteps:
             if remaining is not None and remaining <= 0:
                 raise TimeoutError
             async with asyncio.timeout(remaining):
+                session = (
+                    Session.model_validate(saved_session)
+                    if saved_session is not None
+                    else None
+                )
+                if (
+                    stage != "read"
+                    and "read" in plan.stages
+                    and not (session and session.finished)
+                ):
+                    raise ValueError("Missing final reading checkpoint")
                 if current.completed == index:
                     checkpoint, context = await self._advance(
-                        ref, current, stage, checkpoint, engine
+                        ref, current, stage, checkpoint, engine, session
                     )
                 else:
-                    context = await read_approved(ref, plan, self.github)
+                    context = await read_approved(
+                        ref, plan, self.github, session=session
+                    )
                 # Repeat an interrupted write from its checkpoint without another call.
                 if stage == "assess":
                     await save_assessment(
@@ -225,6 +252,7 @@ class HostedSteps:
         stage: Stage,
         previous: object,
         engine: ReviewEngine,
+        session: Session | None,
     ) -> tuple[ScanValue, ReadContext]:
         job = current.job
         plan = job.plan
@@ -232,12 +260,25 @@ class HostedSteps:
         index = current.completed
         key = {"_id": ref.run_id, "completed": index, "interrupted": {"$ne": True}}
         attempts = current.attempts
+        context = None
         while True:
-            correction = _correction(stage, attempts, plan)
             slot = len(attempts)
-            if plan.budget != "development" and slot >= plan.budget.requests:
-                raise ProviderFailure("Request budget exhausted")
-            context = await read_approved(ref, plan, self.github)
+            if stage == "read":
+                if slot != (len(session.history) if session else 0):
+                    raise ProviderFailure("Reading attempt has no checkpoint")
+                if slot >= plan.reading_turns:
+                    raise ProviderFailure(
+                        "Reading turn limit reached before assessment"
+                    )
+                correction = None
+            else:
+                correction = _correction(stage, attempts, plan)
+                if plan.budget != "development" and slot >= plan.budget.requests:
+                    raise ProviderFailure("Request budget exhausted")
+            if context is None or stage != "read":
+                context = await read_approved(ref, plan, self.github, session=session)
+            if stage == "read" and session is None:
+                session = Session(log=context.log)
             if not await self._approved(ref, job):
                 raise ProviderFailure("Hosted review approval changed")
             plan.check_selection()
@@ -247,6 +288,7 @@ class HostedSteps:
                 self.provider,
                 approved=partial(self._approved, ref, job),
                 correction=correction,
+                session=session,
             )
             # Claim this exact slot before I/O, including on Activity redelivery.
             reserved = await runs.update_one(
@@ -258,9 +300,17 @@ class HostedSteps:
             rejection = None
             result = None
             try:
-                result = await engine.advance(
-                    stage, model.source if stage == "assess" else previous, model.infer
-                )
+                if stage == "read":
+                    assert session is not None and model.view is not None
+                    result = await read_turn(
+                        engine, session, context, model.view, model.infer
+                    )
+                else:
+                    result = await engine.advance(
+                        stage,
+                        model.source if stage == "assess" else previous,
+                        model.infer,
+                    )
             except RejectedOutput as exc:
                 rejection = exc.rule
             except ValidationError as exc:
@@ -272,7 +322,12 @@ class HostedSteps:
             finally:
                 attempt = Attempt(stage=stage, usage=model.usage, rejection=rejection)
                 changes: dict[str, object] = {f"attempts.{slot}": attempt.model_dump()}
-                if result is not None:
+                if isinstance(result, Session):
+                    changes.update(
+                        completed=index + int(result.finished),
+                        session=result.model_dump(),
+                    )
+                elif result is not None:
                     changes.update(completed=index + 1, checkpoint=result.model_dump())
                 # Only the latest reservation may acknowledge work. Save its usage
                 # and checkpoint together, even if the worker dies before publication.
@@ -284,7 +339,10 @@ class HostedSteps:
                     await save_captures(self.db, ref, slot, model.adapter.captures)
             if not updated.matched_count:
                 raise ProviderFailure("Stale or interrupted attempt")
-            if result is not None:
+            if isinstance(result, Session) and not result.finished:
+                session = result
+                context = replace(context, log=result.log)
+            elif result is not None:
                 return result, context
             attempts += (attempt,)
 

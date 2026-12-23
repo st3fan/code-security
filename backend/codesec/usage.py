@@ -3,7 +3,7 @@
 from collections.abc import Iterable
 
 from codesec.domain import ScanValue
-from codesec.projects import STAGES, Attempt, AttemptLog, Stage
+from codesec.projects import Attempt, AttemptLog, Stage
 
 
 class Cost(ScanValue):
@@ -73,7 +73,7 @@ def summarize(log: AttemptLog) -> UsageSummary:
         totals=_totals(log.attempts, log.simulated),
         stages={
             stage: _totals(group, log.simulated)
-            for stage in STAGES
+            for stage in dict.fromkeys(a.stage for a in log.attempts)
             if (group := tuple(a for a in log.attempts if a.stage == stage))
         },
     )

@@ -32,6 +32,7 @@ from codesec.projects import (
     whole_repository_plan,
 )
 from codesec.publication import load_report
+from codesec.reading import AGENT_ENGINE, MAX_TURNS, Session
 from codesec.report import Register
 from codesec.review import Observations, OutputRule
 from codesec.review_contract import ReviewEngine
@@ -268,7 +269,9 @@ class Double:
         )
 
     def steps(
-        self, db: Database, engines: tuple[ReviewEngine, ...] = (FIXED_ENGINE,)
+        self,
+        db: Database,
+        engines: tuple[ReviewEngine, ...] = (FIXED_ENGINE, AGENT_ENGINE),
     ) -> HostedSteps:
         return HostedSteps(
             db,
@@ -1399,13 +1402,17 @@ def with_spares(
     return Job(project=base.project, plan=plan)
 
 
-@pytest.mark.parametrize("job", [JOB, SOL], ids=["deepseek", "sol"])
+@pytest.mark.parametrize(
+    "job", [JOB, SOL, None], ids=["deepseek", "sol", "conversation"]
+)
 async def test_empty_review_constrains_lists_and_keeps_summary(
-    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, job: Job
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, job: Job | None
 ) -> None:
+    if job is None:
+        job = reading_job(monkeypatch, provider)
     monkeypatch.setitem(HOSTED, job.project, job.plan)
     monkeypatch.setenv("LLM_PROVIDER", job.plan.provider.upper())
-    provider.outputs = [
+    provider.outputs[-5:] = [
         {**DRAFT.model_dump(mode="json"), "concerns": []},
         {"decisions": [], "exclusions": []},
         {"ratings": {}},
@@ -1414,7 +1421,7 @@ async def test_empty_review_constrains_lists_and_keeps_summary(
     ]
     await provider.steps(db).run(REF, job)
     assert len(await load_report(db, REF)) == 15
-    for request in provider.requests[1:]:
+    for request in provider.requests[-4:]:
         data = json.loads(request.content)
         schema = (
             data["text"]["format"]["schema"]
@@ -1783,6 +1790,155 @@ async def test_bad_replacement_stops_even_with_extra_budget(
     ]
     scan = await load_scan(db, REF)
     assert scan.state == "partial" and len(scan.documents) == 8
+
+
+def reading_job(monkeypatch: pytest.MonkeyPatch, provider: Double) -> Job:
+    plan = whole_repository_plan(
+        Snapshot(PIN, FILES), "development", engine=AGENT_ENGINE.route
+    )
+    monkeypatch.setitem(HOSTED, JOB.project, plan)
+    provider.outputs[:0] = [
+        {"register": "Inventory needed", "action": {"kind": "list"}},
+        {
+            "register": "Locate policy",
+            "action": {"kind": "search", "literal": "Exports"},
+        },
+        {
+            "register": "Check policy",
+            "action": {"kind": "read", "path": "policy.txt", "start": 2, "end": 2},
+        },
+        {
+            "register": "Check assertion",
+            "action": {"kind": "read", "path": "checks.txt", "start": 1, "end": 1},
+        },
+        {
+            "register": "Private revision: policy not checked by test",
+            "action": {"kind": "finish"},
+        },
+    ]
+    return Job(project=JOB.project, plan=plan)
+
+
+async def test_reading_requires_full_approval_and_reserves_report_calls(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(ValueError, match="whole-repository approval"):
+        HostedPlan.model_validate({**PLAN.model_dump(), "engine": AGENT_ENGINE.route})
+    tree = Snapshot(PIN, FILES)
+    with pytest.raises(ValueError, match="at least one read"):
+        whole_repository_plan(tree, BUDGET, engine=AGENT_ENGINE.route)
+    reading_job(monkeypatch, provider)
+    budget = BUDGET.model_copy(update={"requests": 10, "max_microusd": None})
+    plan = whole_repository_plan(tree, budget, engine=AGENT_ENGINE.route)
+    monkeypatch.setitem(HOSTED, JOB.project, plan)
+    await provider.steps(db).run(REF, Job(project=JOB.project, plan=plan))
+    assert len(provider.requests) == 10
+    for left, request in zip(range(5, 0, -1), provider.requests[:5], strict=True):
+        body = json.loads(request.content)
+        assert json.loads(body["messages"][-1]["content"])["turnsLeft"] == left
+
+
+async def test_reading_worker_resumes_mid_conversation(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", "OPENAI")
+    job = reading_job(monkeypatch, provider)
+    saved = asyncio.Event()
+
+    class LostWorker(HostedSteps):
+        async def _approved(self, ref: ScanRef, job: Job) -> bool:
+            if len(provider.requests) == 3:
+                saved.set()
+                activity.raise_complete_async()
+            return await super()._approved(ref, job)
+
+    client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
+    first = LostWorker(
+        db,
+        github=httpx2.MockTransport(github),
+        provider=httpx2.MockTransport(provider.respond),
+    )
+    async with asyncio.timeout(45):
+        async with worker(client, first, db.name):
+            handle = await submit(client, job, db.name)
+            await saved.wait()
+        async with worker(client, provider.steps(db), db.name):
+            ref = await handle.result()
+    assert len(provider.requests) == 10
+    for i, request in enumerate(provider.requests):
+        assert (b"Exports omit email" in request.content) == (i >= 3)
+        assert (b"Private revision" in request.content) == (i >= 5)
+        assert (
+            b"Private marker" not in request.content
+            and b"Unapproved line" not in request.content
+        )
+        assert ref.run_id.encode() not in request.content
+    history = b"".join(
+        e.SerializeToString() for e in (await handle.fetch_history()).events
+    )
+    assert b"Private revision" not in history and b"Exports omit email" not in history
+    monkeypatch.setitem(app.dependency_overrides, database, lambda: db)
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=app), base_url="http://127.0.0.1:8080"
+    ) as api:
+        response = await api.get(f"/v1/runs/{ref.run_id}")
+    assert "Private revision" not in response.text
+    review = Review.model_validate_json(response.content)
+    assert review.report and len(review.report) == 15
+    register = review.report[7].content
+    assert isinstance(register, Register) and register.source.provenance
+    assert len(register.source.provenance.reads.spans) == 2
+    assert register.source.missing == (
+        "not-approved.txt: unread",
+        "policy.txt: partially read",
+    )
+    assert review.usage and review.usage.stages["read"].total_tokens == 2220
+    assert review.usage.totals.total_tokens == 4440
+    fresh = Double()
+    fresh.outputs = provider.outputs
+    direct = db.client[f"{db.name}_direct"]
+    try:
+        await fresh.steps(direct).run(ref, job)
+        assert await load_report(direct, ref) == await load_report(db, ref)
+    finally:
+        await db.client.drop_database(direct.name)
+
+
+@pytest.mark.parametrize("failure", ["stall", "outside", "cancel", "unread"])
+async def test_reading_stops_without_publication(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    job = reading_job(monkeypatch, provider)
+    steps = provider.steps(db)
+    if failure == "stall":
+        provider.outputs = [provider.outputs[0]]
+        with pytest.raises(ProviderFailure, match="turn limit"):
+            await steps.run(REF, job)
+        assert len(provider.requests) == MAX_TURNS
+    elif failure == "outside":
+        provider.outputs[1] = {
+            "register": "outside",
+            "action": {"kind": "read", "path": "../private", "start": 1, "end": 1},
+        }
+        with pytest.raises(ProviderFailure, match="validation"):
+            await steps.run(REF, job)
+        assert len(provider.requests) == 2
+    elif failure == "unread":
+        provider.outputs[5:] = [invalid_assessment("E3")] * 4
+        with pytest.raises(ProviderFailure, match="unknown_evidence"):
+            await steps.run(REF, job)
+    else:
+        await steps.run_stage(REF, job, "read")
+        await steps.interrupt(REF, job)
+        with pytest.raises(ProviderFailure, match="interrupted"):
+            await steps.run(REF, job)
+        assert len(provider.requests) == 5
+    saved = await db.hosted_runs.find_one({"_id": REF.run_id})
+    assert saved and saved["interrupted"]
+    session = Session.model_validate(saved["session"])
+    assert session.history and session.finished == (failure in ("cancel", "unread"))
+    assert (await load_scan(db, REF)).state == "failed"
+    assert await db.project_reviews.count_documents({}) == 0
 
 
 @pytest.mark.parametrize("engine", [FIXED_ENGINE, STAND_IN], ids=["fixed", "defer"])
