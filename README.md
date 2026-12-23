@@ -256,6 +256,31 @@ Inspect the private plan before approving any charges. It freezes the family gro
 
 Read `families` alongside `summary` in the private results. Three variants of one project are related, so check which families gained or lost supported statements. Inspect disagreements and statements that mix a supported fact with an unsupported interpretation. The blinded judge measures support from the cited excerpts only. It cannot tell whether an uncited file changes the conclusion.
 
+### Compare how Sol reads the same 30 cases
+
+The [reader experiment](examples/evaluation/live_readers.py) makes three fresh assessments per case with verification off. It reuses the synthetic families as a repeat benchmark. It does not read a repository or generate a finished report.
+
+| Method | What Sol sees | What to compare |
+| --- | --- | --- |
+| Fixed | All three excerpts in one request | Baseline |
+| Staged | All three excerpts for two rounds of notes and the final assessment | Does staging help with the same evidence? |
+| On demand | The first excerpt and a file list. Each note requests one approved file. The final assessment sees all excerpts delivered so far. | Does choosing what to read help compared with staging alone? |
+
+Each method gets up to 24,576 input tokens, 4,096 output tokens and 180 seconds of model time per case, including notes. A repeat selection uses a turn. Only delivered evidence can support a citation.
+
+In a private directory, save the verification fixtures as `cases.json`. In `spot-checks.json` set `manifestSha256` to the SHA-256 of the exact held-out **verification plan file**, `scope` to a description of the reference set and `cases` to an object mapping every case ID in that plan to one predetermined point to look for. Freeze these references before inspecting model outputs. Neither the references nor the scope go to Sol.
+
+```sh
+uv run --locked --offline python -m examples.evaluation.live_readers \
+  --fixtures "$HOME/benchmark" --plan "$HOME/readers-v1.json"
+```
+
+**Only after approving this plan and both providers' charges**, replace `--plan` with `--approve` and keep both paths unchanged. The runner checks the plan byte for byte, requires both sets of [provider settings](#choose-one-provider-for-all-five-stages) and reserves `readers-v1.json.results/` once. It allows up to 210 Sol and 810 Flash requests without retries. The full-allowance estimate assumes default-tier pricing and is not a billing cap. Keep the plan, attempts, labels and `private.json` outside Git.
+
+DeepSeek Flash judges each strength against its citations. In a separate request it looks for the reference point across the anonymous strengths, concerns and limitations. Direct and partial matches require exact quotations. A missed point needs no quotation. Inspect disputed labels and omissions by hand: the recognition rubric has not been calibrated, and one point cannot measure overall completeness.
+
+Read `staging` (fixed to staged) and `onDemand` (staged to on demand) for changes in recognition on matched cases. Check the individual families too. `distinctLines` counts unique excerpts per case, while `lineDeliveries` counts them again on each request. Invalid drafts, duplicate claims, more than eight strengths or a missing judgment exclude the case from all three scores and produce a nonzero exit. Usage still includes all attempts, with judge costs separate.
+
 ## Save a synthetic scan and follow its links
 
 The [MongoDB example](examples/mongo_scan.py) calls the [async storage functions](backend/codesec/storage.py) directly. Start only MongoDB, then write a new scan to the local `codesec_example` database. No Temporal worker or model is needed.

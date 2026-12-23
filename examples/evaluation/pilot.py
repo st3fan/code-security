@@ -170,15 +170,18 @@ class Plan(ScanValue):
         )
 
 
+def fixture_tree(entries: Files) -> Snapshot:
+    # Filenames describe synthetic blobs. Never open them on the host.
+    template = example_tree()
+    blobs = tuple(regular(path, line.encode()) for path, line in entries.items())
+    return Snapshot(template.pin, (*blobs, template.files[-1]))
+
+
 async def prepare(held_out: Path | None = None) -> tuple[Plan, dict[str, ReviewInput]]:
     files, families = fixtures(held_out)
-    template = example_tree()
     sources: dict[str, ReviewInput] = {}
     for name, entries in files.items():
-        # Filenames describe synthetic blobs. Never open them on the host.
-        blobs = tuple(regular(path, line.encode()) for path, line in entries.items())
-        tree = Snapshot(template.pin, (*blobs, template.files[-1]))
-        sources[name] = await example_source(run_id=name, tree=tree)
+        sources[name] = await example_source(run_id=name, tree=fixture_tree(entries))
     cases = {name: outbound(source, source) for name, source in sources.items()}
     batch = Plan(
         revision="held-out-strengths-v1" if families else "paired-strengths-v1",
