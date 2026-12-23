@@ -38,6 +38,7 @@ class Trial:
     calls: tuple[str, ...]
     proposal: ReportProposal | None
     progress: Progress | None
+    replay_bytes: int
 
 
 async def replay(
@@ -65,17 +66,20 @@ async def scripted_trial(
     on_step: Callable[[str, str], None],
 ) -> Trial:
     calls: list[str] = []
+    replay_bytes = 0
 
     def model(stage: str, reply: ScanValue) -> FunctionModel:
         async def respond(
             messages: list[ModelMessage], info: AgentInfo
         ) -> ModelResponse:
+            nonlocal replay_bytes
             match messages:
                 case [ModelRequest(parts=[UserPromptPart(content=str(data))])] if (
                     not info.function_tools
                 ):
-                    step = f"{info.instructions}\0{data}\0{reply.model_dump_json()}"
-                    on_step(stage, sha256(step.encode()).hexdigest())
+                    step = f"{info.instructions}\0{data}\0{reply.model_dump_json()}".encode()
+                    on_step(stage, sha256(step).hexdigest())
+                    replay_bytes += len(step)
                 case _:
                     raise ValueError(f"Unexpected request: {case.id}/{stage}")
             calls.append(stage)
@@ -113,4 +117,4 @@ async def scripted_trial(
             docs = reconcile(assessment, proposal)
             progress = next(d.content for d in docs if isinstance(d.content, Progress))
     (draft,) = drafts
-    return Trial(draft, assessment, tuple(calls), proposal, progress)
+    return Trial(draft, assessment, tuple(calls), proposal, progress, replay_bytes)

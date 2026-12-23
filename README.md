@@ -184,6 +184,28 @@ All five finished cases tie between B and C. Both retain A's eleven supported fa
 
 B and C construct drafts directly in Python. Only A uses a simulated model call for assessment. No arm uses a live model. **The scores and timings do not establish a quality or cost advantage.** That requires a separately approved, blinded comparison. Hosted reviews still use the fixed strategy. For a new fixture revision, `python -m examples.evaluation.record --readers` prints candidate [recordings](examples/evaluation/readers-v1.json) for B and C, including a digest of the ordered notes.
 
+### Does a fresh evidence check add anything?
+
+```sh
+uv run --locked --offline python -m examples.evaluation --verification --json comparison.json --blind samples.json
+```
+
+Give judges only `samples.json`. It lists the retained statements, citations and labelled assumptions under randomized IDs. Keep `comparison.json` private: it links those IDs to methods, scores, verdicts and attempts. Both paths must be new. Omit both options for a terminal summary.
+
+This [experiment](examples/evaluation/verification.py) replays the original fixed reader in all three arms. It scores a separate list of statements without changing the reconciled reports, decisions or project settings.
+
+| Arm | Per-case allowance | Extra work |
+| --- | --- | --- |
+| A: normal | 8,192 simulated tokens, 30 seconds | None |
+| B: extended | 16,384 simulated tokens, 60 seconds | One self-review of the full draft and source bundle |
+| C: independent | Same total as B, split equally | One [fresh request](examples/evaluation/checks.py) per distinct claim, with only that claim's cited evidence and labelled assumptions |
+
+The scripts use the same literal evidence rules, so a tie between B and C is expected. Both keep all eleven supported claims, refute one and hold three for insufficient or irrelevant evidence. Omissions rise from three to four: holding a statement with the wrong citation leaves the documented default out of the result. A separate check compares the assessment's qualifications with linked register entries and the summary. In `conflict` the summary omits both deployment and test uncertainty. A claim checker alone cannot flag those omissions.
+
+The host counts each independent check once. A successful retry in `documented` adds an attempt. In `interrupted`, one check times out twice and two never start. All three remain incomplete. A and B skip independent checks entirely. The experiment counts one simulated token per four UTF-8 bytes of replay and check traffic, rounded up per case. Local p95 measures replay and checking, including interruptions. Provider usage, latency, cost and human review time remain unknown.
+
+**Keep independent verification off.** These six scripted cases test the mechanics. The [blinded evaluation](docs/10-operations-and-evaluation.md#a-paired-experiment) still needs separate approval, held-out cases and human judgments. Require fewer unsupported statements than B, no lost supported conclusions and a measured benefit that justifies the cost.
+
 ## Save a synthetic scan and follow its links
 
 The [MongoDB example](examples/mongo_scan.py) calls the [async storage functions](backend/codesec/storage.py) directly. Start only MongoDB, then write a new scan to the local `codesec_example` database. No Temporal worker or model is needed.
