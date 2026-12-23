@@ -63,6 +63,8 @@ Open [Code Security](http://127.0.0.1:8080/). The reader starts on `st3fan/hello
 
 Select a recommendation to see the evidence and verification steps. **View coverage** shows any gaps. Bookmark any document or use **Export JSON** for the scan, its 15 verified records and hosted usage. Unpublished runs show their state, saved record count and available usage. The UI checks active runs every five seconds while visible.
 
+**Run history** and the header on **Progress** show the review engine for each run. Queued runs use the manual request until the worker saves its plan. Older hosted plans without an engine ID used **Fixed V4**.
+
 **Progress → Cost** breaks down tokens and estimated API cost by stage. **Run history** shows the same USD estimate beside each run. Rejected responses and corrections count separately. Cache reads and writes are part of input, and reasoning tokens are part of output. A known subtotal covers only attempts with saved data. Older scans retain their token counts even when the cache breakdown needed to estimate cost is unavailable.
 
 The worker saves each estimate in billionths of a dollar with its [rate revision and pricing basis](backend/codesec/pricing.py). [Sol rates](https://developers.openai.com/api/docs/pricing#text-tokens) depend on service tier, request size and cache retention. [Flash rates](https://api-docs.deepseek.com/quick_start/pricing) depend on cache hits and the provider’s request time. Update the revision when rates change and extend the holiday calendar before 2028. The reader sums saved estimates before rounding, without repricing historical scans or contacting a billing API. These estimates do not determine invoices or enforce spending limits.

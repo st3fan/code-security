@@ -42,6 +42,7 @@ const paths = {
   clock: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 7v5l3 2',
   commit: 'M2 12h5m10 0h5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0',
   scope: 'M3 8V3h5m8 0h5v5m0 8v5h-5m-8 0H3v-5M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0',
+  engine: 'M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3M19 9h3m-3 6h3',
   download: 'M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5',
   arrow: 'M4 12h16m-6-6 6 6-6 6',
   gap: 'M12 3 2 21h20zM12 10v4m0 3v.2',
@@ -107,7 +108,13 @@ function fields(values) {
   return list;
 }
 
-function metadata(scan) {
+function engineName(id) {
+  if (id === 'fixed-v4') return 'Fixed V4';
+  if (id === 'conversation-v4') return 'Conversational';
+  return id;
+}
+
+function metadata(scan, engine) {
   const date = new Date(scan.requestedAt).toLocaleString('en-US', {
     dateStyle: 'medium', timeStyle: 'short',
   });
@@ -115,7 +122,8 @@ function metadata(scan) {
   const commit = el('code', '', repository.commit.slice(0, 8));
   commit.title = repository.commit;
   return el('div', 'meta', el('span', '', icon('clock'), date),
-    el('span', '', icon('commit'), commit), el('span', '', icon('scope'), `${label(config.scope)} scan`));
+    el('span', '', icon('commit'), commit), el('span', '', icon('scope'), `${label(config.scope)} scan`),
+    engine ? el('span', '', icon('engine'), engineName(engine)) : null);
 }
 
 function coverage(unassessed) {
@@ -200,7 +208,7 @@ function costCard(scan, usage) {
     notes.length ? el('p', 'cost-note', notes.join(' ')) : null);
 }
 
-function renderReport(report, scan, usage) {
+function renderReport(report, scan, usage, engine) {
   const docs = Object.fromEntries(report.map(doc => [doc.ref.key, doc.content]));
   const { '09-executive-summary': summary, '00-progress': progress, '08-recommendations': backlog,
     '10-groups': groups, '11-observation-index': index, 'observation-register': register,
@@ -301,7 +309,7 @@ function renderReport(report, scan, usage) {
       case 'progress': return [costCard(scan, usage), card(title('Assessment progress'), progress.missing.map(text),
         fields({ 'Next step': progress.nextStep }), chapters.map(key => el('div', 'check', chapterLink(key),
           el('span', '', assessed(key) ? 'Assessed' : 'Unassessed')))),
-        card(title('Review details'), fields({ Commit: progress.request.repository.commit,
+        card(title('Review details'), fields({ Commit: progress.request.repository.commit, Engine: engineName(engine),
           Provider: progress.request.config.provider, Model: progress.request.config.model,
           'Prompt revision': progress.promptRevision, 'Knowledge base': progress.knowledgeBase, Stage: progress.stage }))];
       case 'register': return card(title('Observation register'), register.entries.length ? register.entries.map(e =>
@@ -461,10 +469,10 @@ function rawDetails(scan, execution, previous) {
   main.append(el('div', 'stack', el('div', 'row', el('code', '', scan.runId), more('summary', 'Back to review')), root));
 }
 
-function renderReview({ scan, report, execution, usage }) {
+function renderReview({ scan, engine, report, execution, usage }) {
   const previous = main.querySelector('.raw');
   const debug = development && location.hash.split('/')[0] === '#debug';
-  const details = metadata(scan);
+  const details = metadata(scan, engine);
   if (execution) {
     const { model } = scan.request.config;
     const { budget } = execution.job.plan;
@@ -484,7 +492,7 @@ function renderReview({ scan, report, execution, usage }) {
     download.download = `${scan.runId}.json`;
     download.className = 'button';
     heading.append(download);
-    renderReport(report, scan, usage);
+    renderReport(report, scan, usage, engine);
   } else if (!debug) {
     const message = {
       queued: 'Queued. Waiting for the review worker.', running: 'Waiting for the review to finish.',
@@ -553,7 +561,7 @@ async function load() {
           const status = costLabel(scan, cost);
           const amount = el('span', 'run-cost', cost?.estimatedNanodollars == null ?
             `Cost: ${status.toLowerCase()}` : [el('small', '', status), price(cost)]);
-          const a = link(urlFor(scan.runId), el('div', '', scan.runId, metadata(scan)), amount, chip(scan.state), icon('arrow'));
+          const a = link(urlFor(scan.runId), el('div', '', scan.runId, metadata(scan, scan.engine)), amount, chip(scan.state), icon('arrow'));
           a.className = 'run';
           return a;
         }) : text('Awaiting first scan.')));

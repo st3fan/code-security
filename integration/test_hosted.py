@@ -989,7 +989,11 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
             assert response.headers["Location"] == f"/v1/runs/{scan.run_id}"
             assert Scan.model_validate_json(response.content) == scan
         assert scan.request.repository == PIN.repository and scan.state == "queued"
-        assert (await http.get(path)).json() == [scan.model_dump(mode="json")]
+        assert (await http.get(path)).json() == [
+            {**scan.model_dump(mode="json"), "engine": engine.pin.id}
+        ]
+        detail = f"/v1/runs/{scan.run_id}"
+        assert (await http.get(detail)).json()["engine"] == engine.pin.id
         assert not provider.requests
         head = "e" * 40
         before = lookups
@@ -1044,6 +1048,12 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
         assert (
             item and Job.model_validate(item["job"]).plan.engine == FIXED_ENGINE.route
         )
+        history = (await http.get(path)).json()
+        assert {row["runId"]: row["engine"] for row in history} == {
+            scan.run_id: engine.pin.id,
+            next_scan.run_id: FIXED_ENGINE.pin.id,
+        }
+        assert (await http.get(detail)).json()["engine"] == engine.pin.id
         assert (await start(first)).json()["runId"] == scan.run_id
         assert lookups == before + 1
 
@@ -1339,6 +1349,7 @@ async def test_offline_provider_and_api(
     assert SECRET not in response.text and SOL_SECRET not in response.text
     assert RATING.rationale in response.text
     review = Review.model_validate_json(response.content)
+    assert entry["engine"] == review.engine == "fixed-v4"
     assert review.report and len(review.report) == 15 and review.scan.state == "partial"
     register = review.report[7].content
     assert isinstance(register, Register) and register.source.provenance
@@ -2012,6 +2023,7 @@ async def test_pinned_route_survives_worker_replacement(
     response.raise_for_status()
     review = Review.model_validate_json(response.content)
     assert review.report and len(review.report) == 15
+    assert review.engine == engine.pin.id
     assert review.execution and review.execution.job == job
     assert tuple(a.stage for a in review.execution.attempts) == engine.stages
     assert review.usage and review.usage.totals.total_tokens == 444 * len(engine.stages)
