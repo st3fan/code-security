@@ -1,7 +1,7 @@
 """Private fixture labels. Never pass these or earlier grades to a strategy."""
 
 from codesec.domain import ScanValue
-from codesec.review import ReportProposal
+from codesec.review import ReportProposal, Strength
 from examples.evaluation.replay import Trial
 
 # Controlled paraphrases, not a general-purpose judge of natural language.
@@ -85,13 +85,15 @@ def _action(case_id: str, proposal: ReportProposal) -> bool:
     ] == [expected]
 
 
-def grade(case_id: str, trial: Trial) -> Grade | None:
+def grade(
+    case_id: str, trial: Trial, *, retained: tuple[Strength, ...] | None = None
+) -> Grade | None:
     if trial.proposal is None:
         return None
     expected = EXPECTED[case_id]
     source = trial.proposal.consolidated.classified.observations.assessment.source
     paths = {e.id: e.path for e in source.evidence}
-    claims = trial.draft.strengths
+    claims = trial.draft.strengths if retained is None else retained
     stated: set[str] = set()
     unsupported: list[str] = []
     contradicted: list[str] = []

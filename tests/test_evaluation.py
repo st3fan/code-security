@@ -1,6 +1,7 @@
 import socket
 from dataclasses import replace
 from hashlib import sha256
+from time import perf_counter
 
 import pytest
 from pydantic import ValidationError
@@ -12,11 +13,17 @@ from codesec.stages import assess
 from examples.assessment import STAND_IN
 from examples.evaluation import Comparison, compare
 from examples.evaluation.cases import CASES, source_for, tree_for
+from examples.evaluation.checks import Checks, Question, Verdict, check, question
 from examples.evaluation.interactive import FixtureReader
 from examples.evaluation.readers import A, B, C, change, compare_readers
 from examples.evaluation.replay import recordings, replay, scripted_trial
 from examples.evaluation.scoring import Count, grade
 from examples.evaluation.staged import fixed_notes, staged
+from examples.evaluation.verification import (
+    compare_verification,
+    evaluate,
+    lost_qualifications,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -239,3 +246,146 @@ async def test_reader_rejects_unapproved_paths_and_changed_text() -> None:
     changed = FixtureReader(tree_for(conflict), approved)
     with pytest.raises(ValueError, match="differs from the approved text"):
         await changed.read("export.example.toml")
+
+
+async def test_fresh_check_sees_only_claim_citations_and_assumptions() -> None:
+    case = CASES[3]  # The register also cites E1, but this claim only cites E2.
+    source = await source_for(case)
+    trial = await replay(case, source, FIXED_V4, recordings()[case.id][FIXED_V4.id])
+    assert trial.proposal and source.provenance
+    assert set(trial.assessment.sections[3].evidence_ids) == {"E1", "E2"}
+    claim = trial.draft.strengths[0]
+    before = trial.proposal.model_dump_json()
+    run = evaluate(case.id, trial, "independent", perf_counter())
+    item = run.checks[0].item
+    assert item.model_dump() == {
+        "statement": claim.statement,
+        "cited": (source.evidence[1].model_dump(),),
+        "assumptions": (),
+    }
+    assert run.checks[0].verdict == "irrelevant" and run.checks[0].route == "hold"
+    assert trial.proposal.model_dump_json() == before
+    assert run.grade and run.grade.omitted == ("documented-default",)
+    assumptions = ("Assume production omits email.",)
+    context = source.provenance.model_copy(update={"assumptions": assumptions})
+    assumed = question(
+        source.model_copy(update={"provenance": context}),
+        CASES[2].assessment.strengths[1],
+    )
+    assert assumed.assumptions == assumptions and check(assumed) == "insufficient"
+    with pytest.raises(ValueError, match="approved evidence"):
+        question(source, claim.model_copy(update={"evidence_ids": ("E99",)}))
+
+
+async def test_retries_charge_attempts_but_never_duplicate_a_check() -> None:
+    case = CASES[0]
+    item = question(await source_for(case), case.assessment.strengths[0])
+    inputs: list[Question] = []
+
+    def flaky(request: Question) -> Verdict:
+        inputs.append(request)
+        if len(inputs) == 1:
+            raise TimeoutError
+        return check(request)
+
+    work = Checks(byte_limit=4096, deadline=perf_counter() + 10)
+    first = work.run(item, flaky)
+    assert first.attempts == 2 and first.state == "finished" and first.route == "retain"
+    assert work.run(item, flaky) == first
+    assert len(work.results) == 1 and inputs == [item, item]
+    assert inputs[0] is not inputs[1]
+    size = len(item.model_dump_json().encode())
+    assert work.used_bytes == 2 * size + len("supported")
+    inputs.clear()
+    limited = Checks(
+        byte_limit=size + len("contradicted"), deadline=perf_counter() + 10
+    )
+    failed = limited.run(item, flaky)
+    assert (
+        failed.state == "unfinished" and failed.route == "hold" and failed.attempts == 1
+    )
+    assert limited.run(item, flaky) == failed and len(inputs) == 1
+    assert Checks(byte_limit=4096, deadline=0).run(item).state == "missing"
+
+
+async def test_verification_separates_disagreement_and_missing_work() -> None:
+    result = await compare_verification()
+    assert "offline-sentinel" not in result.model_dump_json()
+    assert (
+        result.cost_usd
+        is result.measured_tokens
+        is result.provider_p95_ms
+        is result.reviewer_seconds
+        is None
+    )
+    a, b, c = (result.totals[key] for key in ("normal", "extended", "independent"))
+    assert a.scores == (await compare()).totals[FIXED_V4.id]
+    assert b.allowance == c.allowance and b.allowance.tokens == 2 * a.allowance.tokens
+    assert b.allowance.seconds == 2 * a.allowance.seconds
+    assert (
+        a.independent_checks
+        == b.independent_checks
+        == Count(numerator=0, denominator=0)
+    )
+    assert c.independent_checks == Count(numerator=15, denominator=18)
+    assert c.retries == 2 and c.simulated_calls == a.simulated_calls + 18
+    assert b.simulated_calls == a.simulated_calls + 5
+    assert a.unsupported == 4 and b.unsupported == c.unsupported == 0
+    assert b.retained == c.retained == Count(numerator=11, denominator=11)
+    assert b.abstentions == c.abstentions == 3
+    assert c.scores["omissions"] == Count(numerator=4, denominator=15)
+    assert b.scores == c.scores
+    for pair in result.cases.values():
+        assert pair.runs["extended"].independent_status == "skipped"
+        delta = pair.independent_vs_extended
+        if pair.runs["independent"].grade:
+            assert delta and not delta.lost and not delta.gained
+        else:
+            assert delta is None
+        for method, run in pair.runs.items():
+            assert run.simulated_tokens <= result.totals[method].allowance.tokens
+            assert run.local_seconds <= result.totals[method].allowance.seconds
+    missing = result.cases["missing"].runs["independent"]
+    assert (
+        missing.outcome == "needs-review" and missing.independent_status == "finished"
+    )
+    assert [r.verdict for r in missing.checks] == [
+        "supported",
+        "insufficient",
+        "insufficient",
+    ]
+    conflict = result.cases["conflict"].runs["independent"]
+    assert (
+        conflict.checks[1].verdict == "contradicted"
+        and conflict.checks[1].route == "refuted"
+    )
+    stopped = result.cases["interrupted"].runs["independent"]
+    assert stopped.grade is None and stopped.outcome == "unfinished"
+    assert [r.state for r in stopped.checks] == ["unfinished", "missing", "missing"]
+    blind = result.blinded()
+    assert len(blind) == 15 and list(blind) == sorted(blind)
+    for key, items in blind.items():
+        assert len(bytes.fromhex(key)) == 16
+        assert all(
+            set(q.model_dump()) == {"statement", "cited", "assumptions"} for q in items
+        )
+
+
+async def test_lost_qualifications_are_separate_from_claim_checks() -> None:
+    case = CASES[1]
+    trial = await replay(
+        case, await source_for(case), FIXED_V4, recordings()[case.id][FIXED_V4.id]
+    )
+    assert trial.proposal and trial.progress
+    assert lost_qualifications(trial) == {
+        "deployment": ("summary",),
+        "execution": ("REG-001", "summary"),
+    }
+    corrected = replace(
+        trial,
+        proposal=trial.proposal.model_copy(
+            update={"summary": "Production settings unknown. No test results supplied."}
+        ),
+    )
+    assert lost_qualifications(corrected) == {"execution": ("REG-001",)}
+    assert grade(case.id, corrected) == grade(case.id, trial)

@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import json
 import os
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from examples.evaluation.readers import (
     compare_readers,
 )
 from examples.evaluation.scoring import Count
+from examples.evaluation.verification import Verification, compare_verification
 
 
 def fraction(count: Count) -> str:
@@ -102,28 +104,81 @@ def reader_summary(comparison: ReaderComparison) -> str:
     return "\n".join(lines)
 
 
+def verification_summary(comparison: Verification) -> str:
+    lines = [
+        f"{comparison.fixture_revision} · {comparison.revision} · scripted replay",
+        "A normal · B extended self-review · C independent check (same allowance as B)",
+        "",
+        "    Finished   Retained   Unsupported   Omitted   Abstained   Checks   Retries",
+    ]
+    for label, run in zip("ABC", comparison.totals.values(), strict=True):
+        lines.append(
+            f"{label} {fraction(run.scores['completed']):>10} {fraction(run.retained):>10}"
+            f" {run.unsupported:>13} {fraction(run.scores['omissions']):>9} {run.abstentions:>11}"
+            f" {fraction(run.independent_checks):>8} {run.retries:>9}"
+        )
+    lines.append("\n    Simulated calls   Simulated tokens   Local p95 (ms)")
+    for label, run in zip("ABC", comparison.totals.values(), strict=True):
+        lines.append(
+            f"{label} {run.simulated_calls:>17} {run.simulated_tokens:>18} {run.local_p95_ms:>16.1f}"
+        )
+    lines.extend(
+        [
+            "",
+            "Provider tokens, latency, cost and reviewer time unknown.",
+            comparison.decision,
+        ]
+    )
+    return "\n".join(lines)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
         "--readers",
         action="store_true",
         help="Compare fixed, staged and on-demand reading",
+    )
+    modes.add_argument(
+        "--verification",
+        action="store_true",
+        help="Compare self-review with an independent evidence check",
+    )
+    parser.add_argument(
+        "--blind",
+        type=Path,
+        help="Separate randomized statements for judges, with --verification and --json",
     )
     parser.add_argument(
         "--json", type=Path, help="New file for the machine-readable comparison"
     )
     args = parser.parse_args()
+    if args.blind and not (args.verification and args.json):
+        parser.error("--blind requires --verification and --json")
+    if args.blind and args.blind.resolve() == args.json.resolve():
+        parser.error("Use separate paths for the private comparison and blind samples")
+    for path in (args.json, args.blind):
+        if path and path.exists():
+            parser.error(f"Refusing to overwrite {path}")
     os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
-    if args.readers:
+    if args.verification:
+        comparison = asyncio.run(compare_verification())
+        text = verification_summary(comparison)
+    elif args.readers:
         comparison = asyncio.run(compare_readers())
         text = reader_summary(comparison)
     else:
         comparison = asyncio.run(compare())
         text = summary(comparison)
     if args.json:
-        try:
-            with args.json.open("x", encoding="utf-8") as output:
-                print(comparison.model_dump_json(indent=2), file=output)
-        except FileExistsError:
-            parser.error(f"Refusing to overwrite {args.json}")
+        with args.json.open("x", encoding="utf-8") as output:
+            print(comparison.model_dump_json(indent=2), file=output)
+    if args.blind and isinstance(comparison, Verification):
+        with args.blind.open("x", encoding="utf-8") as output:
+            samples = {
+                key: [q.model_dump(mode="json") for q in items]
+                for key, items in comparison.blinded().items()
+            }
+            print(json.dumps(samples, indent=2), file=output)
     print(text)
