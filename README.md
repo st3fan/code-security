@@ -130,6 +130,19 @@ This runs all five stages and [reconciles the proposals](backend/codesec/report.
 
 The result is **partial**. The checklist covers column order, but five chapters lack evidence. The report can pass structure, integrity and completeness checks because it accounts for these gaps. These checks compare structured records. They cannot detect a concern expressed only in prose or verify the model's judgment. To repeat the checks without inference, pass the original `Assessment` and saved `ReportProposal` to `reconcile`.
 
+## Swap the assessment strategy offline
+
+```sh
+uv run --locked python -m examples.assessment
+uv run --locked pytest tests/test_assessment.py
+```
+
+The [example](examples/assessment.py) runs the fixed V4 assessment with a scripted response, then a deterministic stand-in on the same synthetic files. Each result includes `strategy`, `promptRevision` and the same 15 document keys. Compare `06-deployment`: only the stand-in cites `export.example.toml`. Both reports still list `production.toml` as unavailable. The example needs no network or running services.
+
+Trusted Python code passes an [assessment strategy](backend/codesec/assessment.py) to `assess(source, model, strategy=...)` independently of the model. The strategy receives the verified input and an inference function. It returns a draft. The host checks its references and builds the chapters and register for the four remaining stages. Hosted runs still use only `FIXED_V4`.
+
+The tests show that the strategies are interchangeable. They do not compare review quality. An unread reference fails validation, but a real assertion about column order can still be cited for a claim about production settings. A reviewer must check whether the evidence supports the claim.
+
 ## Save a synthetic scan and follow its links
 
 The [MongoDB example](examples/mongo_scan.py) calls the [async storage functions](backend/codesec/storage.py) directly. Start only MongoDB, then write a new scan to the local `codesec_example` database. No Temporal worker or model is needed.
