@@ -7,7 +7,7 @@ import httpx2
 from pydantic_ai import Agent
 
 from codesec.deepseek import DeepSeekCall
-from codesec.domain import Identifier, ScanValue
+from codesec.domain import DEEPSEEK_FLASH, Identifier, ScanValue
 from codesec.projects import Budget, ProviderFailure, Usage
 from codesec.review import RejectedOutput, Text
 from examples.evaluation.checks import Question, Verdict
@@ -55,7 +55,12 @@ async def judge(
     try:
         async with asyncio.timeout(budget.seconds):
             answer = await call.generate(
-                agent, item.model_dump_json(), list(evidence), RUBRIC, Judgment
+                agent,
+                item.model_dump_json(),
+                list(evidence),
+                RUBRIC,
+                Judgment,
+                selected=DEEPSEEK_FLASH,
             )
         if evidence.get(answer.citation.evidence_id) != answer.citation.quote:
             problem = "Citation does not match the supplied evidence"

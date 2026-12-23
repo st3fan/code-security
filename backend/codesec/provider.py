@@ -17,7 +17,7 @@ from pydantic_ai.tools import ObjectJsonSchema
 
 from codesec.debug import Capture, Part, capture, development
 from codesec.domain import ModelSelection, ScanValue
-from codesec.projects import ProviderFailure, ReviewBudget, Usage, development_model
+from codesec.projects import ProviderFailure, ReviewBudget, Usage
 from codesec.review import OutputRule, RejectedOutput
 
 
@@ -64,23 +64,21 @@ class ProviderCall(ABC):
     @abstractmethod
     def check_response(self, response: httpx2.Response, name: str) -> str | None: ...
 
-    async def generate[T: ScanValue](
-        self,
-        agent: Agent[None, str],
-        data: str,
-        ids: list[str],
-        task: str,
-        output: type[T],
-    ) -> T:
+    def check_configuration(self, selected: ModelSelection) -> None:
         suffix = self.selection.provider.upper()
         if (
-            development_model() != self.selection
+            selected != self.selection
             or os.getenv(f"LLM_BASE_URL_{suffix}") != self.base_url
             or os.getenv(f"LLM_MODEL_{suffix}") != self.selection.model
         ):
             raise ProviderFailure("Hosted model configuration mismatch")
-        key = os.getenv(f"LLM_API_KEY_{suffix}")
-        secrets = tuple(
+        key = os.getenv(f"LLM_API_KEY_{suffix}", "")
+        if not key.strip() or self._secrets().count(key) != 1:
+            raise ProviderFailure("Missing or unsafe provider credential")
+
+    @staticmethod
+    def _secrets() -> tuple[str, ...]:
+        return tuple(
             value
             for field in (
                 "LLM_API_KEY_DEEPSEEK",
@@ -89,12 +87,21 @@ class ProviderCall(ABC):
             )
             if (value := os.getenv(field)) and value.strip()
         )
-        if (
-            not key
-            or not key.strip()
-            or secrets.count(key) != 1
-            or any(s in data for s in secrets)
-        ):
+
+    async def generate[T: ScanValue](
+        self,
+        agent: Agent[None, str],
+        data: str,
+        ids: list[str],
+        task: str,
+        output: type[T],
+        *,
+        selected: ModelSelection,
+    ) -> T:
+        self.check_configuration(selected)
+        key = os.environ[f"LLM_API_KEY_{self.selection.provider.upper()}"]
+        secrets = self._secrets()
+        if any(s in data for s in secrets):
             raise ProviderFailure("Missing or unsafe provider credential")
         budget = self.budget
         limits = UsageLimits(request_limit=1)

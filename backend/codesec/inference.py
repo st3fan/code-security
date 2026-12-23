@@ -9,7 +9,7 @@ from pydantic_ai import Agent
 from codesec.citations import ReadContext, verify_citations
 from codesec.deepseek import DeepSeekCall
 from codesec.domain import DEEPSEEK_FLASH, OPENAI_SOL, ScanValue
-from codesec.projects import Job, ProviderFailure, Usage
+from codesec.projects import Job, ProviderFailure, Usage, development_model
 from codesec.provider import ProviderCall
 from codesec.review import (
     Assessment,
@@ -36,7 +36,7 @@ def _stage_ids(inputs: ScanValue) -> list[str]:
     raise TypeError("Unknown hosted stage input")
 
 
-def _outbound(inputs: ScanValue, source: ReviewInput) -> str:
+def outbound(inputs: ScanValue, source: ReviewInput) -> str:
     # The five stage inputs wrap the same source at different depths. Keep the
     # inventory, unapproved filenames, run identifiers and read log local.
     data = inputs.model_dump(mode="json")
@@ -108,12 +108,12 @@ class HostedCall:
     ) -> T:
         if not await self.approved():
             raise ProviderFailure("Hosted review approval changed")
-        data = _outbound(inputs, self.source)
+        data = outbound(inputs, self.source)
         if self.correction:
             task += (
                 f" Previous proposal rejected: {self.correction.feedback}. "
                 "Return a complete replacement using the supplied evidence."
             )
         return await self.adapter.generate(
-            agent, data, _stage_ids(inputs), task, output
+            agent, data, _stage_ids(inputs), task, output, selected=development_model()
         )

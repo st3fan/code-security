@@ -22,6 +22,17 @@ class _SolRates(NamedTuple):
 _SHORT = _SolRates(2000, 100, 2500, 5000, 10_000)
 _LONG = _SolRates(4000, 200, 5000, 10_000, 15_000)
 _TIERS = {"default": 1, "priority": 2, "fast": 2, "ultrafast": 3}
+_FLASH_MISS = 150
+_FLASH_OUTPUT = 600
+
+
+def pilot_estimate(
+    sol_input: int, sol_output: int, flash_input: int, flash_output: int
+) -> float:
+    """USD at full allowances, default short-context Sol and peak uncached Flash."""
+    sol = sol_input * _SHORT.write_12h + sol_output * _SHORT.output
+    flash = 2 * (flash_input * _FLASH_MISS + flash_output * _FLASH_OUTPUT)
+    return (sol + flash) / 1_000_000_000
 
 
 def _count(details: object, key: str, limit: int) -> int | None:
@@ -154,7 +165,11 @@ def flash_usage(raw: Mapping[str, object], created: object) -> Usage:
         elif peak is not None:
             # https://api-docs.deepseek.com/quick_start/pricing
             estimate = Estimate(
-                nanodollars=(hits * 3 + misses * 150 + totals.completion_tokens * 600)
+                nanodollars=(
+                    hits * 3
+                    + misses * _FLASH_MISS
+                    + totals.completion_tokens * _FLASH_OUTPUT
+                )
                 * (2 if peak else 1),
                 rate_revision=RATE_REVISION,
                 basis="flash-peak" if peak else "flash-off-peak",
