@@ -29,7 +29,7 @@ _ADAPTERS: dict[str, type[ProviderCall]] = {
 }
 
 
-def _stage_ids(inputs: ScanValue) -> list[str]:
+def stage_ids(inputs: ScanValue) -> list[str]:
     # Each draft refers to one set of IDs, as values or required object keys.
     if isinstance(inputs, Classified):
         inputs = inputs.observations
@@ -150,7 +150,7 @@ class HostedCall:
             ids = [e.id for e in self.view.evidence]
         else:
             data = outbound(inputs, self.source, register=self.register)
-            ids = _stage_ids(inputs)
+            ids = stage_ids(inputs)
         if self.correction:
             task += (
                 f" Previous proposal rejected: {self.correction.feedback}. "

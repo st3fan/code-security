@@ -34,6 +34,7 @@ testpaths = ["tests"]
 
 [dependency-groups]
 dev = [
+    "jsonschema>=4.26.0",
     "pydantic-evals>=2.83.0",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",

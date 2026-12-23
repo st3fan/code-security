@@ -402,6 +402,20 @@ The [Activities](backend/codesec/activities.py) save each output before returnin
 
 With both services running, `uv run --locked pytest integration/test_workflow.py` starts isolated workers. The recovery test kills a worker after the assessment commits, waits for Temporal to retry and compares the recovered report with a direct run.
 
+## Check live OpenAI and DeepSeek contracts
+
+**This command makes paid requests.** Set `LLM_API_KEY_OPENAI` for Sol, `LLM_API_KEY_DEEPSEEK` for Flash, or both in the local environment. Run both checks with:
+
+```sh
+uv run --locked python -m examples.provider_contracts
+```
+
+Append `--provider openai` or `--provider deepseek` to select one. The command checks the approved model ID, endpoint and key variable against [models.json](backend/codesec/models.json). It ignores `LLM_PROVIDER`, legacy model and URL settings, and unsuffixed credentials. It needs no running services, GitHub access or project files. Each of the five fixed V4 stages gets [synthetic evidence and scripted inputs](backend/codesec/scripted.py), independent of earlier live replies. Each request allows 32,000 input tokens, 4,096 output tokens and 90 seconds, with no retries or corrections.
+
+GitHub Actions runs separate jobs on pull requests and pushes to `main`. Set either or both keys as repository Actions secrets with the same names. Only the corresponding live step receives each key. A missing, blank or withheld key produces a `SKIP` notice without contacting that provider. Only enable secrets for trusted branches. Routine pytest and integration tests stay offline with respect to model providers. To test this command with simulated responses, run `uv run --locked pytest integration/test_hosted.py -k provider_contracts`.
+
+Each line reports the stage, HTTP status, schema and application checks, token usage and elapsed seconds. `PASS` means the reply matched the exact schema sent by the SDK and passed stage validation. A warning names a known review rule that rejected a schema-valid reply, such as a repeated ID. `FAIL` stops that provider and makes the command exit nonzero. Check the catalog and credentials for configuration or authentication errors. A protocol, schema or unexpected validation failure needs investigation. Neither failure nor warning triggers a fallback.
+
 ## Check the hosted runner without sending data
 
 Run `uv run --locked pytest integration/test_hosted.py` with MongoDB and Temporal running. The tests use Pydantic AI's OpenAI and DeepSeek clients with simulated GitHub and model responses. They need no real key. They reopen all 15 records through the API, replace a worker after an unacknowledged assessment and check what remains after a refusal or cancellation.
