@@ -8,6 +8,8 @@ const fixture = document.querySelector('#fixture');
 const newRun = document.querySelector('#new-run');
 const activeRun = document.querySelector('#active-run');
 const dialog = document.querySelector('#confirm-run');
+const engines = document.querySelector('#run-engine');
+const runNotice = document.querySelector('#run-notice');
 const cancelRun = document.querySelector('#cancel-run');
 const queueRun = document.querySelector('#queue-run');
 const runStatus = document.querySelector('#run-status');
@@ -61,6 +63,7 @@ document.querySelector('.project').prepend(icon('repo'));
 document.querySelector('.project').append(icon('down'));
 document.querySelector('#history').prepend(icon('history'));
 newRun.prepend(icon('plus'));
+runNotice.prepend(icon('gap'));
 activeRun.prepend(icon('progress'));
 fixture.prepend(icon('flask'));
 menu.append(icon('menu'));
@@ -338,10 +341,12 @@ newRun.onclick = () => {
   const repository = projects.selectedOptions[0].text;
   document.querySelector('#run-title').textContent = enabled ? 'Start a full review?' : 'Manual runs unavailable';
   const details = document.querySelector('#run-details');
+  engines.hidden = runNotice.hidden = !enabled;
   if (enabled) {
-    details.replaceChildren(fields({ Repository: repository, Revision: 'Latest commit on the default branch', Model: `${name} · ${model}` }),
-      el('p', 'notice', icon('gap'), el('span', '', `This sends source code to ${name}. `,
-        el('strong', '', 'API charges have no spending cap.'))));
+    engines.disabled = false;
+    engines.querySelector('[checked]').checked = true;
+    document.querySelector('#run-provider').textContent = name;
+    details.replaceChildren(fields({ Repository: repository, Revision: 'Latest commit on the default branch', Model: `${name} · ${model}` }));
   } else {
     details.replaceChildren(text(`Manual runs are off for ${repository}. Enable this project on the development server and worker to start a review.`));
   }
@@ -354,14 +359,15 @@ newRun.onclick = () => {
   if (!enabled) return;
   const key = crypto.randomUUID();
   queueRun.onclick = async () => {
-    cancelRun.disabled = queueRun.disabled = true;
+    engines.disabled = cancelRun.disabled = queueRun.disabled = true;
+    const engine = engines.querySelector(':checked').value;
     queueRun.textContent = 'Preparing…';
     runStatus.hidden = false;
     runStatus.textContent = 'Reading the latest commit from GitHub…';
     try {
       const response = await fetch(`/v1/projects/${projects.value}/runs`, {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key, 'If-Match': `"${model}"` },
-        body: JSON.stringify({ scope: 'full' }), signal: AbortSignal.timeout(75000),
+        body: JSON.stringify({ scope: 'full', engine }), signal: AbortSignal.timeout(75000),
       });
       const body = await response.json();
       if (response.ok) {
@@ -370,13 +376,14 @@ newRun.onclick = () => {
         return;
       }
       runStatus.textContent = typeof body.detail === 'string' ? body.detail : 'Could not queue the run.';
+      if (response.status === 409) queueRun.hidden = true;
     } catch {
       runStatus.textContent = 'Could not confirm submission. Retry to check the same request without starting a duplicate.';
     }
     cancelRun.disabled = queueRun.disabled = false;
     cancelRun.textContent = 'Close';
     queueRun.textContent = 'Retry';
-    queueRun.focus();
+    (queueRun.hidden ? cancelRun : queueRun).focus();
   };
 };
 

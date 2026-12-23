@@ -925,9 +925,15 @@ async def test_gateway_incomplete_keeps_attempts(
     assert SOL_SECRET not in result.model_dump_json()
 
 
+@pytest.mark.parametrize("engine", [FIXED_ENGINE, AGENT_ENGINE], ids=["fixed", "agent"])
 async def test_manual_run_freezes_latest_and_recovers_dispatch(
-    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    engine: ReviewEngine,
 ) -> None:
+    if engine == AGENT_ENGINE:
+        reading_job(monkeypatch, provider)
     monkeypatch.delitem(HOSTED, JOB.project)
     old = Repository(name=PIN.repository.name, commit="a" * 40)
     monkeypatch.setitem(
@@ -959,7 +965,9 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
         transport=httpx2.ASGITransport(app=app), base_url=origin
     ) as http:
 
-        async def start(key: str) -> httpx2.Response:
+        async def start(
+            key: str, choice: ReviewEngine | None = engine
+        ) -> httpx2.Response:
             return await http.post(
                 path,
                 headers={
@@ -967,7 +975,7 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
                     "Idempotency-Key": key,
                     "If-Match": '"deepseek-flash"',
                 },
-                json={"scope": "full"},
+                json={"scope": "full", **({"engine": choice.pin.id} if choice else {})},
             )
 
         first, second = str(uuid4()), str(uuid4())
@@ -986,9 +994,13 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
         head = "e" * 40
         before = lookups
         assert (await start(str(uuid4()))).json()["runId"] == scan.run_id
+        other = FIXED_ENGINE if engine == AGENT_ENGINE else AGENT_ENGINE
+        assert (await start(str(uuid4()), other)).status_code == 409
+        assert (await start(first, other)).status_code == 409
         item = await db.manual_queue.find_one({"_id": JOB.project})
         assert item and not item["dispatched"]
         job = Job.model_validate(item["job"])
+        assert job.plan.engine == engine.route
         steps = provider.steps(db)
         with pytest.raises(ValueError, match="approval"):
             await steps.run_stage(REF, job, "assess")
@@ -1017,7 +1029,7 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
         assert await db.manual_queue.count_documents({"dispatched": True}) == 1
         async with asyncio.timeout(40), worker(client, steps, db.name):
             assert await handle.result() == scan.ref
-        assert len(provider.requests) == 5
+        assert len(provider.requests) == (10 if engine == AGENT_ENGINE else 5)
         assert len(await load_report(db, scan.ref)) == 15
         for key in (first, second):
             assert (await start(key)).json()["runId"] == scan.run_id
@@ -1026,8 +1038,12 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
         monkeypatch.setattr(
             f"{__name__}.PIN", PIN.model_copy(update={"repository": new_repo})
         )
-        next_scan = Scan.model_validate_json((await start(str(uuid4()))).content)
+        next_scan = Scan.model_validate_json((await start(str(uuid4()), None)).content)
         assert next_scan.request.repository == new_repo and next_scan.ref != scan.ref
+        item = await db.manual_queue.find_one({"_id": JOB.project})
+        assert (
+            item and Job.model_validate(item["job"]).plan.engine == FIXED_ENGINE.route
+        )
         assert (await start(first)).json()["runId"] == scan.run_id
         assert lookups == before + 1
 

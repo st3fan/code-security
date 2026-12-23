@@ -18,7 +18,13 @@ from starlette.middleware.base import RequestResponseEndpoint
 
 from codesec.debug import Capture, Part, capture_key, development
 from codesec.domain import Identifier, Scan, ScanRef, ScanValue
-from codesec.manual import PreparationError, enqueue, manual_projects
+from codesec.manual import (
+    EngineConflict,
+    ManualEngine,
+    PreparationError,
+    enqueue,
+    manual_projects,
+)
 from codesec.projects import (
     AttemptLog,
     Execution,
@@ -45,6 +51,7 @@ class ManualRun(ScanValue):
 
 class FullReview(ScanValue):
     scope: Literal["full"]
+    engine: ManualEngine = "fixed-v4"
 
 
 class Project(ScanValue):
@@ -172,7 +179,11 @@ async def new_run(
     try:
         if if_match != f'"{development_model().model}"':
             raise HTTPException(412, "The model changed. Reload before starting a run.")
-        scan = await enqueue(db, project, idempotency_key)
+        scan = await enqueue(db, project, idempotency_key, body.engine)
+    except EngineConflict:
+        raise HTTPException(
+            409, "Another run took precedence. Reload to check its progress."
+        ) from None
     except ProviderFailure:
         raise HTTPException(503, "Check the configured review model.") from None
     except PreparationError:
