@@ -37,7 +37,9 @@ from codesec.snapshot import Pin, Snapshot, snapshot
 from codesec.sol import SolCall
 from codesec.storage import Database, create_scan, load_scan
 from codesec.usage import summarize
+from examples.evaluation import pilot
 from examples.evaluation.calibration import calibrate, plan
+from examples.evaluation.cases import DOCUMENTED
 from examples.evaluation.judge import RUBRIC
 from examples.hosted import dispatch, submit, worker
 from examples.inventory import regular
@@ -377,6 +379,148 @@ async def test_calibration_requires_frozen_plan_and_explicit_judge(
     with pytest.raises(ValueError, match="DeepSeek"):
         await calibrate(path, transport)
     assert not provider.requests and list(tmp_path.iterdir()) == [path]
+
+
+async def test_pilot_checks_both_profiles_before_spending(
+    tmp_path: Path, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "pilot.json"
+    manifest = await pilot.plan()
+    transport = httpx2.MockTransport(provider.respond)
+    frozen = manifest.model_dump_json(indent=2) + "\n"
+    path.write_text(frozen.replace("retention_days", "other_days"))
+    with pytest.raises(ValueError, match="Plan changed"):
+        await pilot.run(path, transport)
+    path.write_text(frozen)
+    for name in ("LLM_API_KEY_OPENAI", "LLM_MODEL_DEEPSEEK", "LLM_BASE_URL_OPENAI"):
+        with monkeypatch.context() as missing:
+            missing.delenv(name)
+            with pytest.raises(ProviderFailure):
+                await pilot.run(path, transport)
+    assert not provider.requests and list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("fault", [None, "timeout", "bad-label", "unread", "too-many"])
+async def test_pilot_pairs_and_blinds_real_sdk_calls(
+    tmp_path: Path, provider: Double, fault: str | None
+) -> None:
+    path = tmp_path / "pilot.json"
+    manifest = await pilot.plan()
+    path.write_text(manifest.model_dump_json(indent=2) + "\n")
+    drafts = 0
+    checks = 0
+    labels = 0
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        nonlocal drafts, checks, labels
+        body = json.loads(request.content)
+        provider.failure = None
+        if request.url.host == "api.openai.com":
+            data = json.loads(body["input"][-1]["content"])
+            if "evidence" in data:
+                drafts += 1
+                draft = DOCUMENTED.model_dump(mode="json")
+                for i, strength in enumerate(draft["strengths"]):
+                    strength["statement"] = f"Statement {i}"
+                if fault == "unread" and drafts == 1:
+                    draft["strengths"][0]["evidenceIds"] = ["E4"]
+                if fault == "too-many" and drafts == 1:
+                    draft["strengths"] *= 2
+                provider.outputs = [draft]
+            else:
+                checks += 1
+                full = "target" in data
+                item = data.get("target", data)
+                # Self-review keeps everything. The isolated reader drops a good
+                # claim as well as an unsupported one. Both see the same third claim.
+                verdict = (
+                    "supported"
+                    if full or item["statement"] == "Statement 2"
+                    else "insufficient"
+                )
+                provider.outputs = [
+                    {"verdict": verdict, "explanation": "Sol-only text"}
+                ]
+                if fault == "timeout" and checks == 1:
+                    provider.failure = "timeout"
+        else:
+            labels += 1
+            sample = json.loads(body["messages"][-1]["content"])
+            ref = sample["cited"][0]
+            provider.outputs = [
+                {
+                    "verdict": "contradicted"
+                    if sample["statement"] == "Statement 1"
+                    else "supported",
+                    "citation": {
+                        "evidenceId": ref["id"],
+                        "quote": "invented"
+                        if fault == "bad-label" and labels == 1
+                        else ref["excerpt"],
+                    },
+                    "explanation": "Judge-only text",
+                }
+            ]
+        return await provider.respond(request)
+
+    transport = httpx2.MockTransport(respond)
+    result = await pilot.run(path, transport)
+    claims = 12 if fault in ("unread", "too-many") else 15
+    assert (drafts, checks, labels) == (5, claims * 2, claims)
+    assert len(provider.requests) == drafts + checks + labels
+    isolated, extended, judged = [], [], []
+    for request in provider.requests:
+        body = json.loads(request.content)
+        if request.url.host == "api.openai.com":
+            assert (
+                not judged
+                and body["store"] is False
+                and "previous_response_id" not in body
+            )
+            assert request.headers["authorization"] == f"Bearer {SOL_SECRET}"
+            data = json.loads(body["input"][-1]["content"])
+            if "evidence" in data:
+                assert body["input"][-1]["content"] in manifest.cases.values()
+                continue
+            assert body["max_output_tokens"] == 1024
+            if "target" in data:
+                assert set(data) == {"target", "draft", "source"}
+                assert (
+                    len(data["draft"]["strengths"])
+                    == len(data["source"]["evidence"])
+                    == 3
+                )
+                extended.append(data["target"])
+            else:
+                isolated.append(data)
+        else:
+            assert request.headers["authorization"] == f"Bearer {SECRET}"
+            assert body["messages"][0]["content"] == RUBRIC
+            assert b"Sol-only" not in request.content
+            data = json.loads(body["messages"][-1]["content"])
+            assert set(data) == {"statement", "cited", "assumptions"}
+            judged.append(data)
+    assert extended == isolated and len(extended) == claims
+    assert sorted(map(json.dumps, judged)) == sorted(map(json.dumps, isolated))
+    n = 4 if fault else 5
+    assert result.paired_cases == n and len(result.unscored) == 5 - n
+    assert result.scores["normal"] == result.scores["extended"]
+    assert result.scores["normal"].supported == 2 * n
+    assert result.scores["normal"].contradicted == n
+    independent = result.scores["independent"]
+    assert independent.supported == independent.supported_lost == n
+    assert independent.abstained == 2 * n and independent.contradicted == 0
+    assert result.costs["shared"].input_tokens == 5 * 321
+    assert result.costs["judge"].input_tokens == claims * 321
+    assert result.costs["extended"].calls == result.costs["independent"].calls == claims
+    assert sum(c.estimated_nanodollars is None for c in result.costs.values()) == int(
+        fault == "timeout"
+    )
+    private = json.loads((tmp_path / "pilot.json.results/private.json").read_text())
+    assert private["summary"] == result.model_dump(mode="json")
+    with pytest.raises(FileExistsError):
+        await pilot.run(path, transport)
+    assert len(provider.requests) == drafts + checks + labels
 
 
 async def test_manual_run_freezes_latest_and_recovers_dispatch(

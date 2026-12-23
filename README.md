@@ -222,6 +222,27 @@ The [judge](examples/evaluation/judge.py) sees only one statement, its cited tex
 
 Any wrong or incomplete answer requires human review and gives a nonzero exit status. Inspect the explanations even if all eight match. This pilot cannot establish judge reliability on unseen cases and never enables a checker in hosted reviews.
 
+### Compare two ways to check Sol's claims
+
+Prepare the [verification pilot](examples/evaluation/pilot.py) without credentials or network access:
+
+```sh
+uv run --locked --offline python -m examples.evaluation.pilot --plan "$HOME/paired-v1.json"
+```
+
+The private plan contains five new synthetic cases, prompts, input digests, output schemas, limits and a cost estimate. Each case includes a README, example settings and a test assertion. Production settings are unavailable. These cases are for the pilot only. Keep their families out of the held-out evaluation.
+
+Sol writes one fixed V4 assessment per case. The baseline keeps all its strengths. Two more readings use the same prompt and allowance per strength, in random order:
+
+- **Extended:** Sol sees the statement and citations alongside the entire draft and source bundle.
+- **Independent:** Sol sees only that statement, its citations and labelled assumptions.
+
+Both are fresh, stateless requests. Neither can rewrite the original statement. DeepSeek Flash judges each original statement once in shuffled order, including statements both methods dropped. It sees the isolated evidence without Sol's decisions or the method. The [scorer](examples/evaluation/paired.py) applies that same label to all three methods. Compare unsupported statements retained **and** supported ones lost. Check disagreements by hand. This estimates the effect of context on claim checking. It cannot measure facts missing from the initial assessment or the quality of a finished report.
+
+**Only after separately approving both providers and charges**, run `uv run --locked python -m examples.evaluation.pilot --approve "$HOME/paired-v1.json"`. The pilot requires both sets of [provider settings](#choose-one-provider-for-all-five-stages). The plan fixes their roles independently of the hosted worker's `LLM_PROVIDER`. It never changes that setting. Up to 55 Sol and 25 DeepSeek requests are possible, with no retries. The estimate assumes full allowances, default-tier Sol at the highest short-context input rate, and peak uncached Flash. It is not a billing cap.
+
+The runner reserves `paired-v1.json.results/` before dispatch and refuses reuse. It records attempts, saves judge labels, then joins the private mapping in `private.json`. Keep the directory private. Missing or invalid calls, duplicate strengths, and drafts outside one to five strengths leave the whole case unscored. The summary separates shared draft costs, each method's additional cost and judging overhead. It includes incomplete cases in usage and per-call latency. Unknown totals stay `null`.
+
 ## Save a synthetic scan and follow its links
 
 The [MongoDB example](examples/mongo_scan.py) calls the [async storage functions](backend/codesec/storage.py) directly. Start only MongoDB, then write a new scan to the local `codesec_example` database. No Temporal worker or model is needed.

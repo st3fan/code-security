@@ -12,7 +12,7 @@ from codesec.reader import Limits
 from codesec.scripted import MODELS
 from codesec.stages import assess
 from examples.assessment import STAND_IN
-from examples.evaluation import Comparison, compare
+from examples.evaluation import Comparison, compare, pilot
 from examples.evaluation.calibration import plan
 from examples.evaluation.cases import CASES, source_for, tree_for
 from examples.evaluation.checks import Checks, Question, Verdict, check, question
@@ -40,6 +40,21 @@ def offline(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LLM_PROVIDER", "OPENAI")
     for key in ("LLM_API_KEY_OPENAI", "LLM_API_KEY_DEEPSEEK", "CODESEC_GITHUB_TOKEN"):
         monkeypatch.setenv(key, "offline-sentinel")
+
+
+async def test_pilot_prices_one_shared_draft_and_equal_followups_offline() -> None:
+    manifest = await pilot.plan()
+    assert (await pilot.plan()).model_dump_json() == manifest.model_dump_json()
+    assert "offline-sentinel" not in manifest.model_dump_json()
+    assert manifest.repetitions == 1 and manifest.retries == 0
+    assert len(manifest.cases) == manifest.drafts.requests == 5
+    assert len(set(manifest.input_digests.values())) == 5
+    for name, payload in manifest.cases.items():
+        assert manifest.input_digests[name] == sha256(payload.encode()).hexdigest()
+        assert "production.toml" not in payload and "include_email" not in payload
+    assert manifest.sol_calls == 55 and manifest.judge_calls == 25
+    # At full limits: five drafts, two sets of 25 checks, one set of 25 judgments.
+    assert manifest.estimated_max_usd_default_tier == 4.14208
 
 
 async def test_calibration_plan_freezes_balanced_blind_controls_offline() -> None:
