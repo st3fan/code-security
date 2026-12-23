@@ -1,7 +1,9 @@
+import json
 import socket
 from collections import Counter
 from dataclasses import replace
 from hashlib import sha256
+from pathlib import Path
 from time import perf_counter
 
 import pytest
@@ -43,8 +45,9 @@ def offline(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 async def test_pilot_prices_one_shared_draft_and_equal_followups_offline() -> None:
-    manifest = await pilot.plan()
-    assert (await pilot.plan()).model_dump_json() == manifest.model_dump_json()
+    manifest, _ = await pilot.prepare()
+    repeated, _ = await pilot.prepare()
+    assert repeated.model_dump_json() == manifest.model_dump_json()
     assert "offline-sentinel" not in manifest.model_dump_json()
     assert manifest.repetitions == 1 and manifest.retries == 0
     assert len(manifest.cases) == manifest.drafts.requests == 5
@@ -55,6 +58,49 @@ async def test_pilot_prices_one_shared_draft_and_equal_followups_offline() -> No
     assert manifest.sol_calls == 55 and manifest.judge_calls == 25
     # At full limits: five drafts, two sets of 25 checks, one set of 25 judgments.
     assert manifest.estimated_max_usd_default_tier == 4.14208
+
+
+async def test_held_out_plan_requires_distinct_private_families(tmp_path: Path) -> None:
+    path = tmp_path / "cases.json"
+    cases = {
+        f"private-{i}": [
+            {
+                "guide.md": f"Rule {i}",
+                "config.ini": f"mode={j}",
+                "test.py": "assert ready",
+            }
+            for j in range(3)
+        ]
+        for i in range(10)
+    }
+    path.write_text(json.dumps(cases))
+    manifest, sources = await pilot.prepare(path)
+    assert manifest.revision == "held-out-strengths-v1"
+    assert manifest.families.keys() == cases.keys()
+    assert (
+        len(sources)
+        == len(set(manifest.input_digests.values()))
+        == manifest.drafts.requests
+        == 30
+    )
+    assert manifest.sol_calls == 330 and manifest.judge_calls == 150
+    assert manifest.estimated_max_usd_default_tier == 24.85248
+    for name, payload in manifest.cases.items():
+        assert "private-" not in payload and "production.toml" not in payload
+        assert manifest.input_digests[name] == sha256(payload.encode()).hexdigest()
+        assert len(sources[name].evidence) == 3 and len(sources[name].missing) == 1
+
+    last = cases.pop("private-9")
+    for invalid in (
+        cases,
+        {**cases, "other": last[:2]},
+        {**cases, "receipts": last},
+        {**cases, "other": [*last[:2], dict(reversed(cases["private-0"][0].items()))]},
+        {**cases, "other": [*last[:2], {**last[2], "test.py": "first\nsecond"}]},
+    ):
+        path.write_text(json.dumps(invalid))
+        with pytest.raises(ValueError):
+            await pilot.prepare(path)
 
 
 async def test_calibration_plan_freezes_balanced_blind_controls_offline() -> None:

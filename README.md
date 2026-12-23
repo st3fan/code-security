@@ -243,6 +243,19 @@ Both are fresh, stateless requests. Neither can rewrite the original statement. 
 
 The runner reserves `paired-v1.json.results/` before dispatch and refuses reuse. It records attempts, saves judge labels, then joins the private mapping in `private.json`. Keep the directory private. Missing or invalid calls, duplicate strengths, and drafts outside one to five strengths leave the whole case unscored. The summary separates shared draft costs, each method's additional cost and judging overhead. It includes incomplete cases in usage and per-call latency. Unknown totals stay `null`.
 
+### Prepare the 30-case verification comparison
+
+Keep the synthetic fixtures outside Git. Supply a JSON object with ten family names, each mapped to an array of three related cases. Each case maps three relative filenames to single lines of text (up to 256 characters per name or line). These are in-memory files. The runner adds an unavailable `production.toml` to each case. Include only evidence: keep expected answers and notes separate. Hold out entire families from calibration and tuning.
+
+```sh
+uv run --locked --offline python -m examples.evaluation.pilot \
+  --held-out "$HOME/families.json" --plan "$HOME/held-out-v1.json"
+```
+
+Inspect the private plan before approving any charges. It freezes the family groups, evidence, prompts and limits. The comparison uses the same methods as the pilot, with up to 330 Sol calls and 150 Flash calls, no retries. **Only after separate approval**, repeat the command with `--approve` instead of `--plan`. Keep `--held-out` and both paths unchanged. Omitting the fixtures selects the pilot and cannot authorize the larger batch.
+
+Read `families` alongside `summary` in the private results. Three variants of one project are related, so check which families gained or lost supported statements. Inspect disagreements and statements that mix a supported fact with an unsupported interpretation. The blinded judge measures support from the cited excerpts only. It cannot tell whether an uncited file changes the conclusion.
+
 ## Save a synthetic scan and follow its links
 
 The [MongoDB example](examples/mongo_scan.py) calls the [async storage functions](backend/codesec/storage.py) directly. Start only MongoDB, then write a new scan to the local `codesec_example` database. No Temporal worker or model is needed.

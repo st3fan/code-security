@@ -8,15 +8,15 @@ from hashlib import sha256
 from pathlib import Path
 from random import SystemRandom
 from time import perf_counter
-from typing import TextIO
+from typing import Annotated, TextIO
 from uuid import uuid4
 
 import httpx2
-from pydantic import computed_field
+from pydantic import Field, TypeAdapter, computed_field
 
 from codesec.assessment import ASSESS_TASK, FIXED_V4
 from codesec.deepseek import DeepSeekCall
-from codesec.domain import DEEPSEEK_FLASH, OPENAI_SOL, ScanValue
+from codesec.domain import DEEPSEEK_FLASH, OPENAI_SOL, Identifier, ScanValue
 from codesec.inference import outbound
 from codesec.pricing import RATE_REVISION, pilot_estimate
 from codesec.projects import Budget, ProviderFailure
@@ -25,6 +25,7 @@ from codesec.review import (
     RejectedOutput,
     ReviewInput,
     assemble_assessment,
+    check_json_keys,
 )
 from codesec.snapshot import Snapshot
 from codesec.sol import SolCall
@@ -68,25 +69,56 @@ FIXTURES = {
 }
 
 
-async def sources() -> dict[str, ReviewInput]:
-    template = example_tree()
-    result: dict[str, ReviewInput] = {}
-    for name, (doc, config, test) in FIXTURES.items():
-        tree = Snapshot(
-            template.pin,
-            (
-                regular("README.md", doc.encode()),
-                regular("settings.example.toml", config.encode()),
-                regular("test_policy.py", test.encode()),
-                template.files[-1],  # Unavailable production settings.
-            ),
-        )
-        result[name] = await example_source(run_id=name, tree=tree)
-    return result
+type Line = Annotated[str, Field(pattern=r"^[^\r\n\x00]+$", max_length=256)]
+type Files = Annotated[dict[Line, Line], Field(min_length=3, max_length=3)]
+type HeldOut = Annotated[
+    dict[Identifier, tuple[Files, Files, Files]], Field(min_length=10, max_length=10)
+]
+
+
+def fixtures(path: Path | None) -> tuple[dict[str, Files], dict[str, tuple[str, ...]]]:
+    pilot = {
+        name: {
+            "README.md": doc,
+            "settings.example.toml": config,
+            "test_policy.py": test,
+        }
+        for name, (doc, config, test) in FIXTURES.items()
+    }
+    if path is None:
+        return pilot, {}
+
+    raw = path.read_text(encoding="utf-8")
+    check_json_keys(raw)
+    families = TypeAdapter(HeldOut).validate_json(raw)
+    cases: dict[str, Files] = {}
+    groups: dict[str, tuple[str, ...]] = {}
+    seen = {frozenset(files.values()) for files in pilot.values()}
+    for family, variants in families.items():
+        if family.lower() in FIXTURES or family.lower() == "exports":
+            raise ValueError("Calibration and pilot families are not held out")
+        names = []
+        for i, files in enumerate(variants, 1):
+            content = frozenset(files.values())
+            if content in seen:
+                raise ValueError("Duplicate evidence")
+            if "production.toml" in files:
+                raise ValueError("Production settings must stay unavailable")
+            seen.add(content)
+            name = f"{family}-{i}"
+            names.append(name)
+            cases[name] = files
+        groups[family] = tuple(names)
+    return cases, groups
+
+
+class DraftBudget(Budget):
+    # The hosted five-stage request limit does not apply to independent cases.
+    requests: int = Field(ge=1, le=30)
 
 
 class Plan(ScanValue):
-    revision: str = "paired-strengths-v1"
+    revision: str
     reviewer: str = OPENAI_SOL.model
     reviewer_endpoint: str = SolCall.endpoint
     judge: str = DEEPSEEK_FLASH.model
@@ -99,11 +131,12 @@ class Plan(ScanValue):
     schemas: dict[str, dict[str, object]]
     cases: dict[str, str]
     input_digests: dict[str, str]
+    families: dict[str, tuple[str, ...]] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
     repetitions: int = 1
     retries: int = 0
-    drafts: Budget = Budget(
-        requests=5, input_tokens=16384, output_tokens=2048, seconds=120
-    )
+    drafts: DraftBudget
     checks_per_method_per_case: Budget = Budget(
         requests=5, input_tokens=12288, output_tokens=1024, seconds=60
     )
@@ -137,11 +170,22 @@ class Plan(ScanValue):
         )
 
 
-async def plan() -> Plan:
-    cases = {
-        name: outbound(source, source) for name, source in (await sources()).items()
-    }
-    return Plan(
+async def prepare(held_out: Path | None = None) -> tuple[Plan, dict[str, ReviewInput]]:
+    files, families = fixtures(held_out)
+    template = example_tree()
+    sources: dict[str, ReviewInput] = {}
+    for name, entries in files.items():
+        # Filenames describe synthetic blobs. Never open them on the host.
+        blobs = tuple(regular(path, line.encode()) for path, line in entries.items())
+        tree = Snapshot(template.pin, (*blobs, template.files[-1]))
+        sources[name] = await example_source(run_id=name, tree=tree)
+    cases = {name: outbound(source, source) for name, source in sources.items()}
+    batch = Plan(
+        revision="held-out-strengths-v1" if families else "paired-strengths-v1",
+        families=families,
+        drafts=DraftBudget(
+            requests=len(cases), input_tokens=16384, output_tokens=2048, seconds=120
+        ),
         cases=cases,
         input_digests={k: sha256(v.encode()).hexdigest() for k, v in cases.items()},
         schemas={
@@ -149,6 +193,7 @@ async def plan() -> Plan:
             for schema in (AssessmentDraft, Decision, Judgment)
         },
     )
+    return batch, sources
 
 
 async def sol[T: ScanValue](
@@ -255,11 +300,14 @@ async def review_case(
 
 
 async def run(
-    approved: Path, transport: httpx2.AsyncBaseTransport | None = None
+    approved: Path,
+    transport: httpx2.AsyncBaseTransport | None = None,
+    *,
+    held_out: Path | None = None,
 ) -> Summary:
-    batch = await plan()
+    batch, sources = await prepare(held_out)
     if approved.read_text() != batch.model_dump_json(indent=2) + "\n":
-        raise ValueError("Plan changed. Review a new pilot manifest.")
+        raise ValueError("Plan changed. Review a new comparison manifest.")
     SolCall(batch.drafts, transport).check_configuration(OPENAI_SOL)
     DeepSeekCall(batch.judgments_per_case, transport).check_configuration(
         DEEPSEEK_FLASH
@@ -268,7 +316,7 @@ async def run(
     results.mkdir(mode=0o700)
     pairs: dict[str, Pair] = {}
     with (results / "attempts.jsonl").open("x") as log:
-        for name, source in (await sources()).items():
+        for name, source in sources.items():
             pairs[name] = await review_case(name, source, batch, log, transport)
 
     # Freeze one blinded label per original claim, including those held by both methods.
@@ -286,11 +334,17 @@ async def run(
                 json.dumps({key: label.model_dump(mode="json")}), file=log, flush=True
             )
     summary = summarize(pairs, labels)
+    families = {}
+    for family, names in batch.families.items():
+        group = {name: pairs[name] for name in names}
+        judgments = {k: labels[k] for pair in group.values() for k in pair.checks}
+        families[family] = summarize(group, judgments).model_dump(mode="json")
     with (results / "private.json").open("x") as report:
         json.dump(
             {
                 "pairs": {k: v.model_dump(mode="json") for k, v in pairs.items()},
                 "summary": summary.model_dump(mode="json"),
+                "families": families,
             },
             report,
             indent=2,
@@ -300,16 +354,21 @@ async def run(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument(
+        "--held-out",
+        type=Path,
+        help="Private JSON with ten synthetic families of three cases instead of the pilot",
+    )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--plan", type=Path, help="Save a private dry run offline")
     mode.add_argument(
-        "--approve", type=Path, help="Spend on one Sol and DeepSeek pilot"
+        "--approve", type=Path, help="Spend on one Sol and DeepSeek comparison"
     )
     args = parser.parse_args()
     os.umask(0o077)
     try:
         if args.plan:
-            manifest = asyncio.run(plan())
+            manifest, _ = asyncio.run(prepare(args.held_out))
             with args.plan.open("x", encoding="utf-8") as output:
                 print(manifest.model_dump_json(indent=2), file=output)
             print(
@@ -320,7 +379,7 @@ if __name__ == "__main__":
                 f"Estimated maximum at default rates: ${manifest.estimated_max_usd_default_tier:.5f}"
             )
         else:
-            result = asyncio.run(run(args.approve))
+            result = asyncio.run(run(args.approve, held_out=args.held_out))
             print(result.model_dump_json(indent=2))
             if result.unscored:
                 raise SystemExit(1)

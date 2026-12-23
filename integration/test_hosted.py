@@ -385,7 +385,7 @@ async def test_pilot_checks_both_profiles_before_spending(
     tmp_path: Path, provider: Double, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = tmp_path / "pilot.json"
-    manifest = await pilot.plan()
+    manifest, _ = await pilot.prepare()
     transport = httpx2.MockTransport(provider.respond)
     frozen = manifest.model_dump_json(indent=2) + "\n"
     path.write_text(frozen.replace("retention_days", "other_days"))
@@ -405,7 +405,7 @@ async def test_pilot_pairs_and_blinds_real_sdk_calls(
     tmp_path: Path, provider: Double, fault: str | None
 ) -> None:
     path = tmp_path / "pilot.json"
-    manifest = await pilot.plan()
+    manifest, _ = await pilot.prepare()
     path.write_text(manifest.model_dump_json(indent=2) + "\n")
     drafts = 0
     checks = 0
@@ -521,6 +521,74 @@ async def test_pilot_pairs_and_blinds_real_sdk_calls(
     with pytest.raises(FileExistsError):
         await pilot.run(path, transport)
     assert len(provider.requests) == drafts + checks + labels
+
+
+async def test_private_families_are_frozen_and_scored_separately(
+    tmp_path: Path, provider: Double
+) -> None:
+    cases = tmp_path / "families.json"
+    path = tmp_path / "held-out.json"
+    data = {
+        f"private-{i}": [
+            {
+                "guide.md": f"Rule {i}",
+                "config.ini": f"mode={j}",
+                "test.py": "assert ready",
+            }
+            for j in range(3)
+        ]
+        for i in range(10)
+    }
+    cases.write_text(json.dumps(data))
+    batch, _ = await pilot.prepare(cases)
+    path.write_text(batch.model_dump_json(indent=2) + "\n")
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        assert b"private-" not in request.content
+        body = json.loads(request.content)
+        if request.url.host == "api.openai.com":
+            payload = json.loads(body["input"][-1]["content"])
+            if "evidence" in payload:
+                draft = DOCUMENTED.model_dump(mode="json")
+                draft["strengths"] = draft["strengths"][:1] if provider.requests else []
+                provider.outputs = [draft]
+            else:
+                provider.outputs = [{"verdict": "supported", "explanation": "Matches"}]
+        else:
+            item = json.loads(body["messages"][-1]["content"])
+            ref = item["cited"][0]
+            provider.outputs = [
+                {
+                    "verdict": "supported",
+                    "citation": {"evidenceId": ref["id"], "quote": ref["excerpt"]},
+                    "explanation": "Matches",
+                }
+            ]
+        return await provider.respond(request)
+
+    transport = httpx2.MockTransport(respond)
+    cases.write_text(json.dumps(data).replace("private-0", "renamed"))
+    with pytest.raises(ValueError, match="Plan changed"):
+        await pilot.run(path, transport, held_out=cases)
+    with pytest.raises(ValueError, match="Plan changed"):
+        await pilot.run(path, transport)
+    assert not provider.requests
+    cases.write_text(json.dumps(data))
+    result = await pilot.run(path, transport, held_out=cases)
+    assert result.unscored == ("private-0-1",) and result.paired_cases == 29
+    assert len(provider.requests) == 30 + 3 * 29
+    private = json.loads((tmp_path / "held-out.json.results/private.json").read_text())
+    groups = private["families"]
+    assert groups.keys() == data.keys()
+    for family, group in groups.items():
+        expected = 2 if family == "private-0" else 3
+        assert (
+            group["pairedCases"]
+            == group["scores"]["independent"]["supported"]
+            == expected
+        )
+        assert group["costs"]["judge"]["calls"] == expected
+        assert group["costs"]["shared"]["calls"] == 3
 
 
 async def test_manual_run_freezes_latest_and_recovers_dispatch(
