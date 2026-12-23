@@ -5,9 +5,12 @@ from pathlib import Path
 import httpx2
 import pytest
 
-from codesec.domain import Repository
+from codesec.coverage import coverage
+from codesec.domain import Repository, ScanRef
 from codesec.inventory import inventory
-from codesec.snapshot import MAX_BYTES, Pin, snapshot
+from codesec.projects import whole_repository_plan
+from codesec.reader import Scope, SourceReader
+from codesec.snapshot import MAX_BYTES, File, Pin, snapshot
 from examples.inventory import regular
 
 pytestmark = pytest.mark.asyncio
@@ -19,6 +22,114 @@ TOKEN = "test-public-read-token"
 @pytest.fixture(autouse=True)
 def anonymous(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("CODESEC_GITHUB_TOKEN", raising=False)
+
+
+def public_tree(files: tuple[File, ...], reads: list[str]) -> httpx2.MockTransport:
+    tree = "b" * 40
+    by_path = {f.entry.path: f for f in files}
+
+    def github(request: httpx2.Request) -> httpx2.Response:
+        path = request.url.path
+        if path.endswith(NAME):
+            return httpx2.Response(200, json=META)
+        if "/commits/" in path:
+            return httpx2.Response(
+                200, json={"sha": "a" * 40, "commit": {"tree": {"sha": tree}}}
+            )
+        if "/trees/" in path:
+            entries = [f.entry.model_dump() for f in files]
+            return httpx2.Response(
+                200, json={"sha": tree, "tree": entries, "truncated": False}
+            )
+        assert request.url.host == "raw.githubusercontent.com"
+        assert "authorization" not in request.headers
+        name = path.rsplit("/", 1)[1]
+        reads.append(name)
+        data = by_path[name].data
+        if data is None:
+            return httpx2.Response(404)
+        if "range" in request.headers:
+            assert request.headers["range"] == "bytes=0-4095"
+            data = data[:4096]
+        return httpx2.Response(200, content=data)
+
+    return httpx2.MockTransport(github)
+
+
+async def test_documented_default_after_first_128_files() -> None:
+    small = tuple(regular(f"{i:03}.txt", b"note\n") for i in range(128))
+    policy = regular("README.md", b"Exports omit email addresses by default.\n")
+    reads: list[str] = []
+    transport = public_tree((policy, *small), reads)
+    first = await snapshot(NAME, "main", transport=transport)
+    assert len(reads) == 128 and first.files[-1].data is None
+    assert [f.entry.path for f in first.files] == [*reads, "README.md"]
+    before = coverage(first, inventory(first))
+    assert before.paths[-1].disposition == "deferred-requests"
+    assert before.available_lines == 128 and not before.complete
+    reads.clear()
+    second = await snapshot(NAME, first.pin, resume=first, transport=transport)
+    assert second.files == (*small, policy) and reads == ["README.md"]
+    scope = Scope(scan=ScanRef(run_id="batch"), reader="docs", pin=first.pin)
+    plan = inventory(second)
+    reader = SourceReader(second, plan, scope)
+    line = await reader.read_lines("README.md", 1, 1)
+    assert line.excerpt == "Exports omit email addresses by default."
+    after = coverage(second, plan)
+    assert after.available_lines == 129 and after.supplied_lines == 0
+    assert not after.complete and after.pin == before.pin
+    assert second == await snapshot(
+        NAME, first.pin, resume=first, transport=public_tree((*small, policy), reads)
+    )
+    assert reads == ["README.md", "README.md"]
+    with pytest.raises(ValueError, match="original pin"):
+        await snapshot(NAME, "main", resume=first, transport=transport)
+    changed = regular("README.md", b"new default")
+    with pytest.raises(ValueError, match="inventory changed"):
+        await snapshot(
+            NAME,
+            first.pin,
+            resume=first,
+            transport=public_tree((*small, changed), reads),
+        )
+    assert len(reads) == 2
+
+
+async def test_aggregate_size_exceeds_one_batch() -> None:
+    notes = regular("notes", b"x" * (MAX_BYTES // 2))
+    lock = regular("uv.lock", b"version = 1\n" + b"x" * (MAX_BYTES // 2))
+    reads: list[str] = []
+    transport = public_tree((lock, notes), reads)
+    first = await snapshot(NAME, "main", transport=transport)
+    assert reads == ["notes", "uv.lock"]
+    assert first.files[0] == notes and first.files[1].data is None
+    assert coverage(first, inventory(first)).paths[1].disposition == "deferred-bytes"
+    second = await snapshot(NAME, first.pin, resume=first, transport=transport)
+    assert second.files == (notes, lock) and reads == ["notes", "uv.lock", "uv.lock"]
+    assert [f.disposition for f in inventory(second).files] == ["eligible", "eligible"]
+    with pytest.raises(ValueError, match="first snapshot batch"):
+        whole_repository_plan(second, "development")
+
+
+async def test_continuation_only_fetches_deferred_files(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("codesec.snapshot.MAX_READS", 2)
+    missing = File(regular("missing", b"x").entry, None)
+    image = regular("image", b"\x89PNG\r\n\x1a\n\0")
+    notes = regular("notes", b"Overview of exports")
+    reads: list[str] = []
+    transport = public_tree((missing, image, notes), reads)
+    first = await snapshot(NAME, "main", transport=transport)
+    second = await snapshot(NAME, first.pin, resume=first, transport=transport)
+    assert reads == ["missing", "image", "notes"]
+    summary = coverage(second, inventory(second))
+    assert [p.disposition for p in summary.paths] == [
+        "image",
+        "unavailable",
+        "eligible",
+    ]
+    assert summary.available_lines == 1 and not summary.complete
 
 
 @pytest.mark.parametrize("authenticated", [False, True])
