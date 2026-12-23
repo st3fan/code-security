@@ -44,6 +44,7 @@ from codesec.sol import SolCall
 from codesec.stages import FIXED_ENGINE
 from codesec.storage import Database, create_scan, load_scan
 from codesec.usage import summarize
+from examples import provider_contracts
 from examples.engine import DEFERRED, STAND_IN
 from examples.evaluation import gateway, live_readers, opencode, pilot, product
 from examples.evaluation.calibration import calibrate, plan
@@ -297,6 +298,132 @@ def provider(monkeypatch: pytest.MonkeyPatch) -> Double:
     monkeypatch.setenv("LLM_API_KEY", "unused-legacy-key")
     monkeypatch.setenv("OPENAI_API_KEY", "unused-sdk-key")
     return Double()
+
+
+@pytest.mark.parametrize(
+    "openai,deepseek", [(False, False), (True, False), (False, True), (True, True)]
+)
+async def test_provider_contracts_gate_each_key_and_use_only_synthetic_inputs(
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    openai: bool,
+    deepseek: bool,
+) -> None:
+    if not openai:
+        monkeypatch.delenv("LLM_API_KEY_OPENAI")
+    if not deepseek:
+        monkeypatch.setenv("LLM_API_KEY_DEEPSEEK", "  ")
+    monkeypatch.setenv("LLM_PROVIDER", "other")
+    monkeypatch.setenv("LLM_BASE_URL_OPENAI", "https://other.invalid")
+    monkeypatch.setenv("LLM_MODEL_DEEPSEEK", "deepseek-v4-pro")
+    # A valid live answer must never become input to the next contract check.
+    draft = DRAFT.model_dump(mode="json")
+    draft["strengths"][0]["statement"] = "private live answer"
+    provider.outputs[0] = draft
+    assert await provider_contracts.run(
+        transport=httpx2.MockTransport(provider.respond)
+    )
+    output = capsys.readouterr().out
+    assert len(provider.requests) == 5 * (openai + deepseek)
+    for enabled, name, url, key in (
+        (openai, "openai", SolCall.endpoint, SOL_SECRET),
+        (
+            deepseek,
+            "deepseek",
+            "https://api.deepseek.com/beta/chat/completions",
+            SECRET,
+        ),
+    ):
+        assert (f"SKIP {name}" in output) == (not enabled)
+        requests = [r for r in provider.requests if str(r.url) == url]
+        assert len(requests) == (5 if enabled else 0)
+        for stage, request in zip(STAGES, requests):
+            assert (
+                f"PASS {name} {stage} http=200 schema=passed application=passed input=321 output=123 seconds="
+                in output
+            )
+            assert request.headers["authorization"] == f"Bearer {key}"
+            assert b"Exports omit email addresses." in request.content
+            assert b"private live answer" not in request.content
+            assert b"demo/orders" not in request.content
+    for value in (SECRET, SOL_SECRET, "private live answer", "Exports omit email"):
+        assert value not in output
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"endpoint": "https://other.invalid"},
+        {"tokenEnv": "LLM_API_KEY_OPENAI"},
+        {"models": [{"id": "deepseek-v4-pro"}]},
+    ],
+)
+async def test_provider_contracts_refuse_catalog_drift(
+    provider: Double, monkeypatch: pytest.MonkeyPatch, change: dict[str, object]
+) -> None:
+    seed = next(p for p in catalog.load_defaults() if p.name == "DeepSeek")
+    changed = catalog.Provider.model_validate({**seed.model_dump(), **change})
+    monkeypatch.setattr(catalog, "load_defaults", lambda: [changed])
+    assert not await provider_contracts.run(
+        "deepseek", transport=httpx2.MockTransport(provider.respond)
+    )
+    assert not provider.requests
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["transport", "http", "misnamed", "schema", "invalid-id", "repeated", "register"],
+)
+async def test_provider_contracts_distinguish_wire_errors_from_application_rules(
+    provider: Double, capsys: pytest.CaptureFixture[str], fault: str
+) -> None:
+    if fault in ("invalid-id", "repeated"):
+        draft = DRAFT.model_dump(mode="json")
+        draft["strengths"][0]["evidenceIds"] = (
+            ["E99"] if fault == "invalid-id" else ["E1", "E1"]
+        )
+        provider.outputs[0] = draft
+    elif fault == "register":
+        provider.outputs[1] = {"decisions": [], "exclusions": []}
+    else:
+        provider.failure = fault
+    result = await provider_contracts.run(
+        "deepseek", transport=httpx2.MockTransport(provider.respond)
+    )
+    output = capsys.readouterr().out
+    assert SECRET not in output and SOL_SECRET not in output
+    if fault in ("repeated", "register"):
+        assert result and len(provider.requests) == 5
+        rule = "repeated_id" if fault == "repeated" else "register"
+        assert "::warning::" in output and f"schema=passed application={rule}" in output
+        assert "PASS deepseek report" in output
+    else:
+        assert not result and len(provider.requests) == 1
+        assert "FAIL deepseek assess" in output
+        if fault == "invalid-id":
+            assert "schema=failed application=unknown_evidence" in output
+
+
+async def test_provider_contracts_fail_on_wire_only_error_and_still_check_other_provider(
+    provider: Double, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Pydantic accepts Python field names, but the strict wire schema requires aliases.
+    draft = DRAFT.model_dump(mode="json")
+    strength = draft["strengths"][0]
+    strength["evidence_ids"] = strength.pop("evidenceIds")
+    provider.outputs[0] = draft
+    deepseek = Double()
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        double = provider if request.url.host == "api.openai.com" else deepseek
+        return await double.respond(request)
+
+    assert not await provider_contracts.run(transport=httpx2.MockTransport(respond))
+    output = capsys.readouterr().out
+    assert "FAIL openai assess http=200 schema=failed application=passed" in output
+    assert "PASS deepseek report" in output
+    assert len(provider.requests) == 1 and len(deepseek.requests) == 5
 
 
 @pytest.mark.parametrize("fault", [None, "wrong", "quote", "id", "timeout"])
