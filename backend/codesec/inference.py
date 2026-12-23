@@ -89,6 +89,7 @@ class HostedCall:
             for i, s in enumerate(spans, 1)
         )
         self.approved = approved
+        self.called = False
         self.source = verify_citations(context, plan.request, refs)
         self.correction = correction
         self.adapter: ProviderCall
@@ -106,6 +107,9 @@ class HostedCall:
     async def infer[T: ScanValue](
         self, inputs: ScanValue, task: str, output: type[T]
     ) -> T:
+        if self.called:
+            raise ProviderFailure("Inference slot already used")
+        self.called = True
         if not await self.approved():
             raise ProviderFailure("Hosted review approval changed")
         data = outbound(inputs, self.source)

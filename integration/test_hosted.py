@@ -34,11 +34,14 @@ from codesec.projects import (
 from codesec.publication import load_report
 from codesec.report import Register
 from codesec.review import Observations, OutputRule
+from codesec.review_contract import ReviewEngine
 from codesec.scripted import CHECK, DRAFT, MODELS, RATING
 from codesec.snapshot import Pin, Snapshot, snapshot
 from codesec.sol import SolCall
+from codesec.stages import FIXED_ENGINE
 from codesec.storage import Database, create_scan, load_scan
 from codesec.usage import summarize
+from examples.engine import DEFERRED, STAND_IN
 from examples.evaluation import gateway, live_readers, opencode, pilot, product
 from examples.evaluation.calibration import calibrate, plan
 from examples.evaluation.cases import DOCUMENTED
@@ -264,11 +267,14 @@ class Double:
             },
         )
 
-    def steps(self, db: Database) -> HostedSteps:
+    def steps(
+        self, db: Database, engines: tuple[ReviewEngine, ...] = (FIXED_ENGINE,)
+    ) -> HostedSteps:
         return HostedSteps(
             db,
             github=httpx2.MockTransport(github),
             provider=httpx2.MockTransport(self.respond),
+            engines=engines,
         )
 
 
@@ -1777,6 +1783,114 @@ async def test_bad_replacement_stops_even_with_extra_budget(
     ]
     scan = await load_scan(db, REF)
     assert scan.state == "partial" and len(scan.documents) == 8
+
+
+@pytest.mark.parametrize("engine", [FIXED_ENGINE, STAND_IN], ids=["fixed", "defer"])
+async def test_pinned_route_survives_worker_replacement(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    engine: ReviewEngine,
+) -> None:
+    plan = whole_repository_plan(
+        Snapshot(PIN, FILES), "development", engine=engine.route
+    )
+    job = Job(project=JOB.project, plan=plan)
+    monkeypatch.setitem(HOSTED, job.project, plan)
+    if engine == STAND_IN:
+        provider.outputs[1:] = [DEFERRED.model_dump()]
+    saved = asyncio.Event()
+
+    class LostAcknowledgement(HostedSteps):
+        async def run_stage(self, ref: ScanRef, job: Job, stage: Stage) -> None:
+            await super().run_stage(ref, job, stage)
+            saved.set()
+            activity.raise_complete_async()
+
+    client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
+    other = STAND_IN if engine == FIXED_ENGINE else FIXED_ENGINE
+    first = LostAcknowledgement(
+        db,
+        github=httpx2.MockTransport(github),
+        provider=httpx2.MockTransport(provider.respond),
+        engines=(engine, other),
+    )
+    replacement = provider.steps(db, (other, engine))
+    async with asyncio.timeout(45):
+        async with worker(client, first, db.name):
+            handle = await submit(client, job, db.name)
+            await saved.wait()
+        async with worker(client, replacement, db.name):
+            ref = await handle.result()
+    await replacement.run(ref, job)
+    assert len(provider.requests) == len(engine.stages)
+    direct = db.client[f"{db.name}_direct"]
+    fresh = Double()
+    fresh.outputs = provider.outputs
+    try:
+        await fresh.steps(direct, (engine,)).run(ref, job)
+        assert await load_report(direct, ref) == await load_report(db, ref)
+    finally:
+        await db.client.drop_database(direct.name)
+    monkeypatch.setitem(app.dependency_overrides, database, lambda: db)
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=app), base_url="http://127.0.0.1:8080"
+    ) as api:
+        response = await api.get(f"/v1/runs/{ref.run_id}")
+    response.raise_for_status()
+    review = Review.model_validate_json(response.content)
+    assert review.report and len(review.report) == 15
+    assert review.execution and review.execution.job == job
+    assert tuple(a.stage for a in review.execution.attempts) == engine.stages
+    assert review.usage and review.usage.totals.total_tokens == 444 * len(engine.stages)
+
+
+async def test_unknown_pin_or_route_never_dispatches(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert "engine" not in PLAN.model_dump() and PLAN.stages == STAGES
+    assert (
+        whole_repository_plan(Snapshot(PIN, FILES), BUDGET).engine == FIXED_ENGINE.route
+    )
+    for change in ({"build": "other"}, {"id": "unknown"}, {"contract": 2}):
+        pin = FIXED_ENGINE.pin.model_copy(update=change)
+        route = FIXED_ENGINE.route.model_copy(update={"pin": pin})
+        plan = PLAN.model_copy(update={"engine": route})
+        monkeypatch.setitem(HOSTED, JOB.project, plan)
+        with pytest.raises(ProviderFailure, match="original engine"):
+            await provider.steps(db).run(REF, Job(project=JOB.project, plan=plan))
+    route = STAND_IN.route.model_copy(update={"pin": FIXED_ENGINE.pin})
+    plan = PLAN.model_copy(update={"engine": route})
+    monkeypatch.setitem(HOSTED, JOB.project, plan)
+    with pytest.raises(ProviderFailure, match="original engine"):
+        await provider.steps(db).run(REF, Job(project=JOB.project, plan=plan))
+    assert not provider.requests
+
+
+async def test_late_result_cannot_advance_interrupted_run(
+    db: Database, provider: Double
+) -> None:
+    ready, release = asyncio.Event(), asyncio.Event()
+
+    async def late(request: httpx2.Request) -> httpx2.Response:
+        response = await provider.respond(request)
+        ready.set()
+        await release.wait()
+        return response
+
+    steps = HostedSteps(
+        db, github=httpx2.MockTransport(github), provider=httpx2.MockTransport(late)
+    )
+    task = asyncio.create_task(steps.run_stage(REF, JOB, "assess"))
+    await asyncio.wait_for(ready.wait(), timeout=5)
+    await steps.interrupt(REF, JOB)
+    release.set()
+    with pytest.raises(ProviderFailure, match="Stale"):
+        await task
+    state = await execution(db, REF)
+    assert state and state.interrupted and state.completed == 0
+    assert len(state.attempts) == len(provider.requests) == 1
+    assert not (await load_scan(db, REF)).documents
 
 
 @pytest.mark.parametrize("base", [JOB, SOL], ids=["deepseek", "sol"])
