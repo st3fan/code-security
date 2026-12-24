@@ -39,14 +39,22 @@ _ADAPTERS: dict[str, type[ProviderCall]] = {
 
 
 def provider_for(
-    job: Job | ProjectJob, transport: httpx2.AsyncBaseTransport | None
+    job: Job | ProjectJob,
+    transport: httpx2.AsyncBaseTransport | None,
+    *,
+    cwe: bool = False,
 ) -> ProviderCall:
     plan = job.plan
-    protocol = plan.selection.protocol
+    if cwe and plan.cwe_model is not None:
+        model = plan.cwe_model
+        model.check_target()
+    else:
+        model = plan
+    protocol = model.selection.protocol
     if protocol not in _ADAPTERS:
         raise ProviderFailure("Unsupported hosted model selection")
     return _ADAPTERS[protocol](
-        plan.budget, transport, selection=plan.selection, target=plan.target
+        plan.budget, transport, selection=model.selection, target=model.target
     )
 
 

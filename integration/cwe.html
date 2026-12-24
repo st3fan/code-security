@@ -64,6 +64,15 @@
   const totals = { reportedAttempts: 2, inputTokens: 80, outputTokens: 20, totalTokens: 100,
     cost: { attempts: 2, pricedAttempts: 2, simulated: true, estimatedNanodollars: 0 } };
   const usage = { totals, stages: { cwe: totals } };
+  const providers = [
+    { id: 'offline', revision: 'rev-1', name: 'OpenAI', endpoint: 'https://example.invalid/v1',
+      source: 'static', models: [{ id: 'gpt-6.2-sol' }, { id: 'mini' }], unavailable: {}, rates: { mini: '$2 per million tokens' } },
+    { id: 'lab', revision: 'rev-2', name: 'Research Lab', endpoint: 'https://lab.example.invalid/v1',
+      source: 'static', models: [{ id: 'lab-classifier' }], unavailable: {}, rates: { 'lab-classifier': '$1 per million tokens' } },
+  ];
+  const choice = { providerId: 'lab', providerRevision: 'rev-2', model: 'lab-classifier' };
+  let cwePreference, execution;
+  const preferences = [];
   const writes = [];
   const local = { editable: true, corrections: {} };
   const candidates = [
@@ -99,7 +108,7 @@
     requests.push(url);
     if (url === '/v1/projects') return response([{ id: 'billing', name: 'Billing example', repository: 'example/billing', manual }]);
     if (url === '/v1/projects/billing/runs' && !options.method) return response([scan]);
-    if (url === '/v1/runs/saved?project=billing') return response({ scan, report: report(), usage });
+    if (url === '/v1/runs/saved?project=billing') return response({ scan, report: report(), usage, execution });
     if (url === '/v1/runs/saved/cwe') return response(local);
     if (url === '/v1/cwe?q=cookie') return response(candidates);
     if (url === '/v1/runs/saved/cwe/OBS-002' && options.method === 'PUT') {
@@ -109,10 +118,12 @@
       return response(local.corrections['OBS-002'] = { action, revision: revision + 1,
         id, name: match?.name, version: match && version });
     }
-    if (url === '/v1/providers') return response({ discoveryEnabled: false, providers: [{
-      id: 'offline', revision: 'rev-1', name: 'OpenAI', endpoint: 'https://example.invalid/v1',
-      source: 'static', models: [{ id: 'gpt-6.2-sol' }], unavailable: {},
-    }] });
+    if (url === '/v1/providers') return response({ editable: true, discoveryEnabled: false, providers, cwePreference });
+    if (url === '/v1/providers/cwe/selection' && options.method === 'PUT') {
+      preferences.push(options);
+      if (options.headers['If-Match'] !== `"${cwePreference?.revision ?? 'initial'}"`) return response({ detail: 'Reload models.' }, 412);
+      return response(cwePreference = { revision: `pref-${preferences.length}`, ...JSON.parse(options.body), problem: null });
+    }
     if (url === '/v1/projects/billing/runs' && options.method === 'POST') {
       writes.push(JSON.parse(options.body));
       return response({ detail: 'Offline fixture: no run started.' }, 412);
@@ -130,7 +141,9 @@
   if (view) {
     legacy = view === 'legacy';
     empty = view === 'empty';
-    await navigate(view === 'preflight' ? '/projects/billing/runs/new' :
+    if (view === 'cross' || view === 'stale') cwePreference = { revision: 'pref-1', choice,
+      problem: view === 'stale' ? 'The saved provider has changed.' : null };
+    await navigate(view === 'models' ? '/configuration/models' : ['preflight', 'cross', 'stale'].includes(view) ? '/projects/billing/runs/new' :
       view === 'summary' ? root : view === 'detail' ? `${root}/observations/OBS-002` : `${root}/observations`);
   } else {
     check(cweLabel() === null && cweMapping() === null, 'legacy helpers omit absent mapping');
@@ -205,24 +218,86 @@
     check(document.querySelectorAll('.action > .cwe-label').length === 3, 'summary recommendation cards');
     await navigate(`${root}/progress`);
     check(find('.cost-table tbody th').textContent.includes('CWE mapping'), 'CWE usage stage label');
+    execution = { attempts: [], job: { plan: { cweModel: { selection: ['previous', 'old-model', 'openai'] } } } };
+    await navigate('/projects/missing/runs');
+    await navigate(`${root}/progress`);
+    check(find('.cost-table tbody th').textContent.includes('previous · old-model'), 'frozen classifier cost attribution');
     await navigate('/projects/billing/runs/new');
-    const disclosure = find('#run-details').textContent;
-    check(disclosure.includes(`CWE mapping (catalog ${version}) adds up to two calls per distinct observation to the selected model. The catalog is local. No data goes to MITRE.`),
-      'preflight disclosure');
+    const disclosure = find('#run-cwe').textContent;
+    check(disclosure.includes(`CWE mapping (catalog ${version}) adds up to two calls per distinct observation`) &&
+      disclosure.includes('No data goes to MITRE.') && disclosure.includes('Use review model'), 'preflight disclosure');
     check(!find('#queue-run').disabled, 'selected fixture model enables confirmation');
     find('#queue-run').click();
     await turn();
     check(writes.length === 1 && writes[0].cweVersion === version && writes[0].model === 'gpt-6.2-sol', 'queue sends pinned CWE version consent');
+    check(writes[0].cweRevision === 'initial' && !('cweDestination' in writes[0]), 'inherit without preference');
     find('#cancel-run').click();
     await turn();
+    await navigate('/configuration/models');
+    const change = (node, value) => {
+      node.value = value;
+      node.dispatchEvent(new Event('change'));
+    };
+    find('.classification button').click();
+    change(find('.model-editor select'), 'dedicated');
+    change(find('.model-editor .picker-fields select'), 'lab');
+    change(find('.model-editor .picker-fields label:last-child select'), 'lab-classifier');
+    find('.model-editor form').requestSubmit();
+    await turn();
+    check(JSON.stringify(cwePreference.choice) === JSON.stringify(choice) && find('.classification').textContent.includes(providers[1].endpoint),
+      'save exact target and provider revision');
+    manual.threatModel = 'optional';
+    await navigate('/projects/missing/runs');
+    await navigate('/projects/billing/runs/new');
+    const queue = find('#queue-run');
+    const share = find('#run-cwe input');
+    find('#run-threat input').click();
+    check(!share.checked && queue.disabled && share.parentNode.textContent.includes(providers[1].endpoint), 'independent consent required');
+    share.click();
+    check(!queue.disabled, 'classifier consent enables submission');
+    change(find('#run-picker label:last-child select'), 'mini');
+    check(!share.checked && queue.disabled, 'review change clears consent');
+    share.click();
+    queue.click();
+    await turn();
+    check(writes[1].cweRevision === 'pref-1' && writes[1].cweDestination === providers[1].endpoint && !writes[1].threatDestination &&
+      queue.hidden, 'cross-provider disclosure and stale confirmation');
+    find('#cancel-run').click();
+    await turn();
+    cwePreference = { revision: 'same', choice: { providerId: 'offline', providerRevision: 'rev-1', model: 'mini' } };
+    await navigate('/projects/billing/runs/new');
+    check(!queue.disabled && !find('#run-cwe input') && find('#run-cwe').textContent.includes('$2') &&
+      find('#run-provider').textContent.includes('Price unknown'), 'same destination, independent rates');
+    queue.click();
+    await turn();
+    check(writes[2].cweRevision === 'same' && !('cweDestination' in writes[2]), 'same provider has no second consent');
+    find('#cancel-run').click();
+    await turn();
+    cwePreference.problem = 'Classifier unavailable';
+    await navigate('/projects/billing/runs/new');
+    check(queue.disabled && find('#run-cwe').textContent.includes('Classifier unavailable'), 'no silent fallback');
+    find('#cancel-run').click();
+    await turn();
+    await navigate('/configuration/models');
+    find('.classification button').click();
+    change(find('.model-editor select'), 'review');
+    find('.model-editor form').requestSubmit();
+    await turn();
+    check(cwePreference.choice === null && preferences[1].headers['If-Match'] === '"same"', 'reset against displayed revision');
+    find('.classification button').click();
+    cwePreference = { revision: 'changed', choice };
+    find('.model-editor form').requestSubmit();
+    await turn();
+    check(find('.model-editor[open]').textContent.includes('Reload models.') && cwePreference.choice === choice, 'stale reset rejected');
+    find('.model-editor').close();
     delete manual.cweVersion;
     // A project switch reloads manual metadata and the saved report.
     await navigate('/projects/missing/runs');
     await navigate('/projects/billing/runs/new');
-    check(!find('#run-details').textContent.includes('CWE'), 'legacy preflight has no mapping disclosure');
+    check(find('#run-cwe').hidden, 'legacy preflight has no mapping disclosure');
     find('#queue-run').click();
     await turn();
-    check(writes.length === 2 && !Object.hasOwn(writes[1], 'cweVersion'), 'legacy queue omits consent');
+    check(writes.length === 4 && !Object.keys(writes[3]).some(key => key.startsWith('cwe')), 'legacy queue omits consent');
     find('#cancel-run').click();
     await turn();
     legacy = true;

@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import NamedTuple
 
-from codesec.domain import DEEPSEEK_FLASH, DEEPSEEK_PRO, ModelSelection
+from codesec.domain import DEEPSEEK_FLASH, DEEPSEEK_PRO, OPENAI_SOL, ModelSelection
 from codesec.projects import Estimate, Usage
 
 # Published USD per million tokens × 1,000 gives integer nanodollars per token.
@@ -51,6 +51,22 @@ _KIMI = {
     "kimi-k3": _KimiRates(3000, 300, 3000, 15_000),
     "kimi-k3.1-pro": _KimiRates(2000, 200, 2000, 10_000),
 }
+
+
+def rate_label(selection: ModelSelection) -> str:
+    """Indicative uncached prices, using the same tables as attempt estimates."""
+    if selection == OPENAI_SOL:
+        ordinary, output = _SHORT.ordinary, _SHORT.output
+        qualifier = " (default short context)"
+    elif rates := _DEEPSEEK.get(selection):
+        ordinary, output = rates.miss, rates.output
+        qualifier = " (off-peak; peak rates double)"
+    elif selection.provider == "kimi" and (kimi := _KIMI.get(selection.model)):
+        ordinary, output = kimi.ordinary, kimi.output
+        qualifier = ""
+    else:
+        return "Price unavailable"
+    return f"${ordinary / 1000:g} uncached input / ${output / 1000:g} output per million tokens{qualifier}"
 
 
 def pilot_estimate(

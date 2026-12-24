@@ -157,6 +157,14 @@ The worker requires one assistant answer from the selected model, a normal stop,
 
 Saving a provider does not authorize a new destination. Only [approved provider, endpoint and token variable combinations](../backend/codesec/domain.py) with a supported adapter can run. Anthropic records and unsupported models remain visible but unavailable. No key or endpoint fallback occurs.
 
+### Choose a CWE classifier
+
+In **Configuration → Models → CWE classification**, choose **Change** with `CODESEC_EDIT_MODELS=1` enabled. Select a dedicated provider and model, or reset to **Use review model**. This applies to future manual reviews across all projects. Saving can refresh a dynamic provider’s model list but sends no review data and starts no inference.
+
+**New run** shows both destinations, exact model IDs and indicative prices. If the providers differ, you must approve sending each observation and its cited evidence to the second provider for that run. Changing the review model clears this approval. The classifier receives no review conversation or private threat document, but observations and excerpts can disclose project context. To keep a local review local, check both destinations. Supply credentials for both providers only to the worker.
+
+If a provider changed, reselect the classifier or reset the preference before queueing. Accepted runs keep their original models through recovery. If the dedicated classifier cannot run, affected observations show **CWE unavailable** instead of switching models. **Progress → Cost** lists usage by stage. Capped command-line plans do not support a dedicated classifier.
+
 ### Queue a one-off review during development
 
 **Only enable this on a trusted machine.** Anyone who can reach the enabled UI can send the selected projects’ source to the configured provider and incur API charges without an application spending cap. Leave `CODESEC_MANUAL_PROJECTS` unset for read-only operation. DEBUG does not enable runs.
@@ -196,7 +204,7 @@ The reader marks manual changes in the summary, list and detail. It keeps the or
 
 Both review engines consolidate duplicates first. A separate Temporal child workflow handles each distinct observation in sequence. Its agent receives that observation, its cited excerpts and up to six definitions from the [embedded catalog](cwe-catalog.md). It can refine the search once. **Each observation adds up to two calls to the selected model**, shown under **CWE mapping** in usage. Development runs have no overall spending cap. Capped plans reserve the last request for reporting. If a worker loses a response, it keeps the reservation and does not resend the call.
 
-The confirmation sends `manual.cweVersion` as `cweVersion` in the run request. Older clients and command-line plans that omit it do not authorize extra calls. A stale version requires fresh confirmation. Retrying an accepted run never substitutes a newer catalog.
+The confirmation sends `manual.cweVersion` as `cweVersion`, the model preference revision as `cweRevision` and, only for a separate provider, the approved endpoint as `cweDestination`. Older clients and command-line plans that omit `cweVersion` do not authorize extra calls. A stale version requires fresh confirmation. Retrying an accepted run never substitutes a newer catalog or model.
 
 ### Use a private threat model
 
