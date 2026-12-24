@@ -1,6 +1,7 @@
 """Local review browser. No worker or model connection needed to read reports."""
 
 import os
+import re
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -10,7 +11,7 @@ from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 from pymongo import AsyncMongoClient
@@ -688,4 +689,38 @@ async def review(
 
 frontend = Path(__file__).resolve().parents[2] / "frontend"
 if frontend.is_dir():
+    # Only browser routes serve the shell. Leave assets and /v1 errors untouched.
+    @app.get("/configuration/projects", include_in_schema=False)
+    @app.get("/configuration/models", include_in_schema=False)
+    @app.get("/projects/{slug}", include_in_schema=False)
+    @app.get("/projects/{slug}/runs", include_in_schema=False)
+    @app.get("/projects/{slug}/runs/{run_id}", include_in_schema=False)
+    @app.get("/projects/{slug}/runs/{run_id}/{section:path}", include_in_schema=False)
+    async def browser(request: Request) -> FileResponse:
+        params = request.path_params
+        section = params.get("section")
+        if (
+            "slug" in params
+            and not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", params["slug"])
+        ) or (
+            "run_id" in params
+            and not re.fullmatch(
+                r"[a-zA-Z0-9][\w.-]*|~(?:new|[0-9a-f]{32})", params["run_id"], re.ASCII
+            )
+        ):
+            raise HTTPException(404)
+        if section is not None and (
+            params["run_id"] == "new"
+            or not re.fullmatch(
+                r"progress|recommendations|groups|register|reconciliation|validation"
+                r"|observations(?:/[\w.-]+)?|chapters/0[1-7]-[a-z-]+"
+                r"|debug(?:/documents/[\w.-]+|/calls/[a-z]+/[0-9]+)?",
+                section,
+                re.ASCII,
+            )
+            or (section.startswith("debug") and not development())
+        ):
+            raise HTTPException(404)
+        return FileResponse(frontend / "index.html")
+
     app.mount("/", StaticFiles(directory=frontend, html=True))

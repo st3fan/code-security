@@ -12,10 +12,18 @@
     node.value = value;
     node.dispatchEvent(new Event('change'));
   };
-  async function navigate(hash) {
-    history.replaceState(null, '', `#${hash}`);
-    dispatchEvent(new HashChangeEvent('hashchange'));
+  // A file:// fixture cannot change its pathname. Exercise real link clicks and
+  // record the path the app would put in the browser's history.
+  let path;
+  history.pushState = history.replaceState = (_, title, url) => { path = url; };
+  async function navigate(url) {
+    const a = document.createElement('a');
+    a.href = url;
+    document.body.append(a);
+    a.click();
+    a.remove();
     await turn();
+    check(path === url, `route: ${url}`);
   }
 
   // Load the real shell before Chrome starts the fixture's virtual clock.
@@ -52,6 +60,7 @@
     return { status, ok: status < 400, headers, json: async () => structuredClone(data) };
   }
   window.fetch = async (url, options = {}) => {
+    if (url === '/v1/projects' && project.archived) return response([{ id: 'p', name: project.name, archived: true }]);
     if (url === '/v1/projects') return response([{ id: 'p', name: 'Project P', repository: 'a/b', manual: {
       enabled: true, threatModel: 'optional', projectRevision: project.revision, repositories: project.repositories, confirmedScope: 'p@approved' } }]);
     if (url === '/v1/project-settings' && options.method === 'GET') return response({ editable: projectEditing, projects: [project] });
@@ -72,19 +81,26 @@
 </script>
 <script type="module">
   import { modelLabel } from '../frontend/models.js';
+  import { parsePath, runPath } from '../frontend/routes.js';
   import '../frontend/review.js';
 
   await turn();
-  check(find('nav a[href="#models"]') && find('main').textContent.includes('Awaiting first scan'), 'empty history');
+  const uuid = '0123456789abcdef0123456789abcdef';
+  const ids = [`hello-web-${uuid}`, uuid, 'new', 'legacy-run.2'];
+  const paths = ids.map(id => runPath('hello-web', id));
+  check(paths[0] === `/projects/hello-web/runs/${uuid}` && new Set(paths).size === ids.length, 'simple distinct run URLs');
+  check(paths.every((url, i) => parsePath(url).run === ids[i]), 'reserved and legacy IDs round trip');
+  check(parsePath(`${paths[0]}/chapters/05-dependencies`).section === '05-dependencies', 'chapter');
+  check(path === '/projects/p' && find('nav a[href="/configuration/models"]') && find('main').textContent.includes('Awaiting first scan'), 'empty history');
   check(find('#debug-mode').hidden, 'debug is opt-in');
   check(modelLabel('kimi-k3') === 'Kimi K3' && modelLabel('gpt-6.2-sol') === 'GPT 6.2 Sol', 'labels');
 
-  await navigate('models');
+  await navigate('/configuration/models');
   check(!find('main button') && find('.provider'), 'read-only catalog');
   check(!find('details') && !writes.length, 'discovery disabled');
   discoveryEnabled = true;
-  await navigate('history');
-  await navigate('models');
+  await navigate('/projects/p/runs');
+  await navigate('/configuration/models');
   check(document.querySelectorAll('details').length === 1 && !writes.length, 'only supported providers allow discovery');
   const opened = new Promise(resolve => find('details').addEventListener('toggle', resolve, { once: true }));
   find('details').open = true;
@@ -101,6 +117,7 @@
 
   find('#new-run').click();
   await turn();
+  check(path === '/projects/p/runs/new' && find('#confirm-run').open && !writes.some(w => w.url.endsWith('/runs')), 'confirmation only');
   check(['Project P', 'a/b', 'stable', 'src/**', 'Context', 'a/docs', 'Default branch', 'private/**'].every(
     value => find('#run-details').textContent.includes(value)), 'confirm the entire project scope');
   const [provider, model] = document.querySelectorAll('#run-picker select');
@@ -160,8 +177,8 @@
 
   editable = true;
   providers = [openai];
-  await navigate('history');
-  await navigate('models');
+  await navigate('/projects/p/runs');
+  await navigate('/configuration/models');
   find('[aria-label="Edit model gpt_6.2_sol for OPENAI"]').click();
   const id = find('form input');
   id.value = 'gpt-6.2-sol';
@@ -183,40 +200,43 @@
   debug = true;
   runs.push({ runId: 'old', requestedAt: '2026-01-01T00:00:00Z', state: 'running', documents: [], request: { repository: { name: 'a/previous', commit: 'abc' },
     config: { scope: 'full', provider: 'removed', model: exact } } });
-  await navigate('history');
+  await navigate('/projects/p/runs');
   check(!find('#debug-mode').hidden && find('#debug-mode svg.debug'), 'debug badge in history');
-  check(find('.run').textContent.includes(`removed · ${exact}`), 'pinned history');
-  await navigate('progress');
-  check(find('.meta').textContent.includes(`removed · ${exact}`) && find('nav a[href="#models"]'), 'unpublished progress');
+  check(find('.run').pathname === '/projects/p/runs/old' && find('.run').textContent.includes(`removed · ${exact}`), 'pinned history');
+  find('#active-run').click();
+  await turn();
+  check(path === '/projects/p/runs/old/progress' && find('.meta').textContent.includes(`removed · ${exact}`) &&
+    find('nav a[href="/configuration/models"]'), 'unpublished progress');
   const failure = find('main .card');
   check(failure.querySelector('h2').textContent === 'Gateway timeout during assessment (HTTP 524)', 'last attempt stage');
   check(failure.textContent.includes('waiting for removed') && failure.textContent.includes('faster model'), 'pinned provider and next step');
 
   failureDetails.problem = 'Reading attempt has no checkpoint';
   failureDetails.attempts = [saved, { ...saved, rejection: 'schema' }];
-  await navigate('progress');
+  await navigate('/projects/p/runs/old/progress');
   check(find('main').textContent.includes('no field details') && find('.rejection').textContent.includes('Turn 2') &&
-    find('a[href="#debug/calls/read/1"]').textContent.includes('Attempt 2'), 'historical rejection');
-  await navigate('debug/calls/read/1');
+    find('a[href="/projects/p/runs/old/debug/calls/read/1"]').textContent.includes('Attempt 2'), 'historical rejection');
+  await navigate('/projects/p/runs/old/debug/calls/read/1');
   check(find('[data-key="calls/read/0"] summary').textContent.includes('Accepted'), 'earlier turn saved');
   check(find('[data-key="calls/read/1"][open] summary').textContent.includes('Rejected: schema'), 'debug opens rejected attempt');
   failureDetails.attempts.push({ stage: 'read' });
-  await navigate('progress');
+  await navigate('/projects/p/runs/old/progress');
   check(find('main').textContent.includes('avoid sending the same request twice'), 'uncertain delivery');
   debug = false;
   runs[0].state = 'failed';
   failureDetails.attempts[2] = { ...saved, rejection: 'schema', readingIssue: 'The register exceeds the 2048-character limit' };
   failureDetails.problem = 'Reading turn 2 [schema]: Three corrections exhausted.';
-  await navigate('progress');
+  await navigate('/projects/p/runs/old/progress');
   check(find('main').textContent.includes('Turn 2: The register exceeds') && find('main').textContent.includes('Attempt 3') &&
     find('main').textContent.includes('Three corrections'), 'turn vs attempt');
-  check(find('#debug-mode').hidden && !find('a[href^="#debug"]'), 'no raw links outside debug');
+  check(find('#debug-mode').hidden && !find('a[href*="/debug"]'), 'no raw links outside debug');
 
-  await navigate('projects');
+  await navigate('/configuration/projects');
+  check(find('.project-row a').pathname === '/projects/p/runs', 'project history link');
   check(find('.project-row') && !find('main button') && !find('main').textContent.includes('Local'), 'projects read-only independently');
   projectEditing = true;
-  await navigate('models');
-  await navigate('projects');
+  await navigate('/configuration/models');
+  await navigate('/configuration/projects');
   find('[aria-label="Edit Project P"]').click();
   await turn();
   check(find('[name=slug]').readOnly, 'permanent slug');
@@ -237,5 +257,18 @@
     second.branch === null && second.mode === 'context' && !second.include.length && second.exclude[0] === 'private/**', 'independent rules');
   check(first.include.join(',') === 'src/**,tests/**' && find('.project-footer p').textContent === 'Stale project' &&
     find('.project-editor[open] [name=include]:enabled').value.includes('tests/**'), 'keep draft on conflict');
+
+  project.archived = true;
+  await navigate('/projects/unknown/runs/old');
+  check(find('main').textContent.includes('Project not found') && !find('.meta') && find('#history').hidden, 'no fallback project');
+  await navigate('/configuration/models');
+  check(find('#projects').disabled && find('main').textContent.includes('No providers configured'), 'models without an active project');
+  await navigate('/configuration/projects');
+  check(find('.project-row a').pathname === '/projects/p/runs', 'archived history is linked');
+  await navigate('/projects/p/runs');
+  check(find('.run').pathname === '/projects/p/runs/old' && find('#new-run').hidden, 'archived history is read-only');
+  find('.run').click();
+  await turn();
+  check(path === '/projects/p/runs/old' && find('.meta').textContent.includes(exact), 'archived review');
   document.title = 'Passed';
 </script>
