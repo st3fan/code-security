@@ -9,11 +9,12 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
+from bson import ObjectId
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import Field
+from pydantic import AwareDatetime, Field, InstanceOf
 from pymongo import AsyncMongoClient
 from pymongo.errors import DuplicateKeyError, PyMongoError
 from starlette.middleware.base import RequestResponseEndpoint
@@ -24,10 +25,13 @@ from codesec.discovery import discover
 from codesec.domain import (
     HostedModel,
     Identifier,
+    Outcome,
     ProjectRequest,
+    RepositoryName,
     Scan,
     ScanRef,
     ScanValue,
+    SeverityScale,
 )
 from codesec.manual import (
     EngineConflict,
@@ -40,15 +44,25 @@ from codesec.manual import (
 )
 from codesec.project_plan import ProjectChanged, ProjectPlan, RepositoryPlan
 from codesec.projects import (
+    CATALOG,
     AttemptLog,
     Execution,
     ProviderFailure,
     execution,
 )
-from codesec.publication import load_report, read_record
-from codesec.report import ReportDocument
+from codesec.publication import _manifest, load_report, read_record
+from codesec.report import ReportDocument, Summary
 from codesec.stages import FIXED_ENGINE
-from codesec.storage import MONGO_URI, Database, Record, _payload, list_scans
+from codesec.storage import (
+    _UTC,
+    MONGO_URI,
+    Database,
+    Record,
+    _document_key,
+    _parse_scan,
+    _payload,
+    list_scans,
+)
 from codesec.usage import Cost, UsageSummary, cost, summarize
 
 ORIGINS: set[str] = {"http://127.0.0.1:8080", "http://localhost:8080"}
@@ -99,6 +113,53 @@ class Project(ScanValue):
 class ProjectScope(ScanValue):
     name: str
     repositories: tuple[RepositoryPlan, ...]
+
+
+class SeverityCounts(ScanValue):
+    critical: int | None
+    high: int = 0
+    medium: int = 0
+    low: int = 0
+    informational: int = 0
+
+    @classmethod
+    def from_summary(cls, summary: Summary, scale: SeverityScale) -> SeverityCounts:
+        # Publication reconciles these buckets against the canonical index, not
+        # register entries, duplicates, groups or recommendations.
+        counts: dict[str, int] = {}
+        for bucket in summary.breakdown:
+            if bucket.dimension != "severity":
+                continue
+            if bucket.label in counts or bucket.count <= 0:
+                raise ValueError("Invalid severity bucket")
+            counts[bucket.label] = bucket.count
+        if sum(counts.values()) != summary.observations:
+            raise ValueError("Inconsistent severity counts")
+        if scale == "four-level" and "critical" in counts:
+            raise ValueError("Unexpected Critical observations")
+        return cls.model_validate(
+            {"critical": None if scale == "four-level" else 0, **counts}
+        )
+
+
+class CompletedReview(ScanValue):
+    run_id: Identifier
+    finished_at: AwareDatetime
+    counts: SeverityCounts
+    scope_changed: bool
+    fixture: bool
+
+
+type ProjectState = Literal["queued", "running"] | Outcome
+
+
+class ProjectSummary(ScanValue):
+    id: project_catalog.Slug
+    name: str
+    repositories: tuple[RepositoryName, ...]
+    archived: bool
+    state: ProjectState | None
+    review: CompletedReview | None
 
 
 class HistoryEntry(Scan):
@@ -564,6 +625,162 @@ async def project_scopes(db: Database, scans: list[Scan]) -> dict[str, ProjectSc
                     name=plan.name, repositories=plan.repositories
                 )
     return scopes
+
+
+class LatestRuns(ScanValue):
+    owner: InstanceOf[ObjectId] = Field(alias="_id")
+    state: ProjectState
+    completed: Record | None
+
+
+async def latest_runs(
+    db: Database, projects: list[project_catalog.SavedProject]
+) -> dict[ObjectId, LatestRuns]:
+    if not projects:
+        return {}
+    # run_filter excludes explicit null owners (standalone). Only missing owners
+    # can fall back to the original catalog, never the current repository name.
+    legacy = []
+    for project in projects:
+        if original := CATALOG.get(project.slug):
+            match = {"$eq": ["$request.repository.name", original.repository.name]}
+            legacy.append({"$cond": [match, project.id, None]})
+    published = {"$in": ["13-validation", "$documents.key"]}
+    # As in run history, legacy partial scans are complete only when published.
+    state = {
+        "$cond": [
+            {"$eq": ["$state", "partial"]},
+            {"$cond": [published, "complete", "failed"]},
+            "$state",
+        ]
+    }
+    completed = {"$and": [{"$in": ["$state", ["complete", "partial"]]}, published]}
+    runs = db.get_collection("runs", codec_options=_UTC)
+    cursor = await runs.aggregate(
+        [
+            {"$match": {"kind": "scan", "$or": [p.run_filter() for p in projects]}},
+            {"$set": {"completedAt": {"$cond": [completed, "$finishedAt", None]}}},
+            {
+                "$group": {
+                    "_id": {"$ifNull": ["$projectId", *legacy, None]},
+                    "state": {
+                        "$top": {
+                            "sortBy": {"requestedAt": -1, "_id": -1},
+                            "output": state,
+                        }
+                    },
+                    "completed": {
+                        "$top": {
+                            "sortBy": {"completedAt": -1, "_id": -1},
+                            "output": {"$cond": ["$completedAt", "$$ROOT", None]},
+                        }
+                    },
+                }
+            },
+            {"$unset": "completed.completedAt"},
+        ]
+    )
+    result: dict[ObjectId, LatestRuns] = {}
+    async for row in cursor:
+        latest = LatestRuns.model_validate(row)
+        result[latest.owner] = latest
+    return result
+
+
+async def review_counts(db: Database, scans: list[Scan]) -> dict[str, SeverityCounts]:
+    if not scans:
+        return {}
+    key = "09-executive-summary"
+    selected = {doc: scan for scan in scans for doc in scan.documents if doc.key == key}
+    # Verify only the selected executive summaries here. The reader checks the
+    # entire publication when opened, including the underlying observation index.
+    manifests = {
+        row["_id"]: row
+        async for row in db.project_reviews.find(
+            {"_id": {"$in": [s.run_id for s in scans]}},
+            {"storageVersion": 1, "documents": {"$elemMatch": {"key": key}}},
+        )
+    }
+    counts: dict[str, SeverityCounts] = {}
+    async for row in db.report_entries.find(
+        {"_id": {"$in": [_document_key(ref) for ref in selected]}}
+    ):
+        identity = row["_id"]
+        try:
+            doc = ReportDocument.model_validate(_payload(row))
+            scan = selected.get(doc.ref)
+            if (
+                not scan
+                or identity != _document_key(doc.ref)
+                or not isinstance(doc.content, Summary)
+                or manifests.get(scan.run_id) != _manifest(scan.ref, (doc,))
+            ):
+                continue
+            counts[scan.run_id] = SeverityCounts.from_summary(
+                doc.content, scan.request.config.severity_scale
+            )
+        except ValueError:
+            # Never coerce an inconsistent report into a measured zero or hide
+            # healthy projects because another publication is damaged.
+            continue
+    return counts
+
+
+def scope_changed(
+    project: project_catalog.SavedProject, scan: Scan, scope: ProjectScope | None
+) -> bool:
+    if isinstance(scan.request, ProjectRequest):
+        return not scope or {r.source for r in scope.repositories} != set(
+            project.repositories
+        )
+    repo = project.primary
+    return (
+        len(project.repositories) != 1
+        or repo.repository != scan.request.repository.name
+        or repo.branch is not None
+        or not repo.rules.empty()
+    )
+
+
+@app.get("/v1/project-summaries")
+async def project_summaries(db: DB) -> list[ProjectSummary]:
+    projects = [
+        project_catalog.saved(row)
+        async for row in db.projects.find({}, {"threatModel": 0})
+    ]
+    latest = await latest_runs(db, projects)
+    completed = {
+        owner: _parse_scan(run.completed)
+        for owner, run in latest.items()
+        if run.completed
+    }
+    scans = list(completed.values())
+    scopes = await project_scopes(db, scans)
+    counts = await review_counts(db, scans)
+    entries = []
+    for project in projects:
+        attempt = latest.get(project.id)
+        scan = completed.get(project.id)
+        review = None
+        if scan and scan.finished_at and scan.run_id in counts:
+            review = CompletedReview(
+                run_id=scan.run_id,
+                finished_at=scan.finished_at,
+                counts=counts[scan.run_id],
+                scope_changed=scope_changed(project, scan, scopes.get(scan.run_id)),
+                fixture=scan.request.config.provider == "fixture",
+            )
+        entries.append(
+            ProjectSummary(
+                id=project.slug,
+                name=project.name,
+                repositories=tuple(r.repository for r in project.repositories),
+                archived=project.archived,
+                state=attempt.state if attempt else None,
+                review=review,
+            )
+        )
+    return sorted(entries, key=lambda p: (p.archived, p.name.casefold(), p.id))
 
 
 @app.get("/v1/projects/{project}/runs")
