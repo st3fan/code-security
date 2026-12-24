@@ -84,6 +84,7 @@ Bookmark `/projects/hello-web` to see the latest run each time. Once the review 
 | New run confirmation | `/projects/hello-web/runs/new` |
 | Executive summary | `/projects/hello-web/runs/{id}` |
 | Progress | `/projects/hello-web/runs/{id}/progress` |
+| Medium observations | `/projects/hello-web/runs/{id}/observations?severity=medium` |
 | Observation | `/projects/hello-web/runs/{id}/observations/OBS-001` |
 | Assessment chapter | `/projects/hello-web/runs/{id}/chapters/05-dependencies` |
 
@@ -91,7 +92,11 @@ The browser omits the project prefix from generated run IDs. The API and JSON ex
 
 The API and hosted worker seed an empty MongoDB `projects` collection from [projects.json](../backend/codesec/projects.json) without contacting GitHub. Restarting preserves edits and archived projects. The project selector shows display names. Links and the API’s `id` use permanent slugs such as `hello-web`. Archived projects remain accessible through existing links. Back up `projects` with the runs: the generated MongoDB IDs tie each review to its project, even when two projects share a repository.
 
-Select a recommendation to see the evidence and verification steps. **View coverage** shows any gaps. Bookmark any document or use **Export JSON** for the scan, its 15 verified records and hosted usage. Unpublished runs show their state, saved record count and available usage. The UI checks active runs every five seconds while visible.
+**Executive summary** shows the first three recommendations. Open **All observations** to see each distinct observation once, in the order the report recommends addressing them. Expand a row to see what the review found and the recommended next step. Follow the evidence link for the reasoning, expected benefit and verification steps. **Records → Groups** lists observations that share a goal.
+
+Select a severity to filter the list without changing its priority order. Severity describes impact, while priority also accounts for prerequisites and expected benefit. **Informational** means the review established no direct security impact. A zero means the review could assign that rating but found no matches. **Critical: Not rated** means the review scale stopped at High.
+
+**View coverage** shows any gaps. Bookmark any document or use **Export JSON** for the scan, its 15 verified records and hosted usage. Unpublished runs show their state, saved record count and available usage. The UI checks active runs every five seconds while visible.
 
 **Run history** and the header on **Progress** show the review engine, provider and exact model ID for each run, even after catalog changes. Queued runs use the manual request until the worker saves its plan. Older hosted plans without an engine ID used **Fixed V4**.
 

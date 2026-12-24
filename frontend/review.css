@@ -151,9 +151,19 @@ nav .icon, nav small { color: #717b93; }
 nav small { width: 18px; font-size: 12px; font-variant-numeric: tabular-nums; text-align: center; }
 nav a:hover { background: #f5f6fa; text-decoration: none; }
 nav a[aria-current] { background: #eeedff; color: var(--link); font-weight: 600; }
-nav a[aria-current] > :first-child { color: inherit; }
+nav a[aria-current] > :is(.icon, small) { color: inherit; }
+nav a[aria-current] b { background: #dedaff; }
 nav b, .indicator { margin-left: auto; display: grid; place-items: center; }
-nav b { background: #eff1f6; font-weight: 550; border-radius: 6px; line-height: 20px; min-width: 20px; font-size: 12px; }
+nav b { background: #eff1f6; font-weight: 550; border-radius: 6px; line-height: 20px; min-width: 20px; padding: 0 4px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.severities > * { position: relative; padding-left: 39px; }
+.severities > *::before, .severities > *::after { content: ''; position: absolute; left: 20px; border-left: 1px solid var(--line); }
+.severities > *::before { top: 0; height: 50%; width: 10px; border-bottom: 1px solid var(--line); }
+.severities > :not(:last-child)::after { top: 50%; bottom: 0; }
+.unrated { display: flex; align-items: center; gap: 10px; padding-right: 11px; min-height: 35px; color: var(--muted); font-size: 13px; }
+.unrated > :last-child { margin-left: auto; font-size: 11px; }
+.severities .dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: currentColor; }
+.unrated .dot { background: none; border: 1px solid; }
+.severities .low { color: var(--link); }
 .tick { border-radius: 50%; background: #ddf6ed; color: var(--green); padding: 2px; stroke-width: 2.6; }
 nav .tick { width: 16px; height: 16px; }
 nav .dash { color: #a9b1c2; }
@@ -261,12 +271,19 @@ main > * { max-width: 1220px; margin-inline: auto; }
   .project-editor :is(input, select, textarea) { font-size: 16px; }
 }
 .raw > details + details { margin-top: 0; border-top: 1px solid var(--line); }
-.raw summary { display: flex; align-items: center; gap: 10px; padding: 14px 0; font-weight: 600; cursor: pointer; }
-.raw summary::-webkit-details-marker { display: none; }
-.raw summary:hover { color: var(--link); }
+:is(.raw, .observations-list) summary { display: flex; align-items: center; gap: 10px; padding: 14px 0; font-weight: 600; cursor: pointer; }
+:is(.raw, .observations-list) summary::-webkit-details-marker { display: none; }
+:is(.raw, .observations-list) summary:hover { color: var(--link); }
 .raw summary small { margin-left: auto; color: var(--muted); font-weight: 500; text-align: right; }
-.raw summary .icon { color: var(--purple); transform: rotate(-90deg); }
-.raw details[open] > summary .icon { transform: none; }
+:is(.raw, .observations-list) summary .icon { color: var(--purple); transform: rotate(-90deg); }
+:is(.raw, .observations-list) details[open] > summary .icon { transform: none; }
+.observations-list .spread { flex-wrap: wrap; }
+.observations-list .order { color: var(--muted); font-size: 12px; }
+.observations-list details { border-top: 1px solid var(--line); }
+.observations-list details + details { margin-top: 0; }
+.observations-list .chip { margin-left: auto; flex: none; }
+.observations-list dl { border: 0; padding-top: 0; }
+.observations-list details > a { margin: 14px 0 18px; }
 .raw details details { border-left: 1px solid var(--line); padding-left: clamp(8px, 1.5vw, 22px); margin-left: 8px; }
 .raw details[open] { padding-bottom: 12px; }
 .raw pre { max-height: 55vh; overflow: auto; white-space: pre-wrap; padding: 16px; border-radius: 8px; background: #f5f6fc; font-size: 13px; }
@@ -430,6 +447,9 @@ dd .prose + .prose { margin-top: 6px; }
   .run + .run { border-top: 1px solid var(--line); padding-top: 18px; border-radius: 0; }
 }
 @media (max-width: 520px) {
+  .observations-list summary { display: grid; grid-template-columns: 1fr auto; gap: 6px; }
+  .observations-list .chip { grid-area: 1 / 1; margin: 0; justify-self: start; }
+  .observations-list .down { grid-area: 1 / 2 / 3; }
   .cost-stats { padding: 12px; gap: 12px 6px; grid-template-columns: 1.45fr 1fr; }
   .cost-stats strong { font-size: 18px; }
   .cost-stats span { font-size: 11px; }
