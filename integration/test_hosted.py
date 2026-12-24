@@ -21,6 +21,7 @@ from codesec import catalog, project_catalog
 from codesec.api import Review, app, database
 from codesec.discovery import manual_queue
 from codesec.domain import OPENAI_SOL, Repository, Scan, ScanRef
+from codesec.file_rules import FileRules
 from codesec.hosted import HostedSteps
 from codesec.manual import approved
 from codesec.projects import (
@@ -2153,6 +2154,53 @@ def reading_job(monkeypatch: pytest.MonkeyPatch, provider: Double) -> Job:
         },
     ]
     return Job(project=JOB.project, plan=plan)
+
+
+@pytest.mark.parametrize("engine", [FIXED_ENGINE, AGENT_ENGINE])
+async def test_filtered_review_recovers_without_fetching_or_sending_exclusions(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    engine: ReviewEngine,
+) -> None:
+    if engine == AGENT_ENGINE:
+        reading_job(monkeypatch, provider)
+    rules = FileRules(exclude=("not-approved.txt",))
+    tree = Snapshot(PIN, FILES, rules=rules)
+    plan = whole_repository_plan(tree, "development", engine=engine.route)
+    monkeypatch.setitem(HOSTED, JOB.project, plan)
+    job = Job(project=JOB.project, plan=plan)
+    reads: list[str] = []
+
+    def record(request: httpx2.Request) -> httpx2.Response:
+        if request.url.host == "raw.githubusercontent.com":
+            reads.append(request.url.path.rsplit("/", 1)[1])
+        return github(request)
+
+    def worker_steps() -> HostedSteps:
+        return HostedSteps(
+            db,
+            github=httpx2.MockTransport(record),
+            provider=httpx2.MockTransport(provider.respond),
+        )
+
+    await worker_steps().run_stage(REF, job, plan.stages[0])
+    saved = await execution(db, REF)
+    assert (
+        saved and saved.job.plan.rules == rules and saved.job.plan.filtered_count == 1
+    )
+    await worker_steps().run(REF, saved.job)
+    assert set(reads) == {"checks.txt", "policy.txt"}
+    assert len(provider.requests) == len(provider.outputs)
+    for request in provider.requests:
+        assert b"not-approved.txt" not in request.content
+        assert b"Private marker" not in request.content
+    register = (await load_report(db, REF))[7].content
+    assert isinstance(register, Register)
+    assert {e.path for e in register.source.evidence} == set(reads)
+    assert register.source.missing == (
+        ("policy.txt: partially read",) if engine == AGENT_ENGINE else ()
+    )
 
 
 async def test_reading_requires_full_approval_and_reserves_report_calls(

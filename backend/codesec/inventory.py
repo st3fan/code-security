@@ -2,13 +2,16 @@
 
 from typing import Literal, Self
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 
 from codesec.content import Content, classify_content
 from codesec.domain import GitId, ScanValue
+from codesec.file_rules import FileRules
 from codesec.snapshot import MAX_BYTES, File, Pin, Snapshot
 
-type Disposition = Content | Literal["symlink", "submodule", "oversized", "unavailable"]
+type Disposition = (
+    Content | Literal["filtered", "symlink", "submodule", "oversized", "unavailable"]
+)
 
 
 class PathRecord(ScanValue):
@@ -24,6 +27,7 @@ class PathRecord(ScanValue):
 class Inventory(ScanValue):
     pin: Pin
     policy: Literal["regular-utf8-v2"] = "regular-utf8-v2"
+    rules: FileRules = Field(default=FileRules(), exclude_if=FileRules.empty)
     files: tuple[PathRecord, ...]
 
     @model_validator(mode="after")
@@ -38,12 +42,14 @@ class Inventory(ScanValue):
             raise ValueError("No eligible primary source")
 
 
-def _classify(file: File) -> Disposition:
+def _classify(file: File, rules: FileRules) -> Disposition:
     entry = file.entry
     if entry.mode == "120000":
         return "symlink"
     if entry.mode == "160000":
         return "submodule"
+    if not rules.selects(entry.path):
+        return "filtered"
     if file.exclusion:
         return file.exclusion
     if entry.size is not None and entry.size > MAX_BYTES:
@@ -56,9 +62,12 @@ def _classify(file: File) -> Disposition:
 def inventory(source: Snapshot) -> Inventory:
     return Inventory(
         pin=source.pin,
+        rules=source.rules,
         files=tuple(
             PathRecord(
-                path=file.entry.path, blob=file.entry.sha, disposition=_classify(file)
+                path=file.entry.path,
+                blob=file.entry.sha,
+                disposition=_classify(file, source.rules),
             )
             for file in sorted(source.files, key=lambda f: f.entry.path)
         ),

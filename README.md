@@ -25,9 +25,22 @@ The `regular-utf8-v2` policy includes UTF-8 text without NUL bytes by default, r
 
 The reader tries smaller files first. For files larger than 4 KiB, it checks the first 4 KiB and stops early for obvious binary content. If the whole file cannot fit, it requests only that prefix when the remaining limits allow. Samples count toward the batch limits and never become review evidence.
 
+### Select files in one repository
+
+Repeat `--include` and `--exclude` as needed. Quote each pattern so the shell leaves it intact. For example, to select Python files under `backend` and `tests` except generated files:
+
+```sh
+uv run --locked python -m examples.snapshot st3fan/code-security main --inventory \
+  --include 'backend/**/*.py' --include 'tests/**/*.py' --exclude '**/generated/**'
+```
+
+Patterns match the entire case-sensitive path from the repository root. `*` stays within one segment and `**` matches zero or more whole segments, so `tests/**/*.py` also matches `tests/test_reader.py`. Dots, `?` and brackets are literal. With no includes, all eligible files qualify. Any exclusion wins. A selection with no eligible files stays empty and fails planning.
+
+The local inventory marks deliberately omitted files as `filtered`. The reader skips their downloads, even prefix samples. Neither engine lists, searches, reads or cites them. They count as neither gaps nor reviewed lines. Rules belong to one repository, so excluding `generated/**` in one leaves the same paths in another untouched.
+
 ## Continue a pinned read and measure coverage
 
-In standalone Python, `await snapshot(name, first.pin)` repeats the first batch. `await snapshot(name, first.pin, resume=first)` rechecks the public repository and pinned tree, keeps the earlier files in memory and fetches one more batch of deferred files. Failed reads stay unavailable. A single text file over 4 MiB still cannot fit. **Hosted and manual runs use only the first batch.** A resumed snapshot cannot become a hosted whole-repository plan.
+In standalone Python, `await snapshot(name, first.pin, rules=first.rules)` repeats the first batch. `await snapshot(name, first.pin, resume=first)` keeps the same rules, rechecks the public repository and pinned tree, keeps the earlier files in memory and fetches one more batch of deferred files. Changing rules requires a fresh snapshot. Failed reads stay unavailable. A single text file over 4 MiB still cannot fit. **Hosted and manual runs use only the first batch.** A resumed snapshot cannot become a hosted whole-repository plan.
 
 Freeze the inventory after acquisition. Give each approved assessment its own reader ID. Pass the exact approved inputs, the inputs actually supplied and the validated results to [coverage](backend/codesec/coverage.py). It counts overlapping lines once and shows which ranges each assessment received. If the fixed input cannot fit a request, record it as planned. The host never splits or clips it automatically.
 
@@ -483,7 +496,9 @@ print(plan.model_dump_json(indent=2))
 PY
 ```
 
-The plan lists one complete range per nonblank eligible file, sorted by path. Its digest covers the selection policy, blob IDs, exclusions and gaps. Regenerate and approve whole-repository plans after a policy change. Inspect the content and approve the exact plan before adding it to `HOSTED` in the worker and submitter. Each attempt rebuilds the plan and stops if it differs. Empty and whitespace-only files cannot supply evidence and appear as gaps. Excluded media does not count as a coverage gap.
+To narrow the selection, pass `rules=FileRules(include=("src/**",), exclude=("src/generated/**",))` to `snapshot` using [FileRules](backend/codesec/file_rules.py). The plan saves the rules, the filtered count and one complete range per nonblank eligible file, sorted by path. Its digest covers the rules, selection policy, blob IDs, exclusions and gaps. Changing rules requires a new approval even when the selected paths stay the same.
+
+Inspect the content and approve the exact plan before adding it to `HOSTED` in the worker and submitter. Each attempt rebuilds the plan with the saved rules and stops if it differs. Empty and whitespace-only files cannot supply evidence and appear as gaps. Excluded media does not count as a coverage gap.
 
 Whole-repository reads use the approved file and line counts instead of the interactive reader limits. Manual excerpt plans keep their original limits. Neither mode samples or truncates approved evidence.
 

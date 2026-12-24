@@ -23,6 +23,7 @@ from codesec.domain import (
     ScanValue,
     supported_model,
 )
+from codesec.file_rules import FileRules
 from codesec.fixtures import REQUEST
 from codesec.inventory import inventory
 from codesec.reader import DEFAULT_LIMITS, lines, source_files
@@ -141,6 +142,8 @@ class HostedPlan(ScanValue):
     whole_repository_digest: str | None = Field(
         default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None
     )
+    rules: FileRules = Field(default=FileRules(), exclude_if=FileRules.empty)
+    filtered_count: NonNegativeInt = Field(default=0, exclude_if=lambda n: n == 0)
     budget: ReviewBudget
 
     @property
@@ -172,6 +175,11 @@ class HostedPlan(ScanValue):
 
     @model_validator(mode="after")
     def check_approval(self) -> Self:
+        if not self.rules.empty() or self.filtered_count:
+            if self.whole_repository_digest is None:
+                raise ValueError("File rules require a whole-repository approval")
+            if any(not self.rules.selects(e.path) for e in self.excerpts):
+                raise ValueError("Approved excerpt outside the file rules")
         if "read" in self.stages and self.whole_repository_digest is None:
             raise ValueError("Interactive reading requires a whole-repository approval")
         if "read" in self.stages and self.reading_turns < 2:
@@ -227,6 +235,8 @@ def whole_repository_plan(
         target=target,
         excerpts=excerpts,
         whole_repository_digest=sha256(files.model_dump_json().encode()).hexdigest(),
+        rules=files.rules,
+        filtered_count=sum(item.disposition == "filtered" for item in files.files),
         budget=budget,
     )
 

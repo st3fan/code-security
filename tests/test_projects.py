@@ -1,5 +1,6 @@
 import pytest
 
+from codesec.file_rules import FileRules
 from codesec.projects import (
     HELLO_WEB,
     Budget,
@@ -86,6 +87,26 @@ def test_whole_repository_is_sorted_and_preserves_git_line_boundaries() -> None:
         whole_repository_plan(Snapshot(HELLO_WEB, files[1:3]), budget)
     with pytest.raises(ValueError, match="inputTokens"):
         Budget.model_validate({**budget.model_dump(), "inputTokens": 262145})
+
+
+def test_approval_freezes_rules_even_when_selected_paths_match() -> None:
+    files = (regular("a.py", b"source"), regular("b.txt", b"notes"))
+    legacy = whole_repository_plan(Snapshot(HELLO_WEB, files), "development")
+    assert {"rules", "filteredCount"}.isdisjoint(legacy.model_dump())
+    include = FileRules(include=("*.py",))
+    exclude = FileRules(exclude=("b.txt",))
+    a, b = (
+        whole_repository_plan(Snapshot(HELLO_WEB, files, rules=rules), "development")
+        for rules in (include, exclude)
+    )
+    assert a.excerpts == b.excerpts == legacy.excerpts[:1]
+    assert a.filtered_count == b.filtered_count == 1
+    assert a.whole_repository_digest != b.whole_repository_digest
+    assert HostedPlan.model_validate_json(a.model_dump_json()) == a
+    with pytest.raises(ValueError, match="outside the file rules"):
+        HostedPlan.model_validate({**a.model_dump(), "excerpts": legacy.excerpts})
+    with pytest.raises(ValueError, match="whole-repository approval"):
+        HostedPlan.model_validate(a.model_dump(exclude={"whole_repository_digest"}))
 
 
 def test_more_than_32_files_requires_a_whole_repository_plan() -> None:

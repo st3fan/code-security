@@ -7,10 +7,12 @@ import pytest
 
 from codesec.coverage import coverage
 from codesec.domain import Repository, ScanRef
-from codesec.inventory import inventory
+from codesec.file_rules import FileRules
+from codesec.inventory import Inventory, inventory
+from codesec.project_catalog import ProjectRepository
 from codesec.projects import whole_repository_plan
 from codesec.reader import Scope, SourceReader
-from codesec.snapshot import MAX_BYTES, File, Pin, snapshot
+from codesec.snapshot import MAX_BYTES, Entry, File, Pin, snapshot
 from examples.inventory import regular
 
 pytestmark = pytest.mark.asyncio
@@ -24,14 +26,16 @@ def anonymous(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("CODESEC_GITHUB_TOKEN", raising=False)
 
 
-def public_tree(files: tuple[File, ...], reads: list[str]) -> httpx2.MockTransport:
+def public_tree(
+    files: tuple[File, ...], reads: list[str], *, name: str = NAME, repo_id: int = 7
+) -> httpx2.MockTransport:
     tree = "b" * 40
     by_path = {f.entry.path: f for f in files}
 
     def github(request: httpx2.Request) -> httpx2.Response:
         path = request.url.path
-        if path.endswith(NAME):
-            return httpx2.Response(200, json=META)
+        if path.endswith(name):
+            return httpx2.Response(200, json={**META, "id": repo_id, "full_name": name})
         if "/commits/" in path:
             return httpx2.Response(
                 200, json={"sha": "a" * 40, "commit": {"tree": {"sha": tree}}}
@@ -43,9 +47,9 @@ def public_tree(files: tuple[File, ...], reads: list[str]) -> httpx2.MockTranspo
             )
         assert request.url.host == "raw.githubusercontent.com"
         assert "authorization" not in request.headers
-        name = path.rsplit("/", 1)[1]
-        reads.append(name)
-        data = by_path[name].data
+        relative = path.removeprefix(f"/{name}/{'a' * 40}/")
+        reads.append(relative)
+        data = by_path[relative].data
         if data is None:
             return httpx2.Response(404)
         if "range" in request.headers:
@@ -54,6 +58,88 @@ def public_tree(files: tuple[File, ...], reads: list[str]) -> httpx2.MockTranspo
         return httpx2.Response(200, content=data)
 
     return httpx2.MockTransport(github)
+
+
+async def test_repository_rules_precede_downloads_probes_and_continuation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    files = (
+        regular("src/generated/api.rs", b"x"),
+        regular("src/lib.rs", b"source"),
+        regular("src/net/io.rs", b"more source"),
+        regular("tests/lib.rs", b"test"),
+        File(
+            Entry(
+                path="src/generated/large.rs",
+                mode="100755",
+                size=MAX_BYTES + 1,
+                sha="f" * 40,
+            ),
+            None,
+        ),
+    )
+    api = ProjectRepository(
+        repository=NAME,
+        repository_id=7,
+        include=("src/**/*.rs", "src/*", "src/lib.rs"),
+        exclude=("src/generated/**",),
+    )
+    docs = ProjectRepository(
+        repository="demo/docs",
+        repository_id=8,
+        mode="context",
+        include=("src/generated/api.rs",),
+    )
+    reads: list[str] = []
+    transport = public_tree(files, reads)
+    monkeypatch.setattr("codesec.snapshot.MAX_READS", 1)
+    first = await snapshot(NAME, "main", rules=api.rules, transport=transport)
+    assert reads == ["src/lib.rs"]
+    with pytest.raises(ValueError, match="original file rules"):
+        await snapshot(
+            NAME, first.pin, rules=FileRules(), resume=first, transport=transport
+        )
+    second = await snapshot(NAME, first.pin, resume=first, transport=transport)
+    assert reads == ["src/lib.rs", "src/net/io.rs"]
+    frozen = Inventory.model_validate_json(inventory(second).model_dump_json())
+    assert frozen.rules == api.rules
+    assert [(p.path, p.disposition) for p in frozen.files] == [
+        ("src/generated/api.rs", "filtered"),
+        ("src/generated/large.rs", "filtered"),
+        ("src/lib.rs", "eligible"),
+        ("src/net/io.rs", "eligible"),
+        ("tests/lib.rs", "filtered"),
+    ]
+    assert not any(p.gap for p in frozen.files)
+    reads.clear()
+    monkeypatch.setattr("codesec.snapshot.MAX_READS", 10)
+    replay = await snapshot(NAME, first.pin, rules=frozen.rules, transport=transport)
+    assert inventory(replay) == frozen
+    assert reads == ["src/lib.rs", "src/net/io.rs"]
+    reads.clear()
+    other = await snapshot(
+        docs.repository,
+        "main",
+        rules=docs.rules,
+        transport=public_tree(files, reads, name=docs.repository, repo_id=8),
+    )
+    assert other.pin.repository_id == 8 and reads == ["src/generated/api.rs"]
+    assert [
+        p.path for p in inventory(other).files if p.disposition == "eligible"
+    ] == reads
+
+
+async def test_zero_match_never_falls_back_to_the_whole_repository() -> None:
+    reads: list[str] = []
+    tree = await snapshot(
+        NAME,
+        "main",
+        rules=FileRules(include=("absent/**",)),
+        transport=public_tree((regular("main", b"text"),), reads),
+    )
+    assert not reads and inventory(tree).files[0].disposition == "filtered"
+    with pytest.raises(ValueError, match="No eligible primary source"):
+        whole_repository_plan(tree, "development")
 
 
 async def test_documented_default_after_first_128_files() -> None:
