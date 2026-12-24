@@ -110,6 +110,67 @@ Use the same distinction on held-out cases. Score **formal coverage** from canon
 
 Have reviewers distinguish justified exclusions from lost decisions. Report false positives and useful additional observations separately. Keep this evaluation outside the model input, the [run coverage calculation](06-agent-led-security-review.md#how-the-backend-determines-completion) and the validator. Agreement with a baseline cannot establish correctness.
 
+## How often does the mapper choose the right CWE?
+
+This proposed pilot starts with an observation and its cited evidence. It measures classification, not whether a review discovers the issue. Compare the [production mapper](../backend/codesec/cwe.py) with the first result of [local catalog search](cwe-catalog.md). A win over search alone tells us what the extra calls bought. The pilot is descriptive, not a release gate.
+
+### Freeze 60 cases before looking at predictions
+
+| Cases | Expected decision | Example contrast |
+| :---- | :---- | :---- |
+| 40 with a single defensible root cause | Exact eligible ID | A missing permission check (862) versus a check that applies the wrong policy (863) |
+| 10 assurance gaps | `not-applicable` | The check works but lacks a regression test |
+| 10 ambiguous observations | `insufficient-evidence` | The cited material does not show what the permission helper checks |
+
+Use synthetic, inert examples across access control, data handling, input validation, session management and resource management. Vary wording and include closely related weaknesses. Two reviewers independently label each case using the pinned mapping notes, then resolve disagreements. Replace unresolved cases before freezing the set. Keep separate development cases for tuning. Never use saved reviews, manual corrections or private context as the answer key.
+
+### Approve one bounded batch
+
+Prepare offline. Freeze case digests, shuffled order and seed, a separate answer-key digest, code and prompt revisions, catalog version and checksum, provider, full request URL, protocol, exact model, settings and price schedule. Give the dispatcher only the inputs. Use opaque identifiers and inspect the serialized requests for answer leakage. Open the answer key only when scoring offline.
+
+Show the operator the instructions, decision schema, model parameters and all outbound data before approval:
+
+- The synthetic observation: ID, register IDs, title, expected and current behaviour, mitigations, applicability, deployment dependence, limitations, recommendation and verification.
+- Only its cited synthetic evidence: ID, path, line and excerpt. Omit optional origin metadata in these fixtures.
+- The query (initially null) and up to six definitions: ID, name, description, abstraction, status, mapping usage and notes, alternate terms and related IDs. A second call replaces the shortlist using the model's query. Show an example and the limits of that dynamic input, not a claim that its exact text is known in advance.
+
+Allow one call and at most one refinement per case, **120 calls maximum**. Require numeric input and output limits per call, a deadline and a spending ceiling. Bound the cost using 120 times the maximum charge per call at the applicable uncached rates, including billable reasoning and fees. Reject an unbounded estimate or a total above the ceiling. Require approval of the exact manifest digest. A model or destination change requires a new approval.
+
+Run sequentially. Reserve each attempt durably before dispatch. Record candidate IDs in order, query, validated result or failure, duration, token counts and cost. Do not retry, substitute a model or resend an interrupted attempt. Stop before exceeding a limit. Keep unknown usage distinct from zero. Score the whole manifest even after interruption.
+
+### Score the same cases twice
+
+For the baseline, take the first result for the title plus current behaviour. An empty shortlist makes no assignment and earns no credit for either abstention reason. For the mapper, enforce the production decision validation, including membership in the **last** shortlist. A parent, sibling or plausible alternative is not an exact match.
+
+| Measure | Numerator / denominator |
+| :---- | :---- |
+| Exact ID accuracy | Correct ID / 40 positives |
+| Overall accuracy | Exact ID or correct abstention reason / 60 |
+| Abstention by reason | Correct reason / 10 for each control group |
+| False assignments | Controls receiving a valid ID / 20 |
+| Assignment precision and rate | Correct ID / all valid assignments; all valid assignments / 60 |
+| Retrieval recall | Gold ID present / 40, separately for first and last shortlists. Without refinement reuse the first. A missing list is a miss. |
+
+Report raw counts and 95% Wilson intervals for proportions. Mark zero denominators undefined. Count paired wins, losses, both correct and both wrong on overall accuracy. Report calls, input and output tokens, estimated spend, missing usage and median and p95 case latency. Review rationale quality separately, including correct guesses with unsupported reasoning.
+
+Assign each positive miss one cause in order: operational failure (missing, invalid or unavailable result), retrieval miss (gold absent from last list), incorrect abstention, then wrong selection. Flag refinements that lost a previously available answer. On controls distinguish wrong abstention reason, assignment and operational failure. No failure earns abstention credit.
+
+### Check the scorer without a provider
+
+Use this miniature batch before any paid run. Letters stand for distinct eligible IDs. The first candidate is the baseline.
+
+| Gold | First → last if refined | Mapper |
+| :---- | :---- | :---- |
+| A | B → A | A |
+| A | A → B | B |
+| A | A, B | B |
+| A | B, A | Insufficient evidence |
+| A | B | Interrupted |
+| Not applicable | B | Not applicable |
+| Insufficient evidence | B | B |
+
+Expected mapper scores: 1/5 exact, 2/7 overall, 1/2 false assignments, 1/4 precision and 4/7 assignment rate. Both retrieval recalls are 3/5 despite one gain and one loss. Against the baseline there are two wins, two losses, no shared successes and three shared misses. Each positive failure category occurs once. Repeat with an invalid response and an exhausted budget. Inspect captured requests for a sentinel placed only in the answer key. Reopen the interrupted batch offline and confirm zero new dispatches.
+
 ## Does assistance save reviewer time?
 
 Measure the complete workflow separately from the model comparisons. A better answer can still cost more time if reviewers must reconstruct its assumptions. Track what engineers actually accept, override or hold.
