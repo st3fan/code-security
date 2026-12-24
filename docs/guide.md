@@ -94,7 +94,11 @@ The API and hosted worker seed an empty MongoDB `projects` collection from [proj
 
 **Executive summary** shows the first three recommendations. Open **All observations** to see each distinct observation once, in the order the report recommends addressing them. Expand a row to see what the review found and the recommended next step. Follow the evidence link for the reasoning, expected benefit and verification steps. **Records → Groups** lists observations that share a goal.
 
-Select a severity to filter the list without changing its priority order. Severity describes impact, while priority also accounts for prerequisites and expected benefit. **Informational** means the review established no direct security impact. A zero means the review could assign that rating but found no matches. **Critical: Not rated** means the review scale stopped at High.
+Select a severity to filter the list without changing its priority order. Severity describes impact. Confidence describes the strength of the evidence. Priority also accounts for prerequisites and expected benefit.
+
+Both engines reserve **Critical** for evidence of severe, direct exposure of a critical asset in the intended deployment. For example, confirmed public access to all customer records could warrant Critical. A plausible disclosure that depends on unverified sharing settings could warrant **High**. **Informational** means the review established no direct security impact.
+
+**Critical 0** means the review could assign Critical but found no matches. **Critical: Not rated** means the review scale stopped at High. New plans record `severityScale: "five-level"` in the scan request configuration. Older runs keep their original scale, even if a worker resumes them before classification.
 
 **View coverage** shows any gaps. Bookmark any document or use **Export JSON** for the scan, its 15 verified records and hosted usage. Unpublished runs show their state, saved record count and available usage. The UI checks active runs every five seconds while visible.
 

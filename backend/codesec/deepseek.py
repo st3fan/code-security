@@ -26,7 +26,9 @@ class _StageModel(DeepSeekChatModel):
     def customize_request_parameters(
         self, model_request_parameters: ModelRequestParameters
     ) -> ModelRequestParameters:
-        params = super().customize_request_parameters(model_request_parameters)
+        # Strict mode replaces the rating map's value schema with false.
+        # Bind the approved IDs while the original $ref is still available.
+        params = model_request_parameters
         if (
             len(params.output_tools) != 1
             or params.function_tools
@@ -35,8 +37,10 @@ class _StageModel(DeepSeekChatModel):
             raise ProviderFailure("Expected exactly one output tool")
         output = params.output_tools[0]
         schema = stage_schema(output.parameters_json_schema, self.ids)
-        return replace(
-            params, output_tools=[replace(output, parameters_json_schema=schema)]
+        return super().customize_request_parameters(
+            replace(
+                params, output_tools=[replace(output, parameters_json_schema=schema)]
+            )
         )
 
 

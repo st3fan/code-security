@@ -306,6 +306,7 @@ function renderReport(report, scan, usage, engine, projectScope, threatContext, 
   const byId = new Map(index.items.map(item => [item.observation.id, item]));
   const ordered = backlog.recommendations.map(rec => ({ ...byId.get(rec.observationId), rec }));
   const levels = ['high', 'medium', 'low', 'informational'];
+  if (scan.request.config.severityScale === 'five-level') levels.unshift('critical');
   const severity = page.severity;
   const filter = levels.includes(severity) ? `?severity=${severity}` : '';
   const currentSection = route === 'recommendations' ? 'observations' : route;
@@ -322,8 +323,10 @@ function renderReport(report, scan, usage, engine, projectScope, threatContext, 
   }
 
   section('Review', [['summary', 'Executive summary'], ['observations', 'All observations', ordered.length]]);
-  const filters = el('div', 'severities',
-    el('span', 'unrated', el('span', 'dot'), 'Critical', el('span', '', 'Not rated')));
+  const filters = el('div', 'severities');
+  if (!levels.includes('critical')) {
+    filters.append(el('span', 'unrated', el('span', 'dot'), 'Critical', el('span', '', 'Not rated')));
+  }
   for (const level of levels) {
     const count = ordered.filter(item => item.rating.severity === level).length;
     const a = reviewLink(`observations?severity=${level}`, el('span', `dot ${level}`), label(level), el('b', '', count));
@@ -382,6 +385,7 @@ function renderReport(report, scan, usage, engine, projectScope, threatContext, 
     if (rows.length <= 3) rows[0].open = true;
     const list = el('section', 'card observations-list',
       el('div', 'spread', title(heading), el('span', 'order', 'In priority order')),
+      severity === 'critical' ? text('Critical is reserved for severe, direct exposure of a critical asset in the intended deployment.') : null,
       severity === 'informational' ? text('No direct security impact was established.') : null,
       rows, severity ? all : null);
     if (severity || !index.relationships.length) return list;

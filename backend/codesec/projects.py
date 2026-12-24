@@ -6,6 +6,7 @@ from typing import ClassVar, Literal, Self
 from pydantic import BaseModel, Field, NonNegativeInt, PositiveInt, model_validator
 
 from codesec.domain import (
+    CURRENT_SEVERITY_SCALE,
     DEEPSEEK_FLASH,
     OPENAI_SOL,
     TRUSTED_TARGETS,
@@ -21,6 +22,7 @@ from codesec.domain import (
     ScanRef,
     ScanRequest,
     ScanValue,
+    SeverityScale,
     supported_model,
 )
 from codesec.file_rules import FileRules
@@ -128,6 +130,7 @@ def development_model() -> ModelSelection:
 
 class HostedPlan(ScanValue):
     pin: Pin
+    severity_scale: SeverityScale = "four-level"
     # Missing only on the original five-stage wire format.
     engine: EngineRoute | None = Field(default=None, exclude_if=lambda v: v is None)
     provider: HostedProvider
@@ -170,7 +173,12 @@ class HostedPlan(ScanValue):
     def request(self) -> ScanRequest:
         return ScanRequest(
             repository=self.pin.repository,
-            config=ScanConfig(scope="full", provider=self.provider, model=self.model),
+            config=ScanConfig(
+                scope="full",
+                provider=self.provider,
+                model=self.model,
+                severity_scale=self.severity_scale,
+            ),
         )
 
     @model_validator(mode="after")
@@ -224,6 +232,7 @@ def whole_repository_plan(
     engine: EngineRoute | None = FIXED_ENGINE.route,
     selection: ModelSelection | None = None,
     target: ProviderTarget | None = None,
+    severity_scale: SeverityScale = CURRENT_SEVERITY_SCALE,
 ) -> HostedPlan:
     """Freeze exact ranges and the entire inventory, including gaps, for approval."""
     if source.resumed:
@@ -232,6 +241,7 @@ def whole_repository_plan(
     files = inventory(source)
     return HostedPlan(
         pin=source.pin,
+        severity_scale=severity_scale,
         engine=engine,
         provider=selection.provider,
         model=selection.model,

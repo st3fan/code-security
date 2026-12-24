@@ -31,6 +31,7 @@ type Chapter = Literal[
     "07-test-coverage",
 ]
 type Level = Literal["low", "medium", "high"]
+type Severity = Literal["informational", "low", "medium", "high", "critical"]
 
 
 class OutputRule(StrEnum):
@@ -443,7 +444,7 @@ class ObservationRef(ScanValue):
     observation_id: Identifier
 
 
-class RatingDraft(ScanValue):
+class _Rating[S](ScanValue):
     type: Literal[
         "security-defect",
         "control-gap",
@@ -456,15 +457,24 @@ class RatingDraft(ScanValue):
         "requires-human-review",
     ]
     area: Text
-    severity: Level | Literal["informational"]
+    severity: S
     confidence: Level
     engineering_value: Level
     effort: Literal["small", "medium", "large"]
     rationale: Text
 
 
-class ClassificationDraft(ScanValue):
-    ratings: dict[str, RatingDraft]
+# Keep the original schema and tool names for unmarked runs.
+class RatingDraft(_Rating[Level | Literal["informational"]]):
+    pass
+
+
+class FiveLevelRatingDraft(_Rating[Severity]):
+    pass
+
+
+class _Classification[R: RatingDraft | FiveLevelRatingDraft](ScanValue):
+    ratings: dict[str, R]
 
     def bind(self, observations: Observations) -> Classified:
         if self.ratings.keys() != {item.id for item in observations.items}:
@@ -478,7 +488,15 @@ class ClassificationDraft(ScanValue):
         )
 
 
-class Rating(RatingDraft, ObservationRef):
+class ClassificationDraft(_Classification[RatingDraft]):
+    pass
+
+
+class FiveLevelClassificationDraft(_Classification[FiveLevelRatingDraft]):
+    pass
+
+
+class Rating(FiveLevelRatingDraft, ObservationRef):
     """Keep observationId first for existing report manifests."""
 
 
@@ -488,6 +506,12 @@ class Classified(ScanValue):
 
     @model_validator(mode="after")
     def check_set(self) -> Self:
+        if (
+            self.observations.assessment.source.request.config.severity_scale
+            == "four-level"
+            and any(r.severity == "critical" for r in self.ratings)
+        ):
+            raise ValueError("Critical is outside the approved severity scale")
         if _unique(tuple(r.observation_id for r in self.ratings)) != {
             item.id for item in self.observations.items
         }:

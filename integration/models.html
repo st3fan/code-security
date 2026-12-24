@@ -71,9 +71,11 @@
     if (url === '/v1/runs/old?project=p') return response({ scan: runs[0], report: null, execution: {
       job: { plan: { budget: 'development' } }, ...failureDetails,
     } });
-    for (const runId of ['saved', 'empty']) {
+    for (const runId of ['saved', 'empty', 'critical', 'zero']) {
       if (url === `/v1/runs/${runId}?project=p`) {
-        return response({ scan: { ...runs[0], runId, state: 'complete' }, report: report(runId === 'empty') });
+        const scan = structuredClone({ ...runs[0], runId, state: 'complete' });
+        if (runId === 'critical' || runId === 'zero') scan.request.config.severityScale = 'five-level';
+        return response({ scan, report: report(runId) });
       }
     }
     if (url === '/v1/providers' && options.method === 'GET') return response({ editable, discoveryEnabled, providers });
@@ -84,8 +86,10 @@
     return response(null, 204);
   };
 
-  function report(empty) {
-    const items = (empty ? [] : ['medium', 'high', 'medium', 'informational']).map((severity, i) => ({
+  function report(runId) {
+    const empty = runId === 'empty';
+    const first = runId === 'critical' ? 'critical' : 'medium';
+    const items = (empty ? [] : [first, 'high', 'medium', 'informational']).map((severity, i) => ({
       observation: { id: `OBS-00${i + 1}`, title: `Item ${i + 1}`, current: `Current ${i + 1}`, registerIds: ['REG-001'],
         verification: 'Verify the export', mitigations: [], limitations: [] },
       rating: { severity, type: 'control-gap', confidence: 'high', engineeringValue: 'low', effort: 'small' },
@@ -296,6 +300,22 @@
   check(path === list && titles() === 'Item 3,Item 2,Item 1,Item 4', 'clear filter');
   await navigate('/projects/p/runs/empty/observations');
   check(counts() === '0,0,0,0,0' && find('main a[href$="/progress"]') && find('main a[href$="/empty"]'), 'empty review retains coverage and summary');
+
+  await navigate('/projects/p/runs/zero/observations?severity=critical');
+  check(counts() === '4,0,1,2,0,1' && find('main').textContent.includes('No critical observations'), 'supported Critical zero');
+  await navigate('/projects/p/runs/critical/observations');
+  check(counts() === '4,1,1,1,0,1' && !find('.unrated'), 'duplicate does not inflate Critical count');
+  find('nav a[href$="severity=critical"]').click();
+  await turn();
+  check(titles() === 'Item 1' && find('main .chip.critical'), 'filter to Critical');
+  find('details > a').click();
+  await turn();
+  check(path.endsWith('/OBS-001?severity=critical') && find('nav [aria-current]').search === '?severity=critical', 'Critical detail');
+  find('main .row a').click();
+  await turn();
+  check(titles() === 'Item 1' && counts() === '4,1,1,1,0,1', 'return to Critical filter');
+  await navigate(list);
+  check(find('.unrated') && !find('a[href*="severity=critical"]'), 'return to earlier scale');
 
   await navigate('/configuration/projects');
   check(find('.project-row a').pathname === '/projects/p/runs', 'project history link');

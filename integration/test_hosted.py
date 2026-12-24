@@ -13,6 +13,7 @@ import httpx2
 import pytest
 import pytest_asyncio
 from bson import ObjectId
+from jsonschema import Draft202012Validator
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
 from temporalio import activity
 from temporalio.client import Client, WorkflowFailureError
@@ -328,6 +329,9 @@ async def test_provider_contracts_gate_each_key_and_use_only_synthetic_inputs(
     draft = DRAFT.model_dump(mode="json")
     draft["strengths"][0]["statement"] = "private live answer"
     provider.outputs[0] = draft
+    provider.outputs[2] = {
+        "ratings": {"OBS-001": {**RATING.model_dump(), "severity": "critical"}}
+    }
     assert await provider_contracts.run(
         transport=httpx2.MockTransport(provider.respond)
     )
@@ -963,7 +967,7 @@ async def test_gateway_comparison(
     assert restricted == [
         "AssessmentDraft",
         "ObservationDraft",
-        "ClassificationDraft",
+        "FiveLevelClassificationDraft",
         "ConsolidationDraft",
         "ReportDraft",
     ]
@@ -1125,6 +1129,10 @@ async def test_discovered_selection_is_checked_then_frozen(
             assert b"action.literal" in request.content
         assert body["model"] == model and body["stream"] is True
         assert body["stream_options"]["include_usage"] is True
+        if scenario == "fixed" and calls == 2:
+            schema = body["response_format"]["json_schema"]["schema"]
+            rating = {**RATING.model_dump(), "severity": "critical"}
+            Draft202012Validator(schema).validate({"ratings": {"OBS-001": rating}})
         calls += 1
         chunk = {
             "id": "chatcmpl_1",
@@ -1245,6 +1253,7 @@ async def test_discovered_selection_is_checked_then_frozen(
             await db.debug_captures.find({}).to_list()
         )
         assert detail["scan"]["request"]["config"]["model"] == model
+        assert detail["scan"]["request"]["config"]["severityScale"] == "five-level"
         assert "local-simulated-key" not in json.dumps(detail)
         assert discoveries == 4
 
@@ -1384,6 +1393,7 @@ async def test_combined_project_report(
     first = draft["concerns"][0]
     first["support"][0]["evidenceIds"] = ["E1", "E3"]
     draft["concerns"].append({**first, "support": [first["support"][1]]})
+    rating = {**RATING.model_dump(), "severity": "critical"}
     provider.outputs[:4] = [
         draft,
         {
@@ -1393,7 +1403,7 @@ async def test_combined_project_report(
             ],
             "exclusions": [],
         },
-        {"ratings": {"OBS-001": RATING.model_dump(), "OBS-002": RATING.model_dump()}},
+        {"ratings": {"OBS-001": rating, "OBS-002": rating}},
         {
             "equivalents": [
                 {"members": ["OBS-002", "OBS-001"], "rationale": "Same export check."}
@@ -1473,6 +1483,10 @@ async def test_combined_project_report(
         summary.observations,
         summary.duplicates,
     ) == (1, 1)
+    assert job.plan.request.config.severity_scale == "five-level"
+    assert [
+        (b.label, b.count) for b in summary.breakdown if b.dimension == "severity"
+    ] == [("critical", 1)]
     assert isinstance(backlog, Backlog) and len(backlog.recommendations) == 1
     assert isinstance(index, Index) and index.items[0].observation.register_ids == (
         "REG-001",
@@ -2261,6 +2275,13 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
         assert job.plan.engine == engine.route
         frozen = await load_plan(db, scan.ref)
         assert frozen.matches(job) and frozen.project_id == handbook
+        assert (
+            scan.request.config.severity_scale == frozen.severity_scale == "five-level"
+        )
+        legacy = HostedPlan.model_validate(
+            job.plan.model_dump(exclude={"severity_scale"})
+        )
+        assert not frozen.matches(Job(project=job.project, plan=legacy))
         assert frozen.repositories[0].branch == "stable"
         assert frozen.threat_ref
         for collection in (
@@ -3266,6 +3287,58 @@ async def test_lost_read_correction_is_not_replayed(
     with pytest.raises(ProviderFailure, match="Reading attempt has no checkpoint"):
         await provider.steps(db).run(REF, job)
     assert len(provider.requests) == 3
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+@pytest.mark.parametrize("provider_name", ["openai", "deepseek"])
+async def test_classification_retry_keeps_the_saved_scale(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    legacy: bool,
+    provider_name: str,
+) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", provider_name.upper())
+    plan = whole_repository_plan(Snapshot(PIN, FILES), "development")
+    if legacy:
+        plan = HostedPlan.model_validate(plan.model_dump(exclude={"severity_scale"}))
+    monkeypatch.setitem(HOSTED, JOB.project, plan)
+    job = Job(project=JOB.project, plan=plan)
+    steps = provider.steps(db)
+    for stage in ("assess", "observe"):
+        await steps.run_stage(REF, job, stage)
+    saved = await execution(db, REF)
+    assert saved and saved.completed == 2
+    critical = {**RATING.model_dump(), "severity": "critical"}
+    invalid = critical if legacy else {**critical, "confidence": "critical"}
+    accepted = RATING.model_dump() if legacy else critical
+    provider.outputs[2:3] = [
+        {"ratings": {"OBS-001": invalid}},
+        {"ratings": {"OBS-001": accepted}},
+    ]
+    await provider.steps(db).run(REF, saved.job)
+    assert len(provider.requests) == 6
+    for request in provider.requests[2:4]:
+        body = json.loads(request.content)
+        schema = (
+            body["text"]["format"]["schema"]
+            if provider_name == "openai"
+            else body["tools"][0]["function"]["parameters"]
+        )
+        validator = Draft202012Validator(schema)
+        assert validator.is_valid({"ratings": {"OBS-001": critical}}) is not legacy
+        for field in ("confidence", "engineeringValue"):
+            assert not validator.is_valid(
+                {"ratings": {"OBS-001": {**RATING.model_dump(), field: "critical"}}}
+            )
+        assert (b"Reserve critical" in request.content) is not legacy
+    assert b"Previous proposal rejected" in provider.requests[3].content
+    docs = await load_report(db, REF)
+    index = next(d.content for d in docs if isinstance(d.content, Index))
+    assert index.items[0].rating.severity == accepted["severity"]
+    assert (
+        "severityScale" in (await load_scan(db, REF)).request.config.model_dump()
+    ) is not legacy
 
 
 @pytest.mark.parametrize("engine", [FIXED_ENGINE, AGENT_ENGINE])

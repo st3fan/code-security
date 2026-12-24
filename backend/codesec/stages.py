@@ -19,6 +19,7 @@ from codesec.review import (
     Classified,
     Consolidated,
     ConsolidationDraft,
+    FiveLevelClassificationDraft,
     Observation,
     ObservationDraft,
     Observations,
@@ -152,15 +153,26 @@ async def observe(assessment: Assessment, model: StageModel) -> Observations:
 
 
 async def classify(observations: Observations, model: StageModel) -> Classified:
-    draft = await _propose(
-        model,
-        observations,
-        observations.assessment.source,
+    source = observations.assessment.source
+    task = (
         "Rate every observation independently using its cited evidence. Explain type, "
         "impact in the intended deployment, confidence, engineering value and effort. "
-        "Use informational when no direct security impact is established.",
-        ClassificationDraft,
+        "Use informational when no direct security impact is established."
     )
+    if source.request.config.severity_scale == "five-level":
+        task += (
+            " Reserve critical for cited evidence of severe, direct exposure of a "
+            "critical asset in the intended deployment. Name the asset, conditions "
+            "and consequence. For example, confirmed public access to all customer "
+            "records is critical. Plausible disclosure of sensitive records that "
+            "depends on unverified sharing settings is at most high. Keep severity "
+            "independent of confidence, engineering value, effort and priority."
+        )
+        draft = await _propose(
+            model, observations, source, task, FiveLevelClassificationDraft
+        )
+    else:
+        draft = await _propose(model, observations, source, task, ClassificationDraft)
     return draft.bind(observations)
 
 

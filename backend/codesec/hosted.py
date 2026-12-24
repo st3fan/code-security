@@ -77,6 +77,7 @@ async def read_approved(
                 engine=plan.engine,
                 selection=plan.selection,
                 target=plan.target,
+                severity_scale=plan.severity_scale,
             )
             != plan
         ):

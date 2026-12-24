@@ -115,7 +115,11 @@ class Review:
         log: TextIO,
         transport: httpx2.AsyncBaseTransport | None,
     ) -> None:
-        if plan.selection != OPENAI_SOL or whole_repository_plan(tree, MAIN) != plan:
+        if (
+            plan.selection != OPENAI_SOL
+            or whole_repository_plan(tree, MAIN, severity_scale=plan.severity_scale)
+            != plan
+        ):
             raise ValueError("Snapshot or model differs from approval")
         self.tree = tree
         self.plan = plan
