@@ -8,8 +8,9 @@ from pydantic import Field, PositiveInt
 from codesec.citations import ReadContext, verify_citations
 from codesec.domain import ScanRequest, ScanValue
 from codesec.reader import Matches, ReadLog, SourceReader
-from codesec.review import Citation, Evidence, ReviewInput
+from codesec.review import Citation, Evidence, ReviewInput, Role
 from codesec.review_contract import EnginePin, Infer, ReviewEngine, step
+from codesec.snapshot import Pin
 from codesec.stages import FIXED_ENGINE
 
 MAX_TURNS = 16
@@ -45,10 +46,27 @@ class Turn(ScanValue):
     result: Matches | str
 
 
+class ProjectMove(Move):
+    repository_id: PositiveInt | None
+
+
+class ProjectTurn(ScanValue):
+    move: ProjectMove
+    result: Matches | str
+
+
+class RepositoryView(ScanValue):
+    pin: Pin
+    mode: Role
+
+
 class View(ScanValue):
     turns_left: int
-    history: tuple[Turn, ...]
+    history: tuple[ProjectTurn | Turn, ...]
     evidence: tuple[Evidence, ...]
+    repositories: tuple[RepositoryView, ...] = Field(
+        default=(), exclude_if=lambda v: not v
+    )
 
 
 class Session(ScanValue):
@@ -89,7 +107,9 @@ class Session(ScanValue):
             evidence=self.source(context, request).evidence if self.log.spans else (),
         )
 
-    async def answer(self, context: ReadContext, move: Move) -> Session:
+    async def answer(
+        self, context: ReadContext, move: Move, *, offset: int = 0
+    ) -> Session:
         reader = SourceReader(
             context.snapshot, context.inventory, context.expected, previous=self.log
         )
@@ -105,7 +125,7 @@ class Session(ScanValue):
                     return self._append(move, "blank", self.log)
                 result = read.status
                 if read.span:
-                    result += f" E{len(reader.log.spans)} through line {read.span.end}"
+                    result += f" E{offset + len(reader.log.spans)} through line {read.span.end}"
             case Finish():
                 if not self.log.spans:
                     raise ValueError("A listing or search alone is not evidence")
@@ -117,15 +137,21 @@ class Session(ScanValue):
 
 
 async def choose(view: View, infer: Infer) -> Move:
-    return await infer(
-        view,
+    task = (
         "Document existing controls for the V4 assessment. List eligible files, search "
         "for literal text or read inclusive line ranges starting at 1. Only E IDs from "
         "reads count as evidence. Compare documentation, examples and tests. Maintain "
         "a short register of supported facts, revisions and unresolved questions. "
-        "Correct earlier claims when evidence differs. Finish before turnsLeft runs out.",
-        Move,
+        "Correct earlier claims when evidence differs. Finish before turnsLeft runs out."
     )
+    if view.repositories:
+        task += (
+            " Set repositoryId to the repository for each action, or null to finish. "
+            "Use paths relative to that repository. Read scan evidence before finishing. "
+            "Context repositories can only supplement scan evidence."
+        )
+        return await infer(view, task, ProjectMove)
+    return await infer(view, task, Move)
 
 
 AGENT_ENGINE = ReviewEngine(

@@ -7,7 +7,7 @@ from time import perf_counter
 from pydantic_ai.models import override_allow_model_requests
 
 from codesec.citations import ReadContext
-from codesec.domain import ScanValue
+from codesec.domain import ScanRequest, ScanValue
 from codesec.inventory import inventory
 from codesec.pricing import sol_usage
 from codesec.reader import ReadLog, Scope
@@ -139,6 +139,7 @@ async def run(engine: ReviewEngine) -> tuple[Result, ReportProposal]:
         context = ReadContext(
             tree, inventory(tree), scope, ReadLog(scope=scope, spans=())
         )
+        assert isinstance(source.request, ScanRequest)
         source = ReadingInput(context, source.request)
         example = Strength(
             chapter="06-deployment",

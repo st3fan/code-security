@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from codesec.domain import ScanRequest
+from codesec.domain import Request, ScanRequest
 from codesec.inventory import Inventory
 from codesec.reader import (
     ReadLog,
@@ -12,7 +12,7 @@ from codesec.reader import (
     span_for,
     supplied_ranges,
 )
-from codesec.review import Citation, Evidence, Provenance, ReviewInput
+from codesec.review import Citation, Evidence, Origin, Provenance, ReviewInput, Role
 from codesec.snapshot import Snapshot
 
 
@@ -24,20 +24,15 @@ class ReadContext:
     log: ReadLog
 
 
-def verify_citations(
+def resolve_reads(
     context: ReadContext,
-    request: ScanRequest,
     citations: tuple[Citation, ...],
     *,
-    assumptions: tuple[str, ...] = (),
-) -> ReviewInput:
+    mode: Role | None = None,
+) -> tuple[tuple[Evidence, ...], tuple[str, ...]]:
     """Only the host can supply locations, excerpt text and coverage."""
     scope = context.expected
-    if (
-        context.log.scope != scope
-        or context.snapshot.pin != scope.pin
-        or request.repository != scope.pin.repository
-    ):
+    if context.log.scope != scope or context.snapshot.pin != scope.pin:
         raise ValueError("Read scope does not match the run, reader or repository pin")
     files = source_files(context.snapshot, context.inventory)
     excerpts: dict[str, str] = {}
@@ -70,6 +65,7 @@ def verify_citations(
                 path=match.path,
                 line=match.start,
                 excerpt=excerpts[match.id],
+                origin=Origin.from_span(scope.pin, mode, match) if mode else None,
             )
         )
 
@@ -88,11 +84,28 @@ def verify_citations(
                 gaps.append(f"{item.path}: partially read")
     if not evidence:
         gaps.append("No source evidence cited.")
+    return tuple(evidence), tuple(gaps)
+
+
+def verify_citations(
+    context: ReadContext,
+    request: Request,
+    citations: tuple[Citation, ...],
+    *,
+    assumptions: tuple[str, ...] = (),
+) -> ReviewInput:
+    scope = context.expected
+    if (
+        not isinstance(request, ScanRequest)
+        or request.repository != scope.pin.repository
+    ):
+        raise ValueError("Read scope does not match the run, reader or repository pin")
+    evidence, gaps = resolve_reads(context, citations)
     return ReviewInput(
         scan=scope.scan,
         request=request,
-        evidence=tuple(evidence),
-        missing=tuple(gaps),
+        evidence=evidence,
+        missing=gaps,
         knowledge_base="disabled",
         prompt_revision="498377af4798a6e926aa5fb108fd5bed5c2db2e1",
         provenance=Provenance(

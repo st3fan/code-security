@@ -9,12 +9,16 @@ from pydantic import Field, PositiveInt, model_validator
 
 from codesec.domain import (
     Identifier,
+    ProjectRequest,
+    RepositoryName,
+    Request,
     ScanRef,
-    ScanRequest,
     ScanValue,
     supported_model,
 )
-from codesec.reader import ReadLog
+from codesec.inventory import PathRecord
+from codesec.reader import ReadLog, Scope, Span, span_for
+from codesec.snapshot import Pin
 
 type Text = Annotated[str, Field(pattern=r"\S")]
 type Chapter = Literal[
@@ -39,6 +43,7 @@ class OutputRule(StrEnum):
     CHAPTER_EVIDENCE = auto()
     MISSING_LIMITATION = auto()
     REGISTER = auto()
+    PRIMARY_EVIDENCE = auto()
     RATINGS = auto()
     TARGET = auto()
     DUPLICATE = auto()
@@ -59,6 +64,7 @@ _FEEDBACK = {
     OutputRule.CHAPTER_EVIDENCE: "A concern cannot cite evidence outside its chapters",
     OutputRule.MISSING_LIMITATION: "An unsupported concern needs a limitation",
     OutputRule.REGISTER: "Every register entry needs a decision or exclusion, never both",
+    OutputRule.PRIMARY_EVIDENCE: "Each decision needs a linked register entry citing scan evidence. Exclude unsupported entries",
     OutputRule.RATINGS: "Provide one rating per observation",
     OutputRule.TARGET: "Link distinct decisions once and avoid dependency cycles",
     OutputRule.DUPLICATE: "Use disjoint equivalence sets of known observations",
@@ -94,11 +100,81 @@ def check_json_keys(output: str) -> None:
         raise RejectedOutput(OutputRule.SCHEMA) from None
 
 
+type Role = Literal["scan", "context"]
+
+
+def project_scope(ref: ScanRef, request: ProjectRequest, pin: Pin, mode: Role) -> Scope:
+    reader = f"project-{request.project_id}-{request.project_revision}-{request.plan_digest}-{mode}"
+    return Scope(scan=ref, pin=pin, reader=reader)
+
+
+class Origin(ScanValue):
+    pin: Pin
+    mode: Role
+    span_id: Identifier
+    end: PositiveInt
+    digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @classmethod
+    def from_span(cls, pin: Pin, mode: Role, span: Span) -> Self:
+        return cls(
+            pin=pin, mode=mode, span_id=span.id, end=span.end, digest=span.digest
+        )
+
+
+class RepositoryCoverage(ScanValue):
+    repository_id: PositiveInt
+    repository: RepositoryName
+    mode: Role
+    pin: Pin | None
+    excluded: tuple[PathRecord, ...]
+    gaps: tuple[Text, ...]
+    supplied: tuple[Identifier, ...]
+
+
 class Evidence(ScanValue):
     id: Identifier
     path: Text
     line: PositiveInt
     excerpt: Text
+    origin: Origin | None = Field(default=None, exclude_if=lambda v: v is None)
+
+
+def check_project_evidence(
+    ref: ScanRef,
+    request: ProjectRequest,
+    evidence: tuple[Evidence, ...],
+    coverage: tuple[RepositoryCoverage, ...],
+) -> None:
+    # Check the saved receipts without requiring GitHub to reopen a sealed report.
+    remaining = {e.id: e for e in evidence}
+    if len({c.repository_id for c in coverage}) != len(coverage):
+        raise ValueError("Duplicate repository in project coverage")
+    for repo in coverage:
+        pin = repo.pin
+        if not pin:
+            if repo.supplied or not repo.gaps:
+                raise ValueError("Missing repository pin")
+            continue
+        if (
+            pin.repository_id != repo.repository_id
+            or pin.repository.name != repo.repository
+        ):
+            raise ValueError("Repository identity differs from coverage")
+        scope = project_scope(ref, request, pin, repo.mode)
+        excluded = {p.path for p in repo.excluded}
+        for ordinal, key in enumerate(repo.supplied, 1):
+            item = remaining.pop(key, None)
+            if not item or not item.origin or item.path in excluded:
+                raise ValueError("Expected a unique, eligible project citation")
+            end = item.line + item.excerpt.count("\n")
+            span = span_for(
+                scope, ordinal, item.path, item.line, end, item.excerpt.encode()
+            )
+            if item.origin != Origin.from_span(pin, repo.mode, span):
+                raise ValueError("Project citation differs from its supplied span")
+    if remaining or not any(c.mode == "scan" and c.supplied for c in coverage):
+        raise ValueError("Expected project coverage and primary evidence")
 
 
 class Citation(ScanValue):
@@ -116,21 +192,43 @@ class Provenance(ScanValue):
 
 class ReviewInput(ScanValue):
     scan: ScanRef
-    request: ScanRequest
+    request: Request
     evidence: tuple[Evidence, ...]
     missing: tuple[Text, ...]
     knowledge_base: Literal["unavailable", "disabled"]
     prompt_revision: Literal["498377af4798a6e926aa5fb108fd5bed5c2db2e1"]
-    schema_version: Literal[1] = 1
+    schema_version: Literal[1, 2] = 1
     # Existing scripted manifests hash the JSON without this field.
     provenance: Provenance | None = Field(
         default=None, exclude_if=lambda value: value is None
+    )
+    coverage: tuple[RepositoryCoverage, ...] = Field(
+        default=(), exclude_if=lambda v: not v
     )
 
     @model_validator(mode="after")
     def check_source(self) -> Self:
         config = self.request.config
-        if supported_model(config.provider, config.model) is not None:
+        _unique(tuple(e.id for e in self.evidence))
+        if isinstance(self.request, ProjectRequest):
+            if (
+                self.schema_version != 2
+                or self.provenance
+                or not self.coverage
+                or not self.evidence
+                or not supported_model(config.provider, config.model)
+            ):
+                raise ValueError("Expected project evidence and coverage")
+            check_project_evidence(
+                self.scan, self.request, self.evidence, self.coverage
+            )
+        elif (
+            self.schema_version != 1
+            or self.coverage
+            or any(e.origin for e in self.evidence)
+        ):
+            raise ValueError("Unexpected project data in a single repository review")
+        elif supported_model(config.provider, config.model) is not None:
             if (
                 self.provenance is None
                 or not self.evidence
@@ -140,7 +238,6 @@ class ReviewInput(ScanValue):
                 raise ValueError("Hosted reviews need matching source reads")
         elif config.provider != "fixture" or config.model != "scripted":
             raise ValueError("Expected fixture/scripted or an approved hosted model")
-        _unique(tuple(e.id for e in self.evidence))
         if not self.evidence and not self.missing:
             raise ValueError("Explain the missing evidence")
         return self
@@ -199,6 +296,15 @@ class Assessment(ScanValue):
     source: ReviewInput
     sections: Sections
     register_entries: tuple[RegisterEntry, ...] = Field(alias="register")
+
+    @property
+    def primary_entries(self) -> set[str]:
+        primary = {
+            e.id for e in self.source.evidence if e.origin and e.origin.mode == "scan"
+        }
+        return {
+            r.id for r in self.register_entries if primary.intersection(r.evidence_ids)
+        }
 
     @model_validator(mode="after")
     def check_evidence(self) -> Self:
@@ -326,6 +432,10 @@ class Observations(ScanValue):
                 raise ValueError("Invalid observation ID")
         if documented & excluded or documented | excluded != known:
             raise RejectedOutput(OutputRule.REGISTER)
+        if self.assessment.source.coverage:
+            primary = self.assessment.primary_entries
+            if any(primary.isdisjoint(item.register_ids) for item in self.items):
+                raise RejectedOutput(OutputRule.PRIMARY_EVIDENCE)
         return self
 
 
