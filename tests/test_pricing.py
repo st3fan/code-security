@@ -134,12 +134,28 @@ def test_kimi_prices_disjoint_cache_reads_writes_and_ordinary_input(
     assert chat_usage(raw, None).estimate is None
 
 
+@pytest.mark.parametrize("writes", [0, 5])
+def test_kimi_documented_no_hit_usage_omits_only_cached_tokens(writes: int) -> None:
+    raw = {
+        "prompt_tokens": 10,
+        "completion_tokens": 2,
+        "prompt_tokens_details": {"cache_write_tokens": writes},
+    }
+    usage = chat_usage(raw, ModelSelection("kimi", "kimi-k3", "chat-strict"))
+    assert usage.cached_tokens == 0 and usage.cache_write_tokens == writes
+    assert usage.estimate and usage.estimate.nanodollars == 60_000
+    for selection in (None, ModelSelection("homelab", "local", "chat-strict")):
+        unknown = chat_usage(raw, selection)
+        assert unknown.cached_tokens is None and unknown.estimate is None
+
+
 @pytest.mark.parametrize(
     "details",
     [
         None,
         {"cached_tokens": 2},
-        {"cache_write_tokens": 0},
+        {},
+        {"cached_tokens": None, "cache_write_tokens": 0},
         {"cached_tokens": True, "cache_write_tokens": 0},
         {"cached_tokens": 7, "cache_write_tokens": 4},
     ],

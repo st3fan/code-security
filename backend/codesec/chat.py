@@ -4,21 +4,75 @@ import httpx2
 from pydantic_ai import NativeOutput
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.profiles import JsonSchemaTransformer
 from pydantic_ai.profiles.openai import OpenAIModelProfile
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tools import ObjectJsonSchema
 
 from codesec.domain import ScanValue
 from codesec.homelab import HomelabClient
 from codesec.pricing import chat_usage
+from codesec.projects import ProviderFailure
 from codesec.provider import ProviderCall, native_schema
 
 
+class _KimiSchema(JsonSchemaTransformer):
+    """MFJS on the wire; Pydantic still enforces the complete local contract."""
+
+    def transform(self, schema: ObjectJsonSchema) -> ObjectJsonSchema:
+        # https://github.com/MoonshotAI/walle/blob/main/docs/mfjs-spec.md
+        schema.pop("title", None)
+        if "const" in schema:
+            schema["enum"] = [schema.pop("const")]
+        notes = []
+        for key in (
+            "minLength",
+            "maxLength",
+            "pattern",
+            "minimum",
+            "maximum",
+            "exclusiveMinimum",
+            "exclusiveMaximum",
+            "minItems",
+            "maxItems",
+        ):
+            if key in schema:
+                notes.append(f"{key}={schema.pop(key)}")
+        if notes:
+            schema["description"] = " ".join(
+                filter(
+                    None,
+                    (schema.get("description"), "Constraints: " + ", ".join(notes)),
+                )
+            )
+        if schema.keys() - {
+            "$defs",
+            "$ref",
+            "type",
+            "properties",
+            "required",
+            "additionalProperties",
+            "items",
+            "anyOf",
+            "enum",
+            "description",
+            "default",
+        }:
+            raise ProviderFailure("Unsupported Kimi output schema")
+        return schema
+
+
 class _StageModel(OpenAIChatModel):
-    def __init__(self, model: str, provider: OpenAIProvider, ids: list[str]) -> None:
+    def __init__(
+        self, model: str, provider: OpenAIProvider, ids: list[str], *, kimi: bool
+    ) -> None:
         # Keep message.content intact: the SDK otherwise strips <think> tags,
         # even inside JSON strings. Raw control characters cannot occur in JSON.
-        profile = OpenAIModelProfile(thinking_tags=("\x00", "\x01"))
+        profile = OpenAIModelProfile(
+            thinking_tags=("\x00", "\x01"),
+            json_schema_transformer=_KimiSchema if kimi else None,
+        )
         super().__init__(model, provider=provider, profile=profile)
         self.ids = ids
 
@@ -48,7 +102,12 @@ class ChatCall(ProviderCall):
             )
             provider.client.max_retries = 0
         return (
-            _StageModel(self.selection.model, provider, ids),
+            _StageModel(
+                self.selection.model,
+                provider,
+                ids,
+                kimi=self.selection.provider == "kimi",
+            ),
             {"request_timeout": self.read_timeout},
             NativeOutput(output, name=output.__name__, strict=True),
         )

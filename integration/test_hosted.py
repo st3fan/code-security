@@ -54,7 +54,7 @@ from codesec.projects import (
     whole_repository_plan,
 )
 from codesec.publication import load_report
-from codesec.reading import AGENT_ENGINE, MAX_TURNS, Session
+from codesec.reading import AGENT_ENGINE, MAX_TURNS, ReadingIssue, Session
 from codesec.report import Backlog, Index, Progress, Register, Summary
 from codesec.review import Observations, OutputRule, ReviewInput
 from codesec.review_contract import ReviewEngine
@@ -1622,6 +1622,28 @@ async def test_context_alone_never_completes_a_project_assessment(
         assert (
             f"example/{name}: no evidence cited in the assessment" in progress.missing
         )
+
+
+async def test_project_reader_corrects_finishing_with_only_context_evidence(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ref, job = await queued_project(db, monkeypatch, "conversation-v4")
+    finish = {
+        "register": "Complete",
+        "repositoryId": None,
+        "action": {"kind": "finish"},
+    }
+    provider.outputs = [project_read(13), finish, project_read(11), finish]
+    await project_steps(db, provider).run_stage(ref, job, "read")
+    state = await execution(db, ref)
+    assert state and state.completed == 1 and len(state.attempts) == 4
+    assert state.attempts[1].reading_issue == ReadingIssue.EVIDENCE
+    assert state.attempts[1].rejection == OutputRule.SCHEMA
+    assert (await load_scan(db, ref)).state == "running"
+    retry = json.loads(provider.requests[2].content)
+    view = json.loads(retry["input"][-1]["content"])
+    assert view["evidence"][0]["origin"]["mode"] == "context"
+    assert "Read source lines from a scan repository" in str(retry)
 
 
 @pytest.mark.parametrize(
@@ -3328,6 +3350,28 @@ async def test_reader_corrects_only_the_rejected_turn(
     }
     assert "2048" in str(after[:-1]) and "privateprivate" not in str(after)
     assert b"Previous proposal rejected" not in provider.requests[5].content
+
+
+async def test_reader_corrects_finishing_without_source_evidence(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = reading_job(monkeypatch, provider)
+    provider.outputs.insert(
+        1, {"register": "private premature conclusion", "action": {"kind": "finish"}}
+    )
+    await provider.steps(db).run(REF, job)
+    state = await execution(db, REF)
+    assert state and state.completed == 6
+    assert state.attempts[1].rejection == OutputRule.SCHEMA
+    assert state.attempts[1].reading_issue == ReadingIssue.EVIDENCE
+    assert len(provider.requests) == 11
+    retry = json.loads(provider.requests[2].content)["messages"]
+    view = json.loads(retry[-1]["content"])
+    assert len(view["history"]) == 1 and view["evidence"] == []
+    assert "Read source lines" in str(retry[:-1])
+    assert "private premature conclusion" not in str(retry)
+    assert (await load_scan(db, REF)).state == "complete"
+    assert len(await load_report(db, REF)) == 15
 
 
 async def test_reader_stops_after_three_corrections_across_turns(

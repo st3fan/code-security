@@ -233,6 +233,17 @@ def chat_usage(raw: Mapping[str, object], selection: ModelSelection | None) -> U
     inputs = raw.get("prompt_tokens_details")
     cached = _count(inputs, "cached_tokens", totals.prompt_tokens)
     writes = _count(inputs, "cache_write_tokens", totals.prompt_tokens)
+    # K3's documented no-hit response reports writes but omits cached_tokens.
+    # Do not infer zero from a missing breakdown or an explicitly invalid value.
+    # https://platform.kimi.ai/docs/api/chat
+    if (
+        selection
+        and selection.provider == "kimi"
+        and isinstance(inputs, dict)
+        and "cached_tokens" not in inputs
+        and writes is not None
+    ):
+        cached = 0
     estimate = None
     if cached is not None and writes is not None:
         # Reads, writes and ordinary input are disjoint, not extra input tokens.

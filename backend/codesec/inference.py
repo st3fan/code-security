@@ -21,13 +21,15 @@ from codesec.projects import (
     development_model,
 )
 from codesec.provider import ProviderCall
-from codesec.reading import RepositoryView, Session, View
+from codesec.reading import Finish, Move, ReadingIssue, RepositoryView, Session, View
 from codesec.review import (
     Assessment,
     CanonicalSet,
     Citation,
     Classified,
     Observations,
+    OutputRule,
+    RejectedOutput,
     ReviewInput,
 )
 from codesec.sol import SolCall
@@ -301,6 +303,17 @@ class HostedCall:
         selected = (
             development_model() if self.adapter.legacy else self.adapter.selection
         )
-        return await self.adapter.generate(
+        result = await self.adapter.generate(
             agent, data, ids, task, output, selected=selected
         )
+        if (
+            self.view is not None
+            and isinstance(result, Move)
+            and isinstance(result.action, Finish)
+            and not any(
+                e.origin is None or e.origin.mode == "scan" for e in self.view.evidence
+            )
+        ):
+            self.adapter.reading_issue = ReadingIssue.EVIDENCE
+            raise RejectedOutput(OutputRule.SCHEMA)
+        return result

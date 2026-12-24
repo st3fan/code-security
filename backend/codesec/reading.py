@@ -34,11 +34,23 @@ class Lines(ScanValue):
 
 
 class Finish(ScanValue):
-    kind: Literal["finish"]
+    kind: Literal["finish"] = Field(
+        description="Finish only after reading source lines as evidence, not just listing or searching."
+    )
 
 
 class Move(ScanValue):
-    notes: str = Field(alias="register", min_length=1, max_length=2048)
+    notes: str = Field(
+        alias="register",
+        min_length=1,
+        max_length=2048,
+        description=(
+            "A brief handoff, not the assessment or a transcript. Target at most 800 "
+            "characters; the hard limit is 2048. Replace, do not append: keep only key "
+            "supported facts and open questions. Prior reads remain in history and "
+            "evidence. Keep this equally short when finishing."
+        ),
+    )
     action: ListFiles | Search | Lines | Finish
 
 
@@ -57,6 +69,7 @@ class ReadingIssue(StrEnum):
     JSON = "The response must be valid JSON"
     REGISTER = "The register must be a string of 1 to 2048 characters"
     LONG_REGISTER = "The register exceeds the 2048-character limit"
+    EVIDENCE = "Read source lines from a scan repository before finishing; a listing or search alone is not evidence"
     REPOSITORY = "repositoryId must be a positive integer or null for finish"
     ACTION = "action.kind must be list, search, read or finish"
     PATH = "action.path must be a string"
