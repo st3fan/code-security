@@ -1,0 +1,10 @@
+FROM python:3.15-slim
+WORKDIR /app
+RUN pip install --no-cache-dir uv==0.14.0
+COPY pyproject.toml uv.lock ./
+RUN uv sync --locked --no-dev --no-install-project --no-cache
+COPY backend/ backend/
+COPY examples/hosted.py examples/hosted.py
+COPY frontend/ frontend/
+ENV PATH="/app/.venv/bin:$PATH" PYTHONPATH=/app/backend
+USER 10001:10001

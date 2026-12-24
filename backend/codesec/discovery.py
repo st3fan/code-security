@@ -1,6 +1,7 @@
 """Read model IDs on the worker without sending source or exposing credentials."""
 
 import asyncio
+import os
 from datetime import timedelta
 from uuid import uuid4
 
@@ -17,6 +18,8 @@ from codesec.domain import HostedModel, ScanValue
 from codesec.projects import ProviderFailure
 from codesec.provider import credential, secrets
 from codesec.storage import Database
+
+TEMPORAL_ADDRESS = os.getenv("CODESEC_TEMPORAL_ADDRESS", "127.0.0.1:7233")
 
 
 class _Entry(BaseModel):
@@ -105,7 +108,7 @@ async def discover(db: Database, provider: SavedProvider) -> tuple[Model, ...]:
     try:
         async with asyncio.timeout(12):
             client = await Client.connect(
-                "127.0.0.1:7233", data_converter=pydantic_data_converter
+                TEMPORAL_ADDRESS, data_converter=pydantic_data_converter
             )
             result = await client.execute_activity_method(
                 DiscoveryActivity.discover,
