@@ -67,6 +67,51 @@ async def test_read_only_origin_and_static_files(client: AsyncClient) -> None:
         assert (await client.request(method, path)).status_code == 405
 
 
+async def test_browser_deep_links_are_read_only_and_scoped_to_ui_paths(
+    client: AsyncClient, db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CODESEC_DEBUG", "0")
+    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "hello-web")
+    shell = (await client.get("/")).content
+    project = "/projects/hello-web"
+    run = f"{project}/runs/{uuid4().hex}"
+    for path in (
+        "/configuration/projects",
+        "/configuration/models",
+        project,
+        f"{project}/runs",
+        f"{project}/runs/new",
+        f"{project}/runs/~new",
+        f"{project}/runs/older.1",
+        run,
+        f"{run}/progress",
+        f"{run}/recommendations",
+        f"{run}/observations/OBS-001",
+        f"{run}/chapters/05-dependencies",
+    ):
+        response = await client.get(path)
+        assert response.status_code == 200 and response.content == shell
+        assert "default-src 'self'" in response.headers["content-security-policy"]
+    assert not await db.manual_queue.find_one({})
+    assert (await client.get(run, headers={"Host": "other.test"})).status_code == 403
+    for path in (
+        "/v1/missing",
+        "/missing.js",
+        "/configuration/missing",
+        f"{project}/configuration/models",
+        f"{project}/runs/new/progress",
+        f"{run}/progress/more",
+        f"{run}/review.js",
+        f"{run}/debug",
+        f"{run}/debug/documents/00-progress",
+        f"{run}/debug/calls/read/0",
+    ):
+        assert (await client.get(path)).status_code == 404
+    monkeypatch.setenv("CODESEC_DEBUG", "1")
+    for suffix in ("debug", "debug/documents/00-progress", "debug/calls/read/0"):
+        assert (await client.get(f"{run}/{suffix}")).content == shell
+
+
 async def test_project_seed_is_atomic_and_archived_slugs_stay_reserved(
     db: Database, tmp_path: Path
 ) -> None:

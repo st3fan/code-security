@@ -1,6 +1,7 @@
 import { coverageGaps, el, evidenceList, evidenceReferences, inline, prose, repositoryProblems, scanStatus } from './content.js';
 import { modelLabel, modelPicker, renderCatalog } from './models.js';
 import { renderProjects, repositoryList } from './projects.js';
+import { historyPath, parsePath, projectPath, runPath } from './routes.js';
 
 const main = document.querySelector('main');
 const nav = document.querySelector('nav');
@@ -17,7 +18,8 @@ const runNotice = document.querySelector('#run-notice');
 const cancelRun = document.querySelector('#cancel-run');
 const queueRun = document.querySelector('#queue-run');
 const runStatus = document.querySelector('#run-status');
-const params = new URLSearchParams(location.search);
+const historyLink = document.querySelector('#history');
+let page = parsePath(location.pathname);
 
 function link(href, ...children) {
   const a = el('a', '', ...children);
@@ -35,7 +37,7 @@ const paths = {
   models: 'm12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10',
   plus: 'M12 5v14M5 12h14',
   summary: 'M4 3h6v7H4zM14 3h6v4h-6zM4 14h6v7H4zM14 11h6v10h-6z',
-  actions: 'M9 18h6m-5 3h4M9 15c0-3-4-3-4-7a7 6.5 0 0 1 14 0c0 4-4 4-4 7Z',
+  recommendations: 'M9 18h6m-5 3h4M9 15c0-3-4-3-4-7a7 6.5 0 0 1 14 0c0 4-4 4-4 7Z',
   observations: 'M2 12Q12-3 22 12 12 27 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0',
   groups: 'm2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5',
   progress: 'M3 12h4l3-9 4 18 3-9h4',
@@ -67,7 +69,7 @@ function icon(name) {
 
 document.querySelector('.project').prepend(icon('repo'));
 document.querySelector('.project').append(icon('down'));
-document.querySelector('#history').prepend(icon('history'));
+historyLink.prepend(icon('history'));
 newRun.prepend(icon('plus'));
 runNotice.prepend(icon('gap'));
 activeRun.prepend(icon('progress'));
@@ -97,27 +99,33 @@ const label = value => value[0].toUpperCase() + value.slice(1).replaceAll('-', '
 const title = text => el('h2', '', text);
 const text = value => el('p', '', value);
 const card = (...content) => el('section', 'card', ...content);
-const more = (route, caption) => link(`#${route}`, caption, icon('arrow'));
+const more = (route, caption) => reviewLink(route, caption, icon('arrow'));
 const narratives = (values, heading) => values.map(value => prose(value, heading));
 const chip = value => el('span', `chip ${value}`, label(value));
 const chapters = ['01-project-overview', '02-source-inventory', '03-security-architecture',
   '04-security-controls', '05-dependencies', '06-deployment', '07-test-coverage'];
 const chapterName = key => label(key.slice(3));
-const chapterLink = key => link(`#${key}`, chapterName(key));
-const observationLink = id => link(`#observations/${id}`, id);
+const chapterLink = key => reviewLink(key, chapterName(key));
+const observationLink = id => reviewLink(`observations/${id}`, id);
+
+function reviewLink(section, ...children) {
+  const path = runPath(page.slug, page.run);
+  if (chapters.includes(section)) section = `chapters/${section}`;
+  return link(section === 'summary' ? path : `${path}/${section}`, ...children);
+}
 
 function configurationNav() {
   menu.hidden = false;
-  if (!nav.childElementCount) {
-    const history = link('#history', icon('history'), 'Run history');
-    if (!['#models', '#projects'].includes(location.hash)) history.setAttribute('aria-current', 'page');
+  if (!nav.childElementCount && projects.value) {
+    const history = link(historyPath(projects.value), icon('history'), 'Run history');
+    if (!page.configuration) history.setAttribute('aria-current', 'page');
     nav.append(title('Review'), history);
-    if (params.has('run')) nav.append(link('#summary', icon('summary'), 'Selected review'));
+    if (current) nav.append(link(runPath(projects.value, current.scan.runId), icon('summary'), 'Selected review'));
   }
   nav.append(title('Configuration'));
-  for (const [hash, image, caption] of [['#projects', 'repo', 'Projects'], ['#models', 'models', 'Models']]) {
-    const item = link(hash, icon(image), caption);
-    if (location.hash === hash) item.setAttribute('aria-current', 'page');
+  for (const [key, image, caption] of [['projects', 'repo', 'Projects'], ['models', 'models', 'Models']]) {
+    const item = link(`/configuration/${key}`, icon(image), caption);
+    if (page.configuration === key) item.setAttribute('aria-current', 'page');
     nav.append(item);
   }
 }
@@ -294,7 +302,7 @@ function renderReport(report, scan, usage, engine, projectScope, threatContext, 
   const { '09-executive-summary': summary, '00-progress': progress, '08-recommendations': backlog,
     '10-groups': groups, '11-observation-index': index, 'observation-register': register,
     '12-reconciliation': reconciliation, '13-validation': validation } = docs;
-  const [route, id] = (location.hash.slice(1) || 'summary').split('/');
+  const [route, id] = page.section.split('/');
   const itemFor = id => index.items.find(item => item.observation.id === id);
   const assessed = key => !progress.unassessed.includes(key);
 
@@ -302,13 +310,13 @@ function renderReport(report, scan, usage, engine, projectScope, threatContext, 
     nav.append(el('h2', '', heading));
     for (const [key, name, suffix] of entries) {
       const prefix = chapters.includes(key) ? el('small', '', key.slice(0, 2)) : icon(key);
-      const a = link(`#${key}`, prefix, name, typeof suffix === 'number' ? el('b', '', suffix) : suffix);
+      const a = reviewLink(key, prefix, name, typeof suffix === 'number' ? el('b', '', suffix) : suffix);
       if (key === route) a.setAttribute('aria-current', 'page');
       nav.append(a);
     }
   }
 
-  section('Review', [['summary', 'Executive summary'], ['actions', 'Recommendations', backlog.recommendations.length],
+  section('Review', [['summary', 'Executive summary'], ['recommendations', 'Recommendations', backlog.recommendations.length],
     ['observations', 'Observations', summary.observations], ['groups', 'Groups', summary.groups]]);
   section('Assessment', chapters.map(key => {
     const state = el('span', 'indicator', icon(assessed(key) ? 'tick' : 'dash'));
@@ -325,8 +333,8 @@ function renderReport(report, scan, usage, engine, projectScope, threatContext, 
   function action(rec) {
     const { observation, rating } = itemFor(rec.observationId);
     return el('article', 'action', el('div', 'row', observationLink(observation.id), chip(rating.severity)),
-      el('h3', '', link(`#observations/${observation.id}`, inline(observation.title), icon('arrow'))),
-      prose(observation.recommendation, 4), route === 'actions' ? fields({
+      el('h3', '', reviewLink(`observations/${observation.id}`, inline(observation.title), icon('arrow'))),
+      prose(observation.recommendation, 4), route === 'recommendations' ? fields({
         'Next step': prose(rec.nextStep, 4), Benefit: prose(rec.benefit, 4), Priority: prose(rec.priorityReason, 4),
       }) : null);
   }
@@ -338,7 +346,7 @@ function renderReport(report, scan, usage, engine, projectScope, threatContext, 
       el('div', 'notes', el('div', '', el('h3', '', icon('validation'), 'Strengths'),
         strengths.length ? strengths.map(s => prose(s, 4, references)) : text('No strengths recorded.')),
       el('div', '', el('h3', '', icon('gap'), 'Coverage gaps'), coverageGaps(progress, register.source))));
-    const actions = card(el('div', 'spread', title('Recommendations'), more('actions', 'View all')),
+    const actions = card(el('div', 'spread', title('Recommendations'), more('recommendations', 'View all')),
       backlog.recommendations.length ? backlog.recommendations.slice(0, 3).map(action) : text('No recommendations recorded.'));
     const checks = card(title('Report checks'), validation.checks.map(check =>
       el('div', 'check', icon(check.result === 'pass' ? 'tick' : 'gap'), label(check.category),
@@ -350,7 +358,7 @@ function renderReport(report, scan, usage, engine, projectScope, threatContext, 
 
   function observationDetail({ observation: o, rating: r, groupId, related, dependsOn }) {
     const entries = register.entries.filter(entry => o.registerIds.includes(entry.id));
-    return [card(el('div', 'row', link('#observations', 'Observations'), '/', o.id, chip(r.severity)),
+    return [card(el('div', 'row', reviewLink('observations', 'Observations'), '/', o.id, chip(r.severity)),
       title(inline(o.title)), prose(r.rationale), fields({ Expected: prose(o.expected), Current: prose(o.current),
         Applicability: prose(o.applicability),
         'Deployment dependent': o.deploymentDependent == null ? 'Unknown' : o.deploymentDependent ? 'Yes' : 'No',
@@ -359,10 +367,10 @@ function renderReport(report, scan, usage, engine, projectScope, threatContext, 
       threatCard(scan, threatContext, assumptions, o.id),
       card(title('Evidence'), evidence(entries.flatMap(e => e.evidenceIds)), fields({
         Chapters: [...new Set(entries.flatMap(e => e.chapters))].map(chapterLink),
-        Register: o.registerIds.map(key => link('#register', key)),
+        Register: o.registerIds.map(key => reviewLink('register', key)),
       })), card(title('Classification'), fields({ Type: label(r.type), Area: r.area,
         Confidence: label(r.confidence), 'Engineering value': label(r.engineeringValue), Effort: label(r.effort),
-        Group: groupId && link('#groups', groupId), Related: related.map(observationLink),
+        Group: groupId && reviewLink('groups', groupId), Related: related.map(observationLink),
         'Depends on': dependsOn.map(observationLink) }))];
   }
 
@@ -371,19 +379,19 @@ function renderReport(report, scan, usage, engine, projectScope, threatContext, 
       const chapter = docs[route];
       return card(title(chapterName(route)), text(assessed(route) ? 'Assessed' : 'Unassessed'),
         fields({ Strengths: narratives(chapter.strengths), Limitations: narratives(chapter.limitations),
-          Register: register.entries.filter(e => e.chapters.includes(route)).map(e => link('#register', e.id)) }),
+          Register: register.entries.filter(e => e.chapters.includes(route)).map(e => reviewLink('register', e.id)) }),
         evidence(chapter.evidenceIds));
     }
     switch (route) {
       case 'summary': return overview();
-      case 'actions': return card(title('Recommendations'), backlog.recommendations.length ?
+      case 'recommendations': return card(title('Recommendations'), backlog.recommendations.length ?
         backlog.recommendations.map(action) : text('No recommendations recorded.'));
       case 'observations':
         if (id) return itemFor(id) ? observationDetail(itemFor(id)) : card(title('Observation not found'));
         return card(title('Observations'), text(`${summary.observations} canonical · ${summary.duplicates} duplicates`),
           index.items.map(({ observation: o, rating: r }) => el('article', 'action',
             el('div', 'row', observationLink(o.id), chip(r.severity)),
-            el('h3', '', link(`#observations/${o.id}`, inline(o.title), icon('arrow'))), prose(r.rationale, 4))),
+            el('h3', '', reviewLink(`observations/${o.id}`, inline(o.title), icon('arrow'))), prose(r.rationale, 4))),
           index.relationships.map(r => el('div', '', `${r.source} ${label(r.kind)} ${r.target}: `, prose(r.rationale))));
       case 'groups': return card(title('Groups'), groups.groups.length ? groups.groups.map(group =>
         fields({ [group.id]: prose(group.goal), Members: group.members.map(observationLink) })) : text('No grouped observations.'),
@@ -419,7 +427,6 @@ function renderReport(report, scan, usage, engine, projectScope, threatContext, 
 }
 
 const active = scan => ['queued', 'running'].includes(scan.state);
-const urlFor = run => `?${new URLSearchParams({ project: projects.value, run })}`;
 
 let manual;
 let pendingRun;
@@ -427,14 +434,22 @@ function runControls(pending) {
   pendingRun = pending?.runId;
   newRun.hidden = !manual || !!pending;
   activeRun.hidden = !manual || !pending;
-  if (pending) activeRun.href = `${urlFor(pending.runId)}#progress`;
+  if (pending) activeRun.href = `${runPath(projects.value, pending.runId)}/progress`;
 }
 
 cancelRun.onclick = () => dialog.close();
 dialog.oncancel = event => { if (cancelRun.disabled) event.preventDefault(); };
-dialog.onclose = () => { if (!dialog.open) picker.replaceChildren(); };
-newRun.onclick = () => {
+dialog.onclose = () => {
+  if (dialog.open) return;
+  picker.replaceChildren();
+  if (!page.confirm) return;
+  if (history.state?.project) history.back();
+  else navigate(historyPath(page.slug), true);
+};
+function confirmRun() {
   toggleMenu(false);
+  const confirmation = page;
+  const slug = confirmation.slug;
   const { projectRevision, repositories, confirmedScope, threatModel } = manual;
   const threat = document.querySelector('#run-threat');
   threat.hidden = true;
@@ -492,15 +507,15 @@ newRun.onclick = () => {
     runStatus.hidden = false;
     runStatus.textContent = 'Preparing the selected repositories from GitHub…';
     try {
-      const response = await fetch(`/v1/projects/${projects.value}/runs`, {
+      const response = await fetch(`/v1/projects/${slug}/runs`, {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key, 'If-Match': `"${revision}"` },
         body: JSON.stringify({ scope: 'full', engine, providerId, model, projectRevision, confirmedScope, threatDestination }),
         signal: AbortSignal.timeout(15000 + 60000 * repositories.length),
       });
       const body = await response.json();
+      if (page !== confirmation) return;
       if (response.ok) {
-        dialog.close();
-        location.href = `${urlFor(body.runId)}#progress`;
+        navigate(`${runPath(slug, body.runId)}/progress`, true);
         return;
       }
       runStatus.textContent = typeof body.detail === 'string' ? body.detail : 'Could not queue the run.';
@@ -508,6 +523,7 @@ newRun.onclick = () => {
         queueRun.hidden = true;
       }
     } catch {
+      if (page !== confirmation) return;
       runStatus.textContent = 'Could not confirm submission. Retry to check the same request without starting a duplicate.';
     }
     cancelRun.disabled = queueRun.disabled = false;
@@ -515,16 +531,16 @@ newRun.onclick = () => {
     queueRun.textContent = 'Retry';
     (queueRun.hidden ? cancelRun : queueRun).focus();
   };
-};
+}
 
 let development = false;
 
 function rawDetails(scan, execution, previous) {
-  const route = location.hash.slice(1);
+  const route = page.section;
   const root = el('section', 'card raw');
-  root.dataset.route = route;
+  root.dataset.route = `${scan.runId}/${route}`;
   const saved = new Map();
-  if (previous?.dataset.route === route) {
+  if (previous?.dataset.route === root.dataset.route) {
     for (const node of previous.querySelectorAll('details')) saved.set(node.dataset.key, node);
   }
   function section(key, name, note, ...children) {
@@ -609,7 +625,7 @@ function readingRejections(execution) {
     const key = `Turn ${turn}: ${reason}.`;
     if (!rejected.has(key)) rejected.set(key, []);
     const label = `Attempt ${slot + 1}`;
-    rejected.get(key).push(development ? link(`#debug/calls/read/${slot}`, icon('debug'), label) : label);
+    rejected.get(key).push(development ? reviewLink(`debug/calls/read/${slot}`, icon('debug'), label) : label);
   }
   if (!rejected.size) return null;
   return card(title('Rejected reading responses'), Array.from(rejected, ([reason, calls]) =>
@@ -652,7 +668,7 @@ function progressMessage(scan, execution, status) {
 function renderReview({ scan, engine, report, execution, usage, projectScope, threatContext }) {
   const status = scanStatus(scan, report);
   const previous = main.querySelector('.raw');
-  const debug = development && location.hash.split('/')[0] === '#debug';
+  const debug = development && page.section.split('/')[0] === 'debug';
   const details = metadata(scan, engine, projectScope);
   if (execution) {
     const { budget } = execution.job.plan;
@@ -677,17 +693,17 @@ function renderReview({ scan, engine, report, execution, usage, projectScope, th
     main.append(el('div', 'stack', card(progressMessage(scan, execution, status),
       scan.state === 'queued' && manual ? text('If the run stays queued, check Temporal and the review worker.') : null,
       text(`Run ${scan.runId} · ${scan.documents.length} saved records`),
-      active(scan) ? text('Checking for updates every 5 seconds.') : more('history', 'Run history')),
+      active(scan) ? text('Checking for updates every 5 seconds.') : link(historyPath(page.slug), 'Run history', icon('arrow'))),
       readingRejections(execution), threatCard(scan, threatContext, execution?.assumptions), scopeCard(projectScope), costCard(scan, usage)));
   }
   if (!report) {
-    const progress = link('#progress', icon('progress'), 'Progress');
+    const progress = reviewLink('progress', icon('progress'), 'Progress');
     if (!debug) progress.setAttribute('aria-current', 'page');
     nav.append(title('Review'), progress);
   }
   configurationNav();
   if (development) {
-    const item = link('#debug', icon('debug'), 'Raw scan details');
+    const item = reviewLink('debug', icon('debug'), 'Raw scan details');
     nav.append(title('DEBUG'), item);
     if (debug) {
       item.setAttribute('aria-current', 'page');
@@ -711,14 +727,22 @@ let timer;
 let polling = false;
 let retry = 5000;
 let current;
+let selected;
 let generation = 0;
 
 async function load(savedMessage) {
   const request = ++generation;
   clearTimeout(timer);
   try {
-    if (!projects.length) {
-      const options = (await get('projects')).filter(p => !p.archived || p.id === params.get('project'));
+    const slug = page.slug ?? history.state?.project;
+    if (!projects.length || (slug && slug !== selected) || projects.value !== selected) {
+      // A slow project switch must not leave the previous report or actions under the new URL.
+      selected = current = manual = null;
+      historyLink.hidden = fixture.hidden = true;
+      runControls();
+      nav.replaceChildren();
+      main.replaceChildren(text('Loading…'));
+      const options = (await get('projects')).filter(p => !p.archived || p.id === slug);
       if (request !== generation) return;
       projects.replaceChildren(...options.map(p => {
         const name = p.name ?? p.repository;
@@ -726,15 +750,20 @@ async function load(savedMessage) {
       }));
       projects.disabled = !options.length;
       if (projects.disabled) projects.add(new Option('No active projects', ''));
-      if (params.has('project')) projects.value = params.get('project');
+      if (page.slug || options.some(p => p.id === slug)) projects.value = slug;
+      selected = projects.value;
+      historyLink.hidden = !selected;
+      historyLink.href = historyPath(selected);
+      newRun.href = `${historyPath(selected)}/new`;
       manual = options[projects.selectedIndex]?.manual;
+      runControls();
     }
-    if (location.hash === '#models' || location.hash === '#projects') {
+    if (page.configuration) {
       polling = false;
       fixture.hidden = true;
       nav.replaceChildren();
       configurationNav();
-      if (location.hash === '#projects') {
+      if (page.configuration === 'projects') {
         renderProjects(main, icon, savedMessage, message => {
           projects.replaceChildren();
           manual = null;
@@ -750,22 +779,20 @@ async function load(savedMessage) {
       }
       return;
     }
-    if (projects.disabled && !params.has('project')) {
+    if (projects.disabled && !page.slug) {
       nav.replaceChildren();
       configurationNav();
       main.replaceChildren(el('h1', '', 'Run history'), card(text('All projects are archived. You can still open saved review links.')));
       return;
     }
-    if (!projects.value) throw new Error('Project not found.');
-    const confirm = location.hash === '#new-run';
-    const showHistory = confirm || location.hash === '#history';
-    let run = params.get('run');
-    if (showHistory || !run || (manual && !current)) {
-      const runs = await get(`projects/${projects.value}/runs`);
+    if (!selected) throw new Error('Project not found.');
+    if (!page.slug) replacePath(projectPath(selected));
+    if (!page.run || (manual && !current)) {
+      const runs = await get(`projects/${selected}/runs`);
       if (request !== generation) return;
       runControls(runs.find(active));
       retry = 5000;
-      if (showHistory || (!run && !runs.length)) {
+      if (page.history || (!page.run && !runs.length)) {
         polling = runs.some(active);
         nav.replaceChildren();
         configurationNav();
@@ -775,27 +802,26 @@ async function load(savedMessage) {
           const status = costLabel(scan, cost);
           const amount = el('span', 'run-cost', cost?.estimatedNanodollars == null ?
             `Cost: ${status.toLowerCase()}` : [el('small', '', status), price(cost)]);
-          const a = link(urlFor(scan.runId), el('div', '', scan.runId, metadata(scan, scan.engine, scan.projectScope)),
+          const a = link(runPath(selected, scan.runId), el('div', '', scan.runId, metadata(scan, scan.engine, scan.projectScope)),
             amount, chip(scanStatus(scan)), icon('arrow'));
           a.className = 'run';
           return a;
         }) : text('Awaiting first scan.')));
-        if (confirm) {
-          window.history.replaceState(null, '', '#history');
-          if (pendingRun) location.replace(`${urlFor(pendingRun)}#progress`);
-          else if (manual) newRun.click();
+        if (page.confirm) {
+          if (pendingRun) navigate(`${runPath(selected, pendingRun)}/progress`, true);
+          else if (manual) confirmRun();
+          else replacePath(historyPath(selected));
         }
         return;
       }
-      if (!run) {
+      if (!page.run) {
         polling = active(runs[0]);
-        run = runs[0].runId;
-        params.set('run', run);
-        window.history.replaceState(null, '', urlFor(run) + location.hash);
+        replacePath(runPath(selected, runs[0].runId));
       }
     }
+    const run = page.run;
     if (!current || current.scan.runId !== run || active(current.scan)) {
-      const review = await get(`runs/${encodeURIComponent(run)}?project=${encodeURIComponent(projects.value)}`);
+      const review = await get(`runs/${encodeURIComponent(run)}?project=${encodeURIComponent(selected)}`);
       if (request !== generation) return;
       current = review;
     }
@@ -816,13 +842,37 @@ async function load(savedMessage) {
   }
 }
 
-projects.onchange = () => { location.href = `?${new URLSearchParams({ project: projects.value })}`; };
-window.onhashchange = () => {
+function replacePath(path) {
+  history.replaceState(null, '', path);
+  page = parsePath(path);
+}
+
+function showPath(path) {
+  page = parsePath(path);
+  if (dialog.open) dialog.close();
   toggleMenu(false);
   window.scrollTo(0, 0);
   main.focus({ preventScroll: true });
+  polling = false;
   load();
-};
+}
+
+function navigate(path, replace = false) {
+  if (replace) history.replaceState(null, '', path);
+  else if (path !== location.pathname) history.pushState({ project: selected }, '', path);
+  showPath(path);
+}
+
+projects.onchange = () => navigate(projectPath(projects.value));
+window.onpopstate = () => showPath(location.pathname);
+document.addEventListener('click', event => {
+  if (event.defaultPrevented || event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  const a = event.target.closest('a[href]');
+  if (!a || a.target || a.hasAttribute('download') || a.origin !== location.origin) return;
+  if (!a.pathname.startsWith('/projects/') && !a.pathname.startsWith('/configuration/')) return;
+  event.preventDefault();
+  navigate(a.pathname);
+});
 document.onvisibilitychange = () => {
   clearTimeout(timer);
   if (polling && !document.hidden) load();

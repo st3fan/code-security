@@ -74,7 +74,20 @@ docker compose up -d --wait mongo
 uv run --locked uvicorn codesec.api:app --host 127.0.0.1 --port 8080
 ```
 
-Open [Code Security](http://127.0.0.1:8080/). The reader starts on `st3fan/hello-web`. Choose a project to open its latest saved review or select **Run history** to revisit an earlier one. **Awaiting first scan** means there are no saved runs for that project. Opening the reader never starts a scan.
+Open [Code Security](http://127.0.0.1:8080/). The reader selects the first active project. Choose a project to open its latest saved review or select **Run history** to revisit an earlier one. **Awaiting first scan** means there are no saved runs for that project. Opening the reader never starts a scan.
+
+Bookmark `/projects/hello-web` to see the latest run each time. Once the review opens, the address bar identifies that specific run. Copy it to return to the same review and section later. For example:
+
+| Page | Browser path |
+| --- | --- |
+| Run history | `/projects/hello-web/runs` |
+| New run confirmation | `/projects/hello-web/runs/new` |
+| Executive summary | `/projects/hello-web/runs/{id}` |
+| Progress | `/projects/hello-web/runs/{id}/progress` |
+| Observation | `/projects/hello-web/runs/{id}/observations/OBS-001` |
+| Assessment chapter | `/projects/hello-web/runs/{id}/chapters/05-dependencies` |
+
+The browser omits the project prefix from generated run IDs. The API and JSON exports keep the full IDs. Replace old query-string and hash bookmarks with links from **Run history**. Project and model settings are global at `/configuration/projects` and `/configuration/models`, even when all projects are archived.
 
 The API and hosted worker seed an empty MongoDB `projects` collection from [projects.json](../backend/codesec/projects.json) without contacting GitHub. Restarting preserves edits and archived projects. The project selector shows display names. Links and the API’s `id` use permanent slugs such as `hello-web`. Archived projects remain accessible through existing links. Back up `projects` with the runs: the generated MongoDB IDs tie each review to its project, even when two projects share a repository.
 

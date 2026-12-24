@@ -1,4 +1,5 @@
 import { button, el, prose } from './content.js';
+import { historyPath } from './routes.js';
 
 async function request(method, project, data) {
   const url = '/v1/project-settings' + (project ? `/${encodeURIComponent(project.slug)}` : '');
@@ -199,9 +200,9 @@ export async function renderProjects(main, icon, result, saved) {
       dialog(`${action} project?`, el('p', '', question), () => request('PATCH', item, { archived: !archived }), action);
     }
     const history = el('a', '', 'Run history', icon('arrow'));
-    history.href = `?project=${encodeURIComponent(slug)}#history`;
+    history.href = historyPath(slug);
     const start = el('a', '', 'New run', icon('arrow'));
-    start.href = `?project=${encodeURIComponent(slug)}#new-run`;
+    start.href = `${historyPath(slug)}/new`;
     const count = repositories.length;
     const details = el('details', '', el('summary', '', icon('down'),
       el('span', 'project-name', el('strong', '', name), el('code', '', slug)),

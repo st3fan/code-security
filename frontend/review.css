@@ -126,7 +126,7 @@ select { appearance: none; padding: 0 38px; width: 100%; min-width: 0; text-over
 .project .down { left: auto; right: 11px; }
 #fixture { color: var(--muted); font-size: 13px; gap: 6px; }
 #fixture .icon { width: 16px; }
-#debug-mode, nav a[href="#debug"][aria-current] { color: #864500; background: #fff1d5; }
+#debug-mode, nav a:has(.debug)[aria-current] { color: #864500; background: #fff1d5; }
 #debug-mode { display: inline-flex; align-items: center; gap: 6px; padding: 5px 9px; border-radius: 7px; font-size: 12px; font-weight: 650; }
 #debug-mode .icon { width: 16px; height: 16px; }
 nav a .debug, .rejection a { color: #864500; }
