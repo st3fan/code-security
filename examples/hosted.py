@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from uuid import uuid4
 
+from pydantic import TypeAdapter
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
 from pymongo import AsyncMongoClient
 from pymongo.errors import ConnectionFailure
@@ -21,8 +22,8 @@ from codesec.discovery import TEMPORAL_ADDRESS, DiscoveryActivity, manual_queue
 from codesec.domain import DEEPSEEK_FLASH, ScanRef
 from codesec.hosted import HostedSteps
 from codesec.hosted_workflow import HostedActivities, HostedScan
-from codesec.manual import approved, manual_projects
-from codesec.projects import HOSTED, Job, development_model
+from codesec.manual import approved
+from codesec.projects import HOSTED, Job, ProjectJob, development_model
 from codesec.storage import MONGO_URI, Database, Record, load_scan
 
 
@@ -48,7 +49,11 @@ def worker(client: Client, steps: HostedSteps, queue: str | None = None) -> Work
 
 
 async def submit(
-    client: Client, job: Job, queue: str | None = None, *, run_id: str | None = None
+    client: Client,
+    job: Job | ProjectJob,
+    queue: str | None = None,
+    *,
+    run_id: str | None = None,
 ) -> WorkflowHandle[HostedScan, ScanRef]:
     job.plan.check_selection()
     return await client.start_workflow(
@@ -60,10 +65,12 @@ async def submit(
     )
 
 
+_JOB = TypeAdapter(Job | ProjectJob)
+
+
 async def dispatch(client: Client, db: Database, queue: str) -> None:
-    pending = {"job.project": {"$in": sorted(manual_projects())}, "dispatched": False}
-    async for item in db.manual_queue.find(pending):
-        job = Job.model_validate(item["job"])
+    async for item in db.manual_queue.find({"dispatched": False}):
+        job = _JOB.validate_python(item["job"])
         ref = ScanRef.model_validate({"runId": item["runId"]})
         if job.plan.target is None and job.plan.selection != development_model():
             continue

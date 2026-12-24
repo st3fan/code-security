@@ -23,7 +23,7 @@ from codesec.discovery import manual_queue
 from codesec.domain import OPENAI_SOL, Repository, Scan, ScanRef, ScanRequest
 from codesec.file_rules import FileRules
 from codesec.hosted import HostedSteps
-from codesec.manual import ManualEngine, approved, enqueue
+from codesec.manual import ManualEngine, approved, enqueue, permission
 from codesec.project_plan import ProjectChanged, load_inventory, load_plan, prepare
 from codesec.project_review import ProjectSession, read_project
 from codesec.projects import (
@@ -1255,7 +1255,7 @@ def project_github(request: httpx2.Request) -> httpx2.Response:
     raise AssertionError(path)
 
 
-async def held_project(
+async def queued_project(
     db: Database, monkeypatch: pytest.MonkeyPatch, engine: ManualEngine
 ) -> tuple[ScanRef, ProjectJob]:
     await catalog.initialize(db)
@@ -1277,9 +1277,10 @@ async def held_project(
         repositories=scope,
         threat_model="Private threat text",
     )
-    await db.projects.insert_one(project_catalog.record(project))
-    monkeypatch.setitem(CATALOG, project.slug, PIN)
-    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", project.slug)
+    row = project_catalog.record(project)
+    await db.projects.insert_one(row)
+    grant = permission(project.slug, project_catalog.saved(row).id, scope)
+    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", grant)
     monkeypatch.setattr(
         "codesec.manual.prepare",
         partial(prepare, transport=httpx2.MockTransport(project_github)),
@@ -1293,7 +1294,7 @@ async def held_project(
         selected.revision,
         OPENAI_SOL.model,
         1,
-        allowed=scope,
+        confirmed_scope=grant,
     )
     return ref, (await load_plan(db, ref)).combined_job()
 
@@ -1321,10 +1322,12 @@ async def test_combined_project_report(
     monkeypatch: pytest.MonkeyPatch,
     engine: ManualEngine,
 ) -> None:
-    ref, job = await held_project(db, monkeypatch, engine)
-    with pytest.raises(ValueError, match="approval"):
-        await HostedSteps(db).run_stage(ref, job, job.plan.stages[0])
-    assert not await db.runs.find_one({})
+    ref, job = await queued_project(db, monkeypatch, engine)
+    with monkeypatch.context() as disabled:
+        disabled.setenv("CODESEC_MANUAL_PROJECTS", job.project)
+        with pytest.raises(ValueError, match="approval"):
+            await project_steps(db, provider).run_stage(ref, job, job.plan.stages[0])
+    assert (await load_scan(db, ref)).state == "queued" and not provider.requests
     draft = DRAFT.model_dump(mode="json")
     first = draft["concerns"][0]
     first["support"][0]["evidenceIds"] = ["E1", "E3"]
@@ -1471,10 +1474,20 @@ async def test_combined_project_report(
         )
 
 
+async def test_project_permission_revoked_between_dispatch_and_first_activity(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ref, job = await queued_project(db, monkeypatch, "fixed-v4")
+    monkeypatch.delenv("CODESEC_MANUAL_PROJECTS")
+    with pytest.raises(ValueError, match="approval"):
+        await project_steps(db, provider).run(ref, job)
+    assert not provider.requests and (await load_scan(db, ref)).state == "skipped"
+
+
 async def test_project_decision_needs_its_own_primary_support(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    ref, job = await held_project(db, monkeypatch, "fixed-v4")
+    ref, job = await queued_project(db, monkeypatch, "fixed-v4")
     draft = DRAFT.model_dump(mode="json")
     for support in draft["concerns"][0]["support"]:
         support["evidenceIds"] = ["E3"]
@@ -1488,7 +1501,7 @@ async def test_project_decision_needs_its_own_primary_support(
 async def test_context_alone_never_completes_a_project_assessment(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    ref, job = await held_project(db, monkeypatch, "fixed-v4")
+    ref, job = await queued_project(db, monkeypatch, "fixed-v4")
     draft = DRAFT.model_dump(mode="json")
     draft["concerns"] = []
     for strength in draft["strengths"]:
@@ -1515,7 +1528,7 @@ async def test_context_alone_never_completes_a_project_assessment(
 async def test_project_reader_rejects_unapproved_actions(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, key: int, path: str
 ) -> None:
-    ref, job = await held_project(db, monkeypatch, "conversation-v4")
+    ref, job = await queued_project(db, monkeypatch, "conversation-v4")
     provider.outputs = [project_read(key, path)]
     with pytest.raises(ProviderFailure, match="validation"):
         await project_steps(db, provider).run(ref, job)
@@ -1525,7 +1538,7 @@ async def test_project_reader_rejects_unapproved_actions(
 async def test_project_cannot_reuse_changed_reads(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    ref, job = await held_project(db, monkeypatch, "conversation-v4")
+    ref, job = await queued_project(db, monkeypatch, "conversation-v4")
     provider.outputs = [
         project_read(11),
         {"repositoryId": None, "register": "Policy only", "action": {"kind": "finish"}},
@@ -1559,6 +1572,130 @@ async def test_project_cannot_reuse_changed_reads(
     assert len(provider.requests) == 2
 
 
+async def test_project_confirmation_through_temporal(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await catalog.initialize(db)
+    selected = await db.providers.find_one({"name": "OpenAI"})
+    assert selected
+    monkeypatch.setitem(app.dependency_overrides, database, lambda: db)
+    monkeypatch.setenv("CODESEC_EDIT_PROJECTS", "1")
+    monkeypatch.setattr(
+        "codesec.manual.prepare",
+        partial(prepare, transport=httpx2.MockTransport(project_github)),
+    )
+    names = ["example/web", "example/api", "example/docs", "example/unavailable"]
+
+    async def metadata(name: str, branch: str | None) -> tuple[str, int]:
+        return name, (11, 12, 13, 15)[names.index(name)]
+
+    monkeypatch.setattr("codesec.snapshot.public_branch", metadata)
+    origin = "http://127.0.0.1:8080"
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=app),
+        base_url=origin,
+        headers={"Origin": origin},
+    ) as http:
+        settings = "/v1/project-settings"
+        path = "/v1/projects/exports/runs"
+        draft = {
+            "slug": "exports",
+            "name": "Exports",
+            "threatModel": "Private threat text",
+            "repositories": [
+                {
+                    "repository": name,
+                    "branch": "main" if i == 1 else None,
+                    "exclude": ["private.txt"],
+                    "mode": "scan" if i < 2 else "context",
+                }
+                for i, name in enumerate(names)
+            ],
+        }
+        assert (await http.post(settings, json=draft)).status_code == 201
+        info = (await http.get(settings)).json()["projects"][0]
+        grant = info["manualPermission"]
+        assert grant.startswith("exports@") and not info["enabled"]
+        monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", grant)
+        manual = (await http.get("/v1/projects")).json()[0]["manual"]
+        assert manual["enabled"] and manual["confirmedScope"] == grant
+        assert [r["repository"] for r in manual["repositories"]] == names
+        headers = {
+            "If-Match": f'"{selected["revision"]}"',
+            "Idempotency-Key": str(uuid4()),
+        }
+        choice = {
+            "scope": "full",
+            "model": OPENAI_SOL.model,
+            "providerId": selected["_id"],
+        }
+        for stale in (
+            {"projectRevision": 1},
+            {"confirmedScope": grant},
+            {"confirmedScope": grant, "projectRevision": 2},
+        ):
+            assert (
+                await http.post(path, json=choice | stale, headers=headers)
+            ).status_code == 412
+        assert not await db.runs.find_one({})
+        body = choice | {"confirmedScope": grant, "projectRevision": 1}
+        first = await http.post(path, json=body, headers=headers)
+        assert first.status_code == 202
+        assert (
+            await http.post(path, json=body, headers=headers)
+        ).json() == first.json()
+        scan = Scan.model_validate(first.json())
+        url = first.headers["location"]
+        waiting = (await http.get(url)).json()
+        scope = waiting["projectScope"]
+        assert waiting["scan"]["state"] == "queued" and not waiting["report"]
+        assert scope["repositories"][-1]["problem"] == "access-or-identity"
+        assert [
+            r["pin"]["repository"]["commit"] for r in scope["repositories"][:3]
+        ] == [f"{i:040x}" for i in (11, 12, 13)]
+        # Editing the catalog cannot widen an accepted run or rewrite its history.
+        assert (
+            await http.put(
+                settings + "/exports",
+                headers={"If-Match": '"1"'},
+                json=draft
+                | {"name": "Changed", "repositories": [{"repository": names[0]}]},
+            )
+        ).status_code == 204
+        assert not (await http.get("/v1/projects")).json()[0]["manual"]["enabled"]
+        assert (
+            await http.patch(
+                settings + "/exports",
+                headers={"If-Match": '"2"'},
+                json={"archived": True},
+            )
+        ).status_code == 204
+        client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
+        with monkeypatch.context() as disabled:
+            disabled.setenv("CODESEC_MANUAL_PROJECTS", "exports@" + "0" * 64)
+            await dispatch(client, db, db.name)
+            assert await db.manual_queue.find_one({"dispatched": False})
+        async with (
+            asyncio.timeout(45),
+            worker(client, project_steps(db, provider), db.name),
+        ):
+            await dispatch(client, db, db.name)
+            handle = client.get_workflow_handle(
+                f"review:{scan.run_id}", result_type=ScanRef
+            )
+            assert await handle.result() == scan.ref
+        result = await http.get(url + "?project=exports")
+        history = await http.get(path)
+        assert "Private threat text" not in result.text + history.text
+        assert "threatRef" not in result.text + history.text
+        review = result.json()
+        (entry,) = history.json()
+        assert entry["projectScope"] == review["projectScope"] == scope
+        assert entry["state"] == "complete" and len(review["report"]) == 15
+        assert entry["cost"] == review["usage"]["totals"]["cost"]
+        assert entry["cost"]["attempts"] == len(provider.requests) == 5
+
+
 @pytest.mark.usefixtures("provider")
 async def test_manual_project_plans_share_sources_but_not_slots(
     db: Database, monkeypatch: pytest.MonkeyPatch
@@ -1579,13 +1716,16 @@ async def test_manual_project_plans_share_sources_but_not_slots(
         repository="example/other", repository_id=22
     )
     scope = (primary, docs, unavailable)
+    grants = {}
     for slug in ("east", "west"):
         monkeypatch.setitem(CATALOG, slug, PIN)
         project = project_catalog.Project(
             slug=slug, name=slug, repositories=scope, threat_model=f"local-{slug}"
         )
-        await db.projects.insert_one(project_catalog.record(project))
-    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "east,west")
+        item = project_catalog.record(project)
+        await db.projects.insert_one(item)
+        grants[slug] = permission(slug, project_catalog.saved(item).id, scope)
+    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", ",".join(grants.values()))
     policy = regular("policy.txt", b"Other policy")
     reads = []
 
@@ -1648,24 +1788,27 @@ async def test_manual_project_plans_share_sources_but_not_slots(
         await confirm("east")
     assert not reads
     east, retry, west = await asyncio.gather(
-        *(confirm(slug, allowed=scope) for slug in ("east", "east", "west"))
+        *(
+            confirm(slug, confirmed_scope=grants[slug])
+            for slug in ("east", "east", "west")
+        )
     )
     assert east == retry and east != west
     assert not any(path.endswith("not-approved.txt") for path in reads)
     reads.clear()
-    assert await confirm("east", key=uuid4(), allowed=scope) == east
+    assert await confirm("east", key=uuid4(), confirmed_scope=grants["east"]) == east
     with pytest.raises(ProjectChanged):
-        await confirm("east")  # An internal receipt cannot become a public scan.
+        await confirm("east", confirmed_scope=grants["west"])
     assert await db.project_plans.count_documents({}) == 2
     assert await db.project_inventories.count_documents({}) == 4
     assert await db.manual_requests.count_documents({}) == 3
-    assert not await db.runs.find_one({})
+    assert await db.runs.count_documents({"state": "queued"}) == 2
     for slug, ref in (("east", east), ("west", west)):
         plan = await load_plan(db, ref)
         assert plan.project_id == await project_catalog.identity(db, slug)
         slot = await db.manual_queue.find_one({"_id": plan.project_id})
-        assert slot and slot["held"] and slot["runId"] == ref.run_id
-        assert "job" not in slot and "dispatched" not in slot
+        assert slot and not slot["dispatched"] and slot["runId"] == ref.run_id
+        assert ProjectJob.model_validate(slot["job"]) == plan.combined_job()
         context = await db.project_contexts.find_one({"_id": plan.threat_ref})
         assert context and context["threatModel"] == f"local-{slug}"
         assert context["runId"] == ref.run_id
@@ -1680,9 +1823,11 @@ async def test_manual_project_plans_share_sources_but_not_slots(
     await db.projects.update_one(
         {"slug": "east"}, {"$set": {"revision": 2, "threatModel": None}}
     )
-    assert await confirm("east", allowed=scope) == east
+    assert await confirm("east", confirmed_scope=grants["east"]) == east
     with pytest.raises(ProjectChanged):
-        await confirm("east", key=uuid4(), allowed=scope, project_revision=2)
+        await confirm(
+            "east", key=uuid4(), confirmed_scope=grants["east"], project_revision=2
+        )
     assert (await load_plan(db, east)).project_revision == 1 and not reads
     await db.project_inventories.update_one(
         {"_id.runId": east.run_id, "_id.repositoryId": 9}, {"$set": {"files": []}}

@@ -110,7 +110,7 @@ Add up to 32 public GitHub repositories as `owner/name`. Choose **Scan** for at 
 
 Saving checks repository and branch metadata with GitHub, without downloading source or starting a review. If another editor saved first, copy your draft before reloading. Only the enabled editor can retrieve the current Markdown threat model. When you queue a run, MongoDB keeps a private copy in `project_contexts`. Editing or clearing the project does not erase previous copies. GitHub, Temporal, model requests, review pages and exports never receive this text.
 
-Editing does not enable manual runs or model editing. For now, manual runs support only the six initial projects with their original repository, default branch and no filters. You can save other configurations, but you cannot run them yet.
+Editing does not enable manual runs or model editing. Expand a project to check its sources. When runs are off, the row shows the exact entry to add to `CODESEC_MANUAL_PROJECTS` on the API and worker. A bare slug still approves only the corresponding original project with its original public repository, default branch and no filters. Other configurations use `slug@fingerprint`. The fingerprint binds the MongoDB project identity, repository names and IDs, branches, roles and filters. It is a configuration value, not a secret. Changing any of those inputs requires a new approval. Reordering repositories or renaming the project does not.
 
 ### Configure providers and models
 
@@ -145,25 +145,27 @@ CODESEC_MANUAL_PROJECTS=hello-web docker compose up --build -d --wait
 
 Compose sets the same project list on the API and worker and passes provider keys only to the worker. Keep keys out of the checkout and avoid sharing `docker compose config` output. After the review finishes, remove the key from your shell and rerun the [default command](../README.md#give-it-a-try) with `CODESEC_MANUAL_PROJECTS` unset to return to read-only mode.
 
-**With host processes**, start [only the backing services](#local-development). In both terminals set `CODESEC_MANUAL_PROJECTS` to a comma-separated list of approved project slugs, for example `hello-web,eero-mcp`. Use the same `CODESEC_DATABASE` in both. The optional public-read `CODESEC_GITHUB_TOKEN` can be used in both processes. Only the worker needs the provider API keys. Start the reader as above and run `uv run --locked python -m examples.hosted manual-worker` in the second terminal.
+**With host processes**, start [only the backing services](#local-development). In both terminals set `CODESEC_MANUAL_PROJECTS` to a comma-separated list of [approved entries](#configure-projects), for example `hello-web,eero-mcp` for two unchanged initial projects. Use the same `CODESEC_DATABASE` in both. The optional public-read `CODESEC_GITHUB_TOKEN` can be used in both processes. Only the worker needs the provider API keys. Start the reader as above and run `uv run --locked python -m examples.hosted manual-worker` in the second terminal.
 
 New UI runs ignore `LLM_PROVIDER`, `LLM_MODEL_*` and `LLM_BASE_URL_*`.
 
 1. Open [Code Security](http://127.0.0.1:8080/) and select an enabled project.
-2. Select **New run** beside **Run history**. Choose a provider and model, then a review engine. **Fixed V4** (the default) uses the same evidence in all five stages. **Conversational** lets the model [choose what to read](#how-the-optional-reading-phase-works) first. It can skip files and make extra paid calls.
-3. Check the repository, destination, exact model ID and cost warning. **Queue run** selects the latest commit on the default branch. The server verifies the repository identity and prepares the full review using the usual snapshot limits. If preparation fails, it never falls back to an older commit.
+2. Select **New run** in the project row or beside **Run history**. Choose a provider and model, then a review engine. **Fixed V4** (the default) uses the same evidence in all five stages. **Conversational** lets the model [choose what to read](#how-the-optional-reading-phase-works) first. It can skip files and make extra paid calls.
+3. Check the project revision, repository roles, branches, filters, destination, exact model ID and cost warning. **Queue run** selects the latest commit on each named or default branch. The server verifies each repository identity and applies the snapshot limits separately. Unavailable repositories appear as gaps. It never substitutes an older commit and refuses to queue without readable primary source.
 4. Follow **Progress**. The API saves the queued scan, exact plan and request receipt together in MongoDB. **Retry** reuses the same request after a lost response. A second tab with the same project revision, provider revision, model and engine opens the outstanding run. A different choice cannot replace it or start a second run. Reload if settings changed before confirmation. Later edits do not change accepted runs.
 
 If a run stays queued, check Temporal and start or restart the matching manual worker. It checks for pending work every five seconds and reuses `review:<runId>` after an uncertain start. Closing the browser does not cancel an accepted run. Disabling new submissions does not erase queued work. The separate command-line runner still uses the explicit `HOSTED` plans below.
 
 The [project planner](../backend/codesec/project_plan.py) stores the project revision, engine, destination and repository settings in `project_plans` under the run ID. Each repository has its own branch, GitHub ID, commit, tree and inventory digest or an explicit preparation problem. `project_inventories` separates paths by run and repository ID and stores no source text. A retry rechecks public access, identity and inventory at the original commit, even after the branch moves.
 
-### Combined project reports (offline only)
+### Combined project reports
 
-Both engines can produce one report for a [frozen project](../backend/codesec/project_review.py). **The manual API and Temporal queue still accept only the original single-repository jobs.** Combined jobs require a held plan and simulated GitHub and model transports. With local MongoDB running, exercise both engines without network credentials:
+Both engines produce one report for a [frozen project](../backend/codesec/project_review.py). The API and worker independently check the approved scope. Update both before enabling combined runs. Keep the old permission on the worker until any accepted run using it finishes. The UI sends `confirmedScope` and `projectRevision` from the selected project's `manual` settings. Older clients cannot start an expanded review. Run history and Progress use the saved `projectScope` rather than the current catalog. Open **Evidence** under each repository to follow citations at its own commit.
+
+With local MongoDB and Temporal running, exercise both engines and the confirmation flow without network credentials:
 
 ```sh
-uv run --locked pytest integration/test_hosted.py -k combined_project_report
+uv run --locked pytest integration/test_hosted.py -k 'combined_project_report or project_confirmation_through_temporal'
 ```
 
 The project request and reading checkpoint use version 2. The request identifies the project, revision and digest of the frozen plan, without a fictitious project commit. The register’s `source.schemaVersion` is 2. Each evidence `origin` identifies the repository pin, role, last line, excerpt digest and read receipt. The path and first line remain on the evidence record. The host assigns IDs across all repositories in delivery order. Conversational actions select a numeric `repositoryId` and use repository-relative paths. Only the host can produce evidence. The private threat model stays local and unused.

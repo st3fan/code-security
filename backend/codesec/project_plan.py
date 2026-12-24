@@ -1,4 +1,4 @@
-"""Freeze a project at confirmation. Only the existing single-source job can run."""
+"""Freeze a project at confirmation and verify the same sources on replay."""
 
 from dataclasses import dataclass
 from hashlib import sha256
