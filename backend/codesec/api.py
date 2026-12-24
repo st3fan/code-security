@@ -17,7 +17,7 @@ from pymongo import AsyncMongoClient
 from pymongo.errors import DuplicateKeyError, PyMongoError
 from starlette.middleware.base import RequestResponseEndpoint
 
-from codesec import catalog
+from codesec import catalog, project_catalog
 from codesec.debug import Capture, Part, capture_key, development
 from codesec.discovery import discover
 from codesec.domain import HostedModel, Identifier, Scan, ScanRef, ScanValue
@@ -25,8 +25,10 @@ from codesec.manual import (
     EngineConflict,
     ManualEngine,
     PreparationError,
+    ProjectChanged,
     enqueue,
     manual_projects,
+    supported_scope,
 )
 from codesec.projects import (
     AttemptLog,
@@ -34,11 +36,10 @@ from codesec.projects import (
     ProviderFailure,
     execution,
 )
-from codesec.projects import projects as configured_projects
 from codesec.publication import load_report, read_record
 from codesec.report import ReportDocument
 from codesec.stages import FIXED_ENGINE
-from codesec.storage import MONGO_URI, Database, Record, _payload, list_scans, load_scan
+from codesec.storage import MONGO_URI, Database, Record, _payload, list_scans
 from codesec.usage import Cost, UsageSummary, cost, summarize
 
 ORIGINS: set[str] = {"http://127.0.0.1:8080", "http://localhost:8080"}
@@ -48,6 +49,7 @@ if preview := os.environ.get("CODESEC_PREVIEW_ORIGIN"):
 
 class ManualRun(ScanValue):
     enabled: bool
+    problem: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class FullReview(ScanValue):
@@ -60,6 +62,8 @@ class FullReview(ScanValue):
 class Project(ScanValue):
     id: Identifier
     repository: str
+    name: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    archived: bool = Field(default=False, exclude_if=lambda value: not value)
     manual: ManualRun | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -95,6 +99,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             os.environ.get("CODESEC_DATABASE", "codesec_example")
         ]
         await catalog.initialize(app.state.database)
+        await project_catalog.initialize(app.state.database)
         yield
 
 
@@ -253,16 +258,31 @@ async def discover_models(provider_id: Identifier, db: DB, version: Revision) ->
 
 
 @app.get("/v1/projects")
-async def projects() -> list[Project]:
+async def projects(db: DB) -> list[Project]:
     enabled = manual_projects()
-    return [
-        Project(
-            id=key,
-            repository=name,
-            manual=ManualRun(enabled=key in enabled) if enabled else None,
+    entries: list[Project] = []
+    async for row in db.projects.find({}, {"threatModel": 0}).sort("_id"):
+        project = project_catalog.saved(row)
+        repository = project.primary.repository
+        manual = None
+        if enabled and not project.archived:
+            if not supported_scope(project):
+                manual = ManualRun(
+                    enabled=False,
+                    problem="Manual runs currently require the original repository, default branch and no file filters.",
+                )
+            else:
+                manual = ManualRun(enabled=project.slug in enabled)
+        entries.append(
+            Project(
+                id=project.slug,
+                repository=repository,
+                archived=project.archived,
+                name=project.name if project.name != repository else None,
+                manual=manual,
+            )
         )
-        for key, name in configured_projects().items()
-    ]
+    return entries
 
 
 @app.post("/v1/projects/{project}/runs", status_code=202)
@@ -286,6 +306,11 @@ async def new_run(
             version,
             body.model,
         )
+    except ProjectChanged:
+        raise HTTPException(
+            412,
+            "The project changed or its scope is unavailable. Reload before continuing.",
+        ) from None
     except EngineConflict:
         raise HTTPException(
             409, "Another run took precedence. Reload to check its progress."
@@ -315,10 +340,10 @@ async def requested_engines(db: Database, ids: list[str]) -> dict[str, str]:
 
 @app.get("/v1/projects/{project}/runs")
 async def history(project: Identifier, db: DB) -> list[HistoryEntry]:
-    configured = configured_projects()
-    if project not in configured:
+    settings = await project_catalog.find(db, project)
+    if not settings:
         raise HTTPException(404, "Project not found.")
-    scans = await list_scans(db, configured[project])
+    scans = await list_scans(db, settings.run_filter())
     ids = [s.run_id for s in scans if s.request.config.provider != "fixture"]
     costs: dict[str, Cost] = {}
     engines: dict[str, str] = {}
@@ -345,14 +370,11 @@ async def history(project: Identifier, db: DB) -> list[HistoryEntry]:
     ]
 
 
-async def visible_scan(ref: ScanRef, db: Database) -> Scan:
+async def visible_scan(ref: ScanRef, db: Database, project: str | None = None) -> Scan:
     try:
-        scan = await load_scan(db, ref)
+        return await project_catalog.visible_scan(db, ref, project)
     except LookupError:
         raise HTTPException(404, "Run not found.") from None
-    if scan.request.repository.name not in configured_projects().values():
-        raise HTTPException(404, "Run not found.")
-    return scan
 
 
 async def debug_scan(run_id: Identifier, db: DB) -> Scan:
@@ -392,9 +414,11 @@ async def raw_call(scan: DebugScan, slot: int, part: Part, db: DB) -> Capture:
 
 
 @app.get("/v1/runs/{run_id}")
-async def review(run_id: Identifier, db: DB, response: Response) -> Review:
+async def review(
+    run_id: Identifier, db: DB, response: Response, project: Identifier | None = None
+) -> Review:
     ref = ScanRef(run_id=run_id)
-    scan = await visible_scan(ref, db)
+    scan = await visible_scan(ref, db, project)
     if development():
         response.headers["X-Codesec-Development"] = "1"
     report = None

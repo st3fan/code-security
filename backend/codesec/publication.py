@@ -29,7 +29,7 @@ from codesec.storage import (
     Record,
     _document_key,
     _payload,
-    _scan_record,
+    _save_scan,
     create_scan,
     interrupt_scan,
     load_scan,
@@ -118,9 +118,7 @@ async def save_assessment(
                     raise ValueError("Conflicting assessment")
             return
         updated = await _insert(db, scan, docs, session)
-        await db.runs.replace_one(
-            {"_id": ref.run_id}, _scan_record(updated), session=session
-        )
+        await _save_scan(db, updated, session)
 
     async with db.client.start_session() as session:
         await session.with_transaction(save)
@@ -208,9 +206,7 @@ async def publish_review(
         assert progress.outcome != "partial"
         terminal = transition(updated, progress.outcome, datetime.now(UTC))
         await db.project_reviews.insert_one(manifest, session=session)
-        await db.runs.replace_one(
-            {"_id": ref.run_id}, _scan_record(terminal), session=session
-        )
+        await _save_scan(db, terminal, session)
 
     async with db.client.start_session() as session:
         await session.with_transaction(publish)

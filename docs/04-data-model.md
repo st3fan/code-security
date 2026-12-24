@@ -66,7 +66,11 @@ Generate internal [JSON Schema from Pydantic](https://docs.pydantic.dev/latest/c
 
 ## Project configuration and revision history
 
-The API accepts project commands. The application commits each change as a new `ProjectRevision` and moves one mutable `ProjectHead` forward. The read model `Project` joins them and expands its run references into summaries.
+**Local MVP.** The [project catalog](../backend/codesec/project_catalog.py) keeps one current `projects` document per project. Its `_id` is a BSON ObjectId. The public project ID is a fixed, unique `slug` reserved even after archiving. The document holds a display name, revision starting at 1, archive flag, optional private Markdown threat model and ordered repositories with numeric GitHub IDs, branches, modes and file rules. Runs and reports stay separate. The MVP does not keep a revision for every unused edit.
+
+New application runs store the ObjectId in `runs.projectId`. A standalone run stores null. Only records missing the field predate the catalog: resolve those by the [original six repository names](../backend/codesec/projects.py), never by run ID prefixes or current repository membership. Reading an old report leaves it intact. Manual queue slots use the ObjectId; workers can also finish older slots keyed by slug.
+
+**Full revision design.** The examples below use string IDs and describe a separate history of every configuration change. The API accepts project commands. The application commits each change as a new `ProjectRevision` and moves one mutable `ProjectHead` forward. The read model `Project` joins them and expands its run references into summaries.
 
 ### What changes and what stays fixed
 

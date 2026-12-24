@@ -15,6 +15,7 @@ from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.service import RPCError
 from temporalio.worker import Worker
 
+from codesec import project_catalog
 from codesec.discovery import DiscoveryActivity, manual_queue
 from codesec.domain import DEEPSEEK_FLASH, ScanRef
 from codesec.hosted import HostedSteps
@@ -59,7 +60,7 @@ async def submit(
 
 
 async def dispatch(client: Client, db: Database, queue: str) -> None:
-    pending = {"_id": {"$in": sorted(manual_projects())}, "dispatched": False}
+    pending = {"job.project": {"$in": sorted(manual_projects())}, "dispatched": False}
     async for item in db.manual_queue.find(pending):
         job = Job.model_validate(item["job"])
         ref = ScanRef.model_validate({"runId": item["runId"]})
@@ -76,7 +77,7 @@ async def dispatch(client: Client, db: Database, queue: str) -> None:
                 # A previous start succeeded but its acknowledgement was lost.
                 pass
         await db.manual_queue.update_one(
-            {"_id": job.project, "runId": ref.run_id}, {"$set": {"dispatched": True}}
+            {"_id": item["_id"], "runId": ref.run_id}, {"$set": {"dispatched": True}}
         )
 
 
@@ -102,6 +103,7 @@ async def main(command: str, project: str | None) -> None:
         steps = HostedSteps(
             mongo[os.environ.get("CODESEC_DATABASE", "codesec_example")]
         )
+        await project_catalog.initialize(steps.db)
         if command in ("worker", "manual-worker"):
             client = await Client.connect(
                 "127.0.0.1:7233", plugins=[PydanticAIPlugin()]

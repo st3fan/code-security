@@ -1,0 +1,26 @@
+[
+  {
+    "slug": "hello-web", "name": "st3fan/hello-web",
+    "repositories": [{"repository": "st3fan/hello-web", "repositoryId": 672085194}]
+  },
+  {
+    "slug": "omlx-gateway", "name": "st3fan/omlx-gateway",
+    "repositories": [{"repository": "st3fan/omlx-gateway", "repositoryId": 1503344359}]
+  },
+  {
+    "slug": "eero-mcp", "name": "st3fan/eero-mcp",
+    "repositories": [{"repository": "st3fan/eero-mcp", "repositoryId": 1494184622}]
+  },
+  {
+    "slug": "soloid", "name": "st3fan/SoloID",
+    "repositories": [{"repository": "st3fan/SoloID", "repositoryId": 1474530860}]
+  },
+  {
+    "slug": "webgoat", "name": "WebGoat/WebGoat",
+    "repositories": [{"repository": "WebGoat/WebGoat", "repositoryId": 31771754}]
+  },
+  {
+    "slug": "juice-shop", "name": "juice-shop/juice-shop",
+    "repositories": [{"repository": "juice-shop/juice-shop", "repositoryId": 24233689}]
+  }
+]

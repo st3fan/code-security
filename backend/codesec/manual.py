@@ -9,7 +9,7 @@ import httpx2
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.errors import DuplicateKeyError
 
-from codesec import catalog
+from codesec import catalog, project_catalog
 from codesec.discovery import discover
 from codesec.domain import Scan, ScanRef, supported_model
 from codesec.projects import CATALOG, Job, ProviderFailure, whole_repository_plan
@@ -30,6 +30,22 @@ class EngineConflict(Exception):
     pass
 
 
+class ProjectChanged(Exception):
+    pass
+
+
+def supported_scope(project: project_catalog.SavedProject) -> bool:
+    # Until project-aware planning, edits cannot widen the original approval.
+    pin = CATALOG.get(project.slug)
+    if project.archived or pin is None:
+        return False
+    return project.repositories == (
+        project_catalog.ProjectRepository(
+            repository=pin.repository.name, repository_id=pin.repository_id
+        ),
+    )
+
+
 def manual_projects() -> set[str]:
     return {
         p.strip() for p in os.getenv("CODESEC_MANUAL_PROJECTS", "").split(",")
@@ -48,7 +64,11 @@ async def approved(db: Database, ref: ScanRef, job: Job) -> bool:
         or plan.whole_repository_digest is None
     ):
         return False
-    record = await db.manual_queue.find_one({"_id": job.project, "runId": ref.run_id})
+    owner = await project_catalog.identity(db, job.project)
+    slots = [job.project] if owner is None else [job.project, owner]
+    record = await db.manual_queue.find_one(
+        {"_id": {"$in": slots}, "runId": ref.run_id}
+    )
     return record is not None and Job.model_validate(record["job"]) == job
 
 
@@ -69,16 +89,23 @@ async def enqueue(
         "model": model,
     }
 
+    settings = await project_catalog.find(db, project)
+    if not settings:
+        raise ProjectChanged
+
     def matching_run(record: Record) -> ScanRef:
+        if record.get("projectId", settings.id) != settings.id:
+            raise ProjectChanged
         if any(record.get(field) != value for field, value in choice.items()):
             raise EngineConflict
         return ScanRef.model_validate({"runId": record["runId"]})
 
-    project_pin = CATALOG[project]
     receipt = {"_id": f"{project}:{key.hex}"}
     existing = await db.manual_requests.find_one(receipt, {"_id": 0})
     if existing:
         return await load_scan(db, matching_run(existing))
+    if not supported_scope(settings):
+        raise ProjectChanged
 
     provider = await catalog.current(db, provider_id, revision)
     if provider.problem:
@@ -92,11 +119,11 @@ async def enqueue(
     if not any(entry.id == model for entry in models):
         raise catalog.CatalogChanged
 
-    slot = {"_id": project}
+    slot = {"_id": settings.id}
     projection = {"_id": 0, "runId": 1, **dict.fromkeys(choice, 1)}
     previous = await db.manual_queue.find_one(slot, projection)
     active = {
-        "request.repository.name": project_pin.repository.name,
+        **settings.run_filter(),
         "state": {"$in": ["queued", "running"]},
     }
     running = await db.runs.find_one(active, {"_id": 1})
@@ -104,8 +131,8 @@ async def enqueue(
     if not running:
         try:
             tree = await snapshot(
-                project_pin.repository.name,
-                DefaultBranch(repository_id=project_pin.repository_id),
+                settings.primary.repository,
+                DefaultBranch(repository_id=settings.primary.repository_id),
             )
             plan = whole_repository_plan(
                 tree,
@@ -123,6 +150,17 @@ async def enqueue(
         if saved:
             return matching_run(saved)
         # Recheck after GitHub I/O. A faster tab may even have finished by now.
+        if not await db.projects.find_one(
+            {
+                "_id": settings.id,
+                "slug": project,
+                "revision": settings.revision,
+                "archived": False,
+            },
+            {"_id": 1},
+            session=session,
+        ):
+            raise ProjectChanged
         if not await db.providers.find_one(
             {"_id": provider_id, "revision": revision}, {"_id": 1}, session=session
         ):
@@ -130,6 +168,10 @@ async def enqueue(
         current = await db.manual_queue.find_one(slot, projection, session=session)
         other = running or await db.runs.find_one(active, {"_id": 1}, session=session)
         if other:
+            if not current:
+                current = await db.manual_queue.find_one(
+                    {"_id": project}, projection, session=session
+                )
             if not current or current["runId"] != other["_id"]:
                 raise EngineConflict
             ref = matching_run(current)
@@ -156,9 +198,10 @@ async def enqueue(
                 upsert=True,
                 session=session,
             )
-            await db.runs.insert_one(_scan_record(scan), session=session)
+            await db.runs.insert_one(_scan_record(scan, settings.id), session=session)
         await db.manual_requests.insert_one(
-            {**receipt, **ref.model_dump(), **choice}, session=session
+            {**receipt, "projectId": settings.id, **ref.model_dump(), **choice},
+            session=session,
         )
         return ref
 

@@ -364,7 +364,7 @@ dialog.onclose = () => { if (!dialog.open) picker.replaceChildren(); };
 newRun.onclick = () => {
   toggleMenu(false);
   const { enabled } = manual;
-  const repository = projects.selectedOptions[0].text;
+  const repository = projects.selectedOptions[0].dataset.repository;
   document.querySelector('#run-title').textContent = enabled ? 'Start a full review?' : 'Manual runs unavailable';
   const details = document.querySelector('#run-details');
   engines.hidden = picker.hidden = !enabled;
@@ -374,7 +374,7 @@ newRun.onclick = () => {
     engines.querySelector('[checked]').checked = true;
     details.replaceChildren(fields({ Repository: repository, Revision: 'Latest commit on the default branch' }));
   } else {
-    details.replaceChildren(text(`Manual runs are off for ${repository}. Enable this project on the development server and worker to start a review.`));
+    details.replaceChildren(text(manual.problem ?? `Manual runs are off for ${repository}. Enable this project on the development server and worker to start a review.`));
   }
   cancelRun.textContent = enabled ? 'Cancel' : 'Close';
   cancelRun.disabled = false;
@@ -589,9 +589,16 @@ async function load() {
   clearTimeout(timer);
   try {
     if (!projects.length) {
-      const options = await get('projects');
+      const options = (await get('projects')).filter(p => !p.archived || p.id === params.get('project'));
       if (request !== generation) return;
-      projects.replaceChildren(...options.map(p => new Option(p.repository, p.id)));
+      projects.replaceChildren(...options.map(p => {
+        const name = p.name ?? p.repository;
+        const option = new Option(p.archived ? `Archived: ${name}` : name, p.id);
+        option.dataset.repository = p.repository;
+        return option;
+      }));
+      projects.disabled = !options.length;
+      if (projects.disabled) projects.add(new Option('No active projects', ''));
       if (params.has('project')) projects.value = params.get('project');
       manual = options[projects.selectedIndex]?.manual;
     }
@@ -607,7 +614,13 @@ async function load() {
       }
       return;
     }
-    if (!projects.value) throw new Error(projects.length ? 'Project not found.' : 'No projects configured.');
+    if (projects.disabled && !params.has('project')) {
+      nav.replaceChildren();
+      configurationNav();
+      main.replaceChildren(el('h1', '', 'Run history'), card(text('All projects are archived. You can still open saved review links.')));
+      return;
+    }
+    if (!projects.value) throw new Error('Project not found.');
     const showHistory = location.hash === '#history';
     let run = params.get('run');
     if (showHistory || !run || (manual && !current)) {
@@ -639,9 +652,8 @@ async function load() {
       }
     }
     if (!current || current.scan.runId !== run || active(current.scan)) {
-      const review = await get(`runs/${encodeURIComponent(run)}`);
+      const review = await get(`runs/${encodeURIComponent(run)}?project=${encodeURIComponent(projects.value)}`);
       if (request !== generation) return;
-      if (review.scan.request.repository.name !== projects.selectedOptions[0].text) throw new Error('Run not found.');
       current = review;
     }
     polling = active(current.scan);

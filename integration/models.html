@@ -43,9 +43,9 @@
     return { status, ok: status < 400, headers: new Headers(), json: async () => structuredClone(data) };
   }
   window.fetch = async (url, options = {}) => {
-    if (url === '/v1/projects') return response([{ id: 'p', repository: 'a/b', manual: { enabled: true } }]);
+    if (url === '/v1/projects') return response([{ id: 'p', name: 'Project P', repository: 'a/b', manual: { enabled: true } }]);
     if (url === '/v1/projects/p/runs' && !options.method) return response(runs);
-    if (url === '/v1/runs/old') return response({ scan: runs[0], report: null, execution: {
+    if (url === '/v1/runs/old?project=p') return response({ scan: runs[0], report: null, execution: {
       job: { plan: { budget: 'development' } }, problem: 'Provider returned HTTP 524',
       attempts: [{ stage: 'read' }, { stage: 'assess' }],
     } });
@@ -86,6 +86,7 @@
 
   find('#new-run').click();
   await turn();
+  check(find('#projects').selectedOptions[0].text === 'Project P' && find('#run-details').textContent.includes('a/b'), 'name and approved repository');
   const [provider, model] = document.querySelectorAll('#run-picker select');
   const queue = find('#queue-run');
   check(provider.value === openai.id && model.value === 'gpt-6.2-sol' && !queue.disabled, 'preferred pair');
@@ -152,7 +153,7 @@
   await turn();
   check(writes.at(-1).method === 'DELETE' && !writes.at(-1).body && !find('.provider'), 'delete and refresh');
 
-  runs.push({ runId: 'old', requestedAt: '2026-01-01T00:00:00Z', state: 'failed', documents: [], request: { repository: { name: 'a/b', commit: 'abc' },
+  runs.push({ runId: 'old', requestedAt: '2026-01-01T00:00:00Z', state: 'failed', documents: [], request: { repository: { name: 'a/previous', commit: 'abc' },
     config: { scope: 'full', provider: 'removed', model: exact } } });
   await navigate('history');
   check(find('.run').textContent.includes(`removed · ${exact}`), 'pinned history');
