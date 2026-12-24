@@ -3,7 +3,7 @@
 from collections.abc import Iterable
 
 from codesec.domain import ScanValue
-from codesec.projects import Attempt, AttemptLog, Stage
+from codesec.projects import Attempt, AttemptLog, AttemptStage
 
 
 class Cost(ScanValue):
@@ -26,7 +26,7 @@ class Totals(ScanValue):
 
 class UsageSummary(ScanValue):
     totals: Totals
-    stages: dict[Stage, Totals]
+    stages: dict[AttemptStage, Totals]
 
 
 def cost(attempts: tuple[Attempt, ...], simulated: bool) -> Cost:

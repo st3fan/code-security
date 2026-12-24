@@ -14,11 +14,14 @@ from codesec.debug import save_captures
 from codesec.domain import ScanRef, ScanValue
 from codesec.inference import HostedCall
 from codesec.inventory import inventory
-from codesec.manual import approved
+from codesec.manual import approved, permission, sharing_allowed
+from codesec.project_plan import approved_markdown
 from codesec.project_review import ProjectContext, ProjectSession, read_project
 from codesec.projects import (
     HOSTED,
+    Assumptions,
     Attempt,
+    AttemptStage,
     CombinedPlan,
     Execution,
     HostedPlan,
@@ -34,6 +37,8 @@ from codesec.reader import DEFAULT_LIMITS, Limits, ReadLog, Scope, SourceReader
 from codesec.reading import AGENT_ENGINE, ProjectMove, Session, read_turn
 from codesec.review import (
     Assessment,
+    Consolidated,
+    Observations,
     OutputRule,
     RejectedOutput,
     ReportProposal,
@@ -284,6 +289,43 @@ class HostedSteps:
         )
         raise ProviderFailure(problem)
 
+    async def _private_input(
+        self,
+        context: ReadContext | ProjectContext,
+        stage: Stage,
+        previous: object,
+        attempts: tuple[Attempt, ...],
+        assumptions: Assumptions | None,
+    ) -> tuple[Observations, str] | None:
+        if (
+            not isinstance(context, ProjectContext)
+            or not context.plan.approved_threat_digest
+        ):
+            if assumptions is not None:
+                raise ProviderFailure("Unexpected private context checkpoint")
+            return None
+        frozen = context.plan
+        sources = tuple(r.source for r in frozen.repositories)
+        if not sharing_allowed(permission(frozen.project, frozen.project_id, sources)):
+            raise ProviderFailure(
+                "Private threat model sharing is disabled on the worker"
+            )
+        if stage != "classify" or assumptions is not None:
+            return None
+        if any(a.stage == "assumptions" for a in attempts):
+            raise ProviderFailure(
+                "Private request has no checkpoint. Refusing to resend."
+            )
+        observations = Observations.model_validate(previous)
+        if not observations.items:
+            return None
+        try:
+            return observations, await approved_markdown(self.db, context.ref, frozen)
+        except ValueError:
+            raise ProviderFailure(
+                "The approved threat model is missing or changed. No private text was sent."
+            ) from None
+
     async def _advance(
         self,
         ref: ScanRef,
@@ -299,6 +341,7 @@ class HostedSteps:
         index = current.completed
         key = {"_id": ref.run_id, "completed": index, "interrupted": {"$ne": True}}
         attempts = current.attempts
+        assumptions = current.assumptions
         context = None
         while True:
             slot = len(attempts)
@@ -314,7 +357,7 @@ class HostedSteps:
                 correction = _correction(stage, attempts, plan)
                 if plan.budget != "development" and slot >= plan.budget.requests:
                     raise ProviderFailure("Request budget exhausted")
-            if context is None or stage != "read":
+            if context is None or correction:
                 context = await self._read(ref, job, session)
             if stage == "read" and session is None:
                 session = (
@@ -325,6 +368,10 @@ class HostedSteps:
             if not await self._approved(ref, job):
                 raise ProviderFailure("Hosted review approval changed")
             plan.check_selection()
+            private = await self._private_input(
+                context, stage, previous, attempts, assumptions
+            )
+            purpose: AttemptStage = "assumptions" if private else stage
             model = HostedCall(
                 job,
                 context,
@@ -332,18 +379,26 @@ class HostedSteps:
                 approved=partial(self._approved, ref, job),
                 correction=correction,
                 session=session,
+                assumptions=assumptions,
             )
             # Claim this exact slot before I/O, including on Activity redelivery.
             reserved = await runs.update_one(
                 {**key, f"attempts.{slot}": {"$exists": False}},
-                {"$push": {"attempts": Attempt(stage=stage).model_dump()}},
+                {"$push": {"attempts": Attempt(stage=purpose).model_dump()}},
             )
             if not reserved.matched_count:
                 raise ProviderFailure("Attempt already reserved or stage advanced")
             rejection = None
             result = None
             try:
-                if stage == "read":
+                if private:
+                    try:
+                        result = await model.interpret(*private)
+                    except ValueError, RejectedOutput:
+                        raise ProviderFailure(
+                            "The private assessment returned invalid references. No assumptions were saved."
+                        ) from None
+                elif stage == "read":
                     assert session is not None and model.view is not None
                     if isinstance(context, ProjectContext):
                         move = await engine.advance("read", model.view, model.infer)
@@ -370,15 +425,21 @@ class HostedSteps:
                     raise
                 rejection = error.rule
             finally:
-                attempt = Attempt(stage=stage, usage=model.usage, rejection=rejection)
+                attempt = Attempt(stage=purpose, usage=model.usage, rejection=rejection)
                 changes: dict[str, object] = {f"attempts.{slot}": attempt.model_dump()}
-                if isinstance(result, Session | ProjectSession):
+                if isinstance(result, Assumptions):
+                    changes.update(assumptions=result.model_dump())
+                elif isinstance(result, Session | ProjectSession):
                     changes.update(
                         completed=index + int(result.finished),
                         session=result.model_dump(),
                     )
                 elif result is not None:
                     changes.update(completed=index + 1, checkpoint=result.model_dump())
+                    if isinstance(result, Consolidated) and assumptions:
+                        changes["assumptions"] = assumptions.canonical(
+                            result.aliases
+                        ).model_dump()
                 # Only the latest reservation may acknowledge work. Save its usage
                 # and checkpoint together, even if the worker dies before publication.
                 updated = await runs.update_one(
@@ -389,7 +450,9 @@ class HostedSteps:
                     await save_captures(self.db, ref, slot, model.adapter.captures)
             if not updated.matched_count:
                 raise ProviderFailure("Stale or interrupted attempt")
-            if isinstance(result, Session | ProjectSession) and not result.finished:
+            if isinstance(result, Assumptions):
+                assumptions = result
+            elif isinstance(result, Session | ProjectSession) and not result.finished:
                 session = result
                 if isinstance(result, Session):
                     assert isinstance(context, ReadContext)

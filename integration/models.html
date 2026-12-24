@@ -49,7 +49,7 @@
   }
   window.fetch = async (url, options = {}) => {
     if (url === '/v1/projects') return response([{ id: 'p', name: 'Project P', repository: 'a/b', manual: {
-      enabled: true, projectRevision: project.revision, repositories: project.repositories, confirmedScope: 'p@approved' } }]);
+      enabled: true, threatModel: 'optional', projectRevision: project.revision, repositories: project.repositories, confirmedScope: 'p@approved' } }]);
     if (url === '/v1/project-settings' && options.method === 'GET') return response({ editable: projectEditing, projects: [project] });
     if (url === '/v1/project-settings/p' && options.method === 'GET') {
       return response({ ...project, threatModel: '**Local** ![Image](https://example.invalid/test.png)' });
@@ -103,7 +103,14 @@
   const queue = find('#queue-run');
   check(provider.value === openai.id && model.value === 'gpt-6.2-sol' && !queue.disabled, 'preferred pair');
   check(model.options[1].text !== model.options[2].text && provider.options[4].disabled, 'collisions and unsupported providers');
+  const consent = find('#run-threat input');
+  check(!consent.checked && find('#run-threat').textContent.includes(openai.endpoint), 'explicit disclosure, off by default');
+  consent.click();
+  change(model, 'gpt_6.2_sol');
+  check(!consent.checked, 'model change resets consent');
+  consent.click();
   change(provider, dynamic.id);
+  check(!consent.checked && find('#run-threat').hidden, 'provider change resets consent');
   check(model.disabled && queue.disabled, 'loading clears selection');
   change(provider, restricted.id);
   discover(response({ models: [{ id: 'stale' }] }));
@@ -121,10 +128,12 @@
   change(model, exact);
   check(find('#run-provider').textContent.includes(exact), 'confirmation');
   find('[value="conversation-v4"]').click();
+  consent.click();
   queue.click();
   await turn();
   const run = writes.at(-1);
   const payload = JSON.parse(run.body);
+  check(payload.threatDestination === dynamic.endpoint && consent.disabled, 'bind consent to the selected destination');
   check(payload.projectRevision === 3 && payload.confirmedScope === 'p@approved', 'confirmation uses the project scope shown');
   check(run.headers['If-Match'] === '"rev-A"' && run.headers['Idempotency-Key'] && payload.model === exact &&
     payload.providerId === dynamic.id && payload.engine === 'conversation-v4' && queue.hidden, 'pinned request and stale response');
@@ -141,6 +150,7 @@
   queue.click();
   await turn();
   const fixed = writes.at(-1);
+  check(!('threatDestination' in JSON.parse(fixed.body)), 'never carry consent into another run');
   check(JSON.parse(fixed.body).engine === 'fixed-v4', 'independent engine default');
   find('#cancel-run').click();
 

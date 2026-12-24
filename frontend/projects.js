@@ -77,7 +77,7 @@ function threatEditor(value) {
     else preview.replaceChildren(prose(source.value) ?? 'Nothing to preview.');
   });
   return el('div', 'threat-editor', el('div', 'spread', el('h3', '', 'Threat model ', el('small', '', '(optional)')), toggle),
-    el('p', 'model-status', 'Stored locally with this project. Reviews do not use or share this text.'), source, preview);
+    el('p', 'model-status', 'Stored locally. Sharing requires separate approval for each run.'), source, preview);
 }
 
 function projectFields(icon, project) {

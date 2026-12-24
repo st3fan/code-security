@@ -302,8 +302,35 @@ class Usage(BaseModel, frozen=True):
     estimate: Estimate | None = None
 
 
+class Assumption(ScanValue):
+    observation_id: Identifier
+    section: int = Field(strict=True, gt=0)
+    effect: Literal["higher-impact", "lower-impact", "uncertain"]
+
+
+class Assumptions(ScanValue):
+    links: tuple[Assumption, ...]
+
+    def canonical(self, aliases: dict[str, str]) -> Self:
+        # Duplicate observations share one report page. Keep conflicting impacts uncertain.
+        merged: dict[tuple[str, int], Assumption] = {}
+        for link in self.links:
+            target = aliases.get(link.observation_id, link.observation_id)
+            key = target, link.section
+            effect = link.effect
+            if key in merged and merged[key].effect != effect:
+                effect = "uncertain"
+            merged[key] = Assumption(
+                observation_id=target, section=link.section, effect=effect
+            )
+        return type(self)(links=tuple(merged.values()))
+
+
+type AttemptStage = Stage | Literal["assumptions"]
+
+
 class Attempt(ScanValue):
-    stage: Stage
+    stage: AttemptStage
     usage: Usage | None = None
     rejection: OutputRule | None = Field(default=None, exclude_if=lambda v: v is None)
 
@@ -315,6 +342,9 @@ class AttemptLog(ScanValue):
 
 class Execution(AttemptLog):
     job: Job | ProjectJob
+    assumptions: Assumptions | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     completed: int = 0
     interrupted: bool = Field(default=False, exclude_if=lambda v: not v)
     problem: str | None = None

@@ -35,6 +35,7 @@ from codesec.manual import (
     enqueue,
     manual_projects,
     permission,
+    sharing_allowed,
 )
 from codesec.project_plan import ProjectChanged, ProjectPlan, RepositoryPlan
 from codesec.projects import (
@@ -56,6 +57,9 @@ if preview := os.environ.get("CODESEC_PREVIEW_ORIGIN"):
 
 class ManualRun(ScanValue):
     enabled: bool
+    threat_model: Literal["absent", "local", "optional"] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     repositories: tuple[project_catalog.ProjectRepository, ...] = Field(
         default=(), exclude_if=lambda value: not value
     )
@@ -76,6 +80,7 @@ class FullReview(ScanValue):
     # Older clients could only confirm the original unedited configuration.
     project_revision: int = Field(default=1, strict=True, gt=0)
     confirmed_scope: str | None = None
+    threat_destination: str | None = None
 
 
 class Project(ScanValue):
@@ -103,8 +108,19 @@ class HistoryEntry(Scan):
     cost: Cost | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
+type ThreatStatus = Literal["absent", "withheld", "authorized", "included", "uncertain"]
+
+
+class ThreatContext(ScanValue):
+    revision: int
+    status: ThreatStatus
+
+
 class Review(ScanValue):
     scan: Scan
+    threat_context: ThreatContext | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     project_scope: ProjectScope | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -414,7 +430,11 @@ async def archive_project(body: Archive, db: DB, item: CurrentProject) -> None:
 async def projects(db: DB) -> list[Project]:
     enabled = manual_projects()
     entries: list[Project] = []
-    async for row in db.projects.find({}, {"threatModel": 0}).sort("_id"):
+    projection = {"threatModel": {"$ne": [{"$ifNull": ["$threatModel", ""]}, ""]}}
+    async for row in await db.projects.aggregate(
+        [{"$sort": {"_id": 1}}, {"$set": projection}]
+    ):
+        has_threat = row.pop("threatModel")
         project = project_catalog.saved(row)
         repository = project.primary.repository
         manual = None
@@ -423,6 +443,13 @@ async def projects(db: DB) -> list[Project]:
             if scope in enabled.get(project.slug, set()):
                 manual = ManualRun(
                     enabled=True,
+                    threat_model=(
+                        "absent"
+                        if not has_threat
+                        else "optional"
+                        if sharing_allowed(scope)
+                        else "local"
+                    ),
                     project_revision=project.revision,
                     repositories=project.repositories,
                     confirmed_scope=scope,
@@ -470,6 +497,7 @@ async def new_run(
             body.model,
             body.project_revision,
             confirmed_scope=body.confirmed_scope,
+            threat_destination=body.threat_destination,
         )
     except ProjectChanged:
         raise HTTPException(
@@ -500,6 +528,19 @@ async def requested_engines(db: Database, ids: list[str]) -> dict[str, str]:
             {"runId": {"$in": ids}}, {"runId": 1, "engine": 1}
         )
     }
+
+
+def threat_context(plan: ProjectPlan, details: Execution | None) -> ThreatContext:
+    status: ThreatStatus
+    if not plan.approved_threat_digest:
+        status = "withheld" if plan.threat_ref else "absent"
+    elif details and details.assumptions is not None:
+        status = "included"
+    elif details and any(a.stage == "assumptions" for a in details.attempts):
+        status = "uncertain"
+    else:
+        status = "authorized"
+    return ThreatContext(revision=plan.project_revision, status=status)
 
 
 async def project_scopes(db: Database, scans: list[Scan]) -> dict[str, ProjectScope]:
@@ -624,9 +665,20 @@ async def review(
             engine = (details.job.plan.engine or FIXED_ENGINE.route).pin.id
         else:
             engine = (await requested_engines(db, [run_id])).get(run_id)
+    context = None
+    scope = None
+    row = await db.project_plans.find_one({"_id": run_id})
+    if row:
+        plan = ProjectPlan.model_validate(_payload(row))
+        if isinstance(scan.request, ProjectRequest):
+            if plan.combined_job().plan.request != scan.request:
+                raise ValueError("Project plan differs from the accepted request")
+            scope = ProjectScope(name=plan.name, repositories=plan.repositories)
+        context = threat_context(plan, details)
     return Review(
         scan=scan,
-        project_scope=(await project_scopes(db, [scan])).get(run_id),
+        project_scope=scope,
+        threat_context=context,
         engine=engine,
         report=report,
         execution=details,
