@@ -6,10 +6,12 @@ from collections.abc import AsyncIterator
 
 import httpx2
 import pytest
+from jsonschema import Draft202012Validator
 
 from codesec.catalog import Provider
 from codesec.chat import ChatCall
 from codesec.citations import ReadContext
+from codesec.cwe import Decision
 from codesec.discovery import fetch_models
 from codesec.domain import (
     DEEPSEEK_FLASH,
@@ -19,11 +21,13 @@ from codesec.domain import (
     ModelSelection,
     ProviderTarget,
     ScanRef,
+    ScanValue,
 )
 from codesec.inference import HostedCall
 from codesec.inventory import inventory
 from codesec.projects import (
     HELLO_WEB,
+    Assumptions,
     Budget,
     Excerpt,
     HostedPlan,
@@ -32,8 +36,17 @@ from codesec.projects import (
 )
 from codesec.provider import credential, secrets
 from codesec.reader import ReadLog, Scope, span_for
-from codesec.reading import Move
-from codesec.review import AssessmentDraft, RejectedOutput
+from codesec.reading import Move, ProjectMove
+from codesec.review import (
+    AssessmentDraft,
+    ClassificationDraft,
+    ConsolidationDraft,
+    FiveLevelClassificationDraft,
+    ObservationDraft,
+    RejectedOutput,
+    ReportDraft,
+)
+from codesec.scripted import MODELS
 from codesec.snapshot import Snapshot
 from codesec.stages import agent
 from examples.inventory import regular
@@ -274,6 +287,127 @@ async def test_catalog_chat_uses_exact_model_native_schema_and_only_its_key(
         assert (model.usage.prompt_tokens, model.usage.completion_tokens) == (17, 9)
         assert (model.usage.cached_tokens, model.usage.reasoning_tokens) == (3, 4)
         assert model.adapter.captures["response"].body == DRAFT.model_dump_json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "output,values,ids",
+    [
+        (Move, {"register": "Checked README", "action": {"kind": "finish"}}, []),
+        (
+            ProjectMove,
+            {
+                "register": "Checked README",
+                "action": {"kind": "finish"},
+                "repositoryId": None,
+            },
+            [],
+        ),
+        (AssessmentDraft, MODELS["assess"].custom_output_args, ["E1", "E2"]),
+        (ObservationDraft, MODELS["observe"].custom_output_args, ["REG-001"]),
+        (ClassificationDraft, MODELS["classify"].custom_output_args, ["OBS-001"]),
+        (
+            FiveLevelClassificationDraft,
+            MODELS["classify"].custom_output_args,
+            ["OBS-001"],
+        ),
+        (ConsolidationDraft, MODELS["consolidate"].custom_output_args, ["OBS-001"]),
+        (ReportDraft, MODELS["report"].custom_output_args, ["OBS-001"]),
+        (AssessmentDraft, DRAFT.model_dump(), []),
+        (FiveLevelClassificationDraft, {"ratings": {}}, []),
+        (
+            ReportDraft,
+            {"summary": "No supported observations", "recommendations": {}},
+            [],
+        ),
+        (Assumptions, {"links": []}, []),
+        (
+            Decision,
+            {
+                "status": "insufficient-evidence",
+                "id": None,
+                "query": None,
+                "rationale": "No evidence",
+            },
+            [],
+        ),
+    ],
+)
+async def test_kimi_all_output_shapes_use_mfjs_without_weakening_local_validation(
+    output: type[ScanValue], values: object, ids: list[str]
+) -> None:
+    expected = output.model_validate(values)
+    requests: list[httpx2.Request] = []
+    model = call(
+        KIMI, requests, completion(KIMI.model, content=expected.model_dump_json())
+    )
+    result = await model.adapter.generate(
+        agent, "{}", ids, "Review supplied evidence", output, selected=KIMI
+    )
+    assert result == expected and len(requests) == 1
+    schema = json.loads(requests[0].content)["response_format"]["json_schema"]["schema"]
+    Draft202012Validator.check_schema(schema)
+    validator = Draft202012Validator(schema)
+    assert validator.is_valid(expected.model_dump(mode="json"))
+
+    def check(node: dict[str, object]) -> None:
+        # Independent list from the provider's published MFJS specification.
+        assert not node.keys() - {
+            "$defs",
+            "$ref",
+            "type",
+            "properties",
+            "required",
+            "additionalProperties",
+            "items",
+            "anyOf",
+            "enum",
+            "description",
+            "default",
+        }
+        for field in ("$defs", "properties"):
+            children = node.get(field, {})
+            assert isinstance(children, dict)
+            for child in children.values():
+                check(child)
+        for field in ("items", "additionalProperties"):
+            if isinstance(child := node.get(field), dict):
+                check(child)
+        children = node.get("anyOf", [])
+        assert isinstance(children, list)
+        for child in children:
+            check(child)
+
+    check(schema)
+    if issubclass(output, Move):
+        assert not validator.is_valid(
+            {**expected.model_dump(), "action": {"kind": "Lines"}}
+        )
+        assert "2048" in schema["properties"]["register"]["description"]
+    if "ratings" in schema["properties"] and ids:
+        wrong = {
+            "ratings": {"OTHER": next(iter(expected.model_dump()["ratings"].values()))}
+        }
+        assert not validator.is_valid(wrong)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content",
+    [
+        '{"register":"ok","action":{"kind":"Lines","path":"README.md","start":1,"end":2}}',
+        '{"register":"unterminated',
+        json.dumps({"register": "x" * 2049, "action": {"kind": "finish"}}),
+    ],
+)
+async def test_kimi_invalid_reading_output_still_requires_a_host_correction(
+    content: str,
+) -> None:
+    requests: list[httpx2.Request] = []
+    model = call(KIMI, requests, completion(KIMI.model, content=content))
+    with pytest.raises(RejectedOutput):
+        await model.adapter.generate(agent, "{}", [], "Read", Move, selected=KIMI)
+    assert len(requests) == 1 and model.adapter.reading_issue is not None
 
 
 @pytest.mark.asyncio
