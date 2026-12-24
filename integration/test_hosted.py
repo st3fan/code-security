@@ -1073,22 +1073,25 @@ async def handbook(db: Database) -> ObjectId:
 
 
 @pytest.mark.usefixtures("handbook")
-@pytest.mark.parametrize(
-    "interrupted,share", [(False, False), (True, False), (False, True)]
-)
+@pytest.mark.parametrize("scenario", ["fixed", "interrupted", "private", "correction"])
 async def test_discovered_selection_is_checked_then_frozen(
     db: Database,
     provider: Double,
     monkeypatch: pytest.MonkeyPatch,
-    interrupted: bool,
-    share: bool,
+    scenario: str,
 ) -> None:
+    interrupted = scenario == "interrupted"
+    share = scenario == "private"
+    rejected = {"register": "Rejected Homelab notes", "action": {"kind": "search"}}
+    if scenario == "correction":
+        reading_job(monkeypatch, provider)
+        provider.outputs[4:4] = [provider.outputs[0]] * 8 + [rejected]
     await catalog.initialize(db)
     monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", JOB.project)
     monkeypatch.setitem(CATALOG, JOB.project, PIN)
     monkeypatch.delitem(HOSTED, JOB.project)
     monkeypatch.setitem(app.dependency_overrides, database, lambda: db)
-    monkeypatch.setenv("CODESEC_DEVELOPMENT", "1")
+    monkeypatch.setenv("CODESEC_DEBUG", "1")
     monkeypatch.setenv("LLM_API_KEY_HOMELAB", "local-simulated-key")
     model = "Local/Model-3.1-Q4"
     available = [model, model, "local/model-3.1-q4"]
@@ -1117,6 +1120,9 @@ async def test_discovered_selection_is_checked_then_frozen(
         assert str(request.url) == "https://omlx.sateh.cloud/v1/chat/completions"
         body = json.loads(request.content)
         assert (marker.encode() in request.content) == (share and calls == 2)
+        assert b"Rejected Homelab notes" not in request.content
+        if scenario == "correction" and calls == 13:
+            assert b"action.literal" in request.content
         assert body["model"] == model and body["stream"] is True
         assert body["stream_options"]["include_usage"] is True
         calls += 1
@@ -1181,6 +1187,8 @@ async def test_discovered_selection_is_checked_then_frozen(
         assert (await http.post(path, json={}, headers=headers)).json()["models"] == []
         run = f"/v1/projects/{JOB.project}/runs"
         body = {"scope": "full", "providerId": home["id"], "model": model}
+        if scenario == "correction":
+            body["engine"] = "conversation-v4"
         if share:
             body.update(
                 confirmedScope=JOB.project,
@@ -1216,7 +1224,22 @@ async def test_discovered_selection_is_checked_then_frozen(
                 return
             await handle.result()
         detail = (await http.get(accepted.headers["Location"])).json()
-        assert len(detail["report"]) == 15 and calls == 5 + share
+        assert len(detail["report"]) == 15 and calls == len(provider.outputs)
+        if scenario == "correction":
+            assert calls == 19
+            attempt = detail["execution"]["attempts"][12]
+            assert (
+                attempt["rejection"] == "schema"
+                and "action.literal" in attempt["readingIssue"]
+            )
+            raw = await http.get(f"/v1/debug/{scan.run_id}/calls/12/response")
+            assert json.loads(raw.json()["body"]) == rejected
+            assert "Rejected Homelab notes" not in json.dumps(detail)
+            history = await handle.fetch_history()
+            assert all(
+                b"Rejected Homelab notes" not in event.SerializeToString()
+                for event in history.events
+            )
         assert detail["threatContext"]["status"] == ("included" if share else "absent")
         assert marker not in json.dumps(detail) + str(
             await db.debug_captures.find({}).to_list()
@@ -1387,6 +1410,7 @@ async def test_combined_project_report(
                 "action": {"kind": "list"},
             },
             project_read(11),
+            {"register": "Rejected notes", "action": {"kind": "list"}},
             project_read(12),
             project_read(13),
             project_read(11),
@@ -1409,8 +1433,14 @@ async def test_combined_project_report(
                 github=httpx2.MockTransport(project_github),
                 provider=httpx2.MockTransport(provider.respond),
             ).run_stage(ref, job, "read")
+        stopped = await execution(db, ref)
+        assert stopped and stopped.attempts[-1].rejection == OutputRule.SCHEMA
     for stage in job.plan.stages[:-1]:
         await project_steps(db, provider).run_stage(ref, job, stage)
+    if engine == "conversation-v4":
+        assert b"Previous proposal rejected" in provider.requests[3].content
+        assert b"Rejected notes" not in provider.requests[3].content
+        assert b"Previous proposal rejected" not in provider.requests[4].content
     # Lose the worker after persisting the last billable response, before the transaction.
     with monkeypatch.context() as patch:
 
@@ -1618,7 +1648,7 @@ async def test_project_cannot_reuse_changed_reads(
 async def test_private_context_failure_never_resends(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, problem: str
 ) -> None:
-    monkeypatch.setenv("CODESEC_DEVELOPMENT", "1")
+    monkeypatch.setenv("CODESEC_DEBUG", "1")
     ref, job = await queued_project(db, monkeypatch, "fixed-v4", share=True)
     steps = project_steps(db, provider)
     for stage in ("assess", "observe"):
@@ -1828,7 +1858,7 @@ async def test_project_confirmation_through_temporal(
             await http.post(path, json=body | consent, headers=headers)
         ).status_code == 412
         monkeypatch.setenv("CODESEC_SHARE_THREAT_MODELS", grant)
-        monkeypatch.setenv("CODESEC_DEVELOPMENT", "1")
+        monkeypatch.setenv("CODESEC_DEBUG", "1")
         assert (await http.get("/v1/projects")).json()[0]["manual"][
             "threatModel"
         ] == "optional"
@@ -2873,7 +2903,8 @@ async def test_debug_attempts(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, job: Job
 ) -> None:
     job = with_spares(monkeypatch, base=job)
-    monkeypatch.setenv("CODESEC_DEVELOPMENT", "1")
+    monkeypatch.delenv("CODESEC_DEVELOPMENT", raising=False)
+    monkeypatch.setenv("CODESEC_DEBUG", "1")
     monkeypatch.setitem(app.dependency_overrides, database, lambda: db)
     provider.outputs.insert(0, invalid_assessment("unknown"))
     await provider.steps(db).run_stage(REF, job, "assess")
@@ -2884,6 +2915,9 @@ async def test_debug_attempts(
     ) as client:
         review = await client.get(path)
         assert review.headers["X-Codesec-Development"] == "1"
+        assert (await client.get("/v1/projects")).headers[
+            "X-Codesec-Development"
+        ] == "1"
         assert "Rejected private text" not in review.text
         assert review.json()["report"] is None
         doc = f"{root}/documents/01-project-overview"
@@ -2899,8 +2933,11 @@ async def test_debug_attempts(
                 assert secret not in prompt.text + response.text
         for route in (f"{root}/calls/2/prompt", "/v1/debug/other/calls/0/prompt"):
             assert (await client.get(route)).status_code == 404
+        monkeypatch.delenv("CODESEC_DEBUG")
+        monkeypatch.setenv("CODESEC_DEVELOPMENT", "1")
+        assert (await client.get(doc)).status_code == 200
         for flag in ("0", "true", ""):
-            monkeypatch.setenv("CODESEC_DEVELOPMENT", flag)
+            monkeypatch.setenv("CODESEC_DEBUG", flag)
             normal = await client.get(path)
             assert "X-Codesec-Development" not in normal.headers
             assert normal.content == review.content
@@ -2911,6 +2948,7 @@ async def test_debug_attempts(
 async def test_capture_is_opt_in_and_omits_credentials(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.delenv("CODESEC_DEBUG", raising=False)
     monkeypatch.delenv("CODESEC_DEVELOPMENT", raising=False)
     await provider.steps(db).run_stage(REF, JOB, "assess")
     assert await db.debug_captures.count_documents({}) == 0
@@ -3140,6 +3178,94 @@ def reading_job(monkeypatch: pytest.MonkeyPatch, provider: Double) -> Job:
         },
     ]
     return Job(project=JOB.project, plan=plan)
+
+
+@pytest.mark.parametrize("requests", [9, 10, None])
+async def test_reader_corrects_only_the_rejected_turn(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    requests: int | None,
+) -> None:
+    job = reading_job(monkeypatch, provider)
+    provider.outputs.pop(1)  # Skip the search to leave room for a correction.
+    if requests:
+        job = with_spares(monkeypatch, requests - 5, base=job)
+    provider.outputs.insert(
+        3, {"register": "private" * 300, "action": {"kind": "finish"}}
+    )
+    if requests == 9:
+        with pytest.raises(ProviderFailure, match="Reading turn 4.*register.*No spare"):
+            await provider.steps(db).run(REF, job)
+        assert len(provider.requests) == 4
+        return
+    await provider.steps(db).run(REF, job)
+    state = await execution(db, REF)
+    assert state and state.completed == 6 and len(provider.requests) == 10
+    assert summarize(state).totals.total_tokens == 10 * 444
+    assert state.attempts[3].rejection == OutputRule.SCHEMA
+    before, after = [json.loads(r.content)["messages"] for r in provider.requests[3:5]]
+    view = json.loads(before[-1]["content"])
+    assert len(view["history"]) == 3 and len(view["evidence"]) == 2
+    assert view.pop("turnsLeft") == (2 if requests else 13)
+    assert json.loads(after[-1]["content"]) == {
+        **view,
+        "turnsLeft": 1 if requests else 13,
+    }
+    assert "2048" in str(after[:-1]) and "privateprivate" not in str(after)
+    assert b"Previous proposal rejected" not in provider.requests[5].content
+
+
+async def test_reader_stops_after_three_corrections_across_turns(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = reading_job(monkeypatch, provider)
+    provider.outputs = [
+        {},
+        provider.outputs[0],
+        {},
+        {},
+        {
+            "private-field": "private-value",
+            "register": "ok",
+            "action": {"kind": "read", "path": "p", "start": 1},
+        },
+    ]
+    with pytest.raises(
+        ProviderFailure, match="Reading turn 2.*action.end.*Three corrections"
+    ):
+        await provider.steps(db).run(REF, job)
+    assert len(provider.requests) == 5
+    assert b"Previous proposal rejected" not in provider.requests[2].content
+    state = await execution(db, REF)
+    assert state and all(a.usage for a in state.attempts)
+    assert (
+        "private-field" not in state.model_dump_json()
+        and "private-value" not in state.model_dump_json()
+    )
+
+
+async def test_lost_read_correction_is_not_replayed(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = reading_job(monkeypatch, provider)
+    provider.outputs.insert(1, {})
+
+    async def lose_correction(request: httpx2.Request) -> httpx2.Response:
+        if len(provider.requests) == 2:
+            provider.failure = "timeout"
+        return await provider.respond(request)
+
+    steps = HostedSteps(
+        db,
+        github=httpx2.MockTransport(github),
+        provider=httpx2.MockTransport(lose_correction),
+    )
+    with pytest.raises(ProviderFailure, match="timed out"):
+        await steps.run_stage(REF, job, "read")
+    with pytest.raises(ProviderFailure, match="Reading attempt has no checkpoint"):
+        await provider.steps(db).run(REF, job)
+    assert len(provider.requests) == 3
 
 
 @pytest.mark.parametrize("engine", [FIXED_ENGINE, AGENT_ENGINE])

@@ -10,6 +10,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import httpx2
+from pydantic import ValidationError
 from pydantic_ai import (
     Agent,
     AgentStreamEvent,
@@ -23,6 +24,7 @@ from pydantic_ai.exceptions import (
     ModelTimeoutError,
     OutputRetriesExceeded,
 )
+from pydantic_ai.messages import ModelResponse
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ObjectJsonSchema
@@ -37,6 +39,7 @@ from codesec.domain import (
     supported_model,
 )
 from codesec.projects import ProviderFailure, ReviewBudget, Usage
+from codesec.reading import Move, ReadingIssue, reading_issue
 from codesec.review import OutputRule, RejectedOutput
 
 if TYPE_CHECKING:
@@ -144,6 +147,7 @@ class ProviderCall(ABC):
         self.transport = transport
         self.stream: HomelabStream | None = None
         self.usage: Usage | None = None
+        self.reading_issue: ReadingIssue | None = None
         self.captures: dict[Part, Capture] = {}
 
     @abstractmethod
@@ -313,12 +317,38 @@ class ProviderCall(ABC):
                     if record:
                         self.captures["response"] = capture(encoded.encode(), sensitive)
                 return result.output
-        except RejectedOutput:
+        except RejectedOutput as exc:
+            if issubclass(output, Move) and exc.rule == OutputRule.SCHEMA:
+                self.reading_issue = ReadingIssue.JSON
             raise
         except ModelRequestTimeout, ModelTimeoutError:
             raise ProviderFailure("Provider request timed out") from None
         except OutputRetriesExceeded as exc:
-            if self.usage is not None and exc.last_cause == "validation_error":
+            if (
+                self.usage is not None
+                and exc.last_cause == "validation_error"
+                and (not self.stream or self.stream.complete)
+            ):
+                if record and self.stream and exc.conversation:
+                    # The SDK separates assistant text from thinking and SSE metadata.
+                    response = exc.conversation.messages[-1]
+                    if (
+                        isinstance(response, ModelResponse)
+                        and response.state == "complete"
+                        and response.text
+                    ):
+                        self.captures["response"] = capture(
+                            response.text.encode(), sensitive
+                        )
+                if issubclass(output, Move):
+                    cause = exc.__cause__
+                    while cause is not None and not isinstance(cause, ValidationError):
+                        cause = cause.__cause__
+                    self.reading_issue = (
+                        reading_issue(cause)
+                        if cause is not None
+                        else ReadingIssue.SCHEMA
+                    )
                 raise RejectedOutput(OutputRule.SCHEMA) from None
             raise ProviderFailure(
                 "Provider returned no usable structured output"

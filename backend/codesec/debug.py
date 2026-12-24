@@ -14,7 +14,7 @@ MAX_BODY = 12 * 1024 * 1024
 
 
 def development() -> bool:
-    return os.getenv("CODESEC_DEVELOPMENT") == "1"
+    return os.getenv("CODESEC_DEBUG", os.getenv("CODESEC_DEVELOPMENT")) == "1"
 
 
 class Capture(ScanValue):

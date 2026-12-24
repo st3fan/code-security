@@ -32,8 +32,10 @@ from codesec.projects import (
 )
 from codesec.provider import credential, secrets
 from codesec.reader import ReadLog, Scope, span_for
+from codesec.reading import Move
 from codesec.review import AssessmentDraft, RejectedOutput
 from codesec.snapshot import Snapshot
+from codesec.stages import agent
 from examples.inventory import regular
 
 KIMI = ModelSelection("kimi", "kimi-k3", "chat-strict")
@@ -53,7 +55,7 @@ def keys(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OPENAI_ORG_ID", "ambient-org")
     monkeypatch.setenv("OPENAI_PROJECT_ID", "ambient-project")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://other.invalid")
-    monkeypatch.setenv("CODESEC_DEVELOPMENT", "1")
+    monkeypatch.setenv("CODESEC_DEBUG", "1")
 
 
 HOME = Provider(
@@ -359,6 +361,39 @@ async def test_only_completed_streams_can_request_a_schema_correction() -> None:
     assert (
         model.usage and len(requests) == 1 and "response" not in model.adapter.captures
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["debug", "off", "secret", "private", "oversize"])
+async def test_rejected_stream_captures_only_safe_assistant_json(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CODESEC_DEBUG", "0" if mode == "off" else "1")
+    if mode == "oversize":
+        monkeypatch.setattr("codesec.debug.MAX_BODY", 10)
+    raw = (
+        r'{"register":"secr\u0065t-github"}'
+        if mode == "secret"
+        else '{"register":"notes"}'
+    )
+    model = call(
+        LOCAL,
+        [],
+        stream(
+            START, delta(content=raw[:8]), delta(content=raw[8:]), STOP, USAGE, DONE
+        ),
+    )
+    with pytest.raises(RejectedOutput):
+        await model.adapter.generate(
+            agent, "{}", [], "Read", Move, selected=LOCAL, private=mode == "private"
+        )
+    captures = model.adapter.captures
+    if mode in ("private", "off"):
+        assert not captures
+    elif mode == "debug":
+        assert captures["response"].body == raw
+    else:
+        assert captures["response"].body is None and captures["response"].reason
 
 
 @pytest.mark.asyncio

@@ -1,9 +1,10 @@
 """One scoped source conversation. Only the host answers a proposed read."""
 
 from dataclasses import replace
+from enum import StrEnum
 from typing import Literal
 
-from pydantic import Field, PositiveInt
+from pydantic import Field, PositiveInt, ValidationError
 
 from codesec.citations import ReadContext, verify_citations
 from codesec.domain import ScanRequest, ScanValue
@@ -48,6 +49,54 @@ class Turn(ScanValue):
 
 class ProjectMove(Move):
     repository_id: PositiveInt | None
+
+
+class ReadingIssue(StrEnum):
+    """Only these descriptions can cross from validation into a retry or report."""
+
+    JSON = "The response must be valid JSON"
+    REGISTER = "The register must be a string of 1 to 2048 characters"
+    LONG_REGISTER = "The register exceeds the 2048-character limit"
+    REPOSITORY = "repositoryId must be a positive integer or null for finish"
+    ACTION = "action.kind must be list, search, read or finish"
+    PATH = "action.path must be a string"
+    START = "action.start must be a positive integer"
+    END = "action.end must be a positive integer"
+    SEARCH = "action.literal must be a string of 1 to 256 characters"
+    EXTRA = "The response contains an unexpected field"
+    SCHEMA = "The response must be a reading action with a register"
+
+
+def reading_issue(error: ValidationError) -> ReadingIssue:
+    # A union reports errors for every action. Ignore alternatives whose kind
+    # didn't match, and never interpolate an untrusted key, input or message.
+    errors = error.errors(include_input=False)
+    locations = {e["loc"]: e["type"] for e in errors}
+    if locations.get(("register",)) == "string_too_long":
+        return ReadingIssue.LONG_REGISTER
+    if ("register",) in locations:
+        return ReadingIssue.REGISTER
+    if ("repositoryId",) in locations:
+        return ReadingIssue.REPOSITORY
+    if ("action",) in locations:
+        return ReadingIssue.ACTION
+    for loc, kind in locations.items():
+        if (
+            len(loc) == 3
+            and loc[0] == "action"
+            and ("action", loc[1], "kind") not in locations
+        ):
+            if kind == "extra_forbidden":
+                return ReadingIssue.EXTRA
+            return {
+                "path": ReadingIssue.PATH,
+                "start": ReadingIssue.START,
+                "end": ReadingIssue.END,
+                "literal": ReadingIssue.SEARCH,
+            }.get(loc[2], ReadingIssue.EXTRA)
+    if any(loc[:1] == ("action",) for loc in locations):
+        return ReadingIssue.ACTION
+    return ReadingIssue.EXTRA if any(locations) else ReadingIssue.SCHEMA
 
 
 class ProjectTurn(ScanValue):

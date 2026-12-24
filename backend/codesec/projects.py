@@ -27,7 +27,7 @@ from codesec.file_rules import FileRules
 from codesec.fixtures import REQUEST
 from codesec.inventory import Inventory, inventory
 from codesec.reader import DEFAULT_LIMITS, lines, source_files
-from codesec.reading import MAX_TURNS
+from codesec.reading import MAX_TURNS, ReadingIssue
 from codesec.review import OutputRule
 from codesec.review_contract import EngineRoute, Stage
 from codesec.snapshot import MAX_READS, Pin, Snapshot
@@ -333,6 +333,9 @@ class Attempt(ScanValue):
     stage: AttemptStage
     usage: Usage | None = None
     rejection: OutputRule | None = Field(default=None, exclude_if=lambda v: v is None)
+    reading_issue: ReadingIssue | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
 
 class AttemptLog(ScanValue):

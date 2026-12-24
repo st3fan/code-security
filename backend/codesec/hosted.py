@@ -39,7 +39,6 @@ from codesec.review import (
     Assessment,
     Consolidated,
     Observations,
-    OutputRule,
     RejectedOutput,
     ReportProposal,
 )
@@ -109,18 +108,32 @@ async def read_approved(
 
 
 def _correction(
-    stage: Stage, attempts: tuple[Attempt, ...], plan: HostedPlan | CombinedPlan
-) -> OutputRule | None:
+    stage: Stage,
+    attempts: tuple[Attempt, ...],
+    plan: HostedPlan | CombinedPlan,
+    turns: int,
+) -> str | None:
     budget = plan.budget
     # A reservation after a rejection counts even if its worker disappeared.
     prior = [a for a in attempts if a.stage == stage]
     rejected = [a.rejection for a in prior if a.rejection is not None]
+    if stage == "read":
+        if (
+            len(prior) != len(attempts)
+            or len(prior) - len(rejected) != turns
+            or any(a.usage is None for a in prior)
+        ):
+            raise ProviderFailure("Reading attempt has no checkpoint")
+        if not prior or prior[-1].rejection is None:
+            return None
     if not rejected:
         if prior and budget == "development":
             raise ProviderFailure(f"{stage}: Previous attempt has no checkpoint.")
         return None
     rule = rejected[-1]
-    detail = f"{stage} [{rule}]: {rule.feedback}."
+    feedback = prior[-1].reading_issue or rule.feedback
+    name = f"Reading turn {turns + 1}" if stage == "read" else stage
+    detail = f"{name} [{rule}]: {feedback}."
     if prior[-1].rejection is None or (budget != "development" and len(rejected) > 1):
         raise ProviderFailure(f"{detail} Correction already attempted.")
     if budget == "development":
@@ -128,7 +141,7 @@ def _correction(
             raise ProviderFailure(f"{detail} Three corrections exhausted.")
     elif budget.requests - len(attempts) < len(plan.stages) - plan.stages.index(stage):
         raise ProviderFailure(f"{detail} No spare request for correction.")
-    return rule
+    return feedback
 
 
 class HostedSteps:
@@ -345,18 +358,18 @@ class HostedSteps:
         context = None
         while True:
             slot = len(attempts)
+            turns = len(session.history) if session else 0
+            correction = _correction(stage, attempts, plan, turns)
+            read_limit = plan.reading_turns
             if stage == "read":
-                if slot != (len(session.history) if session else 0):
-                    raise ProviderFailure("Reading attempt has no checkpoint")
-                if slot >= plan.reading_turns:
+                if plan.budget != "development":
+                    read_limit -= slot - turns
+                if turns >= read_limit:
                     raise ProviderFailure(
                         "Reading turn limit reached before assessment"
                     )
-                correction = None
-            else:
-                correction = _correction(stage, attempts, plan)
-                if plan.budget != "development" and slot >= plan.budget.requests:
-                    raise ProviderFailure("Request budget exhausted")
+            elif plan.budget != "development" and slot >= plan.budget.requests:
+                raise ProviderFailure("Request budget exhausted")
             if context is None or correction:
                 context = await self._read(ref, job, session)
             if stage == "read" and session is None:
@@ -378,6 +391,7 @@ class HostedSteps:
                 self.provider,
                 approved=partial(self._approved, ref, job),
                 correction=correction,
+                read_limit=read_limit,
                 session=session,
                 assumptions=assumptions,
             )
@@ -425,7 +439,12 @@ class HostedSteps:
                     raise
                 rejection = error.rule
             finally:
-                attempt = Attempt(stage=purpose, usage=model.usage, rejection=rejection)
+                attempt = Attempt(
+                    stage=purpose,
+                    usage=model.usage,
+                    rejection=rejection,
+                    reading_issue=model.adapter.reading_issue,
+                )
                 changes: dict[str, object] = {f"attempts.{slot}": attempt.model_dump()}
                 if isinstance(result, Assumptions):
                     changes.update(assumptions=result.model_dump())
