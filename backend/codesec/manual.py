@@ -59,15 +59,33 @@ def permission(
     return f"{slug}@{digest.hexdigest()}"
 
 
-def manual_projects() -> dict[str, set[str]]:
-    projects: dict[str, set[str]] = {}
+def manual_grants() -> set[str]:
+    grants: set[str] = set()
     for entry in os.getenv("CODESEC_MANUAL_PROJECTS", "").split(","):
         value = entry.strip()
         if value in CATALOG or re.fullmatch(
             r"[a-z0-9]+(-[a-z0-9]+)*@[0-9a-f]{64}", value
         ):
-            projects.setdefault(value.partition("@")[0], set()).add(value)
-    return projects
+            grants.add(value)
+        elif re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9-]*/(?:\*|\.*[A-Za-z0-9_-][A-Za-z0-9_.-]*)",
+            value,
+        ):
+            grants.add(value.lower())
+    return grants
+
+
+def manual_allowed(scope: str, sources: tuple[ProjectRepository, ...]) -> bool:
+    grants = manual_grants()
+    return (
+        scope in grants
+        or bool(sources)
+        and all(
+            source.repository.lower() in grants
+            or f"{source.repository.partition('/')[0].lower()}/*" in grants
+            for source in sources
+        )
+    )
 
 
 def sharing_allowed(scope: str) -> bool:
@@ -99,15 +117,14 @@ def separate_destination(provider_id: str, classifier: CweModel | None) -> str |
 
 
 async def approved(db: Database, ref: ScanRef, job: Job | ProjectJob) -> bool:
-    grants = manual_projects().get(job.project)
-    if not grants:
+    if not manual_grants():
         return False
     if isinstance(job, Job):
         original = CATALOG.get(job.project)
         plan = job.plan
         if (
-            job.project not in grants
-            or not original
+            not original
+            or not manual_allowed(job.project, original_scope(job.project))
             or plan.pin.repository.name != original.repository.name
             or plan.pin.repository_id != original.repository_id
             or plan.budget != "development"
@@ -151,7 +168,7 @@ async def approved(db: Database, ref: ScanRef, job: Job | ProjectJob) -> bool:
         and record.get("threatDestination")
         == (frozen.target.endpoint if frozen.approved_threat_digest else None)
         and record.get("confirmedScope", job.project) == scope
-        and scope in grants
+        and manual_allowed(scope, sources)
         and (
             frozen.matches(job)
             if isinstance(job, Job)
@@ -190,7 +207,7 @@ async def enqueue(
     }
 
     settings = await project_catalog.find(db, project)
-    if not settings or scope not in manual_projects().get(project, set()):
+    if not settings or not manual_allowed(scope, settings.repositories):
         raise ProjectChanged
 
     def matching_run(record: Record) -> ScanRef:
@@ -304,8 +321,8 @@ async def enqueue(
         if saved:
             return matching_run(saved)
         # Recheck after GitHub I/O. A faster tab may even have finished by now.
-        if scope not in manual_projects().get(
-            project, set()
+        if not manual_allowed(
+            scope, settings.repositories
         ) or not await db.projects.find_one(
             {
                 "_id": settings.id,

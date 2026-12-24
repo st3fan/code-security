@@ -839,6 +839,123 @@ async def test_manual_run_boundary(
     assert await db.runs.count_documents({}) == 0
 
 
+@pytest.mark.parametrize(
+    ("policy", "primary", "context", "allowed"),
+    [
+        (
+            "st3fan/*,WebGoat/WebGoat,juice-shop/juice-shop",
+            "st3fan/new",
+            "WebGoat/WebGoat",
+            True,
+        ),
+        (
+            " ST3FAN/* , JUICE-SHOP/JUICE-SHOP ",
+            "st3fan/new",
+            "juice-shop/juice-shop",
+            True,
+        ),
+        ("st3fan/new,st3fan/docs", "st3fan/new", "st3fan/docs", True),
+        ("st3fan/*", "st3fan/new", "outside/docs", False),
+        ("st3fan/*", "st3fan-other/new", "st3fan/docs", False),
+        ("st3fan/*,WebGoat/WebGoat", "WebGoat/WebGoat-extra", "st3fan/docs", False),
+        ("st3fan/*,WebGoat/WebGoat", "WebGoat/Other", "st3fan/docs", False),
+        ("st3fan/new,st3fan/docs", "st3fan/new-extra", "st3fan/docs", False),
+        ("st3fan/ne*,st3fan/docs", "st3fan/new", "st3fan/docs", False),
+        ("st3fan/*/extra,outside/repo", "st3fan/new", "st3fan/docs", False),
+        ("*,outside/repo", "st3fan/new", "st3fan/docs", False),
+    ],
+)
+async def test_repository_policy_checks_all_sources_at_api_and_worker(
+    db: Database,
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    policy: str,
+    primary: str,
+    context: str,
+    allowed: bool,
+) -> None:
+    project = Project(
+        slug="new-project",
+        name="New project",
+        repositories=(
+            ProjectRepository(repository=primary, repository_id=19, branch="release"),
+            ProjectRepository(repository=context, repository_id=42, mode="context"),
+        ),
+        threat_model="Private context stays local",
+    )
+    await db.projects.insert_one(project_catalog.record(project))
+    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", policy)
+    monkeypatch.delenv("CODESEC_SHARE_THREAT_MODELS", raising=False)
+    await catalog.initialize(db)
+    provider = next(
+        p
+        for p in (await client.get("/v1/providers")).json()["providers"]
+        if p["name"] == "OpenAI"
+    )
+
+    async def read(name: str, revision: object, **kwargs: object) -> snapshot.Snapshot:
+        source = next(r for r in project.repositories if r.repository == name)
+        pin = snapshot.Pin(
+            repository=Repository(name=name, commit="a" * 40),
+            repository_id=source.repository_id,
+            tree="b" * 40,
+        )
+        return snapshot.Snapshot(
+            pin, (regular("policy.txt", b"fixture"),), branch="release"
+        )
+
+    monkeypatch.setattr(project_plan, "snapshot", read)
+    settings = next(
+        p
+        for p in (await client.get(SETTINGS)).json()["projects"]
+        if p["slug"] == project.slug
+    )
+    assert settings["enabled"] is allowed
+    option = next(
+        p for p in (await client.get("/v1/projects")).json() if p["id"] == project.slug
+    )["manual"]
+    assert option["enabled"] is allowed
+    headers = ORIGIN | {
+        "Idempotency-Key": str(uuid4()),
+        "If-Match": f'"{provider["revision"]}"',
+    }
+    body = {
+        "scope": "full",
+        "providerId": provider["id"],
+        "model": "gpt-6.2-sol",
+        "projectRevision": 1,
+        "confirmedScope": settings["manualPermission"],
+    }
+    path = f"/v1/projects/{project.slug}/runs"
+    response = await client.post(path, headers=headers, json=body)
+    assert response.status_code == (202 if allowed else 403), response.text
+    if not allowed:
+        assert await db.runs.count_documents({}) == 0
+        return
+
+    assert option["threatModel"] == "local"
+    ref = ScanRef(run_id=response.json()["runId"])
+    plan = await project_plan.load_plan(db, ref)
+    job = plan.combined_job()
+    assert await manual.approved(db, ref, job)
+    assert (await load_scan(db, ref)).state == "queued"
+    stale = await client.post(
+        path, headers=headers, json=body | {"confirmedScope": "new-project@" + "0" * 64}
+    )
+    assert stale.status_code == 412
+    sharing = await client.post(
+        path,
+        headers=headers | {"Idempotency-Key": str(uuid4())},
+        json=body | {"threatDestination": provider["endpoint"]},
+    )
+    assert sharing.status_code == 412
+    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", primary)
+    assert not await manual.approved(db, ref, job)  # Context is no longer approved.
+    assert not next(
+        p for p in (await client.get("/v1/projects")).json() if p["id"] == project.slug
+    )["manual"]["enabled"]
+
+
 async def test_catalog_isolates_histories_and_hides_saved_fixtures(
     db: Database, client: AsyncClient
 ) -> None:
