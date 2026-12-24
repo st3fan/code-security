@@ -172,6 +172,16 @@ nav .dash { color: #a9b1c2; }
 main { margin-left: var(--side); padding: 32px var(--pad) 64px; outline: none; overflow-wrap: anywhere; }
 nav:empty + main { margin: auto; max-width: 1040px; }
 main > * { max-width: 1220px; margin-inline: auto; }
+.breadcrumbs ol {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px;
+  list-style: none; padding: 0; margin: 0 0 14px; font-size: 13px; color: var(--muted);
+}
+.breadcrumbs li { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.breadcrumbs li + li::before {
+  content: ''; flex: none; width: 5px; height: 5px; border: solid #919bb0;
+  border-width: 1.5px 1.5px 0 0; transform: rotate(45deg);
+}
+.breadcrumbs a { padding-block: 3px; }
 .heading, main > h1 { margin-bottom: 26px; }
 .meta { color: var(--muted); font-size: 13px; margin-top: 9px; gap: 0; flex-wrap: wrap; row-gap: 9px; font-weight: 450; }
 .meta span { gap: 6px; line-height: 16px; min-width: 0; }

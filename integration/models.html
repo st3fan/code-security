@@ -136,7 +136,9 @@
   check(paths.every((url, i) => parsePath(url).run === ids[i]), 'reserved and legacy IDs round trip');
   check(parsePath(`${paths[0]}/chapters/05-dependencies`).section === '05-dependencies', 'chapter');
   check(!path && find('main h1').textContent === 'Projects', 'start on the project list without redirecting');
+  check(!find('.breadcrumbs'), 'no redundant trail on the homepage');
   await navigate('/projects/p');
+  check(find('.breadcrumbs [aria-current]').textContent === 'Project P', 'history identifies the project');
   check(path === '/projects/p' && find('nav a[href="/configuration/models"]') && find('main').textContent.includes('Awaiting first scan'), 'empty history');
   check(find('#debug-mode').hidden, 'debug is opt-in');
   check(modelLabel('kimi-k3') === 'Kimi K3' && modelLabel('gpt-6.2-sol') === 'GPT 6.2 Sol', 'labels');
@@ -297,7 +299,10 @@
   await turn();
   check(path === `${list}/OBS-003?severity=medium` && find('nav [aria-current]').search === '?severity=medium', 'filtered detail URL');
   check(['Repeatability', 'Prerequisite', 'Verify the export', 'example.txt:12'].every(s => find('main').textContent.includes(s)), 'detail and evidence');
-  find('main .row a').click();
+  check(find('.breadcrumbs [aria-current]').textContent === 'OBS-003' &&
+    [...document.querySelectorAll('.breadcrumbs a')].map(a => a.getAttribute('href')).join(' ') ===
+      `/ /projects/p/runs ${base} ${list}?severity=medium`, 'trail retains the project, exact run and filter');
+  find('.breadcrumbs a[href$="severity=medium"]').click();
   await turn();
   check(path === `${list}?severity=medium` && titles() === 'Item 3,Item 1', 'return to filter');
   find('main dd a[href$="/groups"]').click();
@@ -323,7 +328,7 @@
   find('details > a').click();
   await turn();
   check(path.endsWith('/OBS-001?severity=critical') && find('nav [aria-current]').search === '?severity=critical', 'Critical detail');
-  find('main .row a').click();
+  find('.breadcrumbs a[href$="severity=critical"]').click();
   await turn();
   check(titles() === 'Item 1' && counts() === '4,1,1,1,0,1', 'return to Critical filter');
   await navigate(list);
@@ -395,7 +400,7 @@
   find('tbody a').click();
   await turn();
   check(path === '/projects/p/runs/critical' && find('.heading'), 'open matching report');
-  find('.brand').click();
+  find('.breadcrumbs a[href="/"]').click();
   await turn();
   check(names() === 'Project P' && find('input[type=search]').value === 'DOCS', 'keep the view on return');
   find('.match-count button').click();

@@ -115,6 +115,18 @@ function reviewLink(section, ...children) {
   return link(section === 'summary' ? path : `${path}/${section}`, ...children);
 }
 
+function breadcrumbs(currentPage, ...parents) {
+  const links = [link('/', 'Projects')];
+  if (page.run) links.push(link(historyPath(page.slug), projects.selectedOptions[0].text));
+  const here = el('span', '', currentPage);
+  here.setAttribute('aria-current', 'page');
+  const items = [...links, ...parents, here].map(item => el('li', '', item));
+  const trail = el('div', 'breadcrumbs', el('ol', '', items));
+  trail.setAttribute('role', 'navigation');
+  trail.setAttribute('aria-label', 'Breadcrumb');
+  main.prepend(trail);
+}
+
 function configurationNav() {
   menu.hidden = false;
   if (!nav.childElementCount && projects.value) {
@@ -312,13 +324,17 @@ function renderReport(report, scan, usage, engine, projectScope, threatContext, 
   const filter = levels.includes(severity) ? `?severity=${severity}` : '';
   const currentSection = route === 'recommendations' ? 'observations' : route;
   const assessed = key => !progress.unassessed.includes(key);
+  let caption = 'Document not found';
 
   function section(heading, entries) {
     nav.append(el('h2', '', heading));
     for (const [key, name, suffix] of entries) {
       const prefix = chapters.includes(key) ? el('small', '', key.slice(0, 2)) : icon(key);
       const a = reviewLink(key, prefix, name, typeof suffix === 'number' ? el('b', '', suffix) : suffix);
-      if (key === currentSection && !filter) a.setAttribute('aria-current', 'page');
+      if (key === currentSection && !filter) {
+        a.setAttribute('aria-current', 'page');
+        caption = name;
+      }
       nav.append(a);
     }
   }
@@ -343,6 +359,14 @@ function renderReport(report, scan, usage, engine, projectScope, threatContext, 
   section('Records', [['progress', 'Progress'], ['groups', 'Groups'], ['register', 'Observation register'],
     ['reconciliation', 'Reconciliation'], ['validation', 'Validation']]);
   if (route === 'debug' && development) return;
+
+  const parents = route === 'summary' ? [] : [reviewLink('summary', 'Review')];
+  if (filter) caption = `${label(severity)} observations`;
+  if (currentSection === 'observations' && id) {
+    parents.push(reviewLink(`observations${filter}`, caption));
+    caption = byId.has(id) ? id : 'Observation not found';
+  }
+  breadcrumbs(caption, ...parents);
 
   const references = evidenceReferences(scan, register.source);
   const evidence = ids => evidenceList(references, ids);
@@ -397,8 +421,7 @@ function renderReport(report, scan, usage, engine, projectScope, threatContext, 
 
   function observationDetail({ observation: o, rating: r, rec, groupId, related, dependsOn, cwe }) {
     const entries = register.entries.filter(entry => o.registerIds.includes(entry.id));
-    const back = reviewLink(`observations${filter}`, filter ? `${label(severity)} observations` : 'All observations');
-    return [card(el('div', 'row', back, '/', o.id, chip(r.severity)),
+    return [card(chip(r.severity),
       title(inline(o.title)), cweLabel(cwe), prose(r.rationale), fields({ 'CWE mapping': cweMapping(cwe),
         Expected: prose(o.expected), Current: prose(o.current),
         Applicability: prose(o.applicability),
@@ -742,6 +765,7 @@ function renderReview({ scan, engine, report, execution, usage, projectScope, th
     const progress = reviewLink('progress', icon('progress'), 'Progress');
     if (!debug) progress.setAttribute('aria-current', 'page');
     nav.append(title('Review'), progress);
+    if (!debug) breadcrumbs('Progress');
   }
   configurationNav();
   if (development) {
@@ -749,6 +773,7 @@ function renderReview({ scan, engine, report, execution, usage, projectScope, th
     nav.append(title('DEBUG'), item);
     if (debug) {
       item.setAttribute('aria-current', 'page');
+      breadcrumbs('Raw scan details', reviewLink('summary', report ? 'Review' : 'Progress'));
       rawDetails(scan, execution, previous);
     }
   }
@@ -825,6 +850,7 @@ async function load(savedMessage) {
       } else {
         renderCatalog(main, icon);
       }
+      breadcrumbs(page.configuration === 'projects' ? 'Project settings' : 'Model settings');
       if (manual) {
         const runs = await get(`projects/${projects.value}/runs`).catch(() => null);
         if (request === generation && runs) runControls(runs.find(active));
@@ -852,6 +878,7 @@ async function load(savedMessage) {
           a.className = 'run';
           return a;
         }) : text('Awaiting first scan.')));
+        breadcrumbs(projects.selectedOptions[0].text);
         if (page.confirm) {
           if (pendingRun) navigate(`${runPath(selected, pendingRun)}/progress`, true);
           else if (manual) confirmRun();
