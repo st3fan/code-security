@@ -1,6 +1,8 @@
 """Offline checks at the SDK's HTTP boundary for catalog-backed inference."""
 
+import asyncio
 import json
+from collections.abc import AsyncIterator
 
 import httpx2
 import pytest
@@ -182,6 +184,51 @@ def completion(
     )
 
 
+def frame(**fields: object) -> bytes:
+    body = {
+        "id": "chatcmpl_test",
+        "created": 1797966000,
+        "object": "chat.completion.chunk",
+        "model": LOCAL.model,
+        **fields,
+    }
+    return f"data: {json.dumps(body, ensure_ascii=False)}\r\n\r\n".encode()
+
+
+def delta(reason: str | None = None, **fields: object) -> bytes:
+    return frame(choices=[{"index": 0, "delta": fields, "finish_reason": reason}])
+
+
+START = delta(role="assistant", reasoning_content="private reasoning")
+ANSWER = delta(content=DRAFT.model_dump_json())
+STOP = delta("stop")
+USAGE = frame(
+    choices=[],
+    usage={
+        "prompt_tokens": 17,
+        "completion_tokens": 9,
+        "total_tokens": 26,
+        "prompt_tokens_details": {"cached_tokens": 3, "cache_write_tokens": 2},
+        "completion_tokens_details": {"reasoning_tokens": 4},
+    },
+)
+DONE = b"data: [DONE]\n\n"
+
+
+def stream(*frames: bytes) -> httpx2.Response:
+    async def fragmented() -> AsyncIterator[bytes]:
+        yield b": keepalive\n\n"
+        for part in frames:
+            for byte in part:
+                yield bytes([byte])
+
+    return httpx2.Response(
+        200,
+        headers={"content-type": "text/event-stream; charset=utf-8"},
+        content=fragmented(),
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "selection", [KIMI, KIMI._replace(model="kimi-k3.1-pro"), LOCAL]
@@ -190,7 +237,12 @@ async def test_catalog_chat_uses_exact_model_native_schema_and_only_its_key(
     selection: ModelSelection,
 ) -> None:
     requests: list[httpx2.Request] = []
-    model = call(selection, requests, completion(selection.model))
+    reply = (
+        stream(START, ANSWER, STOP, USAGE, DONE)
+        if selection == LOCAL
+        else completion(selection.model)
+    )
+    model = call(selection, requests, reply)
     assert await model.infer(model.source, "Assess", AssessmentDraft) == DRAFT
     (request,) = requests
     endpoint = (
@@ -213,6 +265,195 @@ async def test_catalog_chat_uses_exact_model_native_schema_and_only_its_key(
     assert schema["schema"]["$defs"]["Identifier"]["enum"] == ["E1"]
     assert model.usage and model.usage.cache_write_tokens == 2
     assert (model.usage.estimate is not None) == (selection.provider == "kimi")
+    assert body["stream"] is (selection == LOCAL)
+    if selection == LOCAL:
+        assert body["stream_options"] == {"include_usage": True}
+        assert request.headers["accept-encoding"] == "identity"
+        assert (model.usage.prompt_tokens, model.usage.completion_tokens) == (17, 9)
+        assert (model.usage.cached_tokens, model.usage.reasoning_tokens) == (3, 4)
+        assert model.adapter.captures["response"].body == DRAFT.model_dump_json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "parts",
+    [
+        (START, ANSWER, STOP, USAGE),
+        (START, ANSWER, STOP, USAGE, b"data: [DONE]\n"),
+        (START, ANSWER, STOP, DONE),
+        (START, ANSWER, USAGE, DONE),
+        (START, STOP, USAGE, DONE),
+        (ANSWER, STOP, USAGE, DONE),
+        (delta(role="user"), ANSWER, STOP, USAGE, DONE),
+        (START, ANSWER, STOP, ANSWER, USAGE, DONE),
+        (START, ANSWER, STOP, USAGE, USAGE, DONE),
+        (START, ANSWER, STOP, USAGE, DONE, DONE),
+        (
+            START,
+            ANSWER,
+            STOP,
+            USAGE,
+            b'data: {"error":{"message":"secret-kimi"}}\n\n',
+            DONE,
+        ),
+        (START, ANSWER, STOP, USAGE, b"event: error\ndata: [DONE]\n\n"),
+        (START, ANSWER, b"data: {broken}\n\n", STOP, USAGE, DONE),
+        (START, ANSWER, frame(choices=[{"index": 1, "delta": {}}]), STOP, USAGE, DONE),
+        (
+            START,
+            ANSWER,
+            frame(choices=[{"index": 0, "delta": {}}, {}]),
+            STOP,
+            USAGE,
+            DONE,
+        ),
+        (START, ANSWER, STOP, frame(choices=[], usage={"prompt_tokens": 10}), DONE),
+    ],
+)
+async def test_invalid_stream_is_not_a_correction_or_a_partial_result(
+    parts: tuple[bytes, ...], caplog: pytest.LogCaptureFixture
+) -> None:
+    requests: list[httpx2.Request] = []
+    model = call(LOCAL, requests, stream(*parts))
+    with pytest.raises(ProviderFailure) as failure:
+        await model.infer(model.source, "Assess", AssessmentDraft)
+    assert len(requests) == 1 and "response" not in model.adapter.captures
+    if USAGE not in parts:
+        assert model.usage is None
+    assert "secret-" not in str(failure.value) + caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "end,problem",
+    [
+        (delta("length"), "token limit"),
+        (delta("content_filter"), "refused"),
+        (delta("stop", refusal="private refusal"), "refused"),
+        (delta("stop", tool_calls=[{}]), "final message"),
+        (delta("stop", function_call={}), "final message"),
+        (delta("stop", server_tool_calls=[{}]), "final message"),
+        (
+            STOP.replace(LOCAL.model.encode(), b"another-model"),
+            "Unexpected provider model",
+        ),
+    ],
+)
+async def test_stream_rejection_keeps_usage_without_publishing(
+    end: bytes, problem: str
+) -> None:
+    requests: list[httpx2.Request] = []
+    model = call(LOCAL, requests, stream(START, ANSWER, end, USAGE, DONE))
+    with pytest.raises(ProviderFailure, match=problem):
+        await model.infer(model.source, "Assess", AssessmentDraft)
+    assert model.usage and model.usage.completion_tokens == 9 and len(requests) == 1
+    assert "response" not in model.adapter.captures
+
+
+@pytest.mark.asyncio
+async def test_only_completed_streams_can_request_a_schema_correction() -> None:
+    requests: list[httpx2.Request] = []
+    model = call(LOCAL, requests, stream(START, delta(content="{"), STOP, USAGE, DONE))
+    with pytest.raises(RejectedOutput):
+        await model.infer(model.source, "Assess", AssessmentDraft)
+    assert (
+        model.usage and len(requests) == 1 and "response" not in model.adapter.captures
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text", ["secret-homelab", r"secr\u0065t-github", "<think>café</think>"]
+)
+async def test_stream_checks_assembled_content_and_preserves_literal_tags(
+    text: str,
+) -> None:
+    prefix = '{"strengths":[],"concerns":[],"limitations":[{"chapter":"05-dependencies","reason":"'
+    reply = stream(
+        START,
+        delta(content=prefix + text[:5]),
+        delta(content=text[5:] + '"}]}'),
+        STOP,
+        USAGE,
+        DONE,
+    )
+    model = call(LOCAL, [], reply)
+    if text.startswith("secr"):
+        with pytest.raises(ProviderFailure):
+            await model.infer(model.source, "Assess", AssessmentDraft)
+        assert "response" not in model.adapter.captures
+    else:
+        draft = await model.infer(model.source, "Assess", AssessmentDraft)
+        assert draft.limitations[0].reason == text
+        assert model.adapter.captures["response"].body == draft.model_dump_json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["disconnect", "cancel", "deadline"])
+async def test_interruption_closes_stream_even_after_valid_json(fault: str) -> None:
+    reading = asyncio.Event()
+    closed = asyncio.Event()
+
+    class Paused(httpx2.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield START + ANSWER + STOP + USAGE
+            reading.set()
+            if fault == "disconnect":
+                raise httpx2.ReadError("secret-homelab")
+            while True:
+                await asyncio.sleep(0.01)
+                yield b": keepalive\n\n"
+
+        async def aclose(self) -> None:
+            closed.set()
+
+    requests: list[httpx2.Request] = []
+    reply = httpx2.Response(
+        200, headers={"content-type": "text/event-stream"}, stream=Paused()
+    )
+    model = call(LOCAL, requests, reply)
+    if fault == "deadline":
+        model.adapter.read_timeout = 0.25
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(model.infer(model.source, "Assess", AssessmentDraft))
+        await reading.wait()
+        assert model.usage and model.usage.prompt_tokens == 17
+        if fault == "cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.raises(
+                ProviderFailure,
+                match="timed out" if fault == "deadline" else "interrupted",
+            ):
+                await task
+    assert (
+        closed.is_set()
+        and len(requests) == 1
+        and "response" not in model.adapter.captures
+    )
+
+
+@pytest.mark.asyncio
+async def test_stream_respects_wire_and_token_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    oversized = frame(
+        choices=[],
+        usage={"prompt_tokens": 17, "completion_tokens": 1025, "total_tokens": 1042},
+    )
+    model = call(LOCAL, [], stream(START, ANSWER, STOP, oversized, DONE))
+    with pytest.raises(ProviderFailure, match="token limit"):
+        await model.infer(model.source, "Assess", AssessmentDraft)
+    assert model.usage and model.usage.completion_tokens == 1025
+    for limit in ("MAX_EVENT_BYTES", "MAX_STREAM_BYTES"):
+        with monkeypatch.context() as context:
+            context.setattr(f"codesec.homelab.{limit}", len(ANSWER) // 2)
+            model = call(LOCAL, [], stream(START, ANSWER, STOP, USAGE, DONE))
+            with pytest.raises(ProviderFailure, match="stream"):
+                await model.infer(model.source, "Assess", AssessmentDraft)
+            assert not model.usage and "response" not in model.adapter.captures
 
 
 @pytest.mark.asyncio

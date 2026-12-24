@@ -94,6 +94,10 @@ To edit the catalog, start the reader with `CODESEC_EDIT_MODELS=1` on a trusted 
 
 For dynamic providers, open **Discover models** or select the provider in **New run**. Discovery needs Temporal and the manual worker below, with either editing or manual runs enabled on the API. The worker sends no repository data. **Refresh** replaces the list. The server rechecks availability on confirmation. Discovery does not guarantee strict JSON output support. Kimi and Homelab use Chat Completions with a strict JSON schema. Homelab costs are unknown. Kimi estimates need cache read and write counts.
 
+Homelab streams replies to the worker so long generations can keep the proxy connection active. A long wait before the first event or between events can still cause HTTP 524. The total request deadline stays at 300 seconds. The worker accepts up to 4 MiB per event and 32 MiB per stream, including reasoning and framing.
+
+The worker requires one assistant answer from the selected model, a normal stop, token usage and `[DONE]`. It validates the final JSON before returning it. An interrupted stream fails the attempt without a retry or fallback. The worker keeps any usage it received and leaves missing usage unknown. For Homelab, DEBUG captures only the validated response JSON, never the stream or reasoning.
+
 Saving a provider does not authorize a new destination. Only [approved provider, endpoint and token variable combinations](backend/codesec/domain.py) with a supported adapter can run. Anthropic records and unsupported models remain visible but unavailable. No key or endpoint fallback occurs.
 
 ### Queue a one-off review during development

@@ -1054,22 +1054,25 @@ async def test_gateway_incomplete_keeps_attempts(
     assert SOL_SECRET not in result.model_dump_json()
 
 
+@pytest.mark.parametrize("interrupted", [False, True])
 async def test_discovered_selection_is_checked_then_frozen(
-    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, interrupted: bool
 ) -> None:
     await catalog.initialize(db)
     monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", JOB.project)
     monkeypatch.setitem(CATALOG, JOB.project, PIN)
     monkeypatch.delitem(HOSTED, JOB.project)
     monkeypatch.setitem(app.dependency_overrides, database, lambda: db)
+    monkeypatch.setenv("CODESEC_DEVELOPMENT", "1")
     monkeypatch.setenv("LLM_API_KEY_HOMELAB", "local-simulated-key")
     model = "Local/Model-3.1-Q4"
     available = [model, model, "local/model-3.1-q4"]
     discoveries = 0
+    calls = 0
     answers = iter(provider.outputs)
 
     def respond(request: httpx2.Request) -> httpx2.Response:
-        nonlocal discoveries
+        nonlocal discoveries, calls
         assert request.headers["authorization"] == "Bearer local-simulated-key"
         if request.method == "GET":
             discoveries += 1
@@ -1082,30 +1085,32 @@ async def test_discovered_selection_is_checked_then_frozen(
                 json={"data": [{"id": item, "object": "model"} for item in available]},
             )
         assert str(request.url) == "https://omlx.sateh.cloud/v1/chat/completions"
-        assert json.loads(request.content)["model"] == model
+        body = json.loads(request.content)
+        assert body["model"] == model and body["stream"] is True
+        assert body["stream_options"]["include_usage"] is True
+        calls += 1
+        chunk = {
+            "id": "chatcmpl_1",
+            "created": 1,
+            "object": "chat.completion.chunk",
+            "model": model,
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "delta": {
+                        "role": "assistant",
+                        "content": json.dumps(next(answers)),
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 42, "completion_tokens": 5, "total_tokens": 47},
+        }
+        end = "" if interrupted else "data: [DONE]\n\n"
         return httpx2.Response(
             200,
-            json={
-                "id": "chatcmpl_1",
-                "created": 1,
-                "object": "chat.completion",
-                "model": model,
-                "choices": [
-                    {
-                        "index": 0,
-                        "finish_reason": "stop",
-                        "message": {
-                            "role": "assistant",
-                            "content": json.dumps(next(answers)),
-                        },
-                    }
-                ],
-                "usage": {
-                    "prompt_tokens": 42,
-                    "completion_tokens": 5,
-                    "total_tokens": 47,
-                },
-            },
+            headers={"content-type": "text/event-stream"},
+            content=f"data: {json.dumps(chunk)}\n\n{end}",
         )
 
     def latest(request: httpx2.Request) -> httpx2.Response:
@@ -1159,9 +1164,22 @@ async def test_discovered_selection_is_checked_then_frozen(
         ).json() == accepted.json()
         await dispatch(client, db, manual_queue(db))
         async with asyncio.timeout(30):
-            await client.get_workflow_handle(f"review:{scan.run_id}").result()
+            handle = client.get_workflow_handle(f"review:{scan.run_id}")
+            if interrupted:
+                with pytest.raises(WorkflowFailureError):
+                    await handle.result()
+                state = await execution(db, scan.ref)
+                assert state and state.completed == 0 and calls == 1
+                (attempt,) = state.attempts
+                assert attempt.usage and attempt.usage.completion_tokens == 5
+                assert attempt.rejection is None
+                failed = await load_scan(db, scan.ref)
+                assert failed.state == "failed" and not failed.documents
+                assert await db.debug_captures.distinct("_id.part") == ["prompt"]
+                return
+            await handle.result()
         detail = (await http.get(accepted.headers["Location"])).json()
-        assert len(detail["report"]) == 15
+        assert len(detail["report"]) == 15 and calls == 5
         assert detail["scan"]["request"]["config"]["model"] == model
         assert "local-simulated-key" not in json.dumps(detail)
         assert discoveries == 4
