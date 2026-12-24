@@ -1,6 +1,7 @@
 """One SDK dispatch per reserved attempt, with provider-specific wire checks."""
 
 import json
+import logging
 import os
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterable
@@ -184,7 +185,15 @@ class ProviderCall(ABC):
         output: type[T],
         *,
         selected: ModelSelection,
+        private: bool = False,
     ) -> T:
+        if private and logging.getLogger("openai._base_client").isEnabledFor(
+            logging.DEBUG
+        ):
+            raise ProviderFailure(
+                "Disable provider SDK debug logging before sharing private context"
+            )
+        record = not private and development()
         key = self.check_configuration(selected)
         sensitive = secrets()
         if any(s in data or s in task or s in self.selection.model for s in sensitive):
@@ -221,7 +230,7 @@ class ProviderCall(ABC):
             ):
                 failure = "Provider input budget exceeded"
                 raise ProviderFailure()
-            if development():
+            if record:
                 self.captures["prompt"] = capture(request.content, sensitive)
             sent = True
 
@@ -261,7 +270,7 @@ class ProviderCall(ABC):
             raw = await response.aread()
             if any(s.encode() in raw for s in sensitive):
                 raise ProviderFailure()
-            if development():
+            if record:
                 self.captures["response"] = capture(raw, sensitive)
             problem = (
                 self.check_response(response, output.__name__) or self.usage_problem()
@@ -301,7 +310,7 @@ class ProviderCall(ABC):
                 if self.stream:
                     if not self.stream.complete:
                         raise ProviderFailure()
-                    if development():
+                    if record:
                         self.captures["response"] = capture(encoded.encode(), sensitive)
                 return result.output
         except RejectedOutput:

@@ -268,7 +268,25 @@ function scopeCard(projectScope, coverage = [], evidence, cited) {
     }));
 }
 
-function renderReport(report, scan, usage, engine, projectScope) {
+function threatCard(scan, context, assumptions, observationId) {
+  if (!context) return null;
+  const links = (assumptions?.links ?? []).filter(link => !observationId || link.observationId === observationId);
+  if (observationId && !links.length) return null;
+  const message = {
+    absent: 'No threat model was configured.',
+    withheld: 'Kept local. This review did not use the threat model.',
+    authorized: active(scan) ? 'Sharing approved for this run. No request yet.' : 'Sharing was approved, but the review did not send the threat model.',
+    uncertain: active(scan) ? 'Waiting for the private assessment.' : 'The provider may have received the threat model. No assessment was saved.',
+    included: links.length ? 'The review used these assumptions to assess impact and priority. Only repository evidence supports factual claims.' :
+      'The review included the threat model. No assumptions were linked to observations.',
+  };
+  const effects = { 'higher-impact': 'Potentially higher impact', 'lower-impact': 'Potentially lower impact', uncertain: 'Impact uncertain' };
+  return card(title(`Threat model · Project revision ${context.revision}`), text(message[context.status]),
+    links.map(item => el('div', 'row', observationId ? null : scan.finishedAt && scan.state === 'complete' ? observationLink(item.observationId) : item.observationId,
+      `Section ${item.section} · ${effects[item.effect]}`)));
+}
+
+function renderReport(report, scan, usage, engine, projectScope, threatContext, assumptions) {
   const docs = Object.fromEntries(report.map(doc => [doc.ref.key, doc.content]));
   const { '09-executive-summary': summary, '00-progress': progress, '08-recommendations': backlog,
     '10-groups': groups, '11-observation-index': index, 'observation-register': register,
@@ -335,6 +353,7 @@ function renderReport(report, scan, usage, engine, projectScope) {
         'Deployment dependent': o.deploymentDependent == null ? 'Unknown' : o.deploymentDependent ? 'Yes' : 'No',
         Mitigations: narratives(o.mitigations), Limitations: narratives(o.limitations),
         Recommendation: prose(o.recommendation), Verification: prose(o.verification) })),
+      threatCard(scan, threatContext, assumptions, o.id),
       card(title('Evidence'), evidence(entries.flatMap(e => e.evidenceIds)), fields({
         Chapters: [...new Set(entries.flatMap(e => e.chapters))].map(chapterLink),
         Register: o.registerIds.map(key => link('#register', key)),
@@ -371,7 +390,7 @@ function renderReport(report, scan, usage, engine, projectScope) {
         const cited = new Set(chapters.flatMap(key => docs[key].evidenceIds));
         // The scope card already lists inventory gaps. Keep additional assessment gaps here.
         const inventory = new Set(source.coverage ? source.missing : []);
-        return [scopeCard(projectScope, source.coverage, evidence, cited), costCard(scan, usage), card(
+        return [threatCard(scan, threatContext, assumptions), scopeCard(projectScope, source.coverage, evidence, cited), costCard(scan, usage), card(
           title(`Coverage: ${chapters.length - progress.unassessed.length} of ${chapters.length} chapters assessed`),
           progress.missing.filter(gap => !inventory.has(gap)).map(text),
           fields({ 'Next step': progress.nextStep }), chapters.map(key => el('div', 'check', chapterLink(key),
@@ -413,7 +432,12 @@ dialog.oncancel = event => { if (cancelRun.disabled) event.preventDefault(); };
 dialog.onclose = () => { if (!dialog.open) picker.replaceChildren(); };
 newRun.onclick = () => {
   toggleMenu(false);
-  const { projectRevision, repositories, confirmedScope } = manual;
+  const { projectRevision, repositories, confirmedScope, threatModel } = manual;
+  const threat = document.querySelector('#run-threat');
+  threat.hidden = true;
+  const consent = el('input', '');
+  consent.type = 'checkbox';
+  consent.autocomplete = 'off';
   const enabled = manual.enabled && !!repositories?.length;
   const name = projects.selectedOptions[0].text;
   document.querySelector('#run-title').textContent = enabled ? 'Start a full review?' : 'Manual runs unavailable';
@@ -424,7 +448,7 @@ newRun.onclick = () => {
     engines.disabled = picker.disabled = false;
     engines.querySelector('[checked]').checked = true;
     details.replaceChildren(el('div', 'spread', el('strong', '', name), el('span', 'model-status', `Revision ${projectRevision}`)),
-      repositoryList(repositories), el('p', 'model-status', 'Use the latest commit on each branch. Context provides background only. The threat model stays local.'));
+      repositoryList(repositories), el('p', 'model-status', 'Use the latest commit on each branch. Context provides background only.'));
   } else {
     details.replaceChildren(text(manual.enabled ? 'Restart the API and worker with the project update before confirming this run.' :
       manual.problem ?? `Manual runs are off for ${name}. Enable this project on the development server and worker to start a review.`));
@@ -440,16 +464,26 @@ newRun.onclick = () => {
   if (!enabled) return;
   let selection;
   modelPicker(picker, (provider, model) => {
+    consent.checked = false;
+    threat.hidden = !model;
     queueRun.disabled = runNotice.hidden = !model;
     if (!model) return;
-    selection = { providerId: provider.id, revision: provider.revision, model };
+    selection = { providerId: provider.id, revision: provider.revision, model, endpoint: provider.endpoint };
+    if (threatModel === 'optional') {
+      threat.replaceChildren(el('label', '', consent, el('span', '', 'Share the private threat model for this run',
+        el('small', '', `Send the full text from project revision ${projectRevision} to ${provider.name} (${provider.endpoint}) using `,
+          el('code', '', model), '. Adds one request if there are observations to assess.'))));
+    } else {
+      threat.replaceChildren(el('p', 'model-status', threatModel === 'absent' ? 'No threat model configured.' : 'The threat model stays local.'));
+    }
     document.querySelector('#run-provider').replaceChildren(el('strong', '', provider.name),
       ` (${provider.endpoint}) using ${modelLabel(model)} (`, el('code', '', model), ')');
   });
   const key = crypto.randomUUID();
   queueRun.onclick = async () => {
-    engines.disabled = picker.disabled = cancelRun.disabled = queueRun.disabled = true;
-    const { providerId, revision, model } = selection;
+    consent.disabled = engines.disabled = picker.disabled = cancelRun.disabled = queueRun.disabled = true;
+    const { providerId, revision, model, endpoint } = selection;
+    const threatDestination = threatModel === 'optional' && consent.checked ? endpoint : undefined;
     const engine = engines.querySelector(':checked').value;
     queueRun.textContent = 'Preparing…';
     runStatus.hidden = false;
@@ -457,7 +491,7 @@ newRun.onclick = () => {
     try {
       const response = await fetch(`/v1/projects/${projects.value}/runs`, {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key, 'If-Match': `"${revision}"` },
-        body: JSON.stringify({ scope: 'full', engine, providerId, model, projectRevision, confirmedScope }),
+        body: JSON.stringify({ scope: 'full', engine, providerId, model, projectRevision, confirmedScope, threatDestination }),
         signal: AbortSignal.timeout(15000 + 60000 * repositories.length),
       });
       const body = await response.json();
@@ -538,13 +572,15 @@ function rawDetails(scan, execution, previous) {
     if (!stages.has(stage)) stages.set(stage, []);
     const group = stages.get(stage);
     const tokens = usage ? ` · ${(usage.prompt_tokens + usage.completion_tokens).toLocaleString()} tokens` : '';
-    const accepted = stages.size <= execution.completed && attempts[slot + 1]?.stage !== stage;
+    const accepted = stage === 'assumptions' ? !!execution.assumptions :
+      stages.size - Number(stages.has('assumptions')) <= execution.completed && attempts[slot + 1]?.stage !== stage;
     let state = active(scan) && slot === attempts.length - 1 ? 'Pending' : 'Incomplete';
     if (rejection) state = `Rejected: ${rejection}`;
     else if (accepted) state = 'Accepted';
     const id = `calls/${stage}/${slot}`;
     group.push(section(id, `Attempt ${group.length + 1}`, state + tokens,
-      part(slot, 'prompt', 'Prompt'), part(slot, 'response', 'Raw response'), more(`debug/${id}`, 'Link to attempt')));
+      stage === 'assumptions' ? text('Private request and response are never captured.') :
+        [part(slot, 'prompt', 'Prompt'), part(slot, 'response', 'Raw response')], more(`debug/${id}`, 'Link to attempt')));
   });
   root.append(body('scan', 'Scan metadata', () => scan),
     section('documents', 'Review documents', docs.length, docs.length ? docs : text('No saved documents yet.')),
@@ -558,7 +594,7 @@ function progressMessage(scan, execution, status) {
   if (execution?.problem === 'Provider returned HTTP 524') {
     const stages = {
       read: 'reading', assess: 'assessment', observe: 'observation', classify: 'classification',
-      consolidate: 'consolidation', report: 'report generation',
+      consolidate: 'consolidation', report: 'report generation', assumptions: 'private assessment',
     };
     const stage = stages[execution.attempts.at(-1)?.stage];
     const { provider } = scan.request.config;
@@ -575,7 +611,7 @@ function progressMessage(scan, execution, status) {
   return [title(message[status]), execution?.problem && text(execution.problem)];
 }
 
-function renderReview({ scan, engine, report, execution, usage, projectScope }) {
+function renderReview({ scan, engine, report, execution, usage, projectScope, threatContext }) {
   const status = scanStatus(scan, report);
   const previous = main.querySelector('.raw');
   const debug = development && location.hash.split('/')[0] === '#debug';
@@ -598,13 +634,13 @@ function renderReview({ scan, engine, report, execution, usage, projectScope }) 
     download.download = `${scan.runId}.json`;
     download.className = 'button';
     heading.append(download);
-    renderReport(report, scan, usage, engine, projectScope);
+    renderReport(report, scan, usage, engine, projectScope, threatContext, execution?.assumptions);
   } else if (!debug) {
     main.append(el('div', 'stack', card(progressMessage(scan, execution, status),
       scan.state === 'queued' && manual ? text('If the run stays queued, check Temporal and the review worker.') : null,
       text(`Run ${scan.runId} · ${scan.documents.length} saved records`),
       active(scan) ? text('Checking for updates every 5 seconds.') : more('history', 'Run history')),
-      scopeCard(projectScope), costCard(scan, usage)));
+      threatCard(scan, threatContext, execution?.assumptions), scopeCard(projectScope), costCard(scan, usage)));
   }
   if (!report) {
     const progress = link('#progress', icon('progress'), 'Progress');

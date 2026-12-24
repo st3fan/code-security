@@ -70,6 +70,12 @@ def manual_projects() -> dict[str, set[str]]:
     return projects
 
 
+def sharing_allowed(scope: str) -> bool:
+    return scope in {
+        s.strip() for s in os.getenv("CODESEC_SHARE_THREAT_MODELS", "").split(",")
+    }
+
+
 async def approved(db: Database, ref: ScanRef, job: Job | ProjectJob) -> bool:
     grants = manual_projects().get(job.project)
     if not grants:
@@ -113,6 +119,8 @@ async def approved(db: Database, ref: ScanRef, job: Job | ProjectJob) -> bool:
         and frozen.provider_revision == record["revision"]
         and frozen.engine.pin.id == record["engine"]
         and frozen.selection.model == record["model"]
+        and record.get("threatDestination")
+        == (frozen.target.endpoint if frozen.approved_threat_digest else None)
         and record.get("confirmedScope", job.project) == scope
         and scope in grants
         and (
@@ -134,6 +142,7 @@ async def enqueue(
     project_revision: int,
     *,
     confirmed_scope: str | None = None,
+    threat_destination: str | None = None,
 ) -> ScanRef:
     """Concurrent confirmations share one run, including after a lost response."""
     scope = confirmed_scope or project
@@ -142,6 +151,7 @@ async def enqueue(
         "providerId": provider_id,
         "revision": revision,
         "model": model,
+        "threatDestination": threat_destination,
     }
 
     settings = await project_catalog.find(db, project)
@@ -174,6 +184,13 @@ async def enqueue(
     provider = await catalog.current(db, provider_id, revision)
     if provider.problem:
         raise ProviderFailure(provider.problem)
+    if threat_destination is not None and (
+        not settings.threat_model
+        or confirmed_scope is None
+        or not sharing_allowed(scope)
+        or threat_destination != provider.endpoint
+    ):
+        raise ProjectChanged
     if not supported_model(provider.name.lower(), model):
         raise catalog.CatalogChanged
     models = (
@@ -201,7 +218,12 @@ async def enqueue(
     if not running and not (previous and previous.get("held")):
         try:
             prepared = await prepare(
-                settings, settings.repositories, ENGINES[engine], provider, model
+                settings,
+                settings.repositories,
+                ENGINES[engine],
+                provider,
+                model,
+                share_threat=threat_destination is not None,
             )
         except ValueError:
             raise PreparationError from None
@@ -262,8 +284,11 @@ async def enqueue(
             assert prepared is not None
             ref = ScanRef(run_id=f"{project}-{uuid4().hex}")
             await save_plan(db, ref, prepared, settings, session)
-            job = prepared.job if scope == project else prepared.plan.combined_job()
-            assert job is not None
+            job = (
+                prepared.job
+                if scope == project and prepared.job
+                else prepared.plan.combined_job()
+            )
             scan = Scan(
                 run_id=ref.run_id,
                 request=job.plan.request,

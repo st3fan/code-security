@@ -94,10 +94,15 @@ class ProjectPlan(ScanValue):
     selection: ModelSelection
     target: ProviderTarget
     threat_ref: InstanceOf[ObjectId] | None
+    approved_threat_digest: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda v: v is None
+    )
     repositories: tuple[RepositoryPlan, ...]
 
     @model_validator(mode="after")
     def check_scope(self) -> Self:
+        if self.approved_threat_digest and not self.threat_ref:
+            raise ValueError("Missing approved threat model reference")
         ids = [r.source.repository_id for r in self.repositories]
         if ids != sorted(set(ids)) or not any(
             r.source.mode == "scan" for r in self.repositories
@@ -131,7 +136,7 @@ class ProjectPlan(ScanValue):
         )
 
     def matches(self, job: Job) -> bool:
-        if len(self.repositories) != 1:
+        if len(self.repositories) != 1 or self.approved_threat_digest:
             return False
         (repo,) = self.repositories
         return (
@@ -153,6 +158,30 @@ class Prepared:
     job: Job | None
 
 
+def threat_digest(ref: ObjectId, markdown: str) -> str:
+    return sha256(ref.binary + markdown.encode()).hexdigest()
+
+
+async def approved_markdown(db: Database, ref: ScanRef, plan: ProjectPlan) -> str:
+    if plan.threat_ref and plan.approved_threat_digest:
+        row = await db.project_contexts.find_one(
+            {
+                "_id": plan.threat_ref,
+                "storageVersion": _VERSION,
+                "runId": ref.run_id,
+                "projectId": plan.project_id,
+                "projectRevision": plan.project_revision,
+            }
+        )
+        text = row.get("threatModel") if row else None
+        if (
+            isinstance(text, str)
+            and threat_digest(plan.threat_ref, text) == plan.approved_threat_digest
+        ):
+            return text
+    raise ValueError("Approved threat model unavailable")
+
+
 async def prepare(
     project: SavedProject,
     allowed: tuple[ProjectRepository, ...],
@@ -160,11 +189,18 @@ async def prepare(
     provider: SavedProvider,
     model: str,
     *,
+    share_threat: bool = False,
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> Prepared:
     """Check the entire trusted scope before the first read, including context."""
     if project.archived or set(project.repositories) != set(allowed):
         raise ProjectChanged
+    threat_ref = ObjectId() if project.threat_model else None
+    digest = None
+    if share_threat:
+        if not threat_ref or not project.threat_model:
+            raise ProjectChanged
+        digest = threat_digest(threat_ref, project.threat_model)
     selection = supported_model(provider.name.lower(), model)
     if not selection or provider.problem:
         raise ValueError("Unapproved model selection")
@@ -204,8 +240,10 @@ async def prepare(
                 problem=None if usable else "no-source",
             )
         )
+        # Only the combined job binds consent to its request digest.
         if (
-            len(project.repositories) == 1
+            not share_threat
+            and len(project.repositories) == 1
             and usable
             and not source.branch
             and source.rules.empty()
@@ -230,7 +268,8 @@ async def prepare(
         provider_revision=provider.revision,
         selection=selection,
         target=provider.target,
-        threat_ref=ObjectId() if project.threat_model else None,
+        threat_ref=threat_ref,
+        approved_threat_digest=digest,
         repositories=tuple(repositories),
     )
     return Prepared(plan, tuple(manifests), job)

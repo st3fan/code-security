@@ -10,6 +10,7 @@ x-app: &app
     CODESEC_MONGO_URI: mongodb://mongo:27017/?replicaSet=rs0&directConnection=true
     CODESEC_TEMPORAL_ADDRESS: temporal:7233
     CODESEC_MANUAL_PROJECTS: ${CODESEC_MANUAL_PROJECTS:-}
+    CODESEC_SHARE_THREAT_MODELS: ${CODESEC_SHARE_THREAT_MODELS:-}
 
 services:
   api:
