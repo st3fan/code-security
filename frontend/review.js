@@ -1,4 +1,4 @@
-import { coverageGaps, el, evidenceList, evidenceReferences, inline, prose, repositoryProblems, scanStatus } from './content.js';
+import { coverageGaps, cweLabel, cweMapping, el, evidenceList, evidenceReferences, inline, prose, repositoryProblems, scanStatus } from './content.js';
 import { modelLabel, modelPicker, renderCatalog } from './models.js';
 import { renderProjects, repositoryList } from './projects.js';
 import { historyPath, parsePath, projectPath, runPath } from './routes.js';
@@ -95,7 +95,7 @@ document.addEventListener('keydown', event => {
 });
 matchMedia('(max-width: 760px)').onchange = () => toggleMenu(false);
 
-const label = value => value[0].toUpperCase() + value.slice(1).replaceAll('-', ' ');
+const label = value => value === 'cwe' ? 'CWE mapping' : value[0].toUpperCase() + value.slice(1).replaceAll('-', ' ');
 const title = text => el('h2', '', text);
 const text = value => el('p', '', value);
 const card = (...content) => el('section', 'card', ...content);
@@ -346,10 +346,10 @@ function renderReport(report, scan, usage, engine, projectScope, threatContext, 
   const references = evidenceReferences(scan, register.source);
   const evidence = ids => evidenceList(references, ids);
 
-  function action({ observation, rating }) {
+  function action({ observation, rating, cwe }) {
     return el('article', 'action', el('div', 'row', observationLink(observation.id), chip(rating.severity)),
       el('h3', '', reviewLink(`observations/${observation.id}`, inline(observation.title), icon('arrow'))),
-      prose(observation.recommendation, 4));
+      cweLabel(cwe), prose(observation.recommendation, 4));
   }
 
   function overview() {
@@ -377,9 +377,9 @@ function renderReport(report, scan, usage, engine, projectScope, threatContext, 
       el('div', 'row', more('summary', 'Executive summary'), more('progress', 'View coverage')));
     const items = severity ? ordered.filter(item => item.rating.severity === severity) : ordered;
     if (!items.length) return card(title(heading), text(`No ${severity} observations in this review.`), all);
-    const rows = items.map(({ observation: o, rating: r, rec, groupId }) =>
-      el('details', '', el('summary', '', inline(o.title), chip(r.severity), icon('down')),
-        fields({ Observation: prose(o.current), 'Recommended next step': prose(rec.nextStep),
+    const rows = items.map(({ observation: o, rating: r, rec, groupId, cwe }) =>
+      el('details', '', el('summary', '', el('span', 'observation-title', inline(o.title), cweLabel(cwe)), chip(r.severity), icon('down')),
+        fields({ Observation: prose(o.current), 'CWE mapping': cweMapping(cwe), 'Recommended next step': prose(rec.nextStep),
           Group: groupId && reviewLink('groups', groupId) }),
         more(`observations/${o.id}${filter}`, `View ${o.id} and evidence`)));
     if (rows.length <= 3) rows[0].open = true;
@@ -394,11 +394,12 @@ function renderReport(report, scan, usage, engine, projectScope, threatContext, 
         el('div', '', `${r.source} ${label(r.kind)} ${r.target}: `, prose(r.rationale))))];
   }
 
-  function observationDetail({ observation: o, rating: r, rec, groupId, related, dependsOn }) {
+  function observationDetail({ observation: o, rating: r, rec, groupId, related, dependsOn, cwe }) {
     const entries = register.entries.filter(entry => o.registerIds.includes(entry.id));
     const back = reviewLink(`observations${filter}`, filter ? `${label(severity)} observations` : 'All observations');
     return [card(el('div', 'row', back, '/', o.id, chip(r.severity)),
-      title(inline(o.title)), prose(r.rationale), fields({ Expected: prose(o.expected), Current: prose(o.current),
+      title(inline(o.title)), cweLabel(cwe), prose(r.rationale), fields({ 'CWE mapping': cweMapping(cwe),
+        Expected: prose(o.expected), Current: prose(o.current),
         Applicability: prose(o.applicability),
         'Deployment dependent': o.deploymentDependent == null ? 'Unknown' : o.deploymentDependent ? 'Yes' : 'No',
         Mitigations: narratives(o.mitigations), Limitations: narratives(o.limitations),
@@ -487,7 +488,7 @@ function confirmRun() {
   toggleMenu(false);
   const confirmation = page;
   const slug = confirmation.slug;
-  const { projectRevision, repositories, confirmedScope, threatModel } = manual;
+  const { projectRevision, repositories, confirmedScope, threatModel, cweVersion } = manual;
   const threat = document.querySelector('#run-threat');
   threat.hidden = true;
   const consent = el('input', '');
@@ -504,6 +505,8 @@ function confirmRun() {
     engines.querySelector('[checked]').checked = true;
     details.replaceChildren(el('div', 'spread', el('strong', '', name), el('span', 'model-status', `Revision ${projectRevision}`)),
       repositoryList(repositories), el('p', 'model-status', 'Use the latest commit on each branch. Context provides background only.'));
+    if (cweVersion) details.append(el('p', 'model-status',
+      `CWE mapping (catalog ${cweVersion}) adds up to two calls per distinct observation to the selected model. The catalog is local. No data goes to MITRE.`));
   } else {
     details.replaceChildren(text(manual.enabled ? 'Restart the API and worker with the project update before confirming this run.' :
       manual.problem ?? `Manual runs are off for ${name}. Enable this project on the development server and worker to start a review.`));
@@ -546,7 +549,8 @@ function confirmRun() {
     try {
       const response = await fetch(`/v1/projects/${slug}/runs`, {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key, 'If-Match': `"${revision}"` },
-        body: JSON.stringify({ scope: 'full', engine, providerId, model, projectRevision, confirmedScope, threatDestination }),
+        body: JSON.stringify({ scope: 'full', engine, providerId, model, projectRevision, confirmedScope, threatDestination,
+          cweVersion }),
         signal: AbortSignal.timeout(15000 + 60000 * repositories.length),
       });
       const body = await response.json();
@@ -685,7 +689,7 @@ function progressMessage(scan, execution, status) {
   if (execution?.problem === 'Provider returned HTTP 524') {
     const stages = {
       read: 'reading', assess: 'assessment', observe: 'observation', classify: 'classification',
-      consolidate: 'consolidation', report: 'report generation', assumptions: 'private assessment',
+      consolidate: 'consolidation', report: 'report generation', assumptions: 'private assessment', cwe: 'CWE mapping',
     };
     const stage = stages[execution.attempts.at(-1)?.stage];
     const { provider } = scan.request.config;

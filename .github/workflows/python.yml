@@ -25,7 +25,7 @@ jobs:
       - run: uv run --locked pytest
       - name: Check offline browser fixtures
         run: |
-          for fixture in markdown models; do
+          for fixture in markdown models cwe; do
             google-chrome --headless --allow-file-access-from-files --virtual-time-budget=2000 --dump-dom \
               "file://$PWD/integration/$fixture.html" | grep -F '<title>Passed</title>'
           done

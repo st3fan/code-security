@@ -182,6 +182,16 @@ If a run stays queued, check Temporal and start or restart the matching manual w
 
 The [project planner](../backend/codesec/project_plan.py) stores the project revision, engine, destination and repository settings in `project_plans` under the run ID. Each repository has its own branch, GitHub ID, commit, tree and inventory digest or an explicit preparation problem. `project_inventories` separates paths by run and repository ID and stores no source text. A retry rechecks public access, identity and inventory at the original commit, even after the branch moves.
 
+### Read an observation’s CWE mapping
+
+New reviews queued from the reader show the CWE ID and official name under the observation title. Expand the row for the reason, catalog version and a link to the definition on MITRE. The reader uses the saved report. Only following the link contacts MITRE.
+
+**No applicable CWE** means the observation describes an improvement such as a missing regression test without establishing a weakness. **Insufficient evidence** means the agent could not justify a mapping. **CWE unavailable** means classification did not finish, for example because the worker lacked the approved catalog or the run had no spare requests. Older reports have no CWE line. None of these outcomes changes the severity or priority.
+
+Both review engines consolidate duplicates first. A separate Temporal child workflow handles each distinct observation in sequence. Its agent receives that observation, its cited excerpts and up to six definitions from the [embedded catalog](cwe-catalog.md). It can refine the search once. **Each observation adds up to two calls to the selected model**, shown under **CWE mapping** in usage. Development runs have no overall spending cap. Capped plans reserve the last request for reporting. If a worker loses a response, it keeps the reservation and does not resend the call.
+
+The confirmation sends `manual.cweVersion` as `cweVersion` in the run request. Older clients and command-line plans that omit it do not authorize extra calls. A stale version requires fresh confirmation. Retrying an accepted run never substitutes a newer catalog.
+
 ### Use a private threat model
 
 **Sharing is off by default.** Leave `CODESEC_SHARE_THREAT_MODELS` unset until you have reviewed the provider’s data handling and the failure behavior below. The app has no authentication. Anyone with access to the enabled reader can approve sending the full text, even without access to the project editor. Keep request tracing and provider SDK debug logging off.
