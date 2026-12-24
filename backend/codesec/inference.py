@@ -86,7 +86,7 @@ class HostedCall:
     ) -> None:
         plan = job.plan
         spans = context.log.spans
-        if context.expected.pin != plan.pin:
+        if context.expected.pin != plan.pin or context.inventory.rules != plan.rules:
             raise ValueError("Read outside the approved excerpts")
         self.view: View | None = None
         self.register: str | None = None

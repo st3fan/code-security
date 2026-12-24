@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, PositiveInt, TypeAdapter, field_validator
 
 from codesec.content import SAMPLE_BYTES, BinaryKind, classify_content
 from codesec.domain import GitId, Repository, RepositoryName, ScanValue
+from codesec.file_rules import FileRules
 
 MAX_BYTES = 4 * 1024 * 1024
 MAX_READS = 128
@@ -90,6 +91,7 @@ class Snapshot:
     pin: Pin
     files: tuple[File, ...]
     resumed: bool = False
+    rules: FileRules = field(default_factory=FileRules)
 
 
 async def _get(client: httpx2.AsyncClient, url: str, limit: int) -> bytes:
@@ -148,7 +150,11 @@ async def _blob(client: httpx2.AsyncClient, url: str, entry: Entry, limit: int) 
 
 
 async def _files(
-    client: httpx2.AsyncClient, pin: Pin, tree: _Tree, resume: Snapshot | None
+    client: httpx2.AsyncClient,
+    pin: Pin,
+    tree: _Tree,
+    rules: FileRules,
+    resume: Snapshot | None,
 ) -> tuple[File, ...]:
     if tree.sha != pin.tree or len({e.path for e in tree.tree}) != len(tree.tree):
         raise ValueError("Inconsistent Git tree")
@@ -163,6 +169,9 @@ async def _files(
     reads = 0
     # Read smaller files first, before spending remaining requests on oversized probes.
     for entry in sorted(entries.values(), key=lambda e: (e.size or 0, e.path)):
+        if not rules.selects(entry.path):
+            files.append(File(entry, None))
+            continue
         prior = previous.get(entry.path)
         if prior and not prior.deferred:
             files.append(prior)
@@ -194,12 +203,17 @@ async def snapshot(
     name: str,
     revision: str | Pin | DefaultBranch,
     *,
+    rules: FileRules | None = None,
     resume: Snapshot | None = None,
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> Snapshot:
     """Read one bounded batch. Only an explicit resume advances beyond the first."""
     if resume and revision != resume.pin:
         raise ValueError("Continuation requires the original pin")
+    if rules is None:
+        rules = resume.rules if resume else FileRules()
+    elif resume and rules != resume.rules:
+        raise ValueError("Continuation requires the original file rules")
     name = TypeAdapter(RepositoryName).validate_python(name)
     base = f"https://api.github.com/repos/{name}"
     async with (
@@ -244,5 +258,5 @@ async def snapshot(
         tree = _Tree.model_validate_json(
             await _get(client, f"{base}/git/trees/{pin.tree}?recursive=1", MAX_BYTES)
         )
-        files = await _files(client, pin, tree, resume)
-        return Snapshot(pin, files, resumed=resume is not None)
+        files = await _files(client, pin, tree, rules, resume)
+        return Snapshot(pin, files, resumed=resume is not None, rules=rules)

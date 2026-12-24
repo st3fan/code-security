@@ -2,9 +2,74 @@ import json
 
 import pytest
 
+from codesec.file_rules import FileRules
 from codesec.inventory import Inventory, inventory
+from codesec.project_catalog import ProjectRepository
 from codesec.snapshot import Snapshot
 from examples.inventory import mixed_tree, regular
+
+
+@pytest.mark.parametrize(
+    ("pattern", "yes", "no"),
+    [
+        ("*", ".gitignore", "src/main.py"),
+        ("*.py", ".py", "main.PY"),
+        ("src/*/lib.rs", "src/.hidden/lib.rs", "src/lib.rs"),
+        ("src/**/*.rs", "src/lib.rs", "other/src/lib.rs"),
+        ("src/**/*.rs", "src/net/io/lib.rs", "src/net/io/lib.rs.old"),
+        ("**/docs/**/a*b*c", "docs/abc", "docs/a/bc"),
+        ("**/docs/**/a*b*c", "docs/docs/sub/axbyc", "doc/axbyc"),
+        ("docs/**", "docs", "docs-old/index"),
+        ("**/[ab]?.(txt)", "docs/[ab]?.(txt)", "docs/a1.(txt)"),
+        ("a+b.$*", "a+b.$1", "aa.$1"),
+    ],
+)
+def test_whole_git_path_matching(pattern: str, yes: str, no: str) -> None:
+    rules = FileRules(include=(pattern,))
+    assert rules.selects(yes) and not rules.selects(no)
+    inverse = FileRules(exclude=(pattern,))
+    assert not inverse.selects(yes) and inverse.selects(no)
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "",
+        " ",
+        "/src",
+        "C:/src",
+        "../a",
+        "a/../b",
+        "a//b",
+        "a/",
+        "./a",
+        "a\0b",
+        "a**",
+        "**.txt",
+        "***",
+    ],
+)
+def test_bad_rules_fail_on_the_repository_field(pattern: str) -> None:
+    with pytest.raises(ValueError, match=r"exclude\.1"):
+        ProjectRepository(
+            repository="example/site", repository_id=1, exclude=("valid", pattern)
+        )
+
+
+def test_rules_cannot_make_ineligible_files_readable() -> None:
+    source = mixed_tree()
+    rules = FileRules(include=("alias", "vendor", "logo.png", "legacy.txt", "large.py"))
+    plan = inventory(Snapshot(source.pin, source.files, rules=rules))
+    assert {r.disposition for r in plan.files} == {
+        "symlink",
+        "submodule",
+        "binary",
+        "non-utf8",
+        "oversized",
+        "filtered",
+    }
+    with pytest.raises(ValueError, match="No eligible"):
+        plan.require_source()
 
 
 def test_inventory_is_stable_and_never_contains_file_contents() -> None:

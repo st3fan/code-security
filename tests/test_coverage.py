@@ -6,6 +6,7 @@ from pydantic_ai.models import override_allow_model_requests
 from codesec.citations import ReadContext, verify_citations
 from codesec.coverage import coverage
 from codesec.domain import ScanRef
+from codesec.file_rules import FileRules
 from codesec.fixtures import REQUEST
 from codesec.inventory import inventory
 from codesec.reader import Limits, Scope, SourceReader
@@ -56,13 +57,15 @@ async def test_only_supplied_evidence_counts_even_if_host_read_more() -> None:
 
 
 @pytest.mark.parametrize("middle", [True, False])
-async def test_complete_requires_every_line_but_excludes_media(*, middle: bool) -> None:
+async def test_complete_requires_every_selected_text_line(*, middle: bool) -> None:
     tree = Snapshot(
         mixed_tree().pin,
         (
             regular("notes", b"first\nsecond\nthird\n"),
             regular("image", b"\x89PNG\r\n\x1a\n\0"),
+            regular("private", b"not part of this review\n"),
         ),
+        rules=FileRules(exclude=("private",)),
     )
     plan = inventory(tree)
     scope = Scope(scan=REF, reader="notes", pin=tree.pin)
@@ -94,6 +97,10 @@ async def test_complete_requires_every_line_but_excludes_media(*, middle: bool) 
         tree, plan, approved=(unit,), supplied=(unit,), completed=(result,)
     )
     assert summary.finished == 1 and summary.complete is middle
+    assert summary.available_lines == 3 and summary.supplied_lines == (
+        3 if middle else 2
+    )
+    assert summary.paths[2].disposition == "filtered" and not summary.paths[2].supplied
     assert summary.paths[1].supplied == (((1, 3),) if middle else ((1, 1), (3, 3)))
 
 

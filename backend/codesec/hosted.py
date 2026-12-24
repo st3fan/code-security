@@ -56,7 +56,9 @@ async def read_approved(
     *,
     session: Session | None = None,
 ) -> ReadContext:
-    tree = await snapshot(plan.pin.repository.name, plan.pin, transport=github)
+    tree = await snapshot(
+        plan.pin.repository.name, plan.pin, rules=plan.rules, transport=github
+    )
     files = inventory(tree)
     scope = Scope(scan=ref, reader="assessment", pin=plan.pin)
     limits = DEFAULT_LIMITS

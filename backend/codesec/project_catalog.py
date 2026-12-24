@@ -9,6 +9,7 @@ from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.errors import DuplicateKeyError
 
 from codesec.domain import RepositoryName, Scan, ScanRef, ScanValue
+from codesec.file_rules import FilePattern, FileRules
 from codesec.projects import CATALOG
 from codesec.storage import _VERSION, Database, Record, _parse_scan, _payload, _scan_row
 
@@ -22,8 +23,12 @@ class ProjectRepository(ScanValue):
     repository_id: int = Field(strict=True, gt=0)
     branch: Nonblank | None = None
     mode: Literal["scan", "context"] = "scan"
-    include: tuple[Nonblank, ...] = ()
-    exclude: tuple[Nonblank, ...] = ()
+    include: tuple[FilePattern, ...] = ()
+    exclude: tuple[FilePattern, ...] = ()
+
+    @property
+    def rules(self) -> FileRules:
+        return FileRules(include=self.include, exclude=self.exclude)
 
 
 class Project(ScanValue):

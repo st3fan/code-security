@@ -1,10 +1,12 @@
 import asyncio
+from dataclasses import replace
 from hashlib import sha256
 
 import pytest
 
-from codesec.citations import ReadContext
+from codesec.citations import ReadContext, verify_citations
 from codesec.domain import ScanRef, ScanValue
+from codesec.file_rules import FileRules
 from codesec.fixtures import REQUEST
 from codesec.inventory import inventory
 from codesec.reader import Limits, Location, ReadLog, Scope, SourceReader
@@ -18,6 +20,7 @@ from codesec.reading import (
     View,
     explore,
 )
+from codesec.review import Citation
 from codesec.scripted import scripted
 from codesec.snapshot import File, Snapshot
 from codesec.stages import scripted_call
@@ -65,6 +68,26 @@ async def test_only_delivered_lines_become_evidence() -> None:
     assert span == result.span and (span.path, span.start, span.end) == (PATH, 2, 3)
     assert span.digest == sha256(result.excerpt.encode()).hexdigest()
     assert "Omit" not in reader.log.model_dump_json()
+
+
+async def test_filtered_content_is_invisible_even_with_a_previous_read() -> None:
+    original = SourceReader(TREE, PLAN, SCOPE)
+    await original.read_lines(PATH, 2, 2)
+    citation = Citation(id="E1", span_id=original.log.spans[0].id)
+    tree = replace(TREE, rules=FileRules(exclude=("src/**",)))
+    files = inventory(tree)
+    reader = SourceReader(tree, files, SCOPE)
+    assert PATH not in {p.path for p in (await reader.list_files()).locations}
+    assert not (await reader.search("Omit")).locations
+    with pytest.raises(ValueError, match="outside"):
+        await reader.read_lines(PATH, 2, 2)
+    with pytest.raises(ValueError, match="outside the eligible inventory"):
+        verify_citations(
+            ReadContext(tree, files, SCOPE, original.log), REQUEST, (citation,)
+        )
+    source = verify_citations(ReadContext(tree, files, SCOPE, reader.log), REQUEST, ())
+    assert "README.md: unread" in source.missing
+    assert not any(PATH in gap for gap in source.missing)
 
 
 async def test_scripted_agent_receives_inert_file_text() -> None:
