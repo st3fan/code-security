@@ -6,6 +6,7 @@ from hashlib import sha256
 from pymongo.asynchronous.client_session import AsyncClientSession
 
 from codesec.citations import ReadContext, verify_citations
+from codesec.cwe_result import CweResult
 from codesec.domain import (
     DocumentRef,
     Scan,
@@ -189,6 +190,7 @@ async def publish_review(
     proposal: ReportProposal,
     *,
     context: ReadContext | ProjectContext | None = None,
+    cwe: dict[str, CweResult] | None = None,
 ) -> ScanRef:
     assessment = proposal.consolidated.classified.observations.assessment
     _check_source(assessment.source, context)
@@ -197,7 +199,7 @@ async def publish_review(
         scan = await load_scan(db, ref, session=session)
         saved = tuple([await read_record(db, link, session) for link in scan.documents])
         docs = reconcile(
-            _assessment(scan, saved), proposal, legacy=scan.state == "partial"
+            _assessment(scan, saved), proposal, legacy=scan.state == "partial", cwe=cwe
         )
         progress = docs[-2].content
         assert isinstance(progress, Progress)

@@ -1,5 +1,8 @@
+from hashlib import sha256
+
 import pytest
 
+from codesec.cwe_result import CweResult
 from codesec.report import (
     Backlog,
     Index,
@@ -17,6 +20,7 @@ from codesec.review import (
     Consolidated,
     ConsolidationProposal,
     Observations,
+    Relationship,
     ReportProposal,
     ReviewInput,
     Section,
@@ -194,3 +198,155 @@ async def test_well_formed_records_can_still_fail_validation(defect: str) -> Non
     assert [c.category for c in checks.checks if c.result == "fail"] == [expected]
     with pytest.raises(ValueError, match=expected):
         checks.require_pass()
+
+
+MATCH = CweResult(
+    status="matched",
+    id=862,
+    name="Missing Authorization",
+    rationale="The operation has no authorization check.",
+    version="4.20",
+)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"status": "unknown"},
+        {"id": None},
+        {"id": 0},
+        {"id": -1},
+        {"id": True},
+        {"id": "862"},
+        {"name": None},
+        {"name": " "},
+        {"rationale": "\n"},
+        {"version": ""},
+        {"status": "unavailable"},
+        {"extra": "not allowed"},
+    ],
+)
+def test_cwe_result_rejects_malformed_structure(changes: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        CweResult.model_validate({**MATCH.model_dump(), **changes})
+
+
+@pytest.mark.parametrize(
+    "status", ["not-applicable", "insufficient-evidence", "unavailable"]
+)
+def test_cwe_nonmatches_are_explicit_and_require_null_identity(status: str) -> None:
+    value = {**MATCH.model_dump(), "status": status, "id": None, "name": None}
+    result = CweResult.model_validate(value)
+    assert CweResult.model_validate_json(result.model_dump_json()) == result
+    for field, content in (("id", 862), ("name", "Missing Authorization")):
+        with pytest.raises(ValueError):
+            CweResult.model_validate({**value, field: content})
+
+
+async def two_observations(*, duplicate: bool = False) -> ReportProposal:
+    assessment = await assess(SOURCE, MODELS["assess"])
+    proposal = (await propose(assessment)).model_dump()
+    stage = proposal["consolidated"]
+    classified = stage["classified"]
+    first = classified["observations"]["items"][0]
+    classified["observations"]["items"] += ({**first, "id": "OBS-002"},)
+    classified["ratings"] += ({**classified["ratings"][0], "observationId": "OBS-002"},)
+    if duplicate:
+        stage["proposal"]["relationships"] = (
+            Relationship(
+                kind="duplicate-of",
+                source="OBS-002",
+                target="OBS-001",
+                rationale="The same underlying concern.",
+            ).model_dump(),
+        )
+    else:
+        proposal["recommendations"] += (
+            {**proposal["recommendations"][0], "observationId": "OBS-002"},
+        )
+    return ReportProposal.model_validate(proposal)
+
+
+@pytest.mark.asyncio
+async def test_cwe_legacy_bytes_and_catalog_independent_round_trip() -> None:
+    assessment = await assess(SOURCE, MODELS["assess"])
+    proposal = await propose(assessment)
+    legacy = reconcile(assessment, proposal)
+    old_index = next(d for d in legacy if isinstance(d.content, Index))
+    assert isinstance(old_index.content, Index)
+    assert "cwe" not in old_index.content.items[0].model_dump()
+    # Captured from the scripted fixture using the pre-CWE report implementation.
+    assert sha256(old_index.model_dump_json().encode()).hexdigest() == (
+        "b05fd8ae188a4036b87518faf54fe14b90f03a0b94853bac2ab59ca273f09497"
+    )
+    assert (
+        tuple(ReportDocument.model_validate_json(d.model_dump_json()) for d in legacy)
+        == legacy
+    )
+    # Historical names, versions and even IDs are read without consulting a catalog.
+    historical = CweResult.model_validate(
+        {**MATCH.model_dump(), "id": 999999, "version": "historical-snapshot"}
+    )
+    mapped = reconcile(assessment, proposal, cwe={"OBS-001": historical})
+    rebuilt = tuple(
+        ReportDocument.model_validate_json(d.model_dump_json()) for d in mapped
+    )
+    assert rebuilt == mapped
+    validate_documents(assessment, rebuilt[:-1]).require_pass()
+    for old, new in zip(legacy, mapped, strict=True):
+        if isinstance(new.content, Index):
+            assert new.content.items[0].cwe == historical
+            assert new.content.model_dump(exclude={"items": {0: {"cwe"}}}) == (
+                old.content.model_dump()
+            )
+        else:
+            assert new == old
+
+
+@pytest.mark.asyncio
+async def test_cwe_requires_exact_canonical_ids_and_one_version() -> None:
+    proposal = await two_observations(duplicate=True)
+    assessment = proposal.consolidated.classified.observations.assessment
+    docs = reconcile(assessment, proposal, cwe={"OBS-001": MATCH})
+    index = next(d.content for d in docs if isinstance(d.content, Index))
+    assert len(index.items) == 1 and index.items[0].cwe == MATCH
+    for mapping in ({}, {"OBS-002": MATCH}, {"OBS-001": MATCH, "OBS-002": MATCH}):
+        with pytest.raises(ValueError, match="canonical"):
+            reconcile(assessment, proposal, cwe=mapping)
+    independent = await two_observations()
+    with pytest.raises(ValueError, match="version"):
+        reconcile(
+            assessment,
+            independent,
+            cwe={
+                "OBS-001": MATCH,
+                "OBS-002": MATCH.model_copy(update={"version": "other"}),
+            },
+        )
+    no_findings = Assessment(
+        source=assessment.source, sections=assessment.sections, register_entries=()
+    )
+    assert reconcile(no_findings, empty(no_findings), cwe={}) == reconcile(
+        no_findings, empty(no_findings)
+    )
+    with pytest.raises(ValueError, match="canonical"):
+        reconcile(no_findings, empty(no_findings), cwe={"OBS-001": MATCH})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("defect", ["missing", "version"])
+async def test_saved_cwe_requires_complete_consistent_mapping(defect: str) -> None:
+    proposal = await two_observations()
+    assessment = proposal.consolidated.classified.observations.assessment
+    docs = reconcile(assessment, proposal, cwe={"OBS-001": MATCH, "OBS-002": MATCH})
+    values = [doc.model_dump() for doc in docs[:-1]]
+    index = next(
+        v["content"] for v in values if v["ref"]["key"] == "11-observation-index"
+    )
+    if defect == "missing":
+        del index["items"][1]["cwe"]
+    else:
+        index["items"][1]["cwe"]["version"] = "other"
+    rebuilt = tuple(ReportDocument.model_validate(value) for value in values)
+    with pytest.raises(ValueError, match="CWE"):
+        validate_documents(assessment, rebuilt).require_pass()
