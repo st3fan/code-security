@@ -1,5 +1,6 @@
 import { coverageGaps, el, evidenceList, evidenceReferences, inline, prose, scanStatus } from './content.js';
 import { modelLabel, modelPicker, renderCatalog } from './models.js';
+import { renderProjects } from './projects.js';
 
 const main = document.querySelector('main');
 const nav = document.querySelector('nav');
@@ -107,13 +108,16 @@ function configurationNav() {
   menu.hidden = false;
   if (!nav.childElementCount) {
     const history = link('#history', icon('history'), 'Run history');
-    if (location.hash !== '#models') history.setAttribute('aria-current', 'page');
+    if (!['#models', '#projects'].includes(location.hash)) history.setAttribute('aria-current', 'page');
     nav.append(title('Review'), history);
     if (params.has('run')) nav.append(link('#summary', icon('summary'), 'Selected review'));
   }
-  const models = link('#models', icon('models'), 'Models');
-  if (location.hash === '#models') models.setAttribute('aria-current', 'page');
-  nav.append(title('Configuration'), models);
+  nav.append(title('Configuration'));
+  for (const [hash, image, caption] of [['#projects', 'repo', 'Projects'], ['#models', 'models', 'Models']]) {
+    const item = link(hash, icon(image), caption);
+    if (location.hash === hash) item.setAttribute('aria-current', 'page');
+    nav.append(item);
+  }
 }
 
 function fields(values) {
@@ -584,7 +588,7 @@ let retry = 5000;
 let current;
 let generation = 0;
 
-async function load() {
+async function load(savedMessage) {
   const request = ++generation;
   clearTimeout(timer);
   try {
@@ -602,13 +606,22 @@ async function load() {
       if (params.has('project')) projects.value = params.get('project');
       manual = options[projects.selectedIndex]?.manual;
     }
-    if (location.hash === '#models') {
+    if (location.hash === '#models' || location.hash === '#projects') {
       polling = false;
       fixture.hidden = true;
       nav.replaceChildren();
       configurationNav();
-      renderCatalog(main, icon);
-      if (manual && !current) {
+      if (location.hash === '#projects') {
+        renderProjects(main, icon, savedMessage, message => {
+          projects.replaceChildren();
+          manual = null;
+          runControls();
+          load(message);
+        });
+      } else {
+        renderCatalog(main, icon);
+      }
+      if (manual) {
         const runs = await get(`projects/${projects.value}/runs`).catch(() => null);
         if (request === generation && runs) runControls(runs.find(active));
       }

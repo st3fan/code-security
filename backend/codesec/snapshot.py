@@ -9,7 +9,15 @@ from typing import Literal
 from urllib.parse import quote
 
 import httpx2
-from pydantic import BaseModel, Field, PositiveInt, TypeAdapter, field_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    PositiveInt,
+    StrictBool,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+)
 
 from codesec.content import SAMPLE_BYTES, BinaryKind, classify_content
 from codesec.domain import GitId, Repository, RepositoryName, ScanValue
@@ -33,8 +41,12 @@ class _Metadata(BaseModel):
     id: PositiveInt
     full_name: RepositoryName
     visibility: Literal["public"]
-    private: Literal[False]
+    private: StrictBool
     default_branch: str | None = None
+
+
+class _Branch(BaseModel):
+    name: str
 
 
 class _Object(BaseModel):
@@ -94,6 +106,20 @@ class Snapshot:
     rules: FileRules = field(default_factory=FileRules)
 
 
+def _client(transport: httpx2.AsyncBaseTransport | None) -> httpx2.AsyncClient:
+    return httpx2.AsyncClient(
+        transport=transport,
+        trust_env=False,
+        follow_redirects=False,
+        headers={"Accept-Encoding": "identity"},
+        timeout=10,
+    )
+
+
+class _InvalidToken(ValueError):
+    pass
+
+
 async def _get(client: httpx2.AsyncClient, url: str, limit: int) -> bytes:
     # The same client also reads raw files, which must remain anonymous.
     token = (
@@ -102,7 +128,9 @@ async def _get(client: httpx2.AsyncClient, url: str, limit: int) -> bytes:
         else None
     )
     if token and not re.fullmatch(r"[!-~]+", token):
-        raise ValueError("Invalid GitHub token format")
+        raise _InvalidToken("Invalid GitHub token format")
+    if token and token in url:
+        raise ValueError("GitHub URL contains credentials")
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     async with client.stream("GET", url, headers=headers) as response:
         if not response.is_success:
@@ -118,6 +146,75 @@ async def _get(client: httpx2.AsyncClient, url: str, limit: int) -> bytes:
         if token and token.encode() in data:
             raise ValueError("GitHub response contains credentials")
         return bytes(data)
+
+
+async def _metadata(client: httpx2.AsyncClient, base: str, name: str) -> _Metadata:
+    meta = _Metadata.model_validate_json(await _get(client, base, 65536), strict=True)
+    if meta.private or meta.full_name.lower() != name.lower():
+        raise ValueError("Repository identity changed")
+    return meta
+
+
+def _checked_branch(branch: str | None) -> str:
+    if (
+        not isinstance(branch, str)
+        or len(branch.encode()) > 255
+        or branch in ("@", "HEAD")
+        or branch.startswith("-")
+        or branch.endswith(".")
+        or ".." in branch
+        or "@{" in branch
+        or re.search(r"[\x00-\x20\x7f~^:?*\[\\]", branch)
+        or any(
+            not part or part.startswith(".") or part.endswith(".lock")
+            for part in branch.split("/")
+        )
+    ):
+        raise ValueError("Invalid GitHub branch")
+    return branch
+
+
+async def public_branch(
+    name: str,
+    branch: str | None,
+    *,
+    transport: httpx2.AsyncBaseTransport | None = None,
+) -> tuple[str, int]:
+    """Verify a public repository and an exact branch without resolving a commit."""
+    try:
+        name = TypeAdapter(RepositoryName).validate_python(name, strict=True)
+        if len(name) > 255:
+            raise ValueError("Invalid GitHub repository name")
+        if branch is not None:
+            _checked_branch(branch)
+        base = f"https://api.github.com/repos/{name}"
+        async with asyncio.timeout(20), _client(transport) as client:
+            meta = await _metadata(client, base, name)
+            if branch is None:
+                branch = _checked_branch(meta.default_branch)
+            url = f"{base}/branches/{quote(branch, safe='')}"
+            result = _Branch.model_validate_json(await _get(client, url, 65536))
+            if result.name != branch:
+                raise ValueError("GitHub did not return the requested branch")
+            return meta.full_name, meta.id
+    except ValidationError:
+        raise ValueError("Invalid GitHub repository or branch") from None
+    except _InvalidToken as exc:
+        raise httpx2.HTTPError(str(exc)) from None
+    except httpx2.HTTPStatusError as exc:
+        response = exc.response
+        status = response.status_code
+        if status == 403 and (
+            response.headers.get("x-ratelimit-remaining") == "0"
+            or "retry-after" in response.headers
+        ):
+            raise
+        if response.is_redirect or status in (400, 403, 404, 409, 410, 422, 451):
+            raise ValueError("Inaccessible GitHub repository or branch") from None
+        raise
+    except httpx2.RequestError as exc:
+        exc.request.headers.pop("Authorization", None)
+        raise
 
 
 async def _blob(client: httpx2.AsyncClient, url: str, entry: Entry, limit: int) -> File:
@@ -216,20 +313,9 @@ async def snapshot(
         raise ValueError("Continuation requires the original file rules")
     name = TypeAdapter(RepositoryName).validate_python(name)
     base = f"https://api.github.com/repos/{name}"
-    async with (
-        asyncio.timeout(60),
-        httpx2.AsyncClient(
-            transport=transport,
-            trust_env=False,
-            follow_redirects=False,
-            headers={"Accept-Encoding": "identity"},
-            timeout=10,
-        ) as client,
-    ):
-        meta = _Metadata.model_validate_json(await _get(client, base, 65536))
-        if meta.full_name.lower() != name.lower() or (
-            not isinstance(revision, str) and revision.repository_id != meta.id
-        ):
+    async with asyncio.timeout(60), _client(transport) as client:
+        meta = await _metadata(client, base, name)
+        if not isinstance(revision, str) and revision.repository_id != meta.id:
             raise ValueError("Repository identity changed")
         if isinstance(revision, DefaultBranch):
             if not meta.default_branch:

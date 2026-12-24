@@ -76,8 +76,6 @@ Open [Code Security](http://127.0.0.1:8080/). The reader starts on `st3fan/hello
 
 The API and hosted worker seed an empty MongoDB `projects` collection from [projects.json](backend/codesec/projects.json) without contacting GitHub. Restarting preserves edits and archived projects. The project selector shows display names. Links and the API’s `id` use permanent slugs such as `hello-web`. Archived projects remain accessible through existing links. Back up `projects` with the runs: the generated MongoDB IDs tie each review to its project, even when two projects share a repository.
 
-Project settings are read-only in this version. Manual runs require the original single repository, default branch and no file filters. An unsupported configuration cannot silently broaden a review. Private threat text stays out of summaries, reports and model requests.
-
 Select a recommendation to see the evidence and verification steps. **View coverage** shows any gaps. Bookmark any document or use **Export JSON** for the scan, its 15 verified records and hosted usage. Unpublished runs show their state, saved record count and available usage. The UI checks active runs every five seconds while visible.
 
 **Run history** and the header on **Progress** show the review engine, provider and exact model ID for each run, even after catalog changes. Queued runs use the manual request until the worker saves its plan. Older hosted plans without an engine ID used **Fixed V4**.
@@ -95,6 +93,22 @@ The [API](backend/codesec/api.py) and UI share one origin and read `codesec_exam
 For **DEBUG → Raw scan details**, start the reader with `CODESEC_DEVELOPMENT=1`. Select a run and expand its metadata, saved documents, execution details or model calls. Open a prompt and raw response together to compare them. The reader fetches each body only when opened. **Export JSON** never includes these captures.
 
 To capture new calls, also set `CODESEC_DEVELOPMENT=1` on the hosted worker or direct runner before scanning. A development request budget alone does not enable capture. Older runs cannot recover missing calls. Prompts can contain source code. Protect the local `debug_captures` collection like the review itself: it persists for the scan’s lifetime, with no independent expiry. Disabling the flag stops capture or access without erasing saved data. When manually removing a scan, remove its captures by `_id.runId` too. Each JSON body is limited to 12 MiB. Headers, HTTP error bodies and bodies containing detected credentials are excluded.
+
+### Configure projects
+
+Open **Configuration → Projects** to see active and archived projects. Expand a project to see its repositories, branches, filters and run history. To enable editing, start the local reader with:
+
+```sh
+CODESEC_EDIT_PROJECTS=1 uv run --locked uvicorn codesec.api:app --host 127.0.0.1 --port 8080
+```
+
+Choose **Add project** and check the suggested slug before saving. Renaming a project keeps its slug and history. **Archive** removes it from the picker without freeing the slug or breaking saved links. **Restore** puts it back.
+
+Add up to 32 public GitHub repositories as `owner/name`. Choose **Scan** for at least one and **Context** for background material. Leave the branch blank to follow the default. Each repository has its own case-sensitive file filters, one pattern per line. `*` stays within a path segment, `**` spans zero or more segments, and exclusions win. Empty includes select all eligible files.
+
+Saving checks repository and branch metadata with GitHub, without downloading source or starting a review. If another editor saved first, copy your draft before reloading. The optional Markdown threat model stays in the local project document. Only the enabled editor can retrieve it. Reviews, exports and GitHub requests never include this text.
+
+Editing does not enable manual runs or model editing. For now, manual runs support only the six initial projects with their original repository, default branch and no filters. You can save other configurations, but you cannot run them yet.
 
 ### Configure providers and models
 

@@ -7,6 +7,14 @@ export function el(tag, className, ...children) {
   return node;
 }
 
+export function button(caption, action, name) {
+  const node = el('button', 'button', caption);
+  node.type = 'button';
+  node.onclick = action;
+  if (name) node.setAttribute('aria-label', name);
+  return node;
+}
+
 export function evidenceReferences(scan, source) {
   const { name, commit } = scan.request.repository;
   const { reads, citations = [] } = source.provenance ?? {};
