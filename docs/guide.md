@@ -188,6 +188,12 @@ The [project planner](../backend/codesec/project_plan.py) stores the project rev
 
 New reviews queued from the reader show the CWE ID and official name under the observation title. Expand the row for the reason, catalog version and a link to the definition on MITRE. The reader uses the saved report. Only following the link contacts MITRE.
 
+To correct a mapping, start the reader with `CODESEC_EDIT_CWE=1` on a trusted machine. **Anyone who can reach that reader can change mappings.** This permission is off by default and independent of project editing, model settings, manual runs and DEBUG.
+
+Open an observation and choose **Change CWE**. Search the embedded catalog by ID or keyword, select a result to preview its definition, then choose **Save CWE**. **Clear CWE** removes the current mapping without changing the agent’s assessment. **Restore original** returns to that assessment. Both actions save immediately. If another tab changed the mapping, reload before editing again.
+
+The reader marks manual changes in the summary, list and detail. It keeps the original assessment below the change. Corrections apply only to that run and remain visible when editing is off. They never start a scan or call a model. **Export JSON** always downloads the original report. Reports that predate CWE mapping stay read-only.
+
 **No applicable CWE** means the observation describes an improvement such as a missing regression test without establishing a weakness. **Insufficient evidence** means the agent could not justify a mapping. **CWE unavailable** means classification did not finish, for example because the worker lacked the approved catalog or the run had no spare requests. Older reports have no CWE line. None of these outcomes changes the severity or priority.
 
 Both review engines consolidate duplicates first. A separate Temporal child workflow handles each distinct observation in sequence. Its agent receives that observation, its cited excerpts and up to six definitions from the [embedded catalog](cwe-catalog.md). It can refine the search once. **Each observation adds up to two calls to the selected model**, shown under **CWE mapping** in usage. Development runs have no overall spending cap. Capped plans reserve the last request for reporting. If a worker loses a response, it keeps the reservation and does not resend the call.

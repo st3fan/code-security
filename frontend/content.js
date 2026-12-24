@@ -183,9 +183,10 @@ export function cweLabel(cwe) {
     'not-applicable': 'No applicable CWE',
     'insufficient-evidence': 'Insufficient evidence for CWE mapping',
     unavailable: 'CWE unavailable',
+    cleared: 'CWE cleared manually',
   };
   return el('span', 'cwe-label', cwe.status === 'matched'
-    ? [el('strong', '', `CWE-${cwe.id}`), ` · ${cwe.name}`]
+    ? [el('strong', '', `CWE-${cwe.id}`), ` · ${cwe.name}`, cwe.original ? ' · Manual' : null]
     : labels[cwe.status] ?? labels.unavailable);
 }
 
@@ -200,8 +201,9 @@ export function cweMapping(cwe) {
     reference.rel = 'noopener noreferrer';
     reference.title = 'CWE definition on MITRE (opens in a new tab)';
   }
-  return el('div', 'cwe-mapping', reference, el('p', '', cwe.rationale),
-    el('small', '', `CWE catalog ${cwe.version}`));
+  return el('div', 'cwe-mapping', reference, cwe.rationale && el('p', '', cwe.rationale),
+    cwe.version && el('small', '', `CWE catalog ${cwe.version}`),
+    cwe.original && el('div', 'cwe-original', el('strong', '', 'Original assessment'), cweMapping(cwe.original)));
 }
 
 export function scanStatus(scan, report) {

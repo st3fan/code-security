@@ -15,8 +15,9 @@ from httpx2 import ASGITransport, AsyncClient
 from pydantic import TypeAdapter
 from pymongo.errors import DuplicateKeyError
 
-from codesec import catalog, project_catalog, snapshot
+from codesec import catalog, cwe_catalog, project_catalog, snapshot
 from codesec.api import Review, app, database
+from codesec.cwe_result import CweResult
 from codesec.domain import Repository, Scan, ScanConfig, ScanRef, ScanRequest
 from codesec.fixtures import REQUEST
 from codesec.project_catalog import Project, ProjectRepository
@@ -798,6 +799,138 @@ async def test_legacy_summary_follows_original_owner_and_scale(
     assert review["runId"] == REF.run_id and review["scopeChanged"]
     assert review["counts"]["critical"] is None
     assert review["counts"]["informational"] == 1
+
+
+async def mapped_report(
+    db: Database, owner: ObjectId | None, ref: ScanRef, result: CweResult
+) -> None:
+    await create_scan(db, ref, REQUEST, START, project_id=owner)
+    await transition_scan(db, ref, "running", START)
+    assessment = await assess(source_for(ref, REQUEST), MODELS["assess"])
+    await save_assessment(db, ref, assessment)
+    await publish_review(db, ref, await propose(assessment), cwe={"OBS-001": result})
+
+
+async def test_cwe_corrections_preserve_export_and_detect_concurrent_edits(
+    db: Database, client: AsyncClient, orders: ObjectId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = CweResult(
+        status="matched",
+        id=863,
+        name="Incorrect Authorization",
+        version="previous",
+        rationale="Original reasoning.",
+    )
+    await mapped_report(db, orders, REF, original)
+    await mapped_report(db, orders, ScanRef(run_id="another"), original)
+    monkeypatch.setenv("CODESEC_EDIT_CWE", "1")
+    for q in ("862", "CWE-862", "missing authorization"):
+        results = (await client.get("/v1/cwe", params={"q": q})).json()
+        assert results[0]["id"] == 862 and results[0]["description"]
+    path = "/v1/runs/example"
+    url = f"{path}/cwe/OBS-001"
+    export = await client.get(path)
+    assert export.status_code == 200 and original.rationale in export.text
+    manifest = await db.project_reviews.find_one({"_id": REF.run_id})
+    empty = {"editable": True, "corrections": {}}
+    assert (await client.get(f"{path}/cwe")).json() == empty
+    for revision, action in enumerate(("replace", "clear", "restore")):
+        body: dict[str, object] = {"revision": revision, "action": action}
+        if action == "replace":
+            body["id"] = 862
+        responses = await asyncio.gather(
+            *(client.put(url, headers=ORIGIN, json=body) for _ in range(2))
+        )
+        assert sorted(r.status_code for r in responses) == [200, 409]
+        expected = {
+            "revision": revision + 1,
+            "action": action,
+            "id": body.get("id"),
+            "name": "Missing Authorization" if action == "replace" else None,
+            "version": cwe_catalog.VERSION if action == "replace" else None,
+        }
+        assert next(r.json() for r in responses if r.status_code == 200) == expected
+        assert (await client.get(f"{path}/cwe")).json() == {
+            "editable": True,
+            "corrections": {"OBS-001": expected},
+        }
+        assert (await client.get("/v1/runs/another/cwe")).json() == empty
+        assert (await client.get(path)).content == export.content
+        assert await db.project_reviews.find_one({"_id": REF.run_id}) == manifest
+    stale = {"revision": 0, "action": "clear"}
+    assert (await client.put(url, headers=ORIGIN, json=stale)).status_code == 409
+    monkeypatch.delenv("CODESEC_EDIT_CWE")
+    assert (await client.get(f"{path}/cwe")).json() == {
+        "editable": False,
+        "corrections": {"OBS-001": expected},
+    }
+
+
+@pytest.mark.usefixtures("scripted_report")
+async def test_cwe_permissions_and_scope(
+    db: Database, client: AsyncClient, orders: ObjectId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = CweResult(
+        status="unavailable",
+        id=None,
+        name=None,
+        version="5.0",
+        rationale="Unavailable.",
+    )
+    await mapped_report(db, orders, ScanRef(run_id="mapped"), original)
+    await mapped_report(db, None, ScanRef(run_id="hidden"), original)
+    path = "/v1/runs/mapped/cwe"
+    url = f"{path}/OBS-001"
+    body = {"revision": 0, "action": "replace", "id": 862}
+    monkeypatch.delenv("CODESEC_EDIT_CWE", raising=False)
+    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "hello-web")
+    for flag in ("CODESEC_DEBUG", "CODESEC_EDIT_MODELS", "CODESEC_EDIT_PROJECTS"):
+        monkeypatch.setenv(flag, "1")
+    assert not (await client.get(path)).json()["editable"]
+    assert (await client.get("/v1/cwe?q=862")).status_code == 403
+    assert (await client.put(url, headers=ORIGIN, json=body)).status_code == 405
+    monkeypatch.setenv("CODESEC_EDIT_CWE", "1")
+    for headers in (
+        {},
+        {"Origin": "https://other.test"},
+        ORIGIN | {"Sec-Fetch-Site": "cross-site"},
+    ):
+        assert (await client.put(url, headers=headers, json=body)).status_code == 403
+    assert (await client.put(url, headers=ORIGIN, content="{}")).status_code == 415
+    for invalid in (
+        {"id": True},
+        {"id": "862"},
+        {"id": 20},
+        {"id": 999999},
+        {"revision": -1},
+        {"revision": False},
+        {"name": "Injected"},
+        {"action": "clear"},
+        {"action": "restore"},
+    ):
+        assert (
+            await client.put(url, headers=ORIGIN, json=body | invalid)
+        ).status_code == 422
+    assert (await client.get("/v1/runs/hidden/cwe")).status_code == 404
+    assert not (await client.get("/v1/runs/example/cwe")).json()["editable"]
+    for invalid_url in (
+        f"{path}/OBS-002",
+        "/v1/runs/hidden/cwe/OBS-001",
+        "/v1/runs/example/cwe/OBS-001",
+    ):
+        assert (
+            await client.put(invalid_url, headers=ORIGIN, json=body)
+        ).status_code == 404
+    assert await db.cwe_corrections.count_documents({}) == 0
+    assert (await client.put(url, headers=ORIGIN, json=body)).status_code == 200
+    await db.report_entries.update_one(
+        {"ref.runId": "mapped", "ref.key": "11-observation-index"},
+        {"$set": {"content.items.0.cwe.rationale": "Altered"}},
+    )
+    assert (await client.get(path)).status_code == 409
+    assert (
+        await client.put(url, headers=ORIGIN, json=body | {"revision": 1})
+    ).status_code == 409
 
 
 @pytest.mark.usefixtures("scripted_report")
