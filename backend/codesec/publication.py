@@ -189,20 +189,23 @@ async def publish_review(
     async def publish(session: AsyncClientSession) -> None:
         scan = await load_scan(db, ref, session=session)
         saved = tuple([await read_record(db, link, session) for link in scan.documents])
-        docs = reconcile(_assessment(scan, saved), proposal)
+        docs = reconcile(
+            _assessment(scan, saved), proposal, legacy=scan.state == "partial"
+        )
+        progress = docs[-2].content
+        assert isinstance(progress, Progress)
         manifest = _manifest(ref, docs)
         if scan.state != "running":
             existing = await db.project_reviews.find_one(
                 {"_id": ref.run_id}, session=session
             )
-            if saved != docs or existing != manifest:
+            if scan.state != progress.outcome or saved != docs or existing != manifest:
                 raise ValueError("Conflicting or interrupted publication")
             return
         if saved != assessment_documents(assessment):
             raise ValueError("Expected seven assessment sections and the register")
         updated = await _insert(db, scan, docs[len(saved) :], session)
-        progress = docs[-2].content
-        assert isinstance(progress, Progress)
+        assert progress.outcome != "partial"
         terminal = transition(updated, progress.outcome, datetime.now(UTC))
         await db.project_reviews.insert_one(manifest, session=session)
         await db.runs.replace_one(

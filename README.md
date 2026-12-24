@@ -160,7 +160,7 @@ uv run --locked python -m examples.review --report
 
 This runs all five stages and [reconciles the proposals](backend/codesec/report.py) in Python. The JSON array contains the 13 standard documents, progress and the register. Start with `09-executive-summary`. Follow `OBS-001` from `08-recommendations` through `11-observation-index` to `REG-001` in `observation-register` and its two evidence excerpts.
 
-The result is **partial**. The checklist covers column order, but five chapters lack evidence. The report can pass structure, integrity and completeness checks because it accounts for these gaps. These checks compare structured records. They cannot detect a concern expressed only in prose or verify the model's judgment. To repeat the checks without inference, pass the original `Assessment` and saved `ReportProposal` to `reconcile`.
+The review is **complete**. The checklist covers column order, but five chapters lack evidence. The report passes structure, integrity and completeness checks because it accounts for these gaps. These checks compare structured records. They cannot detect a concern expressed only in prose or verify the model's judgment. To repeat the checks without inference, pass the original `Assessment` and saved `ReportProposal` to `reconcile`.
 
 ## Swap the full review engine offline
 
@@ -402,7 +402,11 @@ The client passes a [typed request](backend/codesec/fixtures.py) for `demo/order
 
 Each submission gets a new `review:<runId>` Workflow ID, printed to stderr. The [Workflow](backend/codesec/workflow.py) returns only `{"runId":"…"}` on stdout. Use that ID with `uv run --locked python -m examples.mongo_scan --review --read RUN_ID` to inspect the report, even after stopping the worker and Temporal.
 
-The [Activities](backend/codesec/activities.py) save each output before returning its reference. A replacement worker can retry an unacknowledged write without duplicating it. On cancellation or failure, MongoDB keeps committed links. A running scan ends `partial` with saved output or `failed` without it. Temporal retains the cancellation or failure status. Already terminal scans stay unchanged.
+The [Activities](backend/codesec/activities.py) save each output before returning its reference. A replacement worker can retry an unacknowledged write without duplicating it. An interruption before publication leaves a started scan `failed` and an unstarted scan `skipped`. MongoDB keeps committed links and Temporal retains the cancellation or failure status. Already terminal scans stay unchanged.
+
+**Complete** means the review finished and published a validated report with evidence for at least one chapter. Zero observations is valid. If no chapter has evidence, the scan fails even if it saved a report. Check the summary and Progress for unread paths and unassessed chapters. Completion alone cannot establish a fix or qualify a scan as a full-coverage baseline.
+
+Historical API responses and JSON exports keep their original `partial` values. Run history shows **Complete** when the scan links to `13-validation`, which MongoDB commits together with the report manifest. Otherwise it shows **Failed**. Opening the report still verifies the original hashes, coverage, validation checks and stored outcome. No migration is needed.
 
 With both services running, `uv run --locked pytest integration/test_workflow.py` starts isolated workers. The recovery test kills a worker after the assessment commits, waits for Temporal to retry and compares the recovered report with a direct run.
 
@@ -475,7 +479,7 @@ print(plan.model_dump_json(indent=2))
 PY
 ```
 
-The plan lists one complete range per nonblank eligible file, sorted by path. Its digest covers the selection policy, blob IDs, exclusions and gaps. Regenerate and approve whole-repository plans after a policy change. Inspect the content and approve the exact plan before adding it to `HOSTED` in the worker and submitter. Each attempt rebuilds the plan and stops if it differs. Empty and whitespace-only files cannot supply evidence and appear as gaps. Excluded media does not make a review **partial**.
+The plan lists one complete range per nonblank eligible file, sorted by path. Its digest covers the selection policy, blob IDs, exclusions and gaps. Regenerate and approve whole-repository plans after a policy change. Inspect the content and approve the exact plan before adding it to `HOSTED` in the worker and submitter. Each attempt rebuilds the plan and stops if it differs. Empty and whitespace-only files cannot supply evidence and appear as gaps. Excluded media does not count as a coverage gap.
 
 Whole-repository reads use the approved file and line counts instead of the interactive reader limits. Manual excerpt plans keep their original limits. Neither mode samples or truncates approved evidence.
 

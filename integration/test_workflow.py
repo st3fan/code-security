@@ -85,7 +85,7 @@ async def test_replace_worker_after_commit(db: Database, client: Client) -> None
     assert handle.id == f"review:{result.run_id}"
     final = await load_scan(db, result)
     assert final.request == request
-    assert final.state == "partial" and final.started_at == before.started_at
+    assert final.state == "complete" and final.started_at == before.started_at
     assert final.documents[:8] == saved.documents and len(final.documents) == 15
     assert await db.runs.count_documents({}) == 1
     assert await db.report_sections.count_documents({}) == 7
@@ -131,7 +131,7 @@ async def test_direct_and_durable_outputs_match(db: Database, client: Client) ->
     for ref in (first, second):
         scan = await load_scan(db, ref)
         assert (
-            scan.request == direct.request and scan.state == direct.state == "partial"
+            scan.request == direct.request and scan.state == direct.state == "complete"
         )
         assert comparable(await load_report(db, ref)) == comparable(
             await load_report(db, direct.ref)
@@ -217,5 +217,5 @@ async def test_stop_preserves_committed_work(
     if failure == "invalid":
         assert scan.state == "failed" and not scan.documents
     else:
-        assert scan.state == "partial" and len(scan.documents) == 8
+        assert scan.state == "failed" and len(scan.documents) == 8
         assert isinstance((await read_record(db, scan.documents[-1])).content, Register)

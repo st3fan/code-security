@@ -1628,7 +1628,8 @@ async def test_offline_provider_and_api(
     assert RATING.rationale in response.text
     review = Review.model_validate_json(response.content)
     assert entry["engine"] == review.engine == "fixed-v4"
-    assert review.report and len(review.report) == 15 and review.scan.state == "partial"
+    assert review.report and len(review.report) == 15
+    assert entry["state"] == review.scan.state == "complete"
     register = review.report[7].content
     assert isinstance(register, Register) and register.source.provenance
     assert register.source.provenance.reads.scope.pin == PIN
@@ -1838,7 +1839,7 @@ async def test_missing_action_cannot_publish(db: Database, provider: Double) -> 
         await provider.steps(db).run(REF, JOB)
     assert len(provider.requests) == 5
     scan = await load_scan(db, REF)
-    assert scan.state == "partial" and len(scan.documents) == 8
+    assert scan.state == "failed" and len(scan.documents) == 8
     with pytest.raises(LookupError, match="No published report"):
         await load_report(db, REF)
 
@@ -2094,7 +2095,7 @@ async def test_bad_replacement_stops_even_with_extra_budget(
         OutputRule.SCHEMA,
     ]
     scan = await load_scan(db, REF)
-    assert scan.state == "partial" and len(scan.documents) == 8
+    assert scan.state == "failed" and len(scan.documents) == 8
 
 
 def reading_job(monkeypatch: pytest.MonkeyPatch, provider: Double) -> Job:
@@ -2189,6 +2190,7 @@ async def test_reading_worker_resumes_mid_conversation(
         response = await api.get(f"/v1/runs/{ref.run_id}")
     assert "Private revision" not in response.text
     review = Review.model_validate_json(response.content)
+    assert review.scan.state == "complete"
     assert review.report and len(review.report) == 15
     register = review.report[7].content
     assert isinstance(register, Register) and register.source.provenance
@@ -2713,7 +2715,7 @@ async def test_failure_never_retries_sdk_or_leaks_key(
         await provider.steps(db).run(REF, job)
     assert len(provider.requests) == 2 and SECRET not in str(error.value) + caplog.text
     scan = await load_scan(db, REF)
-    assert scan.state == "partial" and len(scan.documents) == 8
+    assert scan.state == "failed" and len(scan.documents) == 8
     metadata = await execution(db, REF)
     assert metadata and metadata.problem and expected in metadata.problem
     assert metadata.attempts[-1].rejection is None

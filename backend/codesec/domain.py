@@ -7,7 +7,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validato
 from pydantic.alias_generators import to_camel
 
 type Identifier = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")]
-type Outcome = Literal["complete", "partial", "failed", "skipped"]
+type Outcome = Literal["complete", "failed", "skipped"]
 
 
 class ScanValue(BaseModel):
@@ -112,7 +112,8 @@ class Scan(ScanValue):
     run_id: Identifier
     kind: Literal["scan"] = "scan"
     request: ScanRequest
-    state: Literal["queued", "running"] | Outcome = "queued"
+    # Historical records retain their original state, including on retry.
+    state: Literal["queued", "running", "partial"] | Outcome = "queued"
     requested_at: AwareDatetime
     started_at: AwareDatetime | None = None
     finished_at: AwareDatetime | None = None
@@ -159,7 +160,7 @@ def transition(scan: Scan, state: Literal["running"] | Outcome, at: datetime) ->
     """Start or skip a queued scan, or finish a running scan."""
     if not (
         (scan.state == "queued" and state in ("running", "skipped"))
-        or (scan.state == "running" and state in ("complete", "partial", "failed"))
+        or (scan.state == "running" and state in ("complete", "failed"))
     ):
         raise ValueError(f"Cannot transition from {scan.state} to {state}")
     return Scan(
@@ -178,7 +179,7 @@ def interrupt(scan: Scan, at: datetime) -> Scan:
     if scan.state == "queued":
         return transition(scan, "skipped", at)
     if scan.state == "running":
-        return transition(scan, "partial" if scan.documents else "failed", at)
+        return transition(scan, "failed", at)
     return scan
 
 

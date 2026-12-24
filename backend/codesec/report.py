@@ -196,13 +196,14 @@ def _breakdown(items: tuple[Item, ...]) -> tuple[Bucket, ...]:
     )
 
 
-def _progress(original: Assessment) -> Progress:
+def _progress(original: Assessment, *, legacy: bool = False) -> Progress:
     gaps = tuple(s.chapter for s in original.sections if not s.evidence_ids)
     missing = original.source.missing
     outcome: Literal["complete", "partial", "failed"] = "complete"
     if len(gaps) == len(original.sections):
         outcome = "failed"
-    elif gaps or missing:
+    elif legacy and (gaps or missing):
+        # Reproduce the original bytes for sealed reports and lost acknowledgments.
         outcome = "partial"
     return Progress(
         request=original.source.request,
@@ -219,7 +220,7 @@ def _progress(original: Assessment) -> Progress:
 
 
 def reconcile(
-    original: Assessment, proposal: ReportProposal
+    original: Assessment, proposal: ReportProposal, *, legacy: bool = False
 ) -> tuple[ReportDocument, ...]:
     """Compare the independently saved assessment with the handoff, then derive the indexes."""
     stage = proposal.consolidated
@@ -295,7 +296,7 @@ def reconcile(
             Index(items=items, relationships=stage.proposal.relationships),
         ),
         _document(ref, "12-reconciliation", Reconciliation(rows=rows)),
-        _document(ref, "00-progress", _progress(original)),
+        _document(ref, "00-progress", _progress(original, legacy=legacy)),
     )
     checks = validate_documents(original, documents)
     checks.require_pass()
@@ -422,7 +423,7 @@ def validate_documents(
             row.disposition in ("merged", "documented")
         ):
             errors.append(row.register_id)
-    if progress != _progress(original):
+    if progress != _progress(original, legacy=progress.outcome == "partial"):
         omissions.append("Coverage gaps do not match the assessment")
     return Validation(
         checks=(
