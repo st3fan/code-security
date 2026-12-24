@@ -105,11 +105,8 @@ class HostedCall:
         self.register: str | None = None
         self._source: ReviewInput | None = None
         if isinstance(context, ProjectContext):
-            if (
-                not isinstance(transport, httpx2.MockTransport)
-                or context.plan.combined_job() != job
-            ):
-                raise ValueError("Combined reports require a matching simulated job")
+            if context.plan.combined_job() != job:
+                raise ValueError("Combined reports require a matching project job")
             if "read" in plan.stages and not context.session.finished:
                 self.view = context.view()
             else:

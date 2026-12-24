@@ -1,6 +1,6 @@
-import { coverageGaps, el, evidenceList, evidenceReferences, inline, prose, scanStatus } from './content.js';
+import { coverageGaps, el, evidenceList, evidenceReferences, inline, prose, repositoryProblems, scanStatus } from './content.js';
 import { modelLabel, modelPicker, renderCatalog } from './models.js';
-import { renderProjects } from './projects.js';
+import { renderProjects, repositoryList } from './projects.js';
 
 const main = document.querySelector('main');
 const nav = document.querySelector('nav');
@@ -134,15 +134,27 @@ function engineName(id) {
   return id;
 }
 
-function metadata(scan, engine) {
+function metadata(scan, engine, projectScope) {
   const date = new Date(scan.requestedAt).toLocaleString('en-US', {
     dateStyle: 'medium', timeStyle: 'short',
   });
-  const { repository, config } = scan.request;
-  const commit = el('code', '', repository.commit.slice(0, 8));
-  commit.title = repository.commit;
+  const { repository, config, version, project, projectRevision } = scan.request;
+  let revision;
+  let scope = `${label(config.scope)} scan`;
+  if (version === 2) {
+    revision = el('span', '', icon('repo'), `${projectScope?.name ?? project} · rev. ${projectRevision}`);
+    if (projectScope) {
+      const count = projectScope.repositories.filter(repo => repo.source.mode === 'scan').length;
+      const context = projectScope.repositories.length - count;
+      scope += ` · ${count} primary` + (context ? ` · ${context} context` : '');
+    }
+  } else {
+    const commit = el('code', '', repository.commit.slice(0, 8));
+    commit.title = repository.commit;
+    revision = el('span', '', icon('commit'), commit);
+  }
   return el('div', 'meta', el('span', '', icon('clock'), date),
-    el('span', '', icon('commit'), commit), el('span', '', icon('scope'), `${label(config.scope)} scan`),
+    revision, el('span', '', icon('scope'), scope),
     engine ? el('span', '', icon('engine'), engineName(engine)) : null,
     el('span', '', icon('models'), `${config.provider} · ${config.model}`));
 }
@@ -228,7 +240,35 @@ function costCard(scan, usage) {
     notes.length ? el('p', 'cost-note', notes.join(' ')) : null);
 }
 
-function renderReport(report, scan, usage, engine) {
+function scopeCard(projectScope, coverage = [], evidence, cited) {
+  const plans = projectScope?.repositories ?? coverage.map(repo => ({ source: repo, pin: repo.pin }));
+  if (!plans.length) return null;
+  function selection({ supplied, excluded, gaps }, problem) {
+    const count = supplied.filter(id => cited.has(id)).length;
+    const missing = gaps.filter(gap => gap !== problem);
+    const files = (caption, items) => items.length ? el('details', '',
+      el('summary', '', `${caption} (${items.length})`), el('ul', '', items.map(item => el('li', '', item)))) : null;
+    return el('div', 'selection',
+      supplied.length ? el('details', '', el('summary', '', `Evidence: ${supplied.length} supplied · ${count} cited in chapters`),
+        evidence(supplied)) : text('No evidence supplied.'),
+      files('Coverage gaps', missing),
+      files('Excluded files', excluded.map(item => `${item.path}: ${item.disposition}`)));
+  }
+  return card(title('Project scope'), text('Scan marks the primary repositories. Context provides background only.'),
+    plans.map(({ source, branch, pin, problem }) => {
+      const repo = coverage.find(item => item.repositoryId === source.repositoryId);
+      const patterns = key => source[key]?.map(pattern => el('code', '', pattern));
+      return el('article', 'scope-repo', el('div', 'row', chip(source.mode), el('h3', '', source.repository)),
+        el('div', 'row', projectScope ? source.branch ?? (branch ? `${branch} (default)` : 'Default branch') : null,
+          pin ? el('code', '', pin.repository.commit) : el('span', '', 'No commit pinned')),
+        projectScope ? fields({ Include: source.include.length ? patterns('include') : 'All eligible files',
+          Exclude: patterns('exclude') }) : null,
+        problem ? el('p', 'scope-problem', icon('gap'), repositoryProblems[problem]) : null,
+        repo ? selection(repo, problem) : null);
+    }));
+}
+
+function renderReport(report, scan, usage, engine, projectScope) {
   const docs = Object.fromEntries(report.map(doc => [doc.ref.key, doc.content]));
   const { '09-executive-summary': summary, '00-progress': progress, '08-recommendations': backlog,
     '10-groups': groups, '11-observation-index': index, 'observation-register': register,
@@ -326,14 +366,20 @@ function renderReport(report, scan, usage, engine) {
       case 'groups': return card(title('Groups'), groups.groups.length ? groups.groups.map(group =>
         fields({ [group.id]: prose(group.goal), Members: group.members.map(observationLink) })) : text('No grouped observations.'),
         fields({ Ungrouped: groups.ungrouped.map(observationLink) }));
-      case 'progress': return [costCard(scan, usage), card(
-        title(`Coverage: ${chapters.length - progress.unassessed.length} of ${chapters.length} chapters assessed`),
-        progress.missing.map(text),
-        fields({ 'Next step': progress.nextStep }), chapters.map(key => el('div', 'check', chapterLink(key),
-          el('span', '', assessed(key) ? 'Assessed' : 'Unassessed')))),
-        card(title('Review details'), fields({ Commit: progress.request.repository.commit, Engine: engineName(engine),
-          Provider: progress.request.config.provider, Model: progress.request.config.model,
-          'Prompt revision': progress.promptRevision, 'Knowledge base': progress.knowledgeBase, Stage: progress.stage }))];
+      case 'progress': {
+        const { source } = register;
+        const cited = new Set(chapters.flatMap(key => docs[key].evidenceIds));
+        // The scope card already lists inventory gaps. Keep additional assessment gaps here.
+        const inventory = new Set(source.coverage ? source.missing : []);
+        return [scopeCard(projectScope, source.coverage, evidence, cited), costCard(scan, usage), card(
+          title(`Coverage: ${chapters.length - progress.unassessed.length} of ${chapters.length} chapters assessed`),
+          progress.missing.filter(gap => !inventory.has(gap)).map(text),
+          fields({ 'Next step': progress.nextStep }), chapters.map(key => el('div', 'check', chapterLink(key),
+            el('span', '', assessed(key) ? 'Assessed' : 'Unassessed')))),
+          card(title('Review details'), fields({ Commit: progress.request.repository?.commit, Engine: engineName(engine),
+            Provider: progress.request.config.provider, Model: progress.request.config.model,
+            'Prompt revision': progress.promptRevision, 'Knowledge base': progress.knowledgeBase, Stage: progress.stage }))];
+      }
       case 'register': return card(title('Observation register'), register.entries.length ? register.entries.map(e =>
         el('article', 'action', el('h3', '', `${e.id} · `, inline(e.concern)), prose(e.limitation, 4),
           fields({ Chapters: e.chapters.map(chapterLink) }), evidence(e.evidenceIds))) : text('No concerns recorded.'),
@@ -367,8 +413,9 @@ dialog.oncancel = event => { if (cancelRun.disabled) event.preventDefault(); };
 dialog.onclose = () => { if (!dialog.open) picker.replaceChildren(); };
 newRun.onclick = () => {
   toggleMenu(false);
-  const { enabled, projectRevision } = manual;
-  const repository = projects.selectedOptions[0].dataset.repository;
+  const { projectRevision, repositories, confirmedScope } = manual;
+  const enabled = manual.enabled && !!repositories?.length;
+  const name = projects.selectedOptions[0].text;
   document.querySelector('#run-title').textContent = enabled ? 'Start a full review?' : 'Manual runs unavailable';
   const details = document.querySelector('#run-details');
   engines.hidden = picker.hidden = !enabled;
@@ -376,9 +423,11 @@ newRun.onclick = () => {
   if (enabled) {
     engines.disabled = picker.disabled = false;
     engines.querySelector('[checked]').checked = true;
-    details.replaceChildren(fields({ Repository: repository, Revision: 'Latest commit on the default branch' }));
+    details.replaceChildren(el('div', 'spread', el('strong', '', name), el('span', 'model-status', `Revision ${projectRevision}`)),
+      repositoryList(repositories), el('p', 'model-status', 'Use the latest commit on each branch. Context provides background only. The threat model stays local.'));
   } else {
-    details.replaceChildren(text(manual.problem ?? `Manual runs are off for ${repository}. Enable this project on the development server and worker to start a review.`));
+    details.replaceChildren(text(manual.enabled ? 'Restart the API and worker with the project update before confirming this run.' :
+      manual.problem ?? `Manual runs are off for ${name}. Enable this project on the development server and worker to start a review.`));
   }
   cancelRun.textContent = enabled ? 'Cancel' : 'Close';
   cancelRun.disabled = false;
@@ -387,6 +436,7 @@ newRun.onclick = () => {
   queueRun.textContent = 'Queue run';
   runStatus.hidden = true;
   dialog.showModal();
+  dialog.scrollTop = 0;
   if (!enabled) return;
   let selection;
   modelPicker(picker, (provider, model) => {
@@ -403,11 +453,12 @@ newRun.onclick = () => {
     const engine = engines.querySelector(':checked').value;
     queueRun.textContent = 'Preparing…';
     runStatus.hidden = false;
-    runStatus.textContent = 'Reading the latest commit from GitHub…';
+    runStatus.textContent = 'Preparing the selected repositories from GitHub…';
     try {
       const response = await fetch(`/v1/projects/${projects.value}/runs`, {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key, 'If-Match': `"${revision}"` },
-        body: JSON.stringify({ scope: 'full', engine, providerId, model, projectRevision }), signal: AbortSignal.timeout(75000),
+        body: JSON.stringify({ scope: 'full', engine, providerId, model, projectRevision, confirmedScope }),
+        signal: AbortSignal.timeout(15000 + 60000 * repositories.length),
       });
       const body = await response.json();
       if (response.ok) {
@@ -524,15 +575,15 @@ function progressMessage(scan, execution, status) {
   return [title(message[status]), execution?.problem && text(execution.problem)];
 }
 
-function renderReview({ scan, engine, report, execution, usage }) {
+function renderReview({ scan, engine, report, execution, usage, projectScope }) {
   const status = scanStatus(scan, report);
   const previous = main.querySelector('.raw');
   const debug = development && location.hash.split('/')[0] === '#debug';
-  const details = metadata(scan, engine);
+  const details = metadata(scan, engine, projectScope);
   if (execution) {
     const { budget } = execution.job.plan;
     const count = execution.attempts.length;
-    const attempts = budget === 'development'
+    const attempts = !budget || budget === 'development'
       ? `${count} ${count === 1 ? 'attempt' : 'attempts'}`
       : `${count} of ${budget.requests} attempts`;
     details.append(el('span', '', icon('progress'), attempts));
@@ -547,13 +598,13 @@ function renderReview({ scan, engine, report, execution, usage }) {
     download.download = `${scan.runId}.json`;
     download.className = 'button';
     heading.append(download);
-    renderReport(report, scan, usage, engine);
+    renderReport(report, scan, usage, engine, projectScope);
   } else if (!debug) {
     main.append(el('div', 'stack', card(progressMessage(scan, execution, status),
       scan.state === 'queued' && manual ? text('If the run stays queued, check Temporal and the review worker.') : null,
       text(`Run ${scan.runId} · ${scan.documents.length} saved records`),
       active(scan) ? text('Checking for updates every 5 seconds.') : more('history', 'Run history')),
-      costCard(scan, usage)));
+      scopeCard(projectScope), costCard(scan, usage)));
   }
   if (!report) {
     const progress = link('#progress', icon('progress'), 'Progress');
@@ -596,9 +647,7 @@ async function load(savedMessage) {
       if (request !== generation) return;
       projects.replaceChildren(...options.map(p => {
         const name = p.name ?? p.repository;
-        const option = new Option(p.archived ? `Archived: ${name}` : name, p.id);
-        option.dataset.repository = p.repository;
-        return option;
+        return new Option(p.archived ? `Archived: ${name}` : name, p.id);
       }));
       projects.disabled = !options.length;
       if (projects.disabled) projects.add(new Option('No active projects', ''));
@@ -633,7 +682,8 @@ async function load(savedMessage) {
       return;
     }
     if (!projects.value) throw new Error('Project not found.');
-    const showHistory = location.hash === '#history';
+    const confirm = location.hash === '#new-run';
+    const showHistory = confirm || location.hash === '#history';
     let run = params.get('run');
     if (showHistory || !run || (manual && !current)) {
       const runs = await get(`projects/${projects.value}/runs`);
@@ -650,10 +700,16 @@ async function load(savedMessage) {
           const status = costLabel(scan, cost);
           const amount = el('span', 'run-cost', cost?.estimatedNanodollars == null ?
             `Cost: ${status.toLowerCase()}` : [el('small', '', status), price(cost)]);
-          const a = link(urlFor(scan.runId), el('div', '', scan.runId, metadata(scan, scan.engine)), amount, chip(scanStatus(scan)), icon('arrow'));
+          const a = link(urlFor(scan.runId), el('div', '', scan.runId, metadata(scan, scan.engine, scan.projectScope)),
+            amount, chip(scanStatus(scan)), icon('arrow'));
           a.className = 'run';
           return a;
         }) : text('Awaiting first scan.')));
+        if (confirm) {
+          window.history.replaceState(null, '', '#history');
+          if (pendingRun) location.replace(`${urlFor(pendingRun)}#progress`);
+          else if (manual) newRun.click();
+        }
         return;
       }
       if (!run) {

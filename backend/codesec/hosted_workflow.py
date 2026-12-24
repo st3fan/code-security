@@ -10,7 +10,7 @@ from temporalio.exceptions import ActivityError, ApplicationError
 with workflow.unsafe.imports_passed_through():
     from codesec.domain import ScanRef
     from codesec.hosted import HostedSteps
-    from codesec.projects import Job, Stage
+    from codesec.projects import Job, ProjectJob, Stage
 
 
 class HostedActivities:
@@ -18,7 +18,9 @@ class HostedActivities:
         self.steps = steps
 
     @activity.defn
-    async def hosted_stage(self, ref: ScanRef, job: Job, stage: Stage) -> None:
+    async def hosted_stage(
+        self, ref: ScanRef, job: Job | ProjectJob, stage: Stage
+    ) -> None:
         async def pulse() -> None:
             while True:
                 activity.heartbeat()
@@ -32,21 +34,23 @@ class HostedActivities:
             await asyncio.gather(heartbeat, return_exceptions=True)
 
     @activity.defn
-    async def interrupt_hosted(self, ref: ScanRef, job: Job) -> None:
+    async def interrupt_hosted(self, ref: ScanRef, job: Job | ProjectJob) -> None:
         await self.steps.interrupt(ref, job)
 
 
 @workflow.defn
 class HostedScan:
     @workflow.run
-    async def run(self, job: Job) -> ScanRef:
+    async def run(self, job: Job | ProjectJob) -> ScanRef:
         workflow_id = workflow.info().workflow_id
         if not workflow_id.startswith("review:"):
             raise ApplicationError("Expected review:<runId>", non_retryable=True)
         ref = ScanRef(run_id=workflow_id.removeprefix("review:"))
         budget = job.plan.budget
         # Allow time for multiple five-minute responses on the slower adapters.
-        stage_timeout = timedelta(minutes=3 if job.plan.provider == "deepseek" else 30)
+        stage_timeout = timedelta(
+            minutes=3 if job.plan.selection.provider == "deepseek" else 30
+        )
         try:
             for stage in job.plan.stages:
                 await workflow.execute_activity_method(

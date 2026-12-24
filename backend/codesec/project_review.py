@@ -165,7 +165,7 @@ async def read_project(
     db: Database,
     ref: ScanRef,
     job: ProjectJob,
-    github: httpx2.MockTransport,
+    github: httpx2.AsyncBaseTransport | None,
     saved: ProjectSession | None,
 ) -> ProjectContext:
     plan = await load_plan(db, ref)

@@ -106,8 +106,62 @@ Keep *both* values and **compare** them.
   const mentions = [...summary.querySelectorAll('a')];
   check(mentions.length === 3 && mentions.every((a, i) => a.href === urls[[1, 0, 2][i]]), 'only named summary IDs');
   check(summary.querySelector('code a').textContent === 'E1' && !summary.querySelector('img'), 'Markdown citation');
+
+  const project = { runId: 'run-2', request: {
+    version: 2, project: 'example', projectId: 'f'.repeat(24), projectRevision: 3, planDigest: 'd'.repeat(64),
+  } };
+  const context = { name: 'example/context', commit: 'b'.repeat(40) };
+  const coverage = [repository, context].map((repo, i) => ({
+    repository: repo.name, repositoryId: i + 1, mode: i ? 'context' : 'scan',
+    pin: { repository: repo, repositoryId: i + 1, tree: 'c'.repeat(40) },
+    excluded: [], gaps: [], supplied: [`E${i + 1}`],
+  }));
+  const combined = {
+    schemaVersion: 2, scan: { runId: project.runId }, request: project.request, coverage,
+    evidence: coverage.map(({ pin, mode }, i) => ({
+      id: `E${i + 1}`, path: spans[1].path, line: 12, excerpt: 'not for\ndisplay',
+      origin: { pin: structuredClone(pin), mode, spanId: `read-${i}`, end: 13, digest: 'a'.repeat(64) },
+    })),
+  };
+  const projectRefs = evidenceReferences(project, combined);
+  const projectList = evidenceList(projectRefs, ['E1', 'E2']);
+  const projectLinks = [...projectList.querySelectorAll('a')];
+  const projectSummary = prose('**E2** and E1', 3, projectRefs);
+  const projectGap = coverageGaps({ missing: [path], unassessed: [] }, combined);
+  main.append(projectList, projectSummary, projectGap);
+  check(projectGap.textContent === path && !projectGap.querySelector('strong, img'), 'literal project gap');
+  check(projectLinks.length === 2 && projectLinks.every((a, i) => {
+    const { name, commit } = coverage[i].pin.repository;
+    return a.href === `https://github.com/${name}/blob/${commit}/docs/%C3%A9%20%23%25%3F.md?plain=1#L12-L13` &&
+      a.textContent.includes(name) && a.textContent.includes(i ? 'Context' : 'Scan');
+  }), 'disambiguate identical paths by repository, commit and role');
+  check(projectSummary.querySelector('strong a').href === projectLinks[1].href, 'context summary link');
+  check(!projectList.textContent.includes('not for'), 'no project excerpts');
   check([...main.querySelectorAll('a')].every(a => a.target === '_blank' && a.relList.contains('noopener') &&
     a.relList.contains('noreferrer') && a.getAttribute('aria-label').includes('GitHub')), 'private external navigation');
+
+  for (const change of [
+    s => s.scan.runId = 'other',
+    s => s.request.planDigest = 'e'.repeat(64),
+    s => delete s.evidence[0].origin,
+    s => s.evidence[0].origin.pin.repository.commit = context.commit,
+    s => s.evidence[0].origin.mode = 'context',
+    s => s.evidence[0].origin.end = 14,
+    s => s.evidence[0].path = '../unexpected-request',
+    s => s.coverage[0].repositoryId = 99,
+    s => s.coverage[0].pin = null,
+    s => s.coverage[0].excluded.push({ path: s.evidence[0].path }),
+    s => s.coverage[0].supplied = [],
+    s => s.coverage[1].supplied.push('E1'),
+    s => s.coverage[0].repository = s.coverage[0].pin.repository.name = s.evidence[0].origin.pin.repository.name = '../fake',
+  ]) {
+    const copy = structuredClone(combined);
+    change(copy);
+    const fallback = evidenceReferences(project, copy);
+    const plain = evidenceList(fallback, ['E1']);
+    check(plain.textContent.includes(copy.evidence[0].path) && !plain.querySelector('a, pre') &&
+      !prose('E1', 3, fallback).querySelector('a'), `unverified project location: ${change}`);
+  }
 
   for (const change of [
     s => delete s.provenance,
