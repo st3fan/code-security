@@ -1,4 +1,5 @@
 import { coverageGaps, cweLabel, cweMapping, el, evidenceList, evidenceReferences, inline, prose, repositoryProblems, scanStatus } from './content.js';
+import { renderHome } from './home.js';
 import { modelLabel, modelPicker, renderCatalog } from './models.js';
 import { editableMapping, effectiveCwe } from './cwe.js';
 import { renderProjects, repositoryList } from './projects.js';
@@ -113,6 +114,18 @@ function reviewLink(section, ...children) {
   const path = runPath(page.slug, page.run);
   if (chapters.includes(section)) section = `chapters/${section}`;
   return link(section === 'summary' ? path : `${path}/${section}`, ...children);
+}
+
+function breadcrumbs(currentPage, ...parents) {
+  const links = [link('/', 'Projects')];
+  if (page.run) links.push(link(historyPath(page.slug), projects.selectedOptions[0].text));
+  const here = el('span', '', currentPage);
+  here.setAttribute('aria-current', 'page');
+  const items = [...links, ...parents, here].map(item => el('li', '', item));
+  const trail = el('div', 'breadcrumbs', el('ol', '', items));
+  trail.setAttribute('role', 'navigation');
+  trail.setAttribute('aria-label', 'Breadcrumb');
+  main.prepend(trail);
 }
 
 function configurationNav() {
@@ -314,13 +327,17 @@ function renderReport({ report, scan, usage, engine, projectScope, threatContext
   const filter = levels.includes(severity) ? `?severity=${severity}` : '';
   const currentSection = route === 'recommendations' ? 'observations' : route;
   const assessed = key => !progress.unassessed.includes(key);
+  let caption = 'Document not found';
 
   function section(heading, entries) {
     nav.append(el('h2', '', heading));
     for (const [key, name, suffix] of entries) {
       const prefix = chapters.includes(key) ? el('small', '', key.slice(0, 2)) : icon(key);
       const a = reviewLink(key, prefix, name, typeof suffix === 'number' ? el('b', '', suffix) : suffix);
-      if (key === currentSection && !filter) a.setAttribute('aria-current', 'page');
+      if (key === currentSection && !filter) {
+        a.setAttribute('aria-current', 'page');
+        caption = name;
+      }
       nav.append(a);
     }
   }
@@ -345,6 +362,17 @@ function renderReport({ report, scan, usage, engine, projectScope, threatContext
   section('Records', [['progress', 'Progress'], ['groups', 'Groups'], ['register', 'Observation register'],
     ['reconciliation', 'Reconciliation'], ['validation', 'Validation']]);
   if (route === 'debug' && development) return;
+
+  const parents = route === 'summary' ? [] : [reviewLink('summary', 'Review')];
+  let detail;
+  if (filter) caption = `${label(severity)} observations`;
+  if (currentSection === 'observations' && id) {
+    parents.push(reviewLink(`observations${filter}`, caption));
+    const alias = index.relationships.find(link => link.kind === 'duplicate-of' && link.source === id);
+    detail = ordered.find(item => item.observation.id === (alias?.target ?? id));
+    caption = detail?.observation.id ?? 'Observation not found';
+  }
+  breadcrumbs(caption, ...parents);
 
   const references = evidenceReferences(scan, register.source);
   const evidence = ids => evidenceList(references, ids);
@@ -399,8 +427,7 @@ function renderReport({ report, scan, usage, engine, projectScope, threatContext
 
   function observationDetail({ observation: o, rating: r, rec, groupId, related, dependsOn, cwe }) {
     const entries = register.entries.filter(entry => o.registerIds.includes(entry.id));
-    const back = reviewLink(`observations${filter}`, filter ? `${label(severity)} observations` : 'All observations');
-    return [card(el('div', 'row', back, '/', o.id, chip(r.severity)),
+    return [card(chip(r.severity),
       title(inline(o.title)), cweLabel(cwe), prose(r.rationale), fields({
         'CWE mapping': editableMapping(cwe, scan.runId, o.id, local, () => {
           if (current?.local !== local) return;
@@ -436,9 +463,7 @@ function renderReport({ report, scan, usage, engine, projectScope, threatContext
       case 'recommendations':
       case 'observations': {
         if (!id) return observations();
-        const alias = index.relationships.find(link => link.kind === 'duplicate-of' && link.source === id);
-        const item = ordered.find(item => item.observation.id === (alias?.target ?? id));
-        return item ? observationDetail(item) : card(title('Observation not found'));
+        return detail ? observationDetail(detail) : card(title('Observation not found'));
       }
       case 'groups': return card(title('Groups'), groups.groups.length ? groups.groups.map(group =>
         fields({ [group.id]: prose(group.goal), Members: group.members.map(observationLink) })) : text('No grouped observations.'),
@@ -752,6 +777,7 @@ function renderReview(review) {
     const progress = reviewLink('progress', icon('progress'), 'Progress');
     if (!debug) progress.setAttribute('aria-current', 'page');
     nav.append(title('Review'), progress);
+    if (!debug) breadcrumbs('Progress');
   }
   configurationNav();
   if (development) {
@@ -759,6 +785,7 @@ function renderReview(review) {
     nav.append(title('DEBUG'), item);
     if (debug) {
       item.setAttribute('aria-current', 'page');
+      breadcrumbs('Raw scan details', reviewLink('summary', report ? 'Review' : 'Progress'));
       rawDetails(scan, execution, previous);
     }
   }
@@ -785,15 +812,25 @@ let generation = 0;
 async function load(savedMessage) {
   const request = ++generation;
   clearTimeout(timer);
+  main.classList.toggle('home', !!page.home);
+  document.querySelector('.project').hidden = !!page.home;
+  document.querySelector('#settings').hidden = !page.home;
   try {
     const slug = page.slug ?? history.state?.project;
-    if (!projects.length || (slug && slug !== selected) || projects.value !== selected) {
+    if (page.home || !projects.length || (slug && slug !== selected) || projects.value !== selected) {
       // A slow project switch must not leave the previous report or actions under the new URL.
       selected = current = manual = null;
       historyLink.hidden = fixture.hidden = true;
       runControls();
       nav.replaceChildren();
       main.replaceChildren(text('Loading…'));
+      if (page.home) {
+        menu.hidden = true;
+        projects.replaceChildren();
+        const summaries = await get('project-summaries');
+        if (request === generation) renderHome(main, summaries);
+        return;
+      }
       const options = (await get('projects')).filter(p => !p.archived || p.id === slug);
       if (request !== generation) return;
       projects.replaceChildren(...options.map(p => {
@@ -825,20 +862,14 @@ async function load(savedMessage) {
       } else {
         renderCatalog(main, icon);
       }
+      breadcrumbs(page.configuration === 'projects' ? 'Project settings' : 'Model settings');
       if (manual) {
         const runs = await get(`projects/${projects.value}/runs`).catch(() => null);
         if (request === generation && runs) runControls(runs.find(active));
       }
       return;
     }
-    if (projects.disabled && !page.slug) {
-      nav.replaceChildren();
-      configurationNav();
-      main.replaceChildren(el('h1', '', 'Run history'), card(text('All projects are archived. You can still open saved review links.')));
-      return;
-    }
     if (!selected) throw new Error('Project not found.');
-    if (!page.slug) replacePath(projectPath(selected));
     if (!page.run || (manual && !current)) {
       const runs = await get(`projects/${selected}/runs`);
       if (request !== generation) return;
@@ -859,6 +890,7 @@ async function load(savedMessage) {
           a.className = 'run';
           return a;
         }) : text('Awaiting first scan.')));
+        breadcrumbs(projects.selectedOptions[0].text);
         if (page.confirm) {
           if (pendingRun) navigate(`${runPath(selected, pendingRun)}/progress`, true);
           else if (manual) confirmRun();
@@ -890,10 +922,10 @@ async function load(savedMessage) {
     if (request !== generation) return;
     retry = Math.min(60000, retry * 2);
     nav.replaceChildren();
-    configurationNav();
+    if (!page.home) configurationNav();
     const retryLink = link(location.href, 'Retry');
     retryLink.onclick = event => { event.preventDefault(); load(); };
-    main.replaceChildren(card(title('Review unavailable'), text(error.message), retryLink));
+    main.replaceChildren(card(title(page.home ? 'Projects unavailable' : 'Review unavailable'), text(error.message), retryLink));
   } finally {
     if (request === generation && polling && !document.hidden) timer = setTimeout(load, retry);
   }
@@ -926,7 +958,7 @@ document.addEventListener('click', event => {
   if (event.defaultPrevented || event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
   const a = event.target.closest('a[href]');
   if (!a || a.target || a.hasAttribute('download') || a.origin !== location.origin) return;
-  if (!a.pathname.startsWith('/projects/') && !a.pathname.startsWith('/configuration/')) return;
+  if (a.pathname !== '/' && !a.pathname.startsWith('/projects/') && !a.pathname.startsWith('/configuration/')) return;
   event.preventDefault();
   navigate(a.pathname + a.search);
 });

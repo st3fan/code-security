@@ -97,6 +97,7 @@
   }
   window.fetch = async (url, options = {}) => {
     requests.push(url);
+    if (url === '/v1/project-summaries') return response([]);
     if (url === '/v1/projects') return response([{ id: 'billing', name: 'Billing example', repository: 'example/billing', manual }]);
     if (url === '/v1/projects/billing/runs' && !options.method) return response([scan]);
     if (url === '/v1/runs/saved?project=billing') return response({ scan, report: report(), usage });
@@ -161,6 +162,7 @@
       mapping.querySelector('a').rel === 'noopener noreferrer', 'application-owned MITRE link');
     await navigate(`${root}/observations/OBS-002`);
     check(find('main .cwe-mapping a').href.endsWith('/614.html') && find('main').textContent.includes(definitions[1][6]), 'detail mapping');
+    check(find('.breadcrumbs [aria-current]').textContent === 'OBS-002', 'mapped observation keeps its breadcrumb');
     const edit = () => find('.cwe-mapping > button').click();
     const click = async caption => {
       [...document.querySelectorAll('.cwe-editor[open] button')].find(b => b.textContent === caption).click();
@@ -171,6 +173,7 @@
     await click('Cancel');
     check(!Object.keys(local.corrections).length, 'cancel leaves original intact');
     await navigate(`${root}/observations/OBS-007`);
+    check(find('.breadcrumbs [aria-current]').textContent === 'OBS-002', 'duplicate links show the canonical observation');
     edit();
     find('.cwe-editor[open] input').value = 'cookie';
     await click('Search');

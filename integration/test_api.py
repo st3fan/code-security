@@ -32,6 +32,7 @@ pytestmark = pytest.mark.asyncio
 START = datetime(2026, 12, 20, tzinfo=UTC)
 REF = ScanRef(run_id="example")
 SETTINGS = "/v1/project-settings"
+SUMMARIES = "/v1/project-summaries"
 ORIGIN = {"Origin": "http://127.0.0.1:8080"}
 
 
@@ -355,6 +356,17 @@ async def test_project_ownership_survives_edits_and_archive(
     assert "Private assumptions" not in settings.text
     assert (await client.get(url)).status_code == 403
     monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "hello-web,shared")
+    summaries = (await client.get(SUMMARIES)).json()
+    assert summaries[-1] == {
+        "id": "hello-web",
+        "name": "New name",
+        "repositories": ["example/docs", "example/site"],
+        "archived": True,
+        "state": "running",
+        "review": None,
+    }
+    sibling_row = next(row for row in summaries if row["id"] == "shared")
+    assert sibling_row["state"] == "queued" and sibling_row["review"] is None
     projects = await client.get("/v1/projects")
     assert "Private assumptions" not in projects.text
     assert projects.json()[0] == {
@@ -691,12 +703,102 @@ async def test_project_history_and_interruption(
         history = (await client.get(path)).json()[1]
         assert history["state"] == state
         assert not any(d["key"] == "13-validation" for d in history["documents"])
+    await db.runs.delete_one({"_id": "a"})
+    rows = (await client.get(SUMMARIES)).json()
+    row = next(r for r in rows if r["id"] == "orders")
+    assert row["state"] == "failed" and row["review"] is None
 
 
 @pytest_asyncio.fixture
 async def scripted_report(db: Database, orders: ObjectId) -> None:
     await run_direct(db, REF, REQUEST)
     await db.runs.update_one({"_id": REF.run_id}, {"$set": {"projectId": orders}})
+
+
+async def test_empty_project_summaries(db: Database, client: AsyncClient) -> None:
+    await db.projects.delete_many({})
+    assert (await client.get(SUMMARIES)).json() == []
+
+
+@pytest.mark.usefixtures("scripted_report")
+async def test_project_summaries_keep_the_last_completed_review(
+    db: Database, client: AsyncClient, orders: ObjectId
+) -> None:
+    # An overlapping run was requested later but finished first. Only the most
+    # recent finish should supply the link, date and scale.
+    other = ScanRef(run_id="overlap")
+    request = ScanRequest(
+        repository=REQUEST.repository,
+        config=ScanConfig(scope="full", provider="fixture", model="scripted"),
+    )
+    await run_direct(db, other, request)
+    await db.runs.update_one({"_id": other.run_id}, {"$set": {"projectId": orders}})
+    overlap = await load_scan(db, other)
+    assert overlap.finished_at
+    await db.runs.update_one(
+        {"_id": REF.run_id},
+        {"$set": {"finishedAt": overlap.finished_at + timedelta(seconds=1)}},
+    )
+    scan = await load_scan(db, REF)
+    assert scan.finished_at
+    next_run = ScanRef(run_id="next")
+    at = scan.finished_at + timedelta(seconds=1)
+    await create_scan(db, next_run, REQUEST, at, project_id=orders)
+    rows = (await client.get(SUMMARIES)).json()
+    assert len(rows) == len(CATALOG) + 1
+    assert {row["id"] for row in rows} == {*CATALOG, "orders"}
+    assert all(
+        row["state"] is row["review"] is None for row in rows if row["id"] != "orders"
+    )
+    row = next(row for row in rows if row["id"] == "orders")
+    assert row == {
+        "id": "orders",
+        "name": "Orders",
+        "repositories": ["demo/orders"],
+        "archived": False,
+        "state": "queued",
+        "review": {
+            "runId": REF.run_id,
+            "finishedAt": scan.model_dump(mode="json")["finishedAt"],
+            "counts": {
+                "critical": 0,
+                "high": 0,
+                "medium": 0,
+                "low": 0,
+                "informational": 1,
+            },
+            "scopeChanged": False,
+            "fixture": True,
+        },
+    }
+    await transition_scan(db, next_run, "running", at)
+    await transition_scan(db, next_run, "failed", at)
+    await db.projects.update_one(
+        {"_id": orders}, {"$set": {"archived": True, "repositories.0.branch": "other"}}
+    )
+    archived = (await client.get(SUMMARIES)).json()[-1]
+    assert archived["state"] == "failed" and archived["archived"]
+    assert archived["review"] == row["review"] | {"scopeChanged": True}
+
+
+async def test_legacy_summary_follows_original_owner_and_scale(
+    db: Database, client: AsyncClient
+) -> None:
+    request = ScanRequest(
+        repository=HELLO_WEB.repository,
+        config=ScanConfig(scope="full", provider="fixture", model="scripted"),
+    )
+    await run_direct(db, REF, request)
+    await db.runs.update_one({"_id": REF.run_id}, {"$unset": {"projectId": ""}})
+    await run_direct(db, ScanRef(run_id="standalone"), request)
+    await db.projects.update_one(
+        {"slug": "hello-web"}, {"$set": {"repositories.0.repository": "example/new"}}
+    )
+    rows = (await client.get(SUMMARIES)).json()
+    review = next(row["review"] for row in rows if row["id"] == "hello-web")
+    assert review["runId"] == REF.run_id and review["scopeChanged"]
+    assert review["counts"]["critical"] is None
+    assert review["counts"]["informational"] == 1
 
 
 async def mapped_report(
@@ -858,6 +960,9 @@ async def test_historical_publication_survives_export_and_redelivery(
     history = (await client.get("/v1/projects/orders/runs")).json()[0]
     assert history["state"] == "partial"
     assert history["documents"][-1]["key"] == "13-validation"
+    rows = (await client.get(SUMMARIES)).json()
+    row = next(r for r in rows if r["id"] == "orders")
+    assert row["state"] == "complete" and row["review"]["runId"] == REF.run_id
     export = await client.get(path)
     assert export.json()["scan"]["state"] == "partial"
     assert export.json()["report"][-2]["content"]["outcome"] == "partial"
@@ -886,3 +991,23 @@ async def test_only_verified_reports_are_served(
     assert invalid.status_code == 409 and "Altered" not in invalid.text
     await db.report_entries.delete_one({"ref.key": "09-executive-summary"})
     assert (await client.get(path)).status_code == 409
+
+
+@pytest.mark.usefixtures("scripted_report")
+async def test_damaged_summary_does_not_hide_other_projects(
+    db: Database, client: AsyncClient
+) -> None:
+    healthy = ScanRef(run_id="healthy")
+    request = ScanRequest(repository=HELLO_WEB.repository, config=REQUEST.config)
+    await run_direct(db, healthy, request)
+    await db.runs.update_one({"_id": healthy.run_id}, {"$unset": {"projectId": ""}})
+    target = {"ref.runId": REF.run_id, "ref.key": "09-executive-summary"}
+    for change in ({"content.summary": "Altered"}, {"content.breakdown": None}, None):
+        if change:
+            await db.report_entries.update_one(target, {"$set": change})
+        else:
+            await db.report_entries.delete_one(target)
+        rows = {row["id"]: row for row in (await client.get(SUMMARIES)).json()}
+        assert rows["hello-web"]["review"]["runId"] == healthy.run_id
+        assert rows["orders"]["state"] == "complete"
+        assert rows["orders"]["review"] is None

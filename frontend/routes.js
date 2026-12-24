@@ -19,7 +19,7 @@ export function parsePath(path) {
   const url = new URL(path, location.href);
   const [, root, slug, collection, id, ...parts] = decodeURI(url.pathname).split('/');
   if (root === 'configuration') return { configuration: slug };
-  if (root !== 'projects') return {};
+  if (root !== 'projects') return { home: true };
   if (!collection) return { slug };
   if (!id || id === 'new') return { slug, history: true, confirm: id === 'new' };
   const run = uuid.test(id) ? `${slug}-${id}` : id.replace(/^~/, '');
