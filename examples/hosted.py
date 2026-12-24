@@ -21,7 +21,7 @@ from codesec import project_catalog
 from codesec.discovery import TEMPORAL_ADDRESS, DiscoveryActivity, manual_queue
 from codesec.domain import DEEPSEEK_FLASH, ScanRef
 from codesec.hosted import HostedSteps
-from codesec.hosted_workflow import HostedActivities, HostedScan
+from codesec.hosted_workflow import HostedActivities, HostedScan, MapCwe
 from codesec.manual import approved
 from codesec.projects import HOSTED, Job, ProjectJob, development_model
 from codesec.storage import MONGO_URI, Database, Record, load_scan
@@ -39,9 +39,11 @@ def worker(client: Client, steps: HostedSteps, queue: str | None = None) -> Work
     return Worker(
         client,
         task_queue=queue or hosted_queue(),
-        workflows=[HostedScan],
+        workflows=[HostedScan, MapCwe],
         activities=[
             activities.hosted_stage,
+            activities.cwe_ids,
+            activities.cwe_turn,
             activities.interrupt_hosted,
             discovery.discover,
         ],

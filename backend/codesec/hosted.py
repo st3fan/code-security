@@ -8,11 +8,11 @@ from functools import partial
 import httpx2
 from pydantic import ValidationError
 
-from codesec import project_catalog
+from codesec import cwe, cwe_catalog, project_catalog
 from codesec.citations import ReadContext
 from codesec.debug import save_captures
 from codesec.domain import ScanRef, ScanValue
-from codesec.inference import HostedCall
+from codesec.inference import HostedCall, provider_for
 from codesec.inventory import inventory
 from codesec.manual import approved, permission, sharing_allowed
 from codesec.project_plan import approved_markdown
@@ -32,15 +32,22 @@ from codesec.projects import (
     execution,
     whole_repository_plan,
 )
-from codesec.publication import load_report, publish_review, save_assessment
+from codesec.publication import (
+    load_report,
+    publish_review,
+    read_record,
+    save_assessment,
+)
 from codesec.reader import DEFAULT_LIMITS, Limits, ReadLog, Scope, SourceReader
 from codesec.reading import AGENT_ENGINE, ProjectMove, Session, read_turn
+from codesec.report import Register
 from codesec.review import (
     Assessment,
     Consolidated,
     Observations,
     RejectedOutput,
     ReportProposal,
+    canonical_set,
 )
 from codesec.review_contract import ReviewEngine
 from codesec.snapshot import MAX_BYTES, RepositoryUnavailable, snapshot
@@ -78,6 +85,7 @@ async def read_approved(
                 selection=plan.selection,
                 target=plan.target,
                 severity_scale=plan.severity_scale,
+                cwe_version=plan.cwe_version,
             )
             != plan
         ):
@@ -211,6 +219,7 @@ class HostedSteps:
         state = _payload(await runs.find_one(key))
         checkpoint = state.pop("checkpoint", None)
         saved_session = state.pop("session", None)
+        mappings = state.pop("cwe", {})
         current = Execution.model_validate(state)
         if current.job != job or current.simulated != simulated:
             raise ValueError("Conflicting hosted plan")
@@ -275,11 +284,15 @@ class HostedSteps:
                         context=context,
                     )
                 elif stage == "report":
+                    proposal = ReportProposal.model_validate(checkpoint)
                     await publish_review(
                         self.db,
                         ref,
-                        ReportProposal.model_validate(checkpoint),
+                        proposal,
                         context=context,
+                        cwe=cwe.results(
+                            proposal.consolidated, plan.cwe_version, mappings
+                        ),
                     )
         except ProviderFailure as exc:
             problem = str(exc)
@@ -481,6 +494,113 @@ class HostedSteps:
                 return result, context
             attempts += (attempt,)
 
+    async def cwe_ids(self, ref: ScanRef) -> list[str]:
+        row = await self.db.hosted_runs.find_one(
+            {"_id": ref.run_id, "checkpoint.classified": {"$exists": True}},
+            {"checkpoint": 1},
+        )
+        if not row:
+            return []
+        stage = Consolidated.model_validate(row["checkpoint"])
+        return [item.id for item in canonical_set(stage).items]
+
+    async def cwe_turn(self, ref: ScanRef, observation_id: str, refine: bool) -> bool:
+        runs = self.db.hosted_runs
+        state = _payload(await runs.find_one({"_id": ref.run_id}, {"session": 0}))
+        saved = cwe.checkpoints.validate_python(state.pop("cwe", {})).get(
+            observation_id
+        )
+        checkpoint = state.pop("checkpoint")
+        current = Execution.model_validate(state)
+        job = current.job
+        plan = job.plan
+        if (
+            current.interrupted
+            or current.simulated != (self.provider is not None)
+            or current.completed != plan.stages.index("report")
+            or plan.cwe_version != cwe_catalog.VERSION
+        ):
+            return False
+        if saved is not None and not refine:
+            return isinstance(saved, str)
+        if refine and not isinstance(saved, str):
+            return False
+        canonical = canonical_set(Consolidated.model_validate(checkpoint))
+        item = next((i for i in canonical.items if i.id == observation_id), None)
+        if not item:
+            return False
+        scan = await load_scan(self.db, ref)
+        slot = len(current.attempts)
+        timeout = 300.0
+        if plan.budget != "development":
+            # Leave a request and at least half the remaining time for reporting.
+            remaining = (
+                plan.budget.seconds
+                - (datetime.now(UTC) - scan.requested_at).total_seconds()
+            )
+            if slot + 1 >= plan.budget.requests or remaining <= 1:
+                return False
+            timeout = min(timeout, remaining / 2)
+        assessment = canonical.assessment
+        if (
+            scan.state != "running"
+            or scan.request != plan.request
+            or assessment.source.scan != ref
+            or assessment.source.request != scan.request
+            or not await self._approved(ref, job)
+        ):
+            return False
+        register = await read_record(self.db, scan.documents[-1])
+        if register.content != Register(
+            source=assessment.source, entries=assessment.register_entries
+        ):
+            return False
+        plan.check_selection()
+        adapter = provider_for(job, self.provider)
+        key = {
+            "_id": ref.run_id,
+            "completed": current.completed,
+            "interrupted": {"$ne": True},
+        }
+        path = f"cwe.{item.id}"
+        # A lost acknowledgement must not dispatch another paid request. Reserve
+        # the slot and its fallback together, then replace both on completion.
+        fallback = cwe.unavailable(cwe_catalog.VERSION)
+        reserved = await runs.update_one(
+            {
+                **key,
+                f"attempts.{slot}": {"$exists": False},
+                path: saved if refine else {"$exists": False},
+            },
+            {
+                "$push": {"attempts": Attempt(stage="cwe").model_dump()},
+                "$set": {path: fallback.model_dump()},
+            },
+        )
+        if not reserved.matched_count:
+            return False
+        try:
+            async with asyncio.timeout(timeout):
+                result = await cwe.classify(
+                    adapter, item, assessment, saved if isinstance(saved, str) else None
+                )
+        except ProviderFailure, ValueError, OSError:
+            result = fallback
+        updated = await runs.update_one(
+            {**key, f"attempts.{slot + 1}": {"$exists": False}},
+            {
+                "$set": {
+                    path: result if isinstance(result, str) else result.model_dump(),
+                    f"attempts.{slot}": Attempt(
+                        stage="cwe", usage=adapter.usage
+                    ).model_dump(),
+                }
+            },
+        )
+        if updated.matched_count and adapter.captures:
+            await save_captures(self.db, ref, slot, adapter.captures)
+        return bool(updated.matched_count) and isinstance(result, str)
+
     async def interrupt(self, ref: ScanRef, job: Job | ProjectJob) -> None:
         state = await execution(self.db, ref)
         if state is None:
@@ -503,6 +623,10 @@ class HostedSteps:
         try:
             for stage in job.plan.stages:
                 await self.run_stage(ref, job, stage)
+                if stage == "consolidate" and job.plan.cwe_version:
+                    for observation_id in await self.cwe_ids(ref):
+                        if await self.cwe_turn(ref, observation_id, False):
+                            await self.cwe_turn(ref, observation_id, True)
         except BaseException:
             await self.interrupt(ref, job)
             raise

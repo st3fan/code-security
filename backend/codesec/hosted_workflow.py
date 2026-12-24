@@ -1,11 +1,12 @@
 """Keep the provider, source text and checkpoints inside Activities."""
 
 import asyncio
+from collections.abc import Awaitable
 from datetime import timedelta
 
 from temporalio import activity, workflow
 from temporalio.common import RetryPolicy
-from temporalio.exceptions import ActivityError, ApplicationError
+from temporalio.exceptions import ActivityError, ApplicationError, ChildWorkflowError
 
 with workflow.unsafe.imports_passed_through():
     from codesec.domain import ScanRef
@@ -17,10 +18,7 @@ class HostedActivities:
     def __init__(self, steps: HostedSteps) -> None:
         self.steps = steps
 
-    @activity.defn
-    async def hosted_stage(
-        self, ref: ScanRef, job: Job | ProjectJob, stage: Stage
-    ) -> None:
+    async def _heartbeat[T](self, work: Awaitable[T]) -> T:
         async def pulse() -> None:
             while True:
                 activity.heartbeat()
@@ -28,14 +26,71 @@ class HostedActivities:
 
         heartbeat = asyncio.create_task(pulse())
         try:
-            await self.steps.run_stage(ref, job, stage)
+            return await work
         finally:
             heartbeat.cancel()
             await asyncio.gather(heartbeat, return_exceptions=True)
 
     @activity.defn
+    async def hosted_stage(
+        self, ref: ScanRef, job: Job | ProjectJob, stage: Stage
+    ) -> None:
+        await self._heartbeat(self.steps.run_stage(ref, job, stage))
+
+    @activity.defn
+    async def cwe_ids(self, ref: ScanRef) -> list[str]:
+        return await self.steps.cwe_ids(ref)
+
+    @activity.defn
+    async def cwe_turn(self, ref: ScanRef, observation_id: str, refine: bool) -> bool:
+        return await self._heartbeat(self.steps.cwe_turn(ref, observation_id, refine))
+
+    @activity.defn
     async def interrupt_hosted(self, ref: ScanRef, job: Job | ProjectJob) -> None:
         await self.steps.interrupt(ref, job)
+
+
+@workflow.defn
+class MapCwe:
+    @workflow.run
+    async def run(self, ref: ScanRef, observation_id: str) -> None:
+        for refine in (False, True):
+            more = await workflow.execute_activity_method(
+                HostedActivities.cwe_turn,
+                args=[ref, observation_id, refine],
+                start_to_close_timeout=timedelta(minutes=6),
+                heartbeat_timeout=timedelta(seconds=10),
+                cancellation_type=workflow.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+                retry_policy=RetryPolicy(maximum_attempts=2),
+            )
+            if not more:
+                break
+
+
+async def _map_observations(ref: ScanRef) -> None:
+    try:
+        ids = await workflow.execute_activity_method(
+            HostedActivities.cwe_ids,
+            ref,
+            start_to_close_timeout=timedelta(seconds=30),
+            retry_policy=RetryPolicy(maximum_attempts=2),
+        )
+    except ActivityError:
+        if workflow.cancellation_reason() is not None:
+            raise asyncio.CancelledError
+        return
+    # Serialize children so each paid turn owns the next slot in the run ledger.
+    for observation_id in ids:
+        try:
+            await workflow.execute_child_workflow(
+                MapCwe.run,
+                args=[ref, observation_id],
+                id=f"{workflow.info().workflow_id}:cwe:{observation_id}",
+            )
+        except ChildWorkflowError:
+            # Publication fills missing decisions with 'unavailable'.
+            if workflow.cancellation_reason() is not None:
+                raise asyncio.CancelledError
 
 
 @workflow.defn
@@ -73,6 +128,8 @@ class HostedScan:
                         ],
                     ),
                 )
+                if stage == "consolidate" and job.plan.cwe_version:
+                    await _map_observations(ref)
         except ActivityError, asyncio.CancelledError:
             await workflow.execute_activity_method(
                 HostedActivities.interrupt_hosted,

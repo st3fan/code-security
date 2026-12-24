@@ -90,7 +90,7 @@ def stage_schema(schema: ObjectJsonSchema, ids: list[str]) -> ObjectJsonSchema:
             "required": ids,
             "additionalProperties": False,
         }
-    if "Identifier" in schema["$defs"] and ids:
+    if "Identifier" in schema.get("$defs", {}) and ids:
         schema["$defs"]["Identifier"] = {"type": "string", "enum": ids}
     elif not ids:
         for prop in schema["properties"].values():

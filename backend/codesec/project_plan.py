@@ -86,6 +86,7 @@ class RepositoryPlan(ScanValue):
 
 
 class ProjectPlan(ScanValue):
+    cwe_version: str | None = Field(default=None, exclude_if=lambda v: v is None)
     project_id: InstanceOf[ObjectId]
     project: Slug
     project_revision: PositiveInt
@@ -132,6 +133,7 @@ class ProjectPlan(ScanValue):
         )
         return ProjectJob(
             plan=CombinedPlan(
+                cwe_version=self.cwe_version,
                 request=request,
                 engine=self.engine,
                 selection=self.selection,
@@ -146,6 +148,7 @@ class ProjectPlan(ScanValue):
         return (
             not repo.problem
             and self.project == job.project
+            and self.cwe_version == job.plan.cwe_version
             and self.engine == job.plan.engine
             and self.severity_scale == job.plan.severity_scale
             and self.selection == job.plan.selection
@@ -195,6 +198,7 @@ async def prepare(
     model: str,
     *,
     share_threat: bool = False,
+    cwe_version: str | None = None,
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> Prepared:
     """Check the entire trusted scope before the first read, including context."""
@@ -261,9 +265,11 @@ async def prepare(
                     engine=engine,
                     selection=selection,
                     target=provider.target,
+                    cwe_version=cwe_version,
                 ),
             )
     plan = ProjectPlan(
+        cwe_version=cwe_version,
         project_id=project.id,
         project=project.slug,
         project_revision=project.revision,

@@ -17,13 +17,15 @@ from jsonschema import Draft202012Validator
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
 from temporalio import activity
 from temporalio.client import Client, WorkflowFailureError
+from temporalio.worker import Replayer
 
-from codesec import catalog, project_catalog
+from codesec import catalog, cwe_catalog, project_catalog
 from codesec.api import Review, app, database
 from codesec.discovery import manual_queue
 from codesec.domain import OPENAI_SOL, Repository, Scan, ScanRef, ScanRequest
 from codesec.file_rules import FileRules
 from codesec.hosted import HostedSteps
+from codesec.hosted_workflow import HostedScan, MapCwe
 from codesec.manual import ManualEngine, approved, enqueue, permission
 from codesec.project_plan import ProjectChanged, load_inventory, load_plan, prepare
 from codesec.project_review import ProjectSession, read_project
@@ -1846,6 +1848,7 @@ async def test_project_confirmation_through_temporal(
         monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", grant)
         manual = (await http.get("/v1/projects")).json()[0]["manual"]
         assert manual["enabled"] and manual["confirmedScope"] == grant
+        assert manual["cweVersion"] == cwe_catalog.VERSION
         assert manual["threatModel"] == "local"
         assert [r["repository"] for r in manual["repositories"]] == names
         headers = {
@@ -1867,6 +1870,9 @@ async def test_project_confirmation_through_temporal(
             ).status_code == 412
         assert not await db.runs.find_one({})
         body = choice | {"confirmedScope": grant, "projectRevision": 1}
+        assert (
+            await http.post(path, json=body | {"cweVersion": "stale"}, headers=headers)
+        ).status_code == 412
         consent = {"threatDestination": selected["endpoint"]}
         assert (
             await http.post(path, json=body | consent, headers=headers)
@@ -1887,7 +1893,17 @@ async def test_project_confirmation_through_temporal(
         link = {"observationId": "OBS-001", "section": 2, "effect": "uncertain"}
         if share:
             body.update(consent)
+            body["cweVersion"] = manual["cweVersion"]
             provider.outputs.insert(2, {"links": [link]})
+            provider.outputs.insert(
+                -1,
+                {
+                    "status": "not-applicable",
+                    "query": None,
+                    "id": None,
+                    "rationale": "Only a checklist gap was demonstrated.",
+                },
+            )
         first = await http.post(path, json=body, headers=headers)
         assert first.status_code == 202
         conflict = body | {"threatDestination": None if share else selected["endpoint"]}
@@ -1950,7 +1966,17 @@ async def test_project_confirmation_through_temporal(
         assert entry["projectScope"] == review["projectScope"] == scope
         assert entry["state"] == "complete" and len(review["report"]) == 15
         assert entry["cost"] == review["usage"]["totals"]["cost"]
-        assert entry["cost"]["attempts"] == len(provider.requests) == 5 + share
+        assert entry["cost"]["attempts"] == len(provider.requests) == 5 + 2 * share
+        index = next(
+            doc["content"]
+            for doc in review["report"]
+            if doc["ref"]["key"] == "11-observation-index"
+        )
+        if share:
+            assert index["items"][0]["cwe"]["status"] == "not-applicable"
+            assert review["usage"]["stages"]["cwe"]["reportedAttempts"] == 1
+        else:
+            assert "cwe" not in index["items"][0]
         assert review["threatContext"] == {
             "revision": 1,
             "status": "included" if share else "withheld",
@@ -1969,7 +1995,9 @@ async def test_project_confirmation_through_temporal(
             for e in (await handle.fetch_history()).events
         )
         captures = await db.debug_captures.find({}).to_list()
-        assert len(captures) == 10 and "Private threat text" not in str(captures)
+        assert len(captures) == 10 + 2 * share and "Private threat text" not in str(
+            captures
+        )
 
 
 @pytest.mark.usefixtures("provider")
@@ -2783,6 +2811,10 @@ async def test_empty_review_constrains_lists_and_keeps_summary(
 ) -> None:
     if job is None:
         job = reading_job(monkeypatch, provider)
+        job = Job(
+            project=job.project,
+            plan=job.plan.model_copy(update={"cwe_version": cwe_catalog.VERSION}),
+        )
     monkeypatch.setitem(HOSTED, job.project, job.plan)
     monkeypatch.setenv("LLM_PROVIDER", job.plan.provider.upper())
     provider.outputs[-5:] = [
@@ -2793,6 +2825,7 @@ async def test_empty_review_constrains_lists_and_keeps_summary(
         {"summary": "No actions proposed.", "recommendations": {}},
     ]
     await provider.steps(db).run(REF, job)
+    assert len(provider.requests) == len(provider.outputs)
     assert len(await load_report(db, REF)) == 15
     for request in provider.requests[-4:]:
         data = json.loads(request.content)
@@ -4046,6 +4079,168 @@ async def test_development_does_not_resend_an_unconfirmed_request(
     with pytest.raises(ProviderFailure, match="no checkpoint"):
         await provider.steps(db).run(REF, DEV)
     assert len(provider.requests) == 1
+
+
+@pytest.mark.parametrize("number", [862, 863])
+async def test_cwe_child_refines_once_and_survives_lost_ack(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, number: int
+) -> None:
+    job = Job(
+        project=JOB.project,
+        plan=DEV.plan.model_copy(update={"cwe_version": cwe_catalog.VERSION}),
+    )
+    monkeypatch.setitem(HOSTED, job.project, job.plan)
+    cause = "Missing Authorization" if number == 862 else "Incorrect Authorization"
+    current = (
+        "Billing changes require no permission check."
+        if number == 862
+        else "Billing changes check membership instead of the billing role."
+    )
+    monkeypatch.setitem(
+        globals(),
+        "FILES",
+        (regular("policy.txt", b"Skipped\n" + current.encode()), *FILES[1:]),
+    )
+    decision = CHECK.model_dump() | {
+        "title": "Check billing permissions",
+        "current": current,
+    }
+    provider.outputs[1] = {"decisions": [decision, decision], "exclusions": []}
+    provider.outputs[2] = {
+        "ratings": dict.fromkeys(["OBS-001", "OBS-002"], RATING.model_dump())
+    }
+    provider.outputs[3:4] = [
+        {
+            "equivalents": [
+                {"members": ["OBS-001", "OBS-002"], "rationale": "Same check."}
+            ],
+            "relationships": [],
+            "groups": [],
+        },
+        {
+            "status": "search",
+            "query": "CWE-862 CWE-863",
+            "id": None,
+            "rationale": "Compare permission checks.",
+        },
+        {"status": "matched", "query": None, "id": number, "rationale": current},
+    ]
+
+    class LostCweAck(HostedSteps):
+        async def cwe_turn(
+            self, ref: ScanRef, observation_id: str, refine: bool
+        ) -> bool:
+            result = await super().cwe_turn(ref, observation_id, refine)
+            if activity.info().attempt == 1:
+                raise RuntimeError("Lost acknowledgement")
+            return result
+
+    steps = LostCweAck(
+        db,
+        github=httpx2.MockTransport(github),
+        provider=httpx2.MockTransport(provider.respond),
+    )
+    client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
+    async with asyncio.timeout(40), worker(client, steps, db.name):
+        handle = await submit(client, job, db.name)
+        ref = await handle.result()
+    child = client.get_workflow_handle(f"{handle.id}:cwe:OBS-001")
+    replay = Replayer(
+        workflows=[HostedScan, MapCwe], data_converter=client.data_converter
+    )
+    for run in (handle, child):
+        history = await run.fetch_history()
+        await replay.replay_workflow(history)
+        assert all(
+            current.encode() not in event.SerializeToString()
+            for event in history.events
+        )
+    assert len(provider.requests) == 7
+    assert b"CWE-862 CWE-863" not in provider.requests[-1].content
+    assert b"OBS-002" not in provider.requests[4].content
+    assert b"Private marker" not in provider.requests[4].content
+    docs = await load_report(db, ref)
+    index = next(doc.content for doc in docs if isinstance(doc.content, Index))
+    (item,) = index.items
+    assert item.cwe and (item.cwe.id, item.cwe.name) == (number, cause)
+    assert item.cwe.version == cwe_catalog.VERSION
+    assert await provider.steps(db).run(ref, job) == ref
+    assert len(provider.requests) == 7
+
+
+@pytest.mark.parametrize(
+    "case", ["budget", "unknown", "ambiguous", "version", "interrupted"]
+)
+async def test_cwe_cannot_block_report_or_resend_lost_attempt(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    base = PLAN if case == "budget" else DEV.plan
+    version = "previous" if case == "version" else cwe_catalog.VERSION
+    job = Job(
+        project=JOB.project, plan=base.model_copy(update={"cwe_version": version})
+    )
+    monkeypatch.setitem(HOSTED, job.project, job.plan)
+    steps = provider.steps(db)
+    if case in ("unknown", "ambiguous", "interrupted"):
+        provider.outputs.insert(
+            -1,
+            {
+                "status": "matched" if case == "unknown" else "insufficient-evidence",
+                "id": 999999 if case == "unknown" else None,
+                "query": None,
+                "rationale": "The excerpt does not establish a failure.",
+            },
+        )
+    if case == "interrupted":
+        for stage in STAGES[:-1]:
+            await steps.run_stage(REF, job, stage)
+        provider.failure = "block"
+        task = asyncio.create_task(steps.cwe_turn(REF, "OBS-001", False))
+        await asyncio.wait_for(provider.blocked.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        provider.failure = None
+    await steps.run(REF, job)
+    assert len(provider.requests) == len(provider.outputs)
+    docs = await load_report(db, REF)
+    index = next(doc.content for doc in docs if isinstance(doc.content, Index))
+    result = index.items[0].cwe
+    assert result and result.version == version and result.id is None
+    assert result.status == (
+        "insufficient-evidence" if case == "ambiguous" else "unavailable"
+    )
+
+
+async def test_cancel_during_cwe_stops_publication(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = Job(
+        project=JOB.project,
+        plan=DEV.plan.model_copy(update={"cwe_version": cwe_catalog.VERSION}),
+    )
+    monkeypatch.setitem(HOSTED, job.project, job.plan)
+
+    async def block_mapping(request: httpx2.Request) -> httpx2.Response:
+        if len(provider.requests) == 4:
+            provider.failure = "block"
+        return await provider.respond(request)
+
+    steps = HostedSteps(
+        db,
+        github=httpx2.MockTransport(github),
+        provider=httpx2.MockTransport(block_mapping),
+    )
+    client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
+    async with asyncio.timeout(40), worker(client, steps, db.name):
+        handle = await submit(client, job, db.name)
+        await provider.blocked.wait()
+        await handle.cancel()
+        with pytest.raises(WorkflowFailureError):
+            await handle.result()
+    ref = ScanRef(run_id=handle.id.removeprefix("review:"))
+    assert (await load_scan(db, ref)).state == "failed"
+    assert len(provider.requests) == 5
 
 
 @pytest.mark.parametrize("job", [JOB, DEV, SOL_DEV])
