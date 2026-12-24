@@ -106,7 +106,7 @@ Choose **Add project** and check the suggested slug before saving. Renaming a pr
 
 Add up to 32 public GitHub repositories as `owner/name`. Choose **Scan** for at least one and **Context** for background material. Leave the branch blank to follow the default. Each repository has its own case-sensitive file filters, one pattern per line. `*` stays within a path segment, `**` spans zero or more segments, and exclusions win. Empty includes select all eligible files.
 
-Saving checks repository and branch metadata with GitHub, without downloading source or starting a review. If another editor saved first, copy your draft before reloading. The optional Markdown threat model stays in the local project document. Only the enabled editor can retrieve it. Reviews, exports and GitHub requests never include this text.
+Saving checks repository and branch metadata with GitHub, without downloading source or starting a review. If another editor saved first, copy your draft before reloading. Only the enabled editor can retrieve the current Markdown threat model. When you queue a run, MongoDB keeps a private copy in `project_contexts`. Editing or clearing the project does not erase previous copies. GitHub, Temporal, model requests, review pages and exports never receive this text.
 
 Editing does not enable manual runs or model editing. For now, manual runs support only the six initial projects with their original repository, default branch and no filters. You can save other configurations, but you cannot run them yet.
 
@@ -140,9 +140,11 @@ Start MongoDB and Temporal with `docker compose up -d --wait`. In both terminals
 1. Start the reader as above and run `uv run --locked python -m examples.hosted manual-worker` in the second terminal.
 2. Select **New run** beside **Run history**. Choose a provider and model, then a review engine. **Fixed V4** (the default) uses the same evidence in all five stages. **Conversational** lets the model [choose what to read](#how-the-optional-reading-phase-works) first. It can skip files and make extra paid calls.
 3. Check the repository, destination, exact model ID and cost warning. **Queue run** selects the latest commit on the default branch. The server verifies the repository identity and prepares the full review using the usual snapshot limits. If preparation fails, it never falls back to an older commit.
-4. Follow **Progress**. The API saves the queued scan, exact plan and request receipt together in MongoDB. **Retry** reuses the same request after a lost response. A second tab with the same provider revision, model and engine opens the outstanding run. A different choice cannot replace it or start a second run. Catalog edits do not change accepted runs.
+4. Follow **Progress**. The API saves the queued scan, exact plan and request receipt together in MongoDB. **Retry** reuses the same request after a lost response. A second tab with the same project revision, provider revision, model and engine opens the outstanding run. A different choice cannot replace it or start a second run. Reload if settings changed before confirmation. Later edits do not change accepted runs.
 
 If a run stays queued, check Temporal and start or restart the matching manual worker. It checks for pending work every five seconds and reuses `review:<runId>` after an uncertain start. Closing the browser does not cancel an accepted run. Disabling new submissions does not erase queued work. The separate command-line runner still uses the explicit `HOSTED` plans below.
+
+The [project planner](backend/codesec/project_plan.py) stores the project revision, engine, destination and repository settings in `project_plans` under the run ID. Each repository has its own branch, GitHub ID, commit, tree and inventory digest or an explicit preparation problem. `project_inventories` separates paths by run and repository ID and stores no source text. A retry rechecks public access, identity and inventory at the original commit, even after the branch moves. The planner can prepare multiple repositories in offline tests. Those queue entries have no dispatchable job. The manual API still rejects combined runs.
 
 ## Run a scan step offline
 

@@ -438,9 +438,7 @@ async def test_provider_crud(
 async def test_manual_run_boundary(
     db: Database, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(
-        "codesec.manual.snapshot", AsyncMock(side_effect=AssertionError)
-    )
+    monkeypatch.setattr("codesec.manual.prepare", AsyncMock(side_effect=AssertionError))
     await catalog.initialize(db)
     choices = (await client.get("/v1/providers")).json()["providers"]
     sol = next(p for p in choices if p["name"] == "OpenAI")
@@ -458,9 +456,12 @@ async def test_manual_run_boundary(
     monkeypatch.setenv("LLM_PROVIDER", "OPENAI")
     monkeypatch.setenv("LLM_MODEL_OPENAI", "gpt-6.2-sol")
     options = (await client.get("/v1/projects")).json()
-    assert options[0]["manual"] == {"enabled": True}
+    assert options[0]["manual"] == {"enabled": True, "projectRevision": 1}
     assert not options[1]["manual"]["enabled"]
     assert (await client.post(path, json=full)).status_code == 403
+    assert (
+        await client.post(path, headers=headers, json=full | {"projectRevision": 2})
+    ).status_code == 412
     for invalid in (
         {"Origin": "https://other.test"},
         {"Sec-Fetch-Site": "cross-site"},
@@ -500,6 +501,7 @@ async def test_manual_run_boundary(
         full | {"engine": "other"},
         full | {"engine": {"id": "conversation-v4", "build": "2"}},
         full | {"engine": None},
+        full | {"projectRevision": True},
     ):
         assert (
             await client.post(path, headers=headers, json=invalid)

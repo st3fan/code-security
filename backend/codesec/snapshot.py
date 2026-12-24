@@ -33,8 +33,13 @@ class Pin(ScanValue):
     tree: GitId
 
 
-class DefaultBranch(ScanValue):
+class BranchHead(ScanValue):
     repository_id: PositiveInt
+    branch: str | None = None
+
+
+class RepositoryUnavailable(ValueError):
+    """Public access or the expected repository identity could not be confirmed."""
 
 
 class _Metadata(BaseModel):
@@ -104,6 +109,7 @@ class Snapshot:
     files: tuple[File, ...]
     resumed: bool = False
     rules: FileRules = field(default_factory=FileRules)
+    branch: str | None = None
 
 
 def _client(transport: httpx2.AsyncBaseTransport | None) -> httpx2.AsyncClient:
@@ -149,9 +155,14 @@ async def _get(client: httpx2.AsyncClient, url: str, limit: int) -> bytes:
 
 
 async def _metadata(client: httpx2.AsyncClient, base: str, name: str) -> _Metadata:
-    meta = _Metadata.model_validate_json(await _get(client, base, 65536), strict=True)
+    try:
+        meta = _Metadata.model_validate_json(
+            await _get(client, base, 65536), strict=True
+        )
+    except ValidationError:
+        raise RepositoryUnavailable("Cannot verify public repository") from None
     if meta.private or meta.full_name.lower() != name.lower():
-        raise ValueError("Repository identity changed")
+        raise RepositoryUnavailable("Repository identity changed")
     return meta
 
 
@@ -298,7 +309,7 @@ async def _files(
 
 async def snapshot(
     name: str,
-    revision: str | Pin | DefaultBranch,
+    revision: str | Pin | BranchHead,
     *,
     rules: FileRules | None = None,
     resume: Snapshot | None = None,
@@ -314,18 +325,30 @@ async def snapshot(
     name = TypeAdapter(RepositoryName).validate_python(name)
     base = f"https://api.github.com/repos/{name}"
     async with asyncio.timeout(60), _client(transport) as client:
-        meta = await _metadata(client, base, name)
+        try:
+            meta = await _metadata(client, base, name)
+        except httpx2.HTTPStatusError as exc:
+            if not isinstance(revision, str) and (
+                exc.response.is_redirect
+                or exc.response.status_code in (401, 403, 404, 410)
+            ):
+                raise RepositoryUnavailable("Cannot verify public repository") from None
+            raise
         if not isinstance(revision, str) and revision.repository_id != meta.id:
-            raise ValueError("Repository identity changed")
-        if isinstance(revision, DefaultBranch):
-            if not meta.default_branch:
-                raise ValueError("Missing default branch")
-            ref = f"heads/{meta.default_branch}"
+            raise RepositoryUnavailable("Repository identity changed")
+        branch = None
+        if isinstance(revision, BranchHead):
+            if name != meta.full_name:
+                raise RepositoryUnavailable("Canonical repository name changed")
+            branch = _checked_branch(
+                meta.default_branch if revision.branch is None else revision.branch
+            )
+            ref = f"heads/{branch}"
         else:
             ref = revision.repository.commit if isinstance(revision, Pin) else revision
         if (
             not ref
-            or len(ref) > 255
+            or (branch is None and len(ref) > 255)
             or any(s in ("", ".", "..") for s in ref.split("/"))
         ):
             raise ValueError("Invalid revision")
@@ -345,4 +368,6 @@ async def snapshot(
             await _get(client, f"{base}/git/trees/{pin.tree}?recursive=1", MAX_BYTES)
         )
         files = await _files(client, pin, tree, rules, resume)
-        return Snapshot(pin, files, resumed=resume is not None, rules=rules)
+        return Snapshot(
+            pin, files, resumed=resume is not None, rules=rules, branch=branch
+        )

@@ -25,11 +25,11 @@ from codesec.manual import (
     EngineConflict,
     ManualEngine,
     PreparationError,
-    ProjectChanged,
     enqueue,
     manual_projects,
     supported_scope,
 )
+from codesec.project_plan import ProjectChanged
 from codesec.projects import (
     AttemptLog,
     Execution,
@@ -49,6 +49,9 @@ if preview := os.environ.get("CODESEC_PREVIEW_ORIGIN"):
 
 class ManualRun(ScanValue):
     enabled: bool
+    project_revision: int | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     problem: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
@@ -57,6 +60,8 @@ class FullReview(ScanValue):
     engine: ManualEngine = "fixed-v4"
     provider_id: Identifier
     model: HostedModel
+    # Older clients could only confirm the original unedited configuration.
+    project_revision: int = Field(default=1, strict=True, gt=0)
 
 
 class Project(ScanValue):
@@ -388,7 +393,9 @@ async def projects(db: DB) -> list[Project]:
             if not supported_scope(project):
                 manual = ManualRun(enabled=False, problem=SCOPE_PROBLEM)
             else:
-                manual = ManualRun(enabled=project.slug in enabled)
+                manual = ManualRun(
+                    enabled=project.slug in enabled, project_revision=project.revision
+                )
         entries.append(
             Project(
                 id=project.slug,
@@ -413,7 +420,7 @@ async def new_run(
     if project not in manual_projects():
         raise HTTPException(403, "Manual runs are not enabled for this project.")
     try:
-        scan = await enqueue(
+        ref = await enqueue(
             db,
             project,
             idempotency_key,
@@ -421,6 +428,7 @@ async def new_run(
             body.provider_id,
             version,
             body.model,
+            body.project_revision,
         )
     except ProjectChanged:
         raise HTTPException(
@@ -433,10 +441,9 @@ async def new_run(
         ) from None
     except ProviderFailure as exc:
         raise HTTPException(503, str(exc)) from None
-    except PreparationError:
-        raise HTTPException(
-            502, "Could not prepare the latest commit from GitHub. No run started."
-        ) from None
+    except PreparationError as exc:
+        raise HTTPException(502, str(exc)) from None
+    scan = await project_catalog.visible_scan(db, ref, project)
     response.headers["Location"] = f"/v1/runs/{scan.run_id}"
     return scan
 

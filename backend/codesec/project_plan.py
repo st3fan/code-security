@@ -1,0 +1,256 @@
+"""Freeze a project at confirmation. Only the existing single-source job can run."""
+
+from dataclasses import dataclass
+from typing import Literal, Self
+
+import httpx2
+from bson import ObjectId
+from pydantic import Field, InstanceOf, PositiveInt, model_validator
+from pymongo.asynchronous.client_session import AsyncClientSession
+
+from codesec.catalog import SavedProvider
+from codesec.domain import (
+    Identifier,
+    ModelSelection,
+    ProviderTarget,
+    ScanRef,
+    ScanValue,
+    supported_model,
+)
+from codesec.inventory import Inventory, inventory
+from codesec.project_catalog import ProjectRepository, SavedProject, Slug
+from codesec.projects import Job, whole_repository_plan
+from codesec.review_contract import EngineRoute
+from codesec.snapshot import BranchHead, Pin, RepositoryUnavailable, Snapshot, snapshot
+from codesec.storage import _VERSION, Database, _payload
+
+
+class ProjectChanged(Exception):
+    pass
+
+
+class RepositoryPlan(ScanValue):
+    source: ProjectRepository
+    branch: str | None = None
+    pin: Pin | None = None
+    inventory_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    problem: Literal["access-or-identity", "unavailable", "no-source"] | None = None
+
+    @model_validator(mode="after")
+    def check_pin(self) -> Self:
+        if self.pin is None:
+            if (
+                self.problem not in ("access-or-identity", "unavailable")
+                or self.branch
+                or self.inventory_digest
+            ):
+                raise ValueError("Expected an explicit repository failure")
+        elif (
+            self.pin.repository_id != self.source.repository_id
+            or self.pin.repository.name != self.source.repository
+            or not self.branch
+            or self.source.branch not in (None, self.branch)
+            or not self.inventory_digest
+            or self.problem not in (None, "no-source")
+        ):
+            raise ValueError("Inconsistent repository pin")
+        return self
+
+    def check_inventory(self, files: Inventory) -> None:
+        if (
+            files.pin != self.pin
+            or files.rules != self.source.rules
+            or files.digest != self.inventory_digest
+        ):
+            raise ValueError("Repository inventory differs from approval")
+
+    async def reopen(
+        self, transport: httpx2.AsyncBaseTransport | None = None
+    ) -> Snapshot:
+        """Never consult a branch, reuse cached source or fall back to a smaller set."""
+        if not self.pin or self.problem:
+            raise ValueError("Repository was not ready at confirmation")
+        tree = await snapshot(
+            self.source.repository,
+            self.pin,
+            rules=self.source.rules,
+            transport=transport,
+        )
+        self.check_inventory(inventory(tree))
+        return tree
+
+
+class ProjectPlan(ScanValue):
+    project_id: InstanceOf[ObjectId]
+    project: Slug
+    project_revision: PositiveInt
+    name: str
+    engine: EngineRoute
+    provider_id: Identifier
+    provider_revision: Identifier
+    selection: ModelSelection
+    target: ProviderTarget
+    threat_ref: InstanceOf[ObjectId] | None
+    repositories: tuple[RepositoryPlan, ...]
+
+    @model_validator(mode="after")
+    def check_scope(self) -> Self:
+        ids = [r.source.repository_id for r in self.repositories]
+        if ids != sorted(set(ids)) or not any(
+            r.source.mode == "scan" for r in self.repositories
+        ):
+            raise ValueError("Expected ordered, distinct repositories and a primary")
+        return self
+
+    def matches(self, job: Job) -> bool:
+        if len(self.repositories) != 1:
+            return False
+        (repo,) = self.repositories
+        return (
+            not repo.problem
+            and self.project == job.project
+            and self.engine == job.plan.engine
+            and self.selection == job.plan.selection
+            and self.target == job.plan.target
+            and repo.pin == job.plan.pin
+            and repo.source.rules == job.plan.rules
+            and repo.inventory_digest == job.plan.whole_repository_digest
+        )
+
+
+@dataclass(frozen=True)
+class Prepared:
+    plan: ProjectPlan
+    inventories: tuple[Inventory, ...]
+    job: Job | None
+
+
+async def prepare(
+    project: SavedProject,
+    allowed: tuple[ProjectRepository, ...],
+    engine: EngineRoute,
+    provider: SavedProvider,
+    model: str,
+    *,
+    transport: httpx2.AsyncBaseTransport | None = None,
+) -> Prepared:
+    """Check the entire trusted scope before the first read, including context."""
+    if project.archived or set(project.repositories) != set(allowed):
+        raise ProjectChanged
+    selection = supported_model(provider.name.lower(), model)
+    if not selection or provider.problem:
+        raise ValueError("Unapproved model selection")
+    repositories: list[RepositoryPlan] = []
+    manifests: list[Inventory] = []
+    job = None
+    for source in sorted(project.repositories, key=lambda r: r.repository_id):
+        try:
+            tree = await snapshot(
+                source.repository,
+                BranchHead(repository_id=source.repository_id, branch=source.branch),
+                rules=source.rules,
+                transport=transport,
+            )
+        except RepositoryUnavailable:
+            repositories.append(
+                RepositoryPlan(source=source, problem="access-or-identity")
+            )
+            continue
+        except httpx2.HTTPError, TimeoutError, ValueError:
+            repositories.append(RepositoryPlan(source=source, problem="unavailable"))
+            continue
+        files = inventory(tree)
+        manifests.append(files)
+        eligible = {item.path for item in files.files if item.disposition == "eligible"}
+        usable = any(
+            f.data and f.data.decode().strip()
+            for f in tree.files
+            if f.entry.path in eligible
+        )
+        repositories.append(
+            RepositoryPlan(
+                source=source,
+                branch=tree.branch,
+                pin=tree.pin,
+                inventory_digest=files.digest,
+                problem=None if usable else "no-source",
+            )
+        )
+        if (
+            len(project.repositories) == 1
+            and usable
+            and not source.branch
+            and source.rules.empty()
+        ):
+            job = Job(
+                project=project.slug,
+                plan=whole_repository_plan(
+                    tree,
+                    "development",
+                    engine=engine,
+                    selection=selection,
+                    target=provider.target,
+                ),
+            )
+    plan = ProjectPlan(
+        project_id=project.id,
+        project=project.slug,
+        project_revision=project.revision,
+        name=project.name,
+        engine=engine,
+        provider_id=provider.id,
+        provider_revision=provider.revision,
+        selection=selection,
+        target=provider.target,
+        threat_ref=ObjectId() if project.threat_model else None,
+        repositories=tuple(repositories),
+    )
+    return Prepared(plan, tuple(manifests), job)
+
+
+async def save_plan(
+    db: Database,
+    ref: ScanRef,
+    prepared: Prepared,
+    project: SavedProject,
+    session: AsyncClientSession,
+) -> None:
+    plan = prepared.plan
+    await db.project_plans.insert_one(
+        {"_id": ref.run_id, "storageVersion": _VERSION, **plan.model_dump()},
+        session=session,
+    )
+    # A combined inventory can exceed the BSON document limit. Keep each path
+    # scoped by both the run ID and GitHub repository ID.
+    for files in prepared.inventories:
+        key = {"runId": ref.run_id, "repositoryId": files.pin.repository_id}
+        await db.project_inventories.insert_one(
+            {"_id": key, "storageVersion": _VERSION, **files.model_dump()},
+            session=session,
+        )
+    if plan.threat_ref:
+        await db.project_contexts.insert_one(
+            {
+                "_id": plan.threat_ref,
+                "storageVersion": _VERSION,
+                "runId": ref.run_id,
+                "projectId": project.id,
+                "projectRevision": project.revision,
+                "threatModel": project.threat_model,
+            },
+            session=session,
+        )
+
+
+async def load_plan(db: Database, ref: ScanRef) -> ProjectPlan:
+    row = await db.project_plans.find_one({"_id": ref.run_id})
+    return ProjectPlan.model_validate(_payload(row))
+
+
+async def load_inventory(db: Database, ref: ScanRef, repo: RepositoryPlan) -> Inventory:
+    key = {"runId": ref.run_id, "repositoryId": repo.source.repository_id}
+    files = Inventory.model_validate(
+        _payload(await db.project_inventories.find_one({"_id": key}))
+    )
+    repo.check_inventory(files)
+    return files

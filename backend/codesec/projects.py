@@ -1,7 +1,6 @@
 """Local approvals. A queue message cannot select arbitrary files or a provider URL."""
 
 import os
-from hashlib import sha256
 from typing import Literal, Self
 
 from pydantic import BaseModel, Field, NonNegativeInt, PositiveInt, model_validator
@@ -234,7 +233,7 @@ def whole_repository_plan(
         protocol=selection.protocol,
         target=target,
         excerpts=excerpts,
-        whole_repository_digest=sha256(files.model_dump_json().encode()).hexdigest(),
+        whole_repository_digest=files.digest,
         rules=files.rules,
         filtered_count=sum(item.disposition == "filtered" for item in files.files),
         budget=budget,
