@@ -284,6 +284,8 @@ async def execution(db: Database, ref: ScanRef) -> Execution | None:
     return Execution.model_validate(_payload(state)) if state else None
 
 
+# Original repository identities for legacy history and manual source approval.
+# Application settings live in MongoDB and cannot extend these permissions.
 CATALOG: dict[str, Pin] = {
     "hello-web": HELLO_WEB,
     "omlx-gateway": OMLX_GATEWAY,
@@ -292,10 +294,3 @@ CATALOG: dict[str, Pin] = {
     "webgoat": WEBGOAT,
     "juice-shop": JUICE_SHOP,
 }
-
-
-def projects() -> dict[str, str]:
-    return {
-        **{key: pin.repository.name for key, pin in CATALOG.items()},
-        **{key: plan.pin.repository.name for key, plan in HOSTED.items()},
-    }

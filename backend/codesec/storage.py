@@ -4,6 +4,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Literal
 
+from bson import ObjectId
 from bson.codec_options import CodecOptions
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.asynchronous.database import AsyncDatabase
@@ -29,12 +30,21 @@ _UTC: CodecOptions[Record] = CodecOptions(tz_aware=True, tzinfo=UTC)
 _VERSION = "1"
 
 
-def _scan_record(scan: Scan) -> Record:
+def _scan_record(scan: Scan, project_id: ObjectId | None) -> Record:
     return {
         "_id": scan.run_id,
+        "projectId": project_id,
         "storageVersion": _VERSION,
         **scan.model_dump(exclude={"run_id"}),
     }
+
+
+async def _save_scan(db: Database, scan: Scan, session: AsyncClientSession) -> None:
+    # Only lifecycle fields can change. Never replace ownership or backfill old runs.
+    fields = scan.model_dump(
+        include={"state", "started_at", "finished_at", "documents"}
+    )
+    await db.runs.update_one({"_id": scan.run_id}, {"$set": fields}, session=session)
 
 
 def _document_key(ref: DocumentRef) -> dict[str, str]:
@@ -52,25 +62,34 @@ def _payload(record: Record | None) -> Record:
 
 def _parse_scan(record: Record) -> Scan:
     run_id = record["_id"]
+    project_id = record.pop("projectId", None)
+    if project_id is not None and not isinstance(project_id, ObjectId):
+        raise ValueError("Invalid project identity")
     scan = Scan.model_validate({**_payload(record), "runId": run_id})
     if scan.model_fields_set != Scan.model_fields.keys():
         raise ValueError("Incomplete scan record")
     return scan
 
 
-async def load_scan(
+async def _scan_row(
     db: Database, ref: ScanRef, *, session: AsyncClientSession | None = None
-) -> Scan:
+) -> Record:
     runs = db.get_collection("runs", codec_options=_UTC)
     record = await runs.find_one({"_id": ref.run_id}, session=session)
     if record is None:
         raise LookupError("Missing scan")
-    return _parse_scan(record)
+    return record
 
 
-async def list_scans(db: Database, repository: str) -> list[Scan]:
+async def load_scan(
+    db: Database, ref: ScanRef, *, session: AsyncClientSession | None = None
+) -> Scan:
+    return _parse_scan(await _scan_row(db, ref, session=session))
+
+
+async def list_scans(db: Database, owner: Record) -> list[Scan]:
     runs = db.get_collection("runs", codec_options=_UTC)
-    cursor = runs.find({"kind": "scan", "request.repository.name": repository}).sort(
+    cursor = runs.find({"kind": "scan", **owner}).sort(
         [("requestedAt", -1), ("_id", -1)]
     )
     return [_parse_scan(record) async for record in cursor]
@@ -85,14 +104,22 @@ async def load_document(db: Database, ref: DocumentRef) -> ScanDocument:
 
 
 async def create_scan(
-    db: Database, ref: ScanRef, request: ScanRequest, at: datetime
+    db: Database,
+    ref: ScanRef,
+    request: ScanRequest,
+    at: datetime,
+    *,
+    project_id: ObjectId | None = None,
 ) -> ScanRef:
     """Queue once. A retry must use the same request and preserves the first time."""
     scan = Scan(run_id=ref.run_id, request=request, requested_at=at)
     try:
-        await db.runs.insert_one(_scan_record(scan))
+        await db.runs.insert_one(_scan_record(scan, project_id))
     except DuplicateKeyError:
-        if (await load_scan(db, ref)).request != request:
+        row = await _scan_row(db, ref)
+        # Legacy scans predate projectId. A retry must not assign them a new owner.
+        owner = row.get("projectId", project_id)
+        if owner != project_id or _parse_scan(row).request != request:
             raise ValueError("Conflicting scan request") from None
     return ref
 
@@ -104,9 +131,7 @@ async def _update_scan(
         scan = await load_scan(db, ref, session=session)
         updated = change(scan)
         if updated != scan:
-            await db.runs.replace_one(
-                {"_id": ref.run_id}, _scan_record(updated), session=session
-            )
+            await _save_scan(db, updated, session)
 
     async with db.client.start_session() as session:
         await session.with_transaction(apply)
@@ -157,9 +182,7 @@ async def store_document(
             },
             session=session,
         )
-        await db.runs.replace_one(
-            {"_id": ref.run_id}, _scan_record(linked), session=session
-        )
+        await _save_scan(db, linked, session)
         return True
 
     try:

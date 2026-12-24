@@ -61,6 +61,10 @@ uv run --locked uvicorn codesec.api:app --host 127.0.0.1 --port 8080
 
 Open [Code Security](http://127.0.0.1:8080/). The reader starts on `st3fan/hello-web`. Choose a project to open its latest saved review or select **Run history** to revisit an earlier one. **Awaiting first scan** means there are no saved runs for that project. Opening the reader never starts a scan.
 
+The API and hosted worker seed an empty MongoDB `projects` collection from [projects.json](backend/codesec/projects.json) without contacting GitHub. Restarting preserves edits and archived projects. The project selector shows display names. Links and the API’s `id` use permanent slugs such as `hello-web`. Archived projects remain accessible through existing links. Back up `projects` with the runs: the generated MongoDB IDs tie each review to its project, even when two projects share a repository.
+
+Project settings are read-only in this version. Manual runs require the original single repository, default branch and no file filters. An unsupported configuration cannot silently broaden a review. Private threat text stays out of summaries, reports and model requests.
+
 Select a recommendation to see the evidence and verification steps. **View coverage** shows any gaps. Bookmark any document or use **Export JSON** for the scan, its 15 verified records and hosted usage. Unpublished runs show their state, saved record count and available usage. The UI checks active runs every five seconds while visible.
 
 **Run history** and the header on **Progress** show the review engine, provider and exact model ID for each run, even after catalog changes. Queued runs use the manual request until the worker saves its plan. Older hosted plans without an engine ID used **Fixed V4**.
@@ -104,11 +108,11 @@ Saving a provider does not authorize a new destination. Only [approved provider,
 
 **Only enable this on a trusted machine.** Anyone who can reach the enabled UI can send the selected projects’ source to the configured provider and incur API charges without an application spending cap. Leave `CODESEC_MANUAL_PROJECTS` unset for read-only operation. DEBUG does not enable runs.
 
-Start MongoDB and Temporal with `docker compose up -d --wait`. In both terminals set `CODESEC_MANUAL_PROJECTS` to a comma-separated list of approved project IDs, for example `hello-web,eero-mcp`. Use the same `CODESEC_DATABASE` in both. The optional public-read `CODESEC_GITHUB_TOKEN` can be used in both processes. Only the worker needs the provider API keys. New UI runs ignore `LLM_PROVIDER`, `LLM_MODEL_*` and `LLM_BASE_URL_*`.
+Start MongoDB and Temporal with `docker compose up -d --wait`. In both terminals set `CODESEC_MANUAL_PROJECTS` to a comma-separated list of approved project slugs, for example `hello-web,eero-mcp`. Use the same `CODESEC_DATABASE` in both. The optional public-read `CODESEC_GITHUB_TOKEN` can be used in both processes. Only the worker needs the provider API keys. New UI runs ignore `LLM_PROVIDER`, `LLM_MODEL_*` and `LLM_BASE_URL_*`.
 
 1. Start the reader as above and run `uv run --locked python -m examples.hosted manual-worker` in the second terminal.
 2. Select **New run** beside **Run history**. Choose a provider and model, then a review engine. **Fixed V4** (the default) uses the same evidence in all five stages. **Conversational** lets the model [choose what to read](#how-the-optional-reading-phase-works) first. It can skip files and make extra paid calls.
-3. Check the repository, destination, exact model ID and cost warning. **Queue run** selects the latest commit on the default branch, even when the catalog lists an older revision. The server verifies the repository identity and prepares the full review using the usual snapshot limits. If preparation fails, it never falls back to the old commit.
+3. Check the repository, destination, exact model ID and cost warning. **Queue run** selects the latest commit on the default branch. The server verifies the repository identity and prepares the full review using the usual snapshot limits. If preparation fails, it never falls back to an older commit.
 4. Follow **Progress**. The API saves the queued scan, exact plan and request receipt together in MongoDB. **Retry** reuses the same request after a lost response. A second tab with the same provider revision, model and engine opens the outstanding run. A different choice cannot replace it or start a second run. Catalog edits do not change accepted runs.
 
 If a run stays queued, check Temporal and start or restart the matching manual worker. It checks for pending work every five seconds and reuses `review:<runId>` after an uncertain start. Closing the browser does not cancel an accepted run. Disabling new submissions does not erase queued work. The separate command-line runner still uses the explicit `HOSTED` plans below.
@@ -432,7 +436,7 @@ Run `uv run --locked pytest integration/test_hosted.py` with MongoDB and Tempora
 
 Upgrade workers and readers before submitting pinned plans. Keep the original builds installed until queued jobs, retries and in-flight work have drained. To roll back, stop new submissions first, finish pinned jobs with compatible workers and retain a reader that understands their plans. Never rewrite a saved job to select a different build. The worker saves usage and the checkpoint together. Redelivery reuses saved proposals; an unanswered request still consumes its reservation.
 
-The [fixed project list](backend/codesec/projects.py) pins six public repositories:
+The [original pins](backend/codesec/projects.py) keep command-line examples, evaluations and historical ownership independent of current project settings:
 
 - [st3fan/hello-web at 8882f74](https://github.com/st3fan/hello-web/tree/8882f748f98dc126e0edcb43728b332f2d532358)
 - [st3fan/omlx-gateway at 1539274](https://github.com/st3fan/omlx-gateway/tree/15392743e577298bfee8a47f785a8095bd0e44bb)

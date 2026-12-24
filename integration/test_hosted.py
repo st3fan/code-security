@@ -11,15 +11,18 @@ from zipfile import ZipFile
 
 import httpx2
 import pytest
+import pytest_asyncio
+from bson import ObjectId
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
 from temporalio import activity
 from temporalio.client import Client, WorkflowFailureError
 
-from codesec import catalog
+from codesec import catalog, project_catalog
 from codesec.api import Review, app, database
 from codesec.discovery import manual_queue
 from codesec.domain import OPENAI_SOL, Repository, Scan, ScanRef
 from codesec.hosted import HostedSteps
+from codesec.manual import approved
 from codesec.projects import (
     CATALOG,
     HOSTED,
@@ -1054,6 +1057,18 @@ async def test_gateway_incomplete_keeps_attempts(
     assert SOL_SECRET not in result.model_dump_json()
 
 
+@pytest_asyncio.fixture
+async def handbook(db: Database) -> ObjectId:
+    repo = project_catalog.ProjectRepository(
+        repository=PIN.repository.name, repository_id=PIN.repository_id
+    )
+    project = project_catalog.Project(
+        slug=JOB.project, name=repo.repository, repositories=(repo,)
+    )
+    return (await db.projects.insert_one(project_catalog.record(project))).inserted_id
+
+
+@pytest.mark.usefixtures("handbook")
 @pytest.mark.parametrize("interrupted", [False, True])
 async def test_discovered_selection_is_checked_then_frozen(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, interrupted: bool
@@ -1188,6 +1203,7 @@ async def test_discovered_selection_is_checked_then_frozen(
 @pytest.mark.parametrize("engine", [FIXED_ENGINE, AGENT_ENGINE], ids=["fixed", "agent"])
 async def test_manual_run_freezes_latest_and_recovers_dispatch(
     db: Database,
+    handbook: ObjectId,
     provider: Double,
     monkeypatch: pytest.MonkeyPatch,
     engine: ReviewEngine,
@@ -1273,7 +1289,7 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
         assert (await start(first, other)).status_code == 409
         assert (await start(first, model="deepseek-v4-pro")).status_code == 409
         assert (await start(str(uuid4()), model="deepseek-v4-pro")).status_code == 409
-        item = await db.manual_queue.find_one({"_id": JOB.project})
+        item = await db.manual_queue.find_one({"_id": handbook})
         assert item and not item["dispatched"]
         job = Job.model_validate(item["job"])
         assert job.plan.engine == engine.route
@@ -1312,6 +1328,7 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
             assert await handle.result() == scan.ref
         assert len(provider.requests) == (10 if engine == AGENT_ENGINE else 5)
         assert len(await load_report(db, scan.ref)) == 15
+        assert await db.runs.find_one({"_id": scan.run_id, "projectId": handbook})
         for key in (first, second):
             assert (await start(key)).json()["runId"] == scan.run_id
         assert lookups == before
@@ -1322,7 +1339,7 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
         )
         next_scan = Scan.model_validate_json((await start(str(uuid4()), None)).content)
         assert next_scan.request.repository == new_repo and next_scan.ref != scan.ref
-        item = await db.manual_queue.find_one({"_id": JOB.project})
+        item = await db.manual_queue.find_one({"_id": handbook})
         assert (
             item and Job.model_validate(item["job"]).plan.engine == FIXED_ENGINE.route
         )
@@ -1333,6 +1350,16 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
         }
         assert (await http.get(detail)).json()["engine"] == engine.pin.id
         assert (await start(first)).json()["runId"] == scan.run_id
+        assert lookups == before + 1
+
+        # An in-flight slot from before the catalog still blocks a second run.
+        await db.manual_queue.delete_one({"_id": handbook})
+        await db.manual_queue.insert_one({**item, "_id": JOB.project})
+        await db.runs.update_one(
+            {"_id": next_scan.run_id}, {"$unset": {"projectId": ""}}
+        )
+        assert await approved(db, next_scan.ref, Job.model_validate(item["job"]))
+        assert (await start(str(uuid4()), None)).json()["runId"] == next_scan.run_id
         assert lookups == before + 1
 
 
@@ -1518,6 +1545,7 @@ async def test_whole_review_never_falls_back_to_a_sample(
     assert not provider.requests
 
 
+@pytest.mark.usefixtures("handbook")
 @pytest.mark.parametrize("job", [JOB, SOL], ids=["deepseek", "sol"])
 async def test_offline_provider_and_api(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, job: Job
@@ -1650,6 +1678,7 @@ async def test_offline_provider_and_api(
     assert entry["cost"]["simulated"] and entry["cost"]["estimatedNanodollars"] is None
 
 
+@pytest.mark.usefixtures("handbook")
 async def test_history_and_export_use_saved_estimates(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1851,6 +1880,7 @@ def invalid_assessment(*evidence: str) -> dict[str, object]:
     return draft
 
 
+@pytest.mark.usefixtures("handbook")
 @pytest.mark.parametrize("job", [JOB, SOL])
 async def test_debug_attempts(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, job: Job
@@ -2144,6 +2174,7 @@ async def test_reading_requires_full_approval_and_reserves_report_calls(
         assert json.loads(body["messages"][-1]["content"])["turnsLeft"] == left
 
 
+@pytest.mark.usefixtures("handbook")
 async def test_reading_worker_resumes_mid_conversation(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2248,6 +2279,7 @@ async def test_reading_stops_without_publication(
     assert await db.project_reviews.count_documents({}) == 0
 
 
+@pytest.mark.usefixtures("handbook")
 @pytest.mark.parametrize("engine", [FIXED_ENGINE, STAND_IN], ids=["fixed", "defer"])
 async def test_pinned_route_survives_worker_replacement(
     db: Database,
