@@ -20,11 +20,12 @@ from temporalio.client import Client, WorkflowFailureError
 from codesec import catalog, project_catalog
 from codesec.api import Review, app, database
 from codesec.discovery import manual_queue
-from codesec.domain import OPENAI_SOL, Repository, Scan, ScanRef
+from codesec.domain import OPENAI_SOL, Repository, Scan, ScanRef, ScanRequest
 from codesec.file_rules import FileRules
 from codesec.hosted import HostedSteps
-from codesec.manual import approved, enqueue
+from codesec.manual import ManualEngine, approved, enqueue
 from codesec.project_plan import ProjectChanged, load_inventory, load_plan, prepare
+from codesec.project_review import ProjectSession, read_project
 from codesec.projects import (
     CATALOG,
     HOSTED,
@@ -33,6 +34,7 @@ from codesec.projects import (
     Excerpt,
     HostedPlan,
     Job,
+    ProjectJob,
     ProviderFailure,
     Stage,
     execution,
@@ -40,8 +42,8 @@ from codesec.projects import (
 )
 from codesec.publication import load_report
 from codesec.reading import AGENT_ENGINE, MAX_TURNS, Session
-from codesec.report import Register
-from codesec.review import Observations, OutputRule
+from codesec.report import Backlog, Index, Progress, Register, Summary
+from codesec.review import Observations, OutputRule, ReviewInput
 from codesec.review_contract import ReviewEngine
 from codesec.scripted import CHECK, DRAFT, MODELS, RATING
 from codesec.snapshot import Pin, Snapshot
@@ -1202,6 +1204,361 @@ async def test_discovered_selection_is_checked_then_frozen(
         assert discoveries == 4
 
 
+def project_github(request: httpx2.Request) -> httpx2.Response:
+    path = request.url.path.removeprefix("/repos/").lstrip("/")
+    _, name, *rest = path.split("/")
+    if name == "unavailable":
+        return httpx2.Response(404)
+    key = {"web": 11, "api": 12, "docs": 13, "empty": 14}[name]
+    commit = f"{key:040x}"
+    tree = f"{key + 20:040x}"
+    policy = regular(
+        "policy.txt",
+        {
+            "web": b"Exports omit email addresses.",
+            "api": b"Export checks: column order only.",
+            "docs": b"Exports omit email addresses.",
+            "empty": b" ",
+        }[name],
+    )
+    files = [policy, regular("private.txt", b"Excluded marker")]
+    if name == "docs":
+        files.append(regular("unread.txt", b"Extra documentation"))
+    if not rest:
+        return httpx2.Response(
+            200,
+            json={
+                "id": key,
+                "full_name": f"example/{name}",
+                "visibility": "public",
+                "private": False,
+                "default_branch": "main",
+            },
+        )
+    if rest in (["commits", "heads", "main"], ["commits", commit]):
+        return httpx2.Response(
+            200, json={"sha": commit, "commit": {"tree": {"sha": tree}}}
+        )
+    if rest == ["git", "trees", tree]:
+        return httpx2.Response(
+            200,
+            json={
+                "sha": tree,
+                "truncated": False,
+                "tree": [f.entry.model_dump() for f in files],
+            },
+        )
+    for file in files:
+        if rest == [commit, file.entry.path]:
+            assert file.entry.path != "private.txt"
+            return httpx2.Response(200, content=file.data)
+    raise AssertionError(path)
+
+
+async def held_project(
+    db: Database, monkeypatch: pytest.MonkeyPatch, engine: ManualEngine
+) -> tuple[ScanRef, ProjectJob]:
+    await catalog.initialize(db)
+    row = await db.providers.find_one({"name": "OpenAI"})
+    assert row
+    selected = catalog.saved(row)
+    scope = tuple(
+        project_catalog.ProjectRepository(
+            repository=f"example/{name}",
+            repository_id=key,
+            mode="context" if name == "docs" else "scan",
+            exclude=("private.txt",),
+        )
+        for key, name in enumerate(("web", "api", "docs", "empty", "unavailable"), 11)
+    )
+    project = project_catalog.Project(
+        slug="exports",
+        name="Exports",
+        repositories=scope,
+        threat_model="Private threat text",
+    )
+    await db.projects.insert_one(project_catalog.record(project))
+    monkeypatch.setitem(CATALOG, project.slug, PIN)
+    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", project.slug)
+    monkeypatch.setattr(
+        "codesec.manual.prepare",
+        partial(prepare, transport=httpx2.MockTransport(project_github)),
+    )
+    ref = await enqueue(
+        db,
+        project.slug,
+        uuid4(),
+        engine,
+        selected.id,
+        selected.revision,
+        OPENAI_SOL.model,
+        1,
+        allowed=scope,
+    )
+    return ref, (await load_plan(db, ref)).combined_job()
+
+
+def project_steps(db: Database, provider: Double) -> HostedSteps:
+    return HostedSteps(
+        db,
+        github=httpx2.MockTransport(project_github),
+        provider=httpx2.MockTransport(provider.respond),
+    )
+
+
+def project_read(key: int, path: str = "policy.txt") -> dict[str, object]:
+    return {
+        "register": "Compare the policy with the export checklist.",
+        "repositoryId": key,
+        "action": {"kind": "read", "path": path, "start": 1, "end": 1},
+    }
+
+
+@pytest.mark.parametrize("engine", ["fixed-v4", "conversation-v4"])
+async def test_combined_project_report(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    engine: ManualEngine,
+) -> None:
+    ref, job = await held_project(db, monkeypatch, engine)
+    with pytest.raises(ValueError, match="approval"):
+        await HostedSteps(db).run_stage(ref, job, job.plan.stages[0])
+    assert not await db.runs.find_one({})
+    draft = DRAFT.model_dump(mode="json")
+    first = draft["concerns"][0]
+    first["support"][0]["evidenceIds"] = ["E1", "E3"]
+    draft["concerns"].append({**first, "support": [first["support"][1]]})
+    provider.outputs[:4] = [
+        draft,
+        {
+            "decisions": [
+                CHECK.model_dump(),
+                {**CHECK.model_dump(), "registerIds": ["REG-002"]},
+            ],
+            "exclusions": [],
+        },
+        {"ratings": {"OBS-001": RATING.model_dump(), "OBS-002": RATING.model_dump()}},
+        {
+            "equivalents": [
+                {"members": ["OBS-002", "OBS-001"], "rationale": "Same export check."}
+            ],
+            "relationships": [],
+            "groups": [],
+        },
+    ]
+    if engine == "conversation-v4":
+        provider.outputs[:0] = [
+            {
+                "register": "Check the policy.",
+                "repositoryId": 13,
+                "action": {"kind": "list"},
+            },
+            project_read(11),
+            project_read(12),
+            project_read(13),
+            project_read(11),
+            {
+                "register": "Export policy and checklist compared.",
+                "repositoryId": None,
+                "action": {"kind": "finish"},
+            },
+        ]
+
+        class LostReader(HostedSteps):
+            async def _approved(self, ref: ScanRef, job: Job | ProjectJob) -> bool:
+                if len(provider.requests) == 3:
+                    raise ConnectionError("Reader stopped between turns")
+                return await super()._approved(ref, job)
+
+        with pytest.raises(ConnectionError):
+            await LostReader(
+                db,
+                github=httpx2.MockTransport(project_github),
+                provider=httpx2.MockTransport(provider.respond),
+            ).run_stage(ref, job, "read")
+    for stage in job.plan.stages[:-1]:
+        await project_steps(db, provider).run_stage(ref, job, stage)
+    # Lose the worker after persisting the last billable response, before the transaction.
+    with monkeypatch.context() as patch:
+
+        async def lost(*args: object, **kwargs: object) -> None:
+            raise ConnectionError("Worker stopped")
+
+        patch.setattr("codesec.hosted.publish_review", lost)
+        with pytest.raises(ConnectionError):
+            await project_steps(db, provider).run_stage(ref, job, "report")
+    assert not await db.project_reviews.find_one({})
+    assert len((await load_scan(db, ref)).documents) == 8
+    for _ in range(2):
+        assert await project_steps(db, provider).run(ref, job) == ref
+    assert len(provider.requests) == len(provider.outputs)
+    state = await execution(db, ref)
+    assert state and state.job == job and state.completed == len(job.plan.stages)
+    assert summarize(state).totals.total_tokens == 444 * len(provider.requests)
+    assert (
+        await db.project_reviews.count_documents({})
+        == await db.runs.count_documents({})
+        == 1
+    )
+    docs = await load_report(db, ref)
+    assert len(docs) == 15
+    register, backlog, summary, _, index, _, progress, _ = (d.content for d in docs[7:])
+    assert (
+        isinstance(register, Register) and register.source.request == job.plan.request
+    )
+    assert isinstance(summary, Summary) and (
+        summary.observations,
+        summary.duplicates,
+    ) == (1, 1)
+    assert isinstance(backlog, Backlog) and len(backlog.recommendations) == 1
+    assert isinstance(index, Index) and index.items[0].observation.register_ids == (
+        "REG-001",
+        "REG-002",
+    )
+    assert register.entries[0].evidence_ids == ("E1", "E3", "E2")
+    evidence = register.source.evidence[:3]
+    assert [(e.path, e.line) for e in evidence] == [("policy.txt", 1)] * 3
+    origins = [e.origin for e in evidence if e.origin]
+    assert [(o.pin.repository_id, o.pin.repository.commit, o.end) for o in origins] == [
+        (i, f"{i:040x}", 1) for i in (11, 12, 13)
+    ]
+    assert [o.mode for o in origins] == ["scan", "scan", "context"]
+    assert origins[0].digest == origins[2].digest != origins[1].digest
+    assert len({o.span_id for o in origins}) == 3
+    for change in (
+        {"origin": origins[2]},
+        {"path": "private.txt"},
+        {"line": 2},
+        {"excerpt": "Unverified policy"},
+    ):
+        changed = register.source.model_dump()
+        changed["evidence"][0].update(change)
+        with pytest.raises(ValueError, match="citation"):
+            ReviewInput.model_validate(changed)
+    other = register.source.model_dump()
+    other["request"]["projectId"] = str(ObjectId())
+    with pytest.raises(ValueError, match="citation"):
+        ReviewInput.model_validate(other)
+    web, api, context, empty, unavailable = register.source.coverage
+    assert web.supplied == (("E1", "E4") if engine == "conversation-v4" else ("E1",))
+    assert not web.gaps and not api.gaps
+    assert all(
+        [p.path for p in c.excluded] == ["private.txt"]
+        for c in (web, api, context, empty)
+    )
+    assert empty.gaps == ("no-source",) and unavailable.gaps == ("access-or-identity",)
+    assert isinstance(progress, Progress) and progress.outcome == "complete"
+    assert ("example/docs: unread.txt: unread" in progress.missing) == (
+        engine == "conversation-v4"
+    )
+    for request in provider.requests:
+        for local in (
+            ref.run_id,
+            job.plan.request.project_id,
+            origins[0].span_id,
+            "private.txt",
+            "Excluded marker",
+            "Private threat text",
+            "example/unavailable",
+            "example/empty",
+        ):
+            assert local.encode() not in request.content
+    for request in provider.requests[-5:]:
+        assert all(
+            f"example/{name}".encode() in request.content
+            for name in ("web", "api", "docs")
+        )
+
+
+async def test_project_decision_needs_its_own_primary_support(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ref, job = await held_project(db, monkeypatch, "fixed-v4")
+    draft = DRAFT.model_dump(mode="json")
+    for support in draft["concerns"][0]["support"]:
+        support["evidenceIds"] = ["E3"]
+    provider.outputs = [draft, *[provider.outputs[1]] * 4]
+    with pytest.raises(ProviderFailure, match="primary_evidence"):
+        await project_steps(db, provider).run(ref, job)
+    assert (await load_scan(db, ref)).state == "failed"
+    assert not await db.project_reviews.find_one({})
+
+
+async def test_context_alone_never_completes_a_project_assessment(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ref, job = await held_project(db, monkeypatch, "fixed-v4")
+    draft = DRAFT.model_dump(mode="json")
+    draft["concerns"] = []
+    for strength in draft["strengths"]:
+        strength["evidenceIds"] = ["E3"]
+    provider.outputs = [
+        draft,
+        {"decisions": [], "exclusions": []},
+        {"ratings": {}},
+        provider.outputs[3],
+        {"summary": "Only documentation was assessed.", "recommendations": {}},
+    ]
+    await project_steps(db, provider).run(ref, job)
+    progress = (await load_report(db, ref))[-2].content
+    assert isinstance(progress, Progress) and progress.outcome == "failed"
+    for name in ("web", "api"):
+        assert (
+            f"example/{name}: no evidence cited in the assessment" in progress.missing
+        )
+
+
+@pytest.mark.parametrize(
+    "key,path", [(11, "private.txt"), (15, "policy.txt"), (999, "policy.txt")]
+)
+async def test_project_reader_rejects_unapproved_actions(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, key: int, path: str
+) -> None:
+    ref, job = await held_project(db, monkeypatch, "conversation-v4")
+    provider.outputs = [project_read(key, path)]
+    with pytest.raises(ProviderFailure, match="validation"):
+        await project_steps(db, provider).run(ref, job)
+    assert len(provider.requests) == 1 and not await db.project_reviews.find_one({})
+
+
+async def test_project_cannot_reuse_changed_reads(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ref, job = await held_project(db, monkeypatch, "conversation-v4")
+    provider.outputs = [
+        project_read(11),
+        {"repositoryId": None, "register": "Policy only", "action": {"kind": "finish"}},
+    ]
+    await project_steps(db, provider).run_stage(ref, job, "read")
+    row = await db.hosted_runs.find_one({"_id": ref.run_id})
+    assert row
+    session = ProjectSession.model_validate(row["session"])
+    for changed in (
+        {"scan": REF},
+        {"span_ids": ("unread",)},
+        {
+            "request": job.plan.request.model_copy(
+                update={"project_id": str(ObjectId())}
+            )
+        },
+    ):
+        with pytest.raises(ValueError, match="checkpoint"):
+            await read_project(
+                db,
+                ref,
+                job,
+                httpx2.MockTransport(project_github),
+                session.model_copy(update=changed),
+            )
+    await db.hosted_runs.update_one(
+        {"_id": ref.run_id}, {"$set": {"session.history.0.move.repositoryId": 13}}
+    )
+    with pytest.raises(ProviderFailure, match="validation"):
+        await project_steps(db, provider).run_stage(ref, job, "assess")
+    assert len(provider.requests) == 2
+
+
 @pytest.mark.usefixtures("provider")
 async def test_manual_project_plans_share_sources_but_not_slots(
     db: Database, monkeypatch: pytest.MonkeyPatch
@@ -1475,6 +1832,7 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
             assert response.status_code == 202
             assert response.headers["Location"] == f"/v1/runs/{scan.run_id}"
             assert Scan.model_validate_json(response.content) == scan
+        assert isinstance(scan.request, ScanRequest)
         assert scan.request.repository == PIN.repository and scan.state == "queued"
         assert (await http.get(path)).json() == [
             {**scan.model_dump(mode="json"), "engine": engine.pin.id}
@@ -1576,6 +1934,7 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
             (await start(str(uuid4()), None, revision=2)).content
         )
         assert (await load_plan(db, next_scan.ref)).project_revision == 2
+        assert isinstance(next_scan.request, ScanRequest)
         assert next_scan.request.repository == new_repo and next_scan.ref != scan.ref
         item = await db.manual_queue.find_one({"_id": handbook})
         assert (
@@ -2437,7 +2796,10 @@ async def test_filtered_review_recovers_without_fetching_or_sending_exclusions(
     await worker_steps().run_stage(REF, job, plan.stages[0])
     saved = await execution(db, REF)
     assert (
-        saved and saved.job.plan.rules == rules and saved.job.plan.filtered_count == 1
+        saved
+        and isinstance(saved.job, Job)
+        and saved.job.plan.rules == rules
+        and saved.job.plan.filtered_count == 1
     )
     await worker_steps().run(REF, saved.job)
     assert set(reads) == {"checks.txt", "policy.txt"}
@@ -2481,7 +2843,7 @@ async def test_reading_worker_resumes_mid_conversation(
     saved = asyncio.Event()
 
     class LostWorker(HostedSteps):
-        async def _approved(self, ref: ScanRef, job: Job) -> bool:
+        async def _approved(self, ref: ScanRef, job: Job | ProjectJob) -> bool:
             if len(provider.requests) == 3:
                 saved.set()
                 activity.raise_complete_async()
@@ -2592,7 +2954,9 @@ class LostAcknowledgement(HostedSteps):
         )
         self.saved = asyncio.Event()
 
-    async def run_stage(self, ref: ScanRef, job: Job, stage: Stage) -> None:
+    async def run_stage(
+        self, ref: ScanRef, job: Job | ProjectJob, stage: Stage
+    ) -> None:
         await super().run_stage(ref, job, stage)
         self.saved.set()
         activity.raise_complete_async()
@@ -2929,7 +3293,9 @@ async def test_legacy_plan_is_readable_but_never_switches_protocol(
         {"_id": REF.run_id}, {"$unset": {"job.plan.protocol": ""}}
     )
     state = await execution(db, REF)
-    assert state and state.job.plan.protocol == "responses"
+    assert (
+        state and isinstance(state.job, Job) and state.job.plan.protocol == "responses"
+    )
     assert "protocol" not in state.job.plan.model_dump()
     with pytest.raises(ValueError, match="Conflicting hosted plan"):
         await steps.run_stage(REF, JOB, "observe")

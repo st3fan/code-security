@@ -15,12 +15,16 @@ from codesec.domain import ScanRef, ScanValue
 from codesec.inference import HostedCall
 from codesec.inventory import inventory
 from codesec.manual import approved
+from codesec.project_plan import load_plan
+from codesec.project_review import ProjectContext, ProjectSession, read_project
 from codesec.projects import (
     HOSTED,
     Attempt,
+    CombinedPlan,
     Execution,
     HostedPlan,
     Job,
+    ProjectJob,
     ProviderFailure,
     Stage,
     execution,
@@ -28,7 +32,7 @@ from codesec.projects import (
 )
 from codesec.publication import load_report, publish_review, save_assessment
 from codesec.reader import DEFAULT_LIMITS, Limits, ReadLog, Scope, SourceReader
-from codesec.reading import AGENT_ENGINE, Session, read_turn
+from codesec.reading import AGENT_ENGINE, ProjectMove, Session, read_turn
 from codesec.review import (
     Assessment,
     OutputRule,
@@ -101,7 +105,7 @@ async def read_approved(
 
 
 def _correction(
-    stage: Stage, attempts: tuple[Attempt, ...], plan: HostedPlan
+    stage: Stage, attempts: tuple[Attempt, ...], plan: HostedPlan | CombinedPlan
 ) -> OutputRule | None:
     budget = plan.budget
     # A reservation after a rejection counts even if its worker disappeared.
@@ -141,10 +145,48 @@ class HostedSteps:
         if len(self.engines) != len(engines):
             raise ValueError("Duplicate engine pin")
 
-    async def _approved(self, ref: ScanRef, job: Job) -> bool:
+    async def _approved(self, ref: ScanRef, job: Job | ProjectJob) -> bool:
+        if isinstance(job, ProjectJob):
+            if not isinstance(self.github, httpx2.MockTransport) or not isinstance(
+                self.provider, httpx2.MockTransport
+            ):
+                return False
+            frozen = await load_plan(self.db, ref)
+            return frozen.combined_job() == job and bool(
+                await self.db.manual_queue.find_one(
+                    {
+                        "_id": frozen.project_id,
+                        "runId": ref.run_id,
+                        "held": True,
+                        "projectRevision": frozen.project_revision,
+                        "engine": frozen.engine.pin.id,
+                        "providerId": frozen.provider_id,
+                        "revision": frozen.provider_revision,
+                        "model": frozen.selection.model,
+                    }
+                )
+            )
         return HOSTED.get(job.project) == job.plan or await approved(self.db, ref, job)
 
-    async def run_stage(self, ref: ScanRef, job: Job, stage: Stage) -> None:
+    async def _read(
+        self,
+        ref: ScanRef,
+        job: Job | ProjectJob,
+        session: Session | ProjectSession | None,
+    ) -> ReadContext | ProjectContext:
+        if isinstance(job, ProjectJob):
+            if not isinstance(self.github, httpx2.MockTransport) or isinstance(
+                session, Session
+            ):
+                raise TypeError("Expected a simulated project reader")
+            return await read_project(self.db, ref, job, self.github, session)
+        if isinstance(session, ProjectSession):
+            raise TypeError("Unexpected project checkpoint")
+        return await read_approved(ref, job.plan, self.github, session=session)
+
+    async def run_stage(
+        self, ref: ScanRef, job: Job | ProjectJob, stage: Stage
+    ) -> None:
         if not await self._approved(ref, job):
             raise ValueError("No matching hosted review approval")
         plan = job.plan
@@ -209,11 +251,11 @@ class HostedSteps:
             if remaining is not None and remaining <= 0:
                 raise TimeoutError
             async with asyncio.timeout(remaining):
-                session = (
-                    Session.model_validate(saved_session)
-                    if saved_session is not None
-                    else None
-                )
+                session = None
+                if saved_session is not None:
+                    session = (
+                        ProjectSession if isinstance(job, ProjectJob) else Session
+                    ).model_validate(saved_session)
                 if (
                     stage != "read"
                     and "read" in plan.stages
@@ -225,9 +267,7 @@ class HostedSteps:
                         ref, current, stage, checkpoint, engine, session
                     )
                 else:
-                    context = await read_approved(
-                        ref, plan, self.github, session=session
-                    )
+                    context = await self._read(ref, job, session)
                 # Repeat an interrupted write from its checkpoint without another call.
                 if stage == "assess":
                     await save_assessment(
@@ -272,8 +312,8 @@ class HostedSteps:
         stage: Stage,
         previous: object,
         engine: ReviewEngine,
-        session: Session | None,
-    ) -> tuple[ScanValue, ReadContext]:
+        session: Session | ProjectSession | None,
+    ) -> tuple[ScanValue, ReadContext | ProjectContext]:
         job = current.job
         plan = job.plan
         runs = self.db.hosted_runs
@@ -296,9 +336,13 @@ class HostedSteps:
                 if plan.budget != "development" and slot >= plan.budget.requests:
                     raise ProviderFailure("Request budget exhausted")
             if context is None or stage != "read":
-                context = await read_approved(ref, plan, self.github, session=session)
+                context = await self._read(ref, job, session)
             if stage == "read" and session is None:
-                session = Session(log=context.log)
+                session = (
+                    context.session
+                    if isinstance(context, ProjectContext)
+                    else Session(log=context.log)
+                )
             if not await self._approved(ref, job):
                 raise ProviderFailure("Hosted review approval changed")
             plan.check_selection()
@@ -322,9 +366,16 @@ class HostedSteps:
             try:
                 if stage == "read":
                     assert session is not None and model.view is not None
-                    result = await read_turn(
-                        engine, session, context, model.view, model.infer
-                    )
+                    if isinstance(context, ProjectContext):
+                        move = await engine.advance("read", model.view, model.infer)
+                        if not isinstance(move, ProjectMove):
+                            raise TypeError("Expected a repository-qualified action")
+                        result = await context.answer(move)
+                    else:
+                        assert isinstance(session, Session)
+                        result = await read_turn(
+                            engine, session, context, model.view, model.infer
+                        )
                 else:
                     result = await engine.advance(
                         stage,
@@ -342,7 +393,7 @@ class HostedSteps:
             finally:
                 attempt = Attempt(stage=stage, usage=model.usage, rejection=rejection)
                 changes: dict[str, object] = {f"attempts.{slot}": attempt.model_dump()}
-                if isinstance(result, Session):
+                if isinstance(result, Session | ProjectSession):
                     changes.update(
                         completed=index + int(result.finished),
                         session=result.model_dump(),
@@ -359,17 +410,19 @@ class HostedSteps:
                     await save_captures(self.db, ref, slot, model.adapter.captures)
             if not updated.matched_count:
                 raise ProviderFailure("Stale or interrupted attempt")
-            if isinstance(result, Session) and not result.finished:
+            if isinstance(result, Session | ProjectSession) and not result.finished:
                 session = result
-                context = replace(context, log=result.log)
+                if isinstance(result, Session):
+                    assert isinstance(context, ReadContext)
+                    context = replace(context, log=result.log)
             elif result is not None:
                 return result, context
             attempts += (attempt,)
 
-    async def interrupt(self, ref: ScanRef, job: Job) -> None:
+    async def interrupt(self, ref: ScanRef, job: Job | ProjectJob) -> None:
         state = await execution(self.db, ref)
         if state is None:
-            if not await approved(self.db, ref, job):
+            if isinstance(job, ProjectJob) or not await approved(self.db, ref, job):
                 return
         elif state.job != job or state.simulated != (self.provider is not None):
             return
@@ -380,7 +433,7 @@ class HostedSteps:
             )
         await interrupt_scan(self.db, ref, job.plan.request, datetime.now(UTC))
 
-    async def run(self, ref: ScanRef, job: Job) -> ScanRef:
+    async def run(self, ref: ScanRef, job: Job | ProjectJob) -> ScanRef:
         try:
             for stage in job.plan.stages:
                 await self.run_stage(ref, job, stage)

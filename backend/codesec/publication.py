@@ -14,6 +14,7 @@ from codesec.domain import (
     link_document,
     transition,
 )
+from codesec.project_review import ProjectContext
 from codesec.report import (
     Progress,
     Register,
@@ -76,9 +77,17 @@ async def _insert(
     return scan
 
 
-def _check_source(source: ReviewInput, context: ReadContext | None) -> None:
+def _check_source(
+    source: ReviewInput, context: ReadContext | ProjectContext | None
+) -> None:
     provenance = source.provenance
-    if context is None and provenance is None:
+    if isinstance(context, ProjectContext):
+        expected = context.source()
+    elif (
+        context is None
+        and provenance is None
+        and isinstance(source.request, ScanRequest)
+    ):
         from codesec.scripted import source_for
 
         expected = source_for(source.scan, source.request)
@@ -100,7 +109,7 @@ async def save_assessment(
     ref: ScanRef,
     assessment: Assessment,
     *,
-    context: ReadContext | None = None,
+    context: ReadContext | ProjectContext | None = None,
 ) -> tuple[DocumentRef, ...]:
     _check_source(assessment.source, context)
     docs = assessment_documents(assessment)
@@ -179,7 +188,7 @@ async def publish_review(
     ref: ScanRef,
     proposal: ReportProposal,
     *,
-    context: ReadContext | None = None,
+    context: ReadContext | ProjectContext | None = None,
 ) -> ScanRef:
     assessment = proposal.consolidated.classified.observations.assessment
     _check_source(assessment.source, context)

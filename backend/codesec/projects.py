@@ -1,7 +1,7 @@
 """Local approvals. A queue message cannot select arbitrary files or a provider URL."""
 
 import os
-from typing import Literal, Self
+from typing import ClassVar, Literal, Self
 
 from pydantic import BaseModel, Field, NonNegativeInt, PositiveInt, model_validator
 
@@ -14,6 +14,7 @@ from codesec.domain import (
     HostedProvider,
     Identifier,
     ModelSelection,
+    ProjectRequest,
     ProviderTarget,
     Repository,
     ScanConfig,
@@ -24,7 +25,7 @@ from codesec.domain import (
 )
 from codesec.file_rules import FileRules
 from codesec.fixtures import REQUEST
-from codesec.inventory import inventory
+from codesec.inventory import Inventory, inventory
 from codesec.reader import DEFAULT_LIMITS, lines, source_files
 from codesec.reading import MAX_TURNS
 from codesec.review import OutputRule
@@ -204,6 +205,18 @@ class HostedPlan(ScanValue):
         return self
 
 
+def whole_excerpts(source: Snapshot, files: Inventory) -> tuple[Excerpt, ...]:
+    eligible = source_files(source, files)
+    excerpts = tuple(
+        Excerpt(path=path, start=1, end=len(lines(data)))
+        for path, data in sorted(eligible.items())
+        if data.decode().strip()
+    )
+    if not excerpts:
+        raise ValueError("No nonblank source evidence")
+    return excerpts
+
+
 def whole_repository_plan(
     source: Snapshot,
     budget: ReviewBudget,
@@ -217,14 +230,6 @@ def whole_repository_plan(
         raise ValueError("Hosted workers can only reproduce the first snapshot batch")
     selection = selection or development_model()
     files = inventory(source)
-    eligible = source_files(source, files)
-    excerpts = tuple(
-        Excerpt(path=path, start=1, end=len(lines(data)))
-        for path, data in sorted(eligible.items())
-        if data.decode().strip()
-    )
-    if not excerpts:
-        raise ValueError("No nonblank source evidence")
     return HostedPlan(
         pin=source.pin,
         engine=engine,
@@ -232,7 +237,7 @@ def whole_repository_plan(
         model=selection.model,
         protocol=selection.protocol,
         target=target,
-        excerpts=excerpts,
+        excerpts=whole_excerpts(source, files),
         whole_repository_digest=files.digest,
         rules=files.rules,
         filtered_count=sum(item.disposition == "filtered" for item in files.files),
@@ -250,6 +255,35 @@ STAGES: tuple[Stage, ...] = ("assess", "observe", "classify", "consolidate", "re
 class Job(ScanValue):
     project: Identifier
     plan: HostedPlan
+
+
+class CombinedPlan(ScanValue):
+    request: ProjectRequest
+    engine: EngineRoute
+    selection: ModelSelection
+    target: ProviderTarget
+    budget: ClassVar[Literal["development"]] = "development"
+    reading_turns: ClassVar[int] = MAX_TURNS
+
+    @property
+    def stages(self) -> tuple[Stage, ...]:
+        return self.engine.stages
+
+    def check_selection(self) -> None:
+        config = self.request.config
+        if (
+            self.selection != supported_model(config.provider, config.model)
+            or self.target != TRUSTED_TARGETS[self.selection.provider]
+        ):
+            raise ProviderFailure("Unexpected project provider or model")
+
+
+class ProjectJob(ScanValue):
+    plan: CombinedPlan
+
+    @property
+    def project(self) -> str:
+        return self.plan.request.project
 
 
 class Estimate(ScanValue):
@@ -280,7 +314,7 @@ class AttemptLog(ScanValue):
 
 
 class Execution(AttemptLog):
-    job: Job
+    job: Job | ProjectJob
     completed: int = 0
     interrupted: bool = Field(default=False, exclude_if=lambda v: not v)
     problem: str | None = None

@@ -9,9 +9,17 @@ from codesec.chat import ChatCall
 from codesec.citations import ReadContext, verify_citations
 from codesec.deepseek import DeepSeekCall
 from codesec.domain import ScanValue
-from codesec.projects import Job, ProviderFailure, Usage, development_model
+from codesec.project_review import ProjectContext, ProjectSession
+from codesec.projects import (
+    HostedPlan,
+    Job,
+    ProjectJob,
+    ProviderFailure,
+    Usage,
+    development_model,
+)
 from codesec.provider import ProviderCall
-from codesec.reading import Session, View
+from codesec.reading import RepositoryView, Session, View
 from codesec.review import (
     Assessment,
     CanonicalSet,
@@ -56,10 +64,18 @@ def outbound(
         raise ValueError("Stage input differs from approved evidence")
     record.clear()
     record.update(
-        evidence=[e.model_dump() for e in source.evidence],
+        evidence=[
+            e.model_dump(exclude={"origin": {"span_id"}}) for e in source.evidence
+        ],
         coverageGaps=len(source.missing),
         knowledgeBase=source.knowledge_base,
     )
+    if source.coverage:
+        record["repositories"] = [
+            RepositoryView(pin=c.pin, mode=c.mode).model_dump()
+            for c in source.coverage
+            if c.pin and c.supplied
+        ]
     if register is not None:
         record["readingNotes"] = register
     # Classification and grouping use decisions and their cited register entries.
@@ -76,21 +92,50 @@ def outbound(
 class HostedCall:
     def __init__(
         self,
-        job: Job,
-        context: ReadContext,
+        job: Job | ProjectJob,
+        context: ReadContext | ProjectContext,
         transport: httpx2.AsyncBaseTransport | None = None,
         *,
         approved: Callable[[], Awaitable[bool]],
         correction: OutputRule | None = None,
-        session: Session | None = None,
+        session: Session | ProjectSession | None = None,
     ) -> None:
         plan = job.plan
-        spans = context.log.spans
-        if context.expected.pin != plan.pin or context.inventory.rules != plan.rules:
-            raise ValueError("Read outside the approved excerpts")
         self.view: View | None = None
         self.register: str | None = None
         self._source: ReviewInput | None = None
+        if isinstance(context, ProjectContext):
+            if (
+                not isinstance(transport, httpx2.MockTransport)
+                or context.plan.combined_job() != job
+            ):
+                raise ValueError("Combined reports require a matching simulated job")
+            if "read" in plan.stages and not context.session.finished:
+                self.view = context.view()
+            else:
+                self._source = context.source()
+                if context.session.finished:
+                    self.register = context.session.history[-1].move.notes
+        elif isinstance(plan, HostedPlan) and not isinstance(session, ProjectSession):
+            self._prepare_single(plan, context, session)
+        else:
+            raise TypeError("Mismatched source context")
+        self.approved = approved
+        self.called = False
+        self.correction = correction
+        protocol = plan.selection.protocol
+        if protocol not in _ADAPTERS:
+            raise ProviderFailure("Unsupported hosted model selection")
+        self.adapter = _ADAPTERS[protocol](
+            plan.budget, transport, selection=plan.selection, target=plan.target
+        )
+
+    def _prepare_single(
+        self, plan: HostedPlan, context: ReadContext, session: Session | None
+    ) -> None:
+        spans = context.log.spans
+        if context.expected.pin != plan.pin or context.inventory.rules != plan.rules:
+            raise ValueError("Read outside the approved excerpts")
         if session is not None:
             if not plan.whole_repository_digest or "read" not in plan.stages:
                 raise ValueError("No reading approval")
@@ -116,14 +161,6 @@ class HostedCall:
                 for i, s in enumerate(spans, 1)
             )
             self._source = verify_citations(context, plan.request, refs)
-        self.approved = approved
-        self.called = False
-        self.correction = correction
-        if plan.protocol not in _ADAPTERS:
-            raise ProviderFailure("Unsupported hosted model selection")
-        self.adapter = _ADAPTERS[plan.protocol](
-            plan.budget, transport, selection=plan.selection, target=plan.target
-        )
 
     @property
     def source(self) -> ReviewInput:
@@ -146,11 +183,19 @@ class HostedCall:
         if self.view is not None:
             if inputs != self.view:
                 raise ValueError("Unapproved reading context")
-            data = self.view.model_dump_json()
+            data = self.view.model_dump_json(
+                exclude={"evidence": {"__all__": {"origin": {"span_id"}}}}
+            )
             ids = [e.id for e in self.view.evidence]
         else:
             data = outbound(inputs, self.source, register=self.register)
             ids = stage_ids(inputs)
+            if self.source.coverage:
+                task += (
+                    " Review these repositories as one project. Link shared decisions across "
+                    "repositories. Each decision needs scan evidence in its own register "
+                    "entries. Context evidence can support a decision but cannot justify one alone."
+                )
         if self.correction:
             task += (
                 f" Previous proposal rejected: {self.correction.feedback}. "

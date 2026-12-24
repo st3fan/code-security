@@ -144,7 +144,21 @@ Start MongoDB and Temporal with `docker compose up -d --wait`. In both terminals
 
 If a run stays queued, check Temporal and start or restart the matching manual worker. It checks for pending work every five seconds and reuses `review:<runId>` after an uncertain start. Closing the browser does not cancel an accepted run. Disabling new submissions does not erase queued work. The separate command-line runner still uses the explicit `HOSTED` plans below.
 
-The [project planner](backend/codesec/project_plan.py) stores the project revision, engine, destination and repository settings in `project_plans` under the run ID. Each repository has its own branch, GitHub ID, commit, tree and inventory digest or an explicit preparation problem. `project_inventories` separates paths by run and repository ID and stores no source text. A retry rechecks public access, identity and inventory at the original commit, even after the branch moves. The planner can prepare multiple repositories in offline tests. Those queue entries have no dispatchable job. The manual API still rejects combined runs.
+The [project planner](backend/codesec/project_plan.py) stores the project revision, engine, destination and repository settings in `project_plans` under the run ID. Each repository has its own branch, GitHub ID, commit, tree and inventory digest or an explicit preparation problem. `project_inventories` separates paths by run and repository ID and stores no source text. A retry rechecks public access, identity and inventory at the original commit, even after the branch moves.
+
+### Combined project reports (offline only)
+
+Both engines can produce one report for a [frozen project](backend/codesec/project_review.py). **The manual API and Temporal queue still accept only the original single-repository jobs.** Combined jobs require a held plan and simulated GitHub and model transports. With local MongoDB running, exercise both engines without network credentials:
+
+```sh
+uv run --locked pytest integration/test_hosted.py -k combined_project_report
+```
+
+The project request and reading checkpoint use version 2. The request identifies the project, revision and digest of the frozen plan, without a fictitious project commit. The register’s `source.schemaVersion` is 2. Each evidence `origin` identifies the repository pin, role, last line, excerpt digest and read receipt. The path and first line remain on the evidence record. The host assigns IDs across all repositories in delivery order. Conversational actions select a numeric `repositoryId` and use repository-relative paths. Only the host can produce evidence. The private threat model stays local and unused.
+
+Each decision must link to a register entry citing a `scan` repository. Evidence from a `context` repository can supplement that decision. The register records supplied IDs, exclusions and gaps separately for each repository. Progress also flags repositories that supplied evidence but received no chapter citation. A report with no primary citation fails. A completed assessment can still have coverage gaps.
+
+One attempt ledger covers reading, the five review stages and any corrections. Retries rebuild the original reads and verify receipts before resuming. A saved final proposal can publish without repeating inference. The same transaction seals the 15 records and finishes the run. Existing single-repository requests, checkpoints and manifest hashes retain their original format. Combined reports must still fit the model context and MongoDB document limits. The worker does not split oversized inputs into independent reports.
 
 ## Run a scan step offline
 
