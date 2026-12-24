@@ -1405,10 +1405,17 @@ async def test_combined_project_report(
 ) -> None:
     ref, job = await queued_project(db, monkeypatch, engine)
     with monkeypatch.context() as disabled:
-        disabled.setenv("CODESEC_MANUAL_PROJECTS", job.project)
-        with pytest.raises(ValueError, match="approval"):
-            await project_steps(db, provider).run_stage(ref, job, job.plan.stages[0])
+        for grants in (
+            job.project,
+            "example/web,example/api,example/empty,example/unavailable",
+        ):
+            disabled.setenv("CODESEC_MANUAL_PROJECTS", grants)
+            with pytest.raises(ValueError, match="approval"):
+                await project_steps(db, provider).run_stage(
+                    ref, job, job.plan.stages[0]
+                )
     assert (await load_scan(db, ref)).state == "queued" and not provider.requests
+    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "example/*")
     draft = DRAFT.model_dump(mode="json")
     first = draft["concerns"][0]
     first["support"][0]["evidenceIds"] = ["E1", "E3"]
@@ -2199,7 +2206,7 @@ async def test_manual_confirmation_rechecks_after_github(
     db: Database, handbook: ObjectId, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
     monkeypatch.setitem(CATALOG, JOB.project, PIN)
-    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", JOB.project)
+    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "example/*")
     await catalog.initialize(db)
     row = await db.providers.find_one({"name": "OpenAI"})
     assert row
@@ -2264,7 +2271,7 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
     monkeypatch.setitem(
         CATALOG, JOB.project, PIN.model_copy(update={"repository": old})
     )
-    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", JOB.project)
+    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "example/*")
     monkeypatch.setitem(app.dependency_overrides, database, lambda: db)
     head = ""
     lookups = 0
