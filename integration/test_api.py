@@ -456,7 +456,14 @@ async def test_manual_run_boundary(
     monkeypatch.setenv("LLM_PROVIDER", "OPENAI")
     monkeypatch.setenv("LLM_MODEL_OPENAI", "gpt-6.2-sol")
     options = (await client.get("/v1/projects")).json()
-    assert options[0]["manual"] == {"enabled": True, "projectRevision": 1}
+    assert (
+        options[0]["manual"]["enabled"] and options[0]["manual"]["projectRevision"] == 1
+    )
+    assert options[0]["manual"]["confirmedScope"] == "hello-web"
+    assert (
+        options[0]["manual"]["repositories"][0]["repository"]
+        == HELLO_WEB.repository.name
+    )
     assert not options[1]["manual"]["enabled"]
     assert (await client.post(path, json=full)).status_code == 403
     assert (
@@ -520,9 +527,14 @@ async def test_manual_run_boundary(
         f"{SETTINGS}/hello-web", headers=match_revision(1), json=edit
     )
     assert updated.status_code == 204
-    problem = (await client.get(SETTINGS)).json()["projects"][0]["problem"]
+    settings = (await client.get(SETTINGS)).json()["projects"][0]
     option = (await client.get("/v1/projects")).json()[0]["manual"]
-    assert problem and option == {"enabled": False, "problem": problem}
+    assert not settings["enabled"] and settings["manualPermission"].startswith(
+        "hello-web@"
+    )
+    assert not option["enabled"] and option["problem"]
+    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", settings["manualPermission"])
+    assert (await client.get("/v1/projects")).json()[0]["manual"]["enabled"]
     assert (await client.post(path, headers=headers, json=full)).status_code == 412
     repo = original.primary.model_dump()
     other = {"repository": "example/docs", "repositoryId": 42, "mode": "context"}

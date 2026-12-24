@@ -126,6 +126,14 @@ function showError(fields, feedback, error) {
   }
 }
 
+export function repositoryList(repositories) {
+  return el('ul', 'repo-summary', repositories.map(repo => el('li', '',
+    el('span', 'chip', repo.mode === 'scan' ? 'Scan' : 'Context'),
+    el('strong', '', repo.repository), el('span', '', repo.branch || 'Default branch'),
+    ...['include', 'exclude'].filter(key => repo[key].length).map(key =>
+      el('div', '', key === 'include' ? 'Include: ' : 'Exclude: ', repo[key].map(p => el('code', '', p)))))));
+}
+
 export async function renderProjects(main, icon, result, saved) {
   const heading = el('div', 'spread', el('h1', '', 'Projects'));
   const message = el('p', 'model-status', 'Loading projects…');
@@ -183,7 +191,7 @@ export async function renderProjects(main, icon, result, saved) {
   }
 
   function projectRow(item, editable) {
-    const { slug, name, repositories, archived, problem } = item;
+    const { slug, name, repositories, archived, enabled, manualPermission } = item;
     const action = archived ? 'Restore' : 'Archive';
     function archive() {
       const question = archived ? `Show ${name} in the project picker again?` :
@@ -192,15 +200,16 @@ export async function renderProjects(main, icon, result, saved) {
     }
     const history = el('a', '', 'Run history', icon('arrow'));
     history.href = `?project=${encodeURIComponent(slug)}#history`;
+    const start = el('a', '', 'New run', icon('arrow'));
+    start.href = `?project=${encodeURIComponent(slug)}#new-run`;
     const count = repositories.length;
     const details = el('details', '', el('summary', '', icon('down'),
       el('span', 'project-name', el('strong', '', name), el('code', '', slug)),
       el('span', 'repo-count', icon('repo'), `${count} ${count === 1 ? 'repository' : 'repositories'}`)),
-    el('ul', 'repo-summary', repositories.map(repo => el('li', '', el('span', 'chip', repo.mode === 'scan' ? 'Scan' : 'Context'),
-      el('strong', '', repo.repository), el('span', '', repo.branch || 'Default branch'),
-      ...['include', 'exclude'].filter(key => repo[key].length).map(key =>
-        el('div', '', key === 'include' ? 'Include: ' : 'Exclude: ', repo[key].map(p => el('code', '', p))))))),
-    problem ? el('p', 'model-warning', problem) : null, history);
+    repositoryList(repositories),
+    !enabled && !archived ? el('p', 'model-status', 'Manual runs are off. To approve these repositories and filters, add ',
+      el('code', 'permission', manualPermission), ' to ', el('code', '', 'CODESEC_MANUAL_PROJECTS'), ' on the server and worker.') : null,
+    el('div', 'row', enabled ? start : null, history));
     return el('div', 'project-row', details, editable ? el('div', 'row',
       button('Edit', () => edit(item), `Edit ${name}`), button(action, archive, `${action} ${name}`)) : null);
   }

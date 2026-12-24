@@ -1,0 +1,13 @@
+.scope-repo { border-top: 1px solid var(--line); padding-top: 16px; font-size: 13px; }
+.scope-repo .context { background: #eff1f6; color: #465169; }
+.scope-repo .row + .row { margin-top: 8px; gap: 4px 12px; color: var(--muted); }
+.scope-repo dl { border: 0; padding: 0; margin-top: 8px; grid-template-columns: auto 1fr; gap: 4px 12px; }
+.scope-repo dl dt { margin-top: 0; }
+.scope-repo dd { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.scope-repo code, .scope-repo li { white-space: pre-wrap; }
+.scope-problem { display: flex; gap: 8px; align-items: start; margin-top: 10px; color: #975500; }
+.scope-repo .selection { display: grid; gap: 6px; margin-top: 10px; }
+.scope-repo summary { font-weight: 550; width: fit-content; cursor: pointer; color: var(--link); }
+.scope-repo summary:hover { text-decoration: underline; }
+.scope-repo ul { margin: 8px 0; max-height: 40vh; overflow: auto; }
+.scope-repo ul:not(.evidence) { padding-left: 22px; color: #424c64; }

@@ -20,16 +20,23 @@ from starlette.middleware.base import RequestResponseEndpoint
 from codesec import catalog, project_catalog
 from codesec.debug import Capture, Part, capture_key, development
 from codesec.discovery import discover
-from codesec.domain import HostedModel, Identifier, Scan, ScanRef, ScanValue
+from codesec.domain import (
+    HostedModel,
+    Identifier,
+    ProjectRequest,
+    Scan,
+    ScanRef,
+    ScanValue,
+)
 from codesec.manual import (
     EngineConflict,
     ManualEngine,
     PreparationError,
     enqueue,
     manual_projects,
-    supported_scope,
+    permission,
 )
-from codesec.project_plan import ProjectChanged
+from codesec.project_plan import ProjectChanged, ProjectPlan, RepositoryPlan
 from codesec.projects import (
     AttemptLog,
     Execution,
@@ -49,6 +56,12 @@ if preview := os.environ.get("CODESEC_PREVIEW_ORIGIN"):
 
 class ManualRun(ScanValue):
     enabled: bool
+    repositories: tuple[project_catalog.ProjectRepository, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
+    confirmed_scope: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     project_revision: int | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -62,6 +75,7 @@ class FullReview(ScanValue):
     model: HostedModel
     # Older clients could only confirm the original unedited configuration.
     project_revision: int = Field(default=1, strict=True, gt=0)
+    confirmed_scope: str | None = None
 
 
 class Project(ScanValue):
@@ -74,7 +88,15 @@ class Project(ScanValue):
     )
 
 
+class ProjectScope(ScanValue):
+    name: str
+    repositories: tuple[RepositoryPlan, ...]
+
+
 class HistoryEntry(Scan):
+    project_scope: ProjectScope | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     engine: Identifier | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -83,6 +105,9 @@ class HistoryEntry(Scan):
 
 class Review(ScanValue):
     scan: Scan
+    project_scope: ProjectScope | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     engine: Identifier | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -269,21 +294,25 @@ async def discover_models(provider_id: Identifier, db: DB, version: Revision) ->
 
 
 SCOPE_PROBLEM = (
-    "Manual runs are available only for the six initial projects with their "
-    "original repository, default branch and no file filters."
+    "This repository selection needs operator approval. See Configuration → Projects."
 )
 
 
 @app.get("/v1/project-settings")
 async def project_settings(db: DB) -> Record:
     entries = []
+    enabled = manual_projects()
     async for row in db.projects.find({}, {"threatModel": 0}).sort("_id"):
         item = project_catalog.saved(row)
+        scope = permission(item.slug, item.id, item.repositories)
+        allowed = scope in enabled.get(item.slug, set())
         entries.append(
             {
                 **item.model_dump(exclude={"id", "threat_model"}),
+                "manualPermission": scope,
+                "enabled": not item.archived and allowed,
                 "problem": None
-                if item.archived or supported_scope(item)
+                if item.archived or allowed or scope == item.slug
                 else SCOPE_PROBLEM,
             }
         )
@@ -390,12 +419,18 @@ async def projects(db: DB) -> list[Project]:
         repository = project.primary.repository
         manual = None
         if enabled and not project.archived:
-            if not supported_scope(project):
+            scope = permission(project.slug, project.id, project.repositories)
+            if scope in enabled.get(project.slug, set()):
+                manual = ManualRun(
+                    enabled=True,
+                    project_revision=project.revision,
+                    repositories=project.repositories,
+                    confirmed_scope=scope,
+                )
+            elif scope != project.slug:
                 manual = ManualRun(enabled=False, problem=SCOPE_PROBLEM)
             else:
-                manual = ManualRun(
-                    enabled=project.slug in enabled, project_revision=project.revision
-                )
+                manual = ManualRun(enabled=False)
         entries.append(
             Project(
                 id=project.slug,
@@ -419,6 +454,11 @@ async def new_run(
 ) -> Scan:
     if project not in manual_projects():
         raise HTTPException(403, "Manual runs are not enabled for this project.")
+    if (
+        body.confirmed_scope is not None
+        and "project_revision" not in body.model_fields_set
+    ):
+        raise HTTPException(412, "Reload to confirm the current project revision.")
     try:
         ref = await enqueue(
             db,
@@ -429,6 +469,7 @@ async def new_run(
             version,
             body.model,
             body.project_revision,
+            confirmed_scope=body.confirmed_scope,
         )
     except ProjectChanged:
         raise HTTPException(
@@ -461,12 +502,29 @@ async def requested_engines(db: Database, ids: list[str]) -> dict[str, str]:
     }
 
 
+async def project_scopes(db: Database, scans: list[Scan]) -> dict[str, ProjectScope]:
+    requests = {
+        s.run_id: s.request for s in scans if isinstance(s.request, ProjectRequest)
+    }
+    scopes: dict[str, ProjectScope] = {}
+    if requests:
+        async for row in db.project_plans.find({"_id": {"$in": list(requests)}}):
+            run_id = str(row["_id"])
+            plan = ProjectPlan.model_validate(_payload(row))
+            if plan.combined_job().plan.request == requests[run_id]:
+                scopes[run_id] = ProjectScope(
+                    name=plan.name, repositories=plan.repositories
+                )
+    return scopes
+
+
 @app.get("/v1/projects/{project}/runs")
 async def history(project: Identifier, db: DB) -> list[HistoryEntry]:
     settings = await project_catalog.find(db, project)
     if not settings:
         raise HTTPException(404, "Project not found.")
     scans = await list_scans(db, settings.run_filter())
+    scopes = await project_scopes(db, scans)
     ids = [s.run_id for s in scans if s.request.config.provider != "fixture"]
     costs: dict[str, Cost] = {}
     engines: dict[str, str] = {}
@@ -487,7 +545,10 @@ async def history(project: Identifier, db: DB) -> list[HistoryEntry]:
     engines.update(await requested_engines(db, [i for i in ids if i not in engines]))
     return [
         HistoryEntry(
-            **s.model_dump(), engine=engines.get(s.run_id), cost=costs.get(s.run_id)
+            **s.model_dump(),
+            engine=engines.get(s.run_id),
+            cost=costs.get(s.run_id),
+            project_scope=scopes.get(s.run_id),
         )
         for s in scans
     ]
@@ -565,6 +626,7 @@ async def review(
             engine = (await requested_engines(db, [run_id])).get(run_id)
     return Review(
         scan=scan,
+        project_scope=(await project_scopes(db, [scan])).get(run_id),
         engine=engine,
         report=report,
         execution=details,

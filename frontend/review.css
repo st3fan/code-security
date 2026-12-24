@@ -1,3 +1,5 @@
+@import './scope.css';
+
 @font-face {
   font-family: Inter;
   src: url('/inter.woff2') format('woff2');
@@ -73,6 +75,10 @@ dialog dl { grid-template-columns: 90px 1fr; }
 dialog .row { justify-content: end; margin-top: 22px; gap: 10px; }
 dialog fieldset { border: 0; min-width: 0; padding: 0; margin: 20px 0 0; }
 #confirm-run { width: min(560px, 100% - 32px); }
+#run-details .repo-summary { margin: 10px 0; }
+#run-details .chip { font-size: 12px; letter-spacing: normal; }
+.permission { user-select: all; overflow-wrap: anywhere; }
+.project-row details .row { gap: 18px; }
 .picker-fields, .editor-fields { display: grid; gap: 14px; }
 .picker-fields { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
 :is(.picker-fields, .editor-fields) label { display: grid; min-width: 0; gap: 6px; font-weight: 550; }
@@ -316,7 +322,7 @@ dd a { margin-right: 16px; }
   border-radius: 7px;
   font-size: 13px;
 }
-.evidence code { color: var(--muted); font-size: 12px; }
+.evidence code { color: var(--muted); font-size: 12px; flex: none; }
 .evidence a::after { content: '↗'; }
 .prose a.source-link { display: inline; font-size: inherit; text-decoration: underline; text-underline-offset: 2px; }
 

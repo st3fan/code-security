@@ -15,35 +15,76 @@ export function button(caption, action, name) {
   return node;
 }
 
-export function evidenceReferences(scan, source) {
+function singleLocation(scan, source) {
   const { name, commit } = scan.request.repository;
   const { reads, citations = [] } = source.provenance ?? {};
   const scope = reads?.scope;
   const matches = repo => repo?.name === name && repo.commit === commit;
   const pinned = matches(scope?.pin?.repository) && matches(source.request.repository) &&
-    scope.scan?.runId === scan.runId && source.scan.runId === scan.runId &&
-    /^[a-z\d][a-z\d-]*\/\.*[a-z\d_-][a-z\d_.-]*$/i.test(name) && /^[a-f\d]{40}$/.test(commit);
+    scope.scan?.runId === scan.runId && source.scan.runId === scan.runId;
   const byId = new Map(citations.map(c => [c.id, c]));
   const spans = new Map(reads?.spans?.map(s => [s.id, s]));
-  const references = new Map();
-  for (const { id, path, line } of source.evidence) {
-    const reference = { location: `${path}:${line}` };
-    references.set(id, reference);
-    if (!pinned) continue;
+  return ({ id, path, line }) => {
     const citation = byId.get(id);
     const span = spans.get(citation?.spanId);
-    const parts = path.split('/');
-    if (!span || span.path !== path || span.start !== line || !Number.isSafeInteger(line) || line < 1 ||
-        !Number.isSafeInteger(span.end) || span.end < line || parts.some(p => !p || p === '.' || p === '..')) continue;
+    if (!pinned || !span || span.path !== path || span.start !== line) return;
+    return { name, commit, end: span.end, extent: citation.extent };
+  };
+}
 
+function projectLocation(scan, source) {
+  // The API verifies the span receipts. Only link evidence supplied by its own pinned repository.
+  const sameRun = source.schemaVersion === 2 && source.scan?.runId === scan.runId &&
+    ['version', 'projectId', 'project', 'projectRevision', 'planDigest'].every(key =>
+      source.request?.[key] != null && source.request[key] === scan.request[key]);
+  const supplied = new Map();
+  for (const repo of source.coverage ?? []) {
+    const excluded = new Set(repo.excluded.map(item => item.path));
+    for (const id of repo.supplied) supplied.set(id, supplied.has(id) ? null : { repo, excluded });
+  }
+  return ({ id, path, line, origin, excerpt }) => {
+    const coverage = supplied.get(id);
+    if (!sameRun || !coverage || coverage.excluded.has(path)) return;
+    const { repo } = coverage;
+    const pin = origin?.pin;
+    if (!repo.pin?.repository || !pin?.repository || !['scan', 'context'].includes(origin.mode) ||
+        origin.mode !== repo.mode || !Number.isSafeInteger(repo.repositoryId) || repo.repositoryId < 1 ||
+        pin.repositoryId !== repo.repositoryId || repo.pin.repositoryId !== repo.repositoryId ||
+        pin.repository.name !== repo.repository || repo.pin.repository.name !== repo.repository ||
+        pin.repository.commit !== repo.pin.repository.commit || !pin.tree || pin.tree !== repo.pin.tree ||
+        !origin.spanId || !origin.digest || typeof excerpt !== 'string' || origin.end - line + 1 !== excerpt.split('\n').length) return;
+    return { ...pin.repository, mode: origin.mode, end: origin.end, extent: 'lines' };
+  };
+}
+
+export function evidenceReferences(scan, source) {
+  const project = scan.request.version === 2;
+  const locate = project ? projectLocation(scan, source) : singleLocation(scan, source);
+  const references = new Map();
+  for (const item of source.evidence) {
+    const { id, path, line } = item;
+    const reference = { location: `${path}:${line}` };
+    references.set(id, reference);
+    const location = locate(item);
+    if (!location) continue;
+    const { name, commit, mode, end, extent } = location;
+    const parts = path.split('/');
+    if (!/^[a-z\d][a-z\d-]*\/\.*[a-z\d_-][a-z\d_.-]*$/i.test(name) || !/^[a-f\d]{40}$/.test(commit) ||
+        !Number.isSafeInteger(line) || line < 1 || !Number.isSafeInteger(end) || end < line ||
+        parts.some(p => !p || p === '.' || p === '..')) continue;
+
+    if (project) {
+      const role = mode === 'context' ? 'Context' : 'Scan';
+      reference.location = `${name}@${commit.slice(0, 8)} · ${role} · ${reference.location}`;
+    }
     const url = `https://github.com/${name}/blob/${commit}/${parts.map(encodeURIComponent).join('/')}`;
-    if (citation.extent === 'file' && line === 1) {
+    if (extent === 'file' && line === 1) {
       reference.location = path;
       reference.href = url;
-    } else if (citation.extent === 'lines') {
+    } else if (extent === 'lines') {
       // GitHub's rendered previews (e.g. Markdown) don't have line anchors.
-      if (span.end !== line) reference.location += `–${span.end}`;
-      reference.href = `${url}?plain=1#L${line}` + (span.end === line ? '' : `-L${span.end}`);
+      if (end !== line) reference.location += `–${end}`;
+      reference.href = `${url}?plain=1#L${line}` + (end === line ? '' : `-L${end}`);
     }
   }
   return references;
@@ -62,8 +103,9 @@ function sourceLink(id, reference, ...children) {
 export function evidenceList(references, ids) {
   const list = el('ul', 'evidence');
   list.setAttribute('aria-label', 'Evidence');
+  const selected = new Set(ids);
   for (const [id, reference] of references) {
-    if (!ids.includes(id)) continue;
+    if (!selected.has(id)) continue;
     const label = [el('code', '', id), el('span', '', reference.location)];
     list.append(el('li', '', reference.href ? sourceLink(id, reference, ...label) : el('span', '', label)));
   }
@@ -142,9 +184,22 @@ export function scanStatus(scan, report) {
   return published ? 'complete' : 'failed';
 }
 
+export const repositoryProblems = {
+  'access-or-identity': 'Could not verify public access or repository identity.',
+  unavailable: 'Could not load this repository.',
+  'no-source': 'No usable source in the selected files.',
+};
+
 export function coverageGaps({ missing, unassessed }, source) {
   // Inventory gaps contain literal repository paths, even when they resemble Markdown.
-  const items = missing.map(gap => el('li', '', source.provenance ? gap : prose(gap, 4)));
+  const literal = source.provenance || source.coverage;
+  const items = missing.map(gap => {
+    const [repo, reason] = gap.split(': ');
+    if (source.coverage && Object.hasOwn(repositoryProblems, reason) && gap === `${repo}: ${reason}`) {
+      return el('li', '', `${repo}: ${repositoryProblems[reason]}`);
+    }
+    return el('li', '', literal ? gap : prose(gap, 4));
+  });
   if (unassessed.length) {
     const names = unassessed.map(key => key.slice(3).replaceAll('-', ' '));
     items.push(el('li', '', `No evidence for ${names.join(', ')}.`));

@@ -15,7 +15,6 @@ from codesec.domain import ScanRef, ScanValue
 from codesec.inference import HostedCall
 from codesec.inventory import inventory
 from codesec.manual import approved
-from codesec.project_plan import load_plan
 from codesec.project_review import ProjectContext, ProjectSession, read_project
 from codesec.projects import (
     HOSTED,
@@ -146,27 +145,9 @@ class HostedSteps:
             raise ValueError("Duplicate engine pin")
 
     async def _approved(self, ref: ScanRef, job: Job | ProjectJob) -> bool:
-        if isinstance(job, ProjectJob):
-            if not isinstance(self.github, httpx2.MockTransport) or not isinstance(
-                self.provider, httpx2.MockTransport
-            ):
-                return False
-            frozen = await load_plan(self.db, ref)
-            return frozen.combined_job() == job and bool(
-                await self.db.manual_queue.find_one(
-                    {
-                        "_id": frozen.project_id,
-                        "runId": ref.run_id,
-                        "held": True,
-                        "projectRevision": frozen.project_revision,
-                        "engine": frozen.engine.pin.id,
-                        "providerId": frozen.provider_id,
-                        "revision": frozen.provider_revision,
-                        "model": frozen.selection.model,
-                    }
-                )
-            )
-        return HOSTED.get(job.project) == job.plan or await approved(self.db, ref, job)
+        if isinstance(job, Job) and HOSTED.get(job.project) == job.plan:
+            return True
+        return await approved(self.db, ref, job)
 
     async def _read(
         self,
@@ -175,10 +156,8 @@ class HostedSteps:
         session: Session | ProjectSession | None,
     ) -> ReadContext | ProjectContext:
         if isinstance(job, ProjectJob):
-            if not isinstance(self.github, httpx2.MockTransport) or isinstance(
-                session, Session
-            ):
-                raise TypeError("Expected a simulated project reader")
+            if isinstance(session, Session):
+                raise TypeError("Expected a project checkpoint")
             return await read_project(self.db, ref, job, self.github, session)
         if isinstance(session, ProjectSession):
             raise TypeError("Unexpected project checkpoint")
@@ -422,7 +401,11 @@ class HostedSteps:
     async def interrupt(self, ref: ScanRef, job: Job | ProjectJob) -> None:
         state = await execution(self.db, ref)
         if state is None:
-            if isinstance(job, ProjectJob) or not await approved(self.db, ref, job):
+            # Permission may have been revoked after dispatch but before the
+            # first activity. Close only the exact queued job, without reading source.
+            if not await self.db.manual_queue.find_one(
+                {"runId": ref.run_id, "job": job.model_dump()}, {"_id": 1}
+            ):
                 return
         elif state.job != job or state.simulated != (self.provider is not None):
             return

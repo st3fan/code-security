@@ -1,10 +1,13 @@
 """Accept a development run once and leave dispatch to the local worker."""
 
 import os
+import re
 from datetime import UTC, datetime
+from hashlib import sha256
 from typing import Literal
 from uuid import UUID, uuid4
 
+from bson import ObjectId
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.errors import DuplicateKeyError
 
@@ -13,7 +16,7 @@ from codesec.discovery import discover
 from codesec.domain import Scan, ScanRef, supported_model
 from codesec.project_catalog import ProjectRepository
 from codesec.project_plan import ProjectChanged, load_plan, prepare, save_plan
-from codesec.projects import CATALOG, Job, ProviderFailure
+from codesec.projects import CATALOG, Job, ProjectJob, ProviderFailure
 from codesec.reading import AGENT_ENGINE
 from codesec.stages import FIXED_ENGINE
 from codesec.storage import Database, Record, _scan_record
@@ -44,48 +47,79 @@ def original_scope(slug: str) -> tuple[ProjectRepository, ...]:
     )
 
 
-def supported_scope(project: project_catalog.SavedProject) -> bool:
-    return not project.archived and project.repositories == original_scope(project.slug)
+def permission(
+    slug: str, owner: ObjectId, sources: tuple[ProjectRepository, ...]
+) -> str:
+    if sources == original_scope(slug):
+        return slug
+    # A display name change or reordering does not change source permissions.
+    digest = sha256(owner.binary)
+    for repo in sorted(sources, key=lambda r: r.repository_id):
+        digest.update(repo.model_dump_json().encode())
+    return f"{slug}@{digest.hexdigest()}"
 
 
-def manual_projects() -> set[str]:
-    return {
-        p.strip() for p in os.getenv("CODESEC_MANUAL_PROJECTS", "").split(",")
-    } & CATALOG.keys()
+def manual_projects() -> dict[str, set[str]]:
+    projects: dict[str, set[str]] = {}
+    for entry in os.getenv("CODESEC_MANUAL_PROJECTS", "").split(","):
+        value = entry.strip()
+        if value in CATALOG or re.fullmatch(
+            r"[a-z0-9]+(-[a-z0-9]+)*@[0-9a-f]{64}", value
+        ):
+            projects.setdefault(value.partition("@")[0], set()).add(value)
+    return projects
 
 
-async def approved(db: Database, ref: ScanRef, job: Job) -> bool:
-    if job.project not in manual_projects():
+async def approved(db: Database, ref: ScanRef, job: Job | ProjectJob) -> bool:
+    grants = manual_projects().get(job.project)
+    if not grants:
         return False
-    catalog = CATALOG[job.project]
-    plan = job.plan
-    if (
-        plan.pin.repository.name != catalog.repository.name
-        or plan.pin.repository_id != catalog.repository_id
-        or plan.budget != "development"
-        or plan.whole_repository_digest is None
-    ):
-        return False
+    if isinstance(job, Job):
+        original = CATALOG.get(job.project)
+        plan = job.plan
+        if (
+            job.project not in grants
+            or not original
+            or plan.pin.repository.name != original.repository.name
+            or plan.pin.repository_id != original.repository_id
+            or plan.budget != "development"
+            or plan.whole_repository_digest is None
+        ):
+            return False
     owner = await project_catalog.identity(db, job.project)
     slots = [job.project] if owner is None else [job.project, owner]
     record = await db.manual_queue.find_one(
         {"_id": {"$in": slots}, "runId": ref.run_id}
     )
-    if not record or not record.get("job") or Job.model_validate(record["job"]) != job:
+    if (
+        not record
+        or not record.get("job")
+        or type(job).model_validate(record["job"]) != job
+    ):
         return False
     if "projectRevision" not in record:
-        return True  # Original single-repository queue format.
+        return isinstance(job, Job)  # Original single-repository queue format.
     try:
         frozen = await load_plan(db, ref)
     except LookupError, ValueError:
         return False
+    sources = tuple(r.source for r in frozen.repositories)
+    scope = permission(job.project, frozen.project_id, sources)
     return (
         frozen.project_id == owner
+        and frozen.project == job.project
         and frozen.project_revision == record["projectRevision"]
         and frozen.provider_id == record["providerId"]
         and frozen.provider_revision == record["revision"]
-        and frozen.matches(job)
-        and (frozen.repositories[0].source,) == original_scope(job.project)
+        and frozen.engine.pin.id == record["engine"]
+        and frozen.selection.model == record["model"]
+        and record.get("confirmedScope", job.project) == scope
+        and scope in grants
+        and (
+            frozen.matches(job)
+            if isinstance(job, Job)
+            else frozen.combined_job() == job
+        )
     )
 
 
@@ -99,14 +133,10 @@ async def enqueue(
     model: str,
     project_revision: int,
     *,
-    allowed: tuple[ProjectRepository, ...] | None = None,
+    confirmed_scope: str | None = None,
 ) -> ScanRef:
     """Concurrent confirmations share one run, including after a lost response."""
-    # Only trusted callers can supply a different scope. The HTTP route cannot.
-    original = original_scope(project)
-    if allowed is None:
-        allowed = original
-    held = allowed != original
+    scope = confirmed_scope or project
     choice = {
         "engine": engine,
         "providerId": provider_id,
@@ -115,13 +145,14 @@ async def enqueue(
     }
 
     settings = await project_catalog.find(db, project)
-    if not settings or project not in manual_projects():
+    if not settings or scope not in manual_projects().get(project, set()):
         raise ProjectChanged
 
     def matching_run(record: Record) -> ScanRef:
         if (
             record.get("projectId", settings.id) != settings.id
-            or record.get("held", False) != held
+            or record.get("held")
+            or record.get("confirmedScope", project) != scope
             or record.get("projectRevision", 1) != project_revision
         ):
             raise ProjectChanged
@@ -136,7 +167,7 @@ async def enqueue(
     if (
         settings.archived
         or settings.revision != project_revision
-        or set(settings.repositories) != set(allowed)
+        or permission(project, settings.id, settings.repositories) != scope
     ):
         raise ProjectChanged
 
@@ -157,6 +188,7 @@ async def enqueue(
         "runId": 1,
         "projectRevision": 1,
         "held": 1,
+        "confirmedScope": 1,
         **dict.fromkeys(choice, 1),
     }
     previous = await db.manual_queue.find_one(slot, projection)
@@ -169,11 +201,18 @@ async def enqueue(
     if not running and not (previous and previous.get("held")):
         try:
             prepared = await prepare(
-                settings, allowed, ENGINES[engine], provider, model
+                settings, settings.repositories, ENGINES[engine], provider, model
             )
         except ValueError:
             raise PreparationError from None
-        if not held and not prepared.job:
+        if not any(
+            r.source.mode == "scan" and not r.problem
+            for r in prepared.plan.repositories
+        ):
+            if len(prepared.plan.repositories) > 1:
+                raise PreparationError(
+                    "No primary repository had readable source in the selected scope"
+                )
             problem = prepared.plan.repositories[0].problem
             if problem == "access-or-identity":
                 raise PreparationError(
@@ -190,7 +229,9 @@ async def enqueue(
         if saved:
             return matching_run(saved)
         # Recheck after GitHub I/O. A faster tab may even have finished by now.
-        if project not in manual_projects() or not await db.projects.find_one(
+        if scope not in manual_projects().get(
+            project, set()
+        ) or not await db.projects.find_one(
             {
                 "_id": settings.id,
                 "slug": project,
@@ -221,20 +262,14 @@ async def enqueue(
             assert prepared is not None
             ref = ScanRef(run_id=f"{project}-{uuid4().hex}")
             await save_plan(db, ref, prepared, settings, session)
-            # Never make a partial single-repository Scan or Temporal payload
-            # for a project the existing worker cannot execute in full.
-            work: Record = {"held": True}
-            if not held:
-                assert prepared.job is not None
-                scan = Scan(
-                    run_id=ref.run_id,
-                    request=prepared.job.plan.request,
-                    requested_at=datetime.now(UTC),
-                )
-                await db.runs.insert_one(
-                    _scan_record(scan, settings.id), session=session
-                )
-                work = {"job": prepared.job.model_dump(), "dispatched": False}
+            job = prepared.job if scope == project else prepared.plan.combined_job()
+            assert job is not None
+            scan = Scan(
+                run_id=ref.run_id,
+                request=job.plan.request,
+                requested_at=datetime.now(UTC),
+            )
+            await db.runs.insert_one(_scan_record(scan, settings.id), session=session)
             # One writable slot per project serializes concurrent transactions.
             await db.manual_queue.replace_one(
                 slot,
@@ -243,7 +278,9 @@ async def enqueue(
                     **ref.model_dump(),
                     **choice,
                     "projectRevision": project_revision,
-                    **work,
+                    "confirmedScope": scope,
+                    "job": job.model_dump(),
+                    "dispatched": False,
                 },
                 upsert=True,
                 session=session,
@@ -253,7 +290,7 @@ async def enqueue(
                 **receipt,
                 "projectId": settings.id,
                 "projectRevision": project_revision,
-                "held": held,
+                "confirmedScope": scope,
                 **ref.model_dump(),
                 **choice,
             },
