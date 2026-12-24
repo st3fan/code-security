@@ -367,7 +367,7 @@ dialog.oncancel = event => { if (cancelRun.disabled) event.preventDefault(); };
 dialog.onclose = () => { if (!dialog.open) picker.replaceChildren(); };
 newRun.onclick = () => {
   toggleMenu(false);
-  const { enabled } = manual;
+  const { enabled, projectRevision } = manual;
   const repository = projects.selectedOptions[0].dataset.repository;
   document.querySelector('#run-title').textContent = enabled ? 'Start a full review?' : 'Manual runs unavailable';
   const details = document.querySelector('#run-details');
@@ -407,7 +407,7 @@ newRun.onclick = () => {
     try {
       const response = await fetch(`/v1/projects/${projects.value}/runs`, {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key, 'If-Match': `"${revision}"` },
-        body: JSON.stringify({ scope: 'full', engine, providerId, model }), signal: AbortSignal.timeout(75000),
+        body: JSON.stringify({ scope: 'full', engine, providerId, model, projectRevision }), signal: AbortSignal.timeout(75000),
       });
       const body = await response.json();
       if (response.ok) {
@@ -418,7 +418,6 @@ newRun.onclick = () => {
       runStatus.textContent = typeof body.detail === 'string' ? body.detail : 'Could not queue the run.';
       if (response.status === 409 || response.status === 412) {
         queueRun.hidden = true;
-        runStatus.textContent += ' Close and reopen to load the latest choices.';
       }
     } catch {
       runStatus.textContent = 'Could not confirm submission. Retry to check the same request without starting a duplicate.';

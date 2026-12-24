@@ -48,7 +48,7 @@
     return { status, ok: status < 400, headers: new Headers(), json: async () => structuredClone(data) };
   }
   window.fetch = async (url, options = {}) => {
-    if (url === '/v1/projects') return response([{ id: 'p', name: 'Project P', repository: 'a/b', manual: { enabled: true } }]);
+    if (url === '/v1/projects') return response([{ id: 'p', name: 'Project P', repository: 'a/b', manual: { enabled: true, projectRevision: project.revision } }]);
     if (url === '/v1/project-settings' && options.method === 'GET') return response({ editable: projectEditing, projects: [project] });
     if (url === '/v1/project-settings/p' && options.method === 'GET') {
       return response({ ...project, threatModel: '**Local** ![Image](https://example.invalid/test.png)' });
@@ -123,6 +123,7 @@
   await turn();
   const run = writes.at(-1);
   const payload = JSON.parse(run.body);
+  check(payload.projectRevision === 3, 'confirmation uses the project revision shown');
   check(run.headers['If-Match'] === '"rev-A"' && run.headers['Idempotency-Key'] && payload.model === exact &&
     payload.providerId === dynamic.id && payload.engine === 'conversation-v4' && queue.hidden, 'pinned request and stale response');
   find('#cancel-run').click();

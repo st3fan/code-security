@@ -1,5 +1,6 @@
 """Classify every pinned path without treating acquisition as review coverage."""
 
+from hashlib import sha256
 from typing import Literal, Self
 
 from pydantic import Field, model_validator
@@ -36,6 +37,10 @@ class Inventory(ScanValue):
         if paths != sorted(set(paths)):
             raise ValueError("Expected unique, sorted inventory paths")
         return self
+
+    @property
+    def digest(self) -> str:
+        return sha256(self.model_dump_json().encode()).hexdigest()
 
     def require_source(self) -> None:
         if not any(item.disposition == "eligible" for item in self.files):

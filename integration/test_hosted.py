@@ -23,7 +23,8 @@ from codesec.discovery import manual_queue
 from codesec.domain import OPENAI_SOL, Repository, Scan, ScanRef
 from codesec.file_rules import FileRules
 from codesec.hosted import HostedSteps
-from codesec.manual import approved
+from codesec.manual import approved, enqueue
+from codesec.project_plan import ProjectChanged, load_inventory, load_plan, prepare
 from codesec.projects import (
     CATALOG,
     HOSTED,
@@ -43,7 +44,7 @@ from codesec.report import Register
 from codesec.review import Observations, OutputRule
 from codesec.review_contract import ReviewEngine
 from codesec.scripted import CHECK, DRAFT, MODELS, RATING
-from codesec.snapshot import Pin, Snapshot, snapshot
+from codesec.snapshot import Pin, Snapshot
 from codesec.sol import SolCall
 from codesec.stages import FIXED_ENGINE
 from codesec.storage import Database, create_scan, load_scan
@@ -1141,8 +1142,8 @@ async def test_discovered_selection_is_checked_then_frozen(
         return github(request)
 
     monkeypatch.setattr(
-        "codesec.manual.snapshot",
-        partial(snapshot, transport=httpx2.MockTransport(latest)),
+        "codesec.manual.prepare",
+        partial(prepare, transport=httpx2.MockTransport(latest)),
     )
     steps = HostedSteps(
         db, github=httpx2.MockTransport(github), provider=httpx2.MockTransport(respond)
@@ -1201,6 +1202,194 @@ async def test_discovered_selection_is_checked_then_frozen(
         assert discoveries == 4
 
 
+@pytest.mark.usefixtures("provider")
+async def test_manual_project_plans_share_sources_but_not_slots(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await catalog.initialize(db)
+    row = await db.providers.find_one({"name": "OpenAI"})
+    assert row
+    selected = catalog.saved(row)
+    primary = project_catalog.ProjectRepository(
+        repository=PIN.repository.name,
+        repository_id=PIN.repository_id,
+        exclude=("not-approved.txt",),
+    )
+    docs = project_catalog.ProjectRepository(
+        repository="example/docs", repository_id=9, mode="context", branch="v2"
+    )
+    unavailable = project_catalog.ProjectRepository(
+        repository="example/other", repository_id=22
+    )
+    scope = (primary, docs, unavailable)
+    for slug in ("east", "west"):
+        monkeypatch.setitem(CATALOG, slug, PIN)
+        project = project_catalog.Project(
+            slug=slug, name=slug, repositories=scope, threat_model=f"local-{slug}"
+        )
+        await db.projects.insert_one(project_catalog.record(project))
+    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "east,west")
+    policy = regular("policy.txt", b"Other policy")
+    reads = []
+
+    def latest(request: httpx2.Request) -> httpx2.Response:
+        path = request.url.path
+        reads.append(path)
+        if path == "/repos/example/other":
+            return httpx2.Response(404)
+        if path == "/repos/example/docs":
+            return httpx2.Response(
+                200,
+                json={
+                    "id": 9,
+                    "full_name": "example/docs",
+                    "visibility": "public",
+                    "private": False,
+                },
+            )
+        if path.endswith("/commits/heads/stable"):
+            return httpx2.Response(
+                200,
+                json={
+                    "sha": PIN.repository.commit,
+                    "commit": {"tree": {"sha": PIN.tree}},
+                },
+            )
+        if path.endswith("/commits/heads/v2"):
+            return httpx2.Response(
+                200, json={"sha": "a" * 40, "commit": {"tree": {"sha": "c" * 40}}}
+            )
+        if path == f"/repos/example/docs/git/trees/{'c' * 40}":
+            return httpx2.Response(
+                200,
+                json={
+                    "sha": "c" * 40,
+                    "tree": [policy.entry.model_dump()],
+                    "truncated": False,
+                },
+            )
+        if path == f"/example/docs/{'a' * 40}/policy.txt":
+            return httpx2.Response(200, content=policy.data)
+        return github(request)
+
+    monkeypatch.setattr(
+        "codesec.manual.prepare",
+        partial(prepare, transport=httpx2.MockTransport(latest)),
+    )
+    key = uuid4()
+    confirm = partial(
+        enqueue,
+        db,
+        key=key,
+        engine="fixed-v4",
+        provider_id=selected.id,
+        revision=selected.revision,
+        model=OPENAI_SOL.model,
+        project_revision=1,
+    )
+    with pytest.raises(ProjectChanged):
+        await confirm("east")
+    assert not reads
+    east, retry, west = await asyncio.gather(
+        *(confirm(slug, allowed=scope) for slug in ("east", "east", "west"))
+    )
+    assert east == retry and east != west
+    assert not any(path.endswith("not-approved.txt") for path in reads)
+    reads.clear()
+    assert await confirm("east", key=uuid4(), allowed=scope) == east
+    with pytest.raises(ProjectChanged):
+        await confirm("east")  # An internal receipt cannot become a public scan.
+    assert await db.project_plans.count_documents({}) == 2
+    assert await db.project_inventories.count_documents({}) == 4
+    assert await db.manual_requests.count_documents({}) == 3
+    assert not await db.runs.find_one({})
+    for slug, ref in (("east", east), ("west", west)):
+        plan = await load_plan(db, ref)
+        assert plan.project_id == await project_catalog.identity(db, slug)
+        slot = await db.manual_queue.find_one({"_id": plan.project_id})
+        assert slot and slot["held"] and slot["runId"] == ref.run_id
+        assert "job" not in slot and "dispatched" not in slot
+        context = await db.project_contexts.find_one({"_id": plan.threat_ref})
+        assert context and context["threatModel"] == f"local-{slug}"
+        assert context["runId"] == ref.run_id
+        a, b, c = plan.repositories
+        assert (a.source, b.source, c.source) == (docs, primary, unavailable)
+        assert c.problem == "access-or-identity" and not c.pin
+        left = await load_inventory(db, ref, a)
+        right = await load_inventory(db, ref, b)
+        assert left.files[0].path == right.files[-1].path == "policy.txt"
+        assert left.files[0].blob != right.files[-1].blob
+        assert right.files[1].disposition == "filtered"
+    await db.projects.update_one(
+        {"slug": "east"}, {"$set": {"revision": 2, "threatModel": None}}
+    )
+    assert await confirm("east", allowed=scope) == east
+    with pytest.raises(ProjectChanged):
+        await confirm("east", key=uuid4(), allowed=scope, project_revision=2)
+    assert (await load_plan(db, east)).project_revision == 1 and not reads
+    await db.project_inventories.update_one(
+        {"_id.runId": east.run_id, "_id.repositoryId": 9}, {"$set": {"files": []}}
+    )
+    with pytest.raises(ValueError, match="inventory differs"):
+        await load_inventory(db, east, (await load_plan(db, east)).repositories[0])
+
+
+@pytest.mark.usefixtures("provider")
+@pytest.mark.parametrize("change", ["edit", "archive", "permission", "provider"])
+async def test_manual_confirmation_rechecks_after_github(
+    db: Database, handbook: ObjectId, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    monkeypatch.setitem(CATALOG, JOB.project, PIN)
+    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", JOB.project)
+    await catalog.initialize(db)
+    row = await db.providers.find_one({"name": "OpenAI"})
+    assert row
+    selected = catalog.saved(row)
+
+    async def changed(request: httpx2.Request) -> httpx2.Response:
+        if not request.url.path.endswith("/commits/heads/stable"):
+            return github(request)
+        if change == "permission":
+            monkeypatch.delenv("CODESEC_MANUAL_PROJECTS")
+        elif change == "provider":
+            await db.providers.delete_one({"_id": selected.id})
+        else:
+            await db.projects.update_one(
+                {"_id": handbook},
+                {"$set": {"revision": 2, "archived": change == "archive"}},
+            )
+        return httpx2.Response(
+            200,
+            json={"sha": PIN.repository.commit, "commit": {"tree": {"sha": PIN.tree}}},
+        )
+
+    monkeypatch.setattr(
+        "codesec.manual.prepare",
+        partial(prepare, transport=httpx2.MockTransport(changed)),
+    )
+    with pytest.raises(
+        catalog.CatalogChanged if change == "provider" else ProjectChanged
+    ):
+        await enqueue(
+            db,
+            JOB.project,
+            uuid4(),
+            "fixed-v4",
+            selected.id,
+            selected.revision,
+            OPENAI_SOL.model,
+            1,
+        )
+    for collection in (
+        db.runs,
+        db.manual_queue,
+        db.manual_requests,
+        db.project_plans,
+        db.project_inventories,
+    ):
+        assert not await collection.find_one({})
+
+
 @pytest.mark.parametrize("engine", [FIXED_ENGINE, AGENT_ENGINE], ids=["fixed", "agent"])
 async def test_manual_run_freezes_latest_and_recovers_dispatch(
     db: Database,
@@ -1220,9 +1409,13 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
     monkeypatch.setitem(app.dependency_overrides, database, lambda: db)
     head = ""
     lookups = 0
+    accessible = False
 
     def latest(request: httpx2.Request) -> httpx2.Response:
         nonlocal lookups
+        if not accessible:
+            assert request.url.path == "/repos/example/handbook"
+            return httpx2.Response(404)
         if request.url.path.endswith("/commits/heads/stable"):
             lookups += 1
             if not head:
@@ -1233,14 +1426,16 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
         return github(request)
 
     monkeypatch.setattr(
-        "codesec.manual.snapshot",
-        partial(snapshot, transport=httpx2.MockTransport(latest)),
+        "codesec.manual.prepare",
+        partial(prepare, transport=httpx2.MockTransport(latest)),
     )
     origin = "http://127.0.0.1:8080"
     path = "/v1/projects/handbook/runs"
     await catalog.initialize(db)
     selected = await db.providers.find_one({"name": "DeepSeek"})
     assert selected
+    marker = "private-project-threat-marker"
+    await db.projects.update_one({"_id": handbook}, {"$set": {"threatModel": marker}})
     async with httpx2.AsyncClient(
         transport=httpx2.ASGITransport(app=app), base_url=origin
     ) as http:
@@ -1249,6 +1444,7 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
             key: str,
             choice: ReviewEngine | None = engine,
             model: str = "deepseek-flash",
+            revision: int | None = None,
         ) -> httpx2.Response:
             return await http.post(
                 path,
@@ -1262,10 +1458,14 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
                     "providerId": selected["_id"],
                     "model": model,
                     **({"engine": choice.pin.id} if choice else {}),
+                    **({"projectRevision": revision} if revision is not None else {}),
                 },
             )
 
         first, second = str(uuid4()), str(uuid4())
+        denied = await start(first)
+        assert denied.status_code == 502 and "public access" in denied.json()["detail"]
+        accessible = True
         assert (await start(first)).status_code == 502
         assert (await http.get(path)).json() == []
         head = PIN.repository.commit
@@ -1294,6 +1494,18 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
         assert item and not item["dispatched"]
         job = Job.model_validate(item["job"])
         assert job.plan.engine == engine.route
+        frozen = await load_plan(db, scan.ref)
+        assert frozen.matches(job) and frozen.project_id == handbook
+        assert frozen.repositories[0].branch == "stable"
+        assert frozen.threat_ref
+        for collection in (
+            db.project_plans,
+            db.project_inventories,
+            db.manual_requests,
+            db.manual_queue,
+            db.runs,
+        ):
+            assert marker not in str(await collection.find({}).to_list())
         # A queued job no longer depends on the catalog or CLI environment.
         await db.providers.delete_one({"_id": selected["_id"]})
         for var in ("LLM_MODEL_DEEPSEEK", "LLM_BASE_URL_DEEPSEEK", "LLM_PROVIDER"):
@@ -1325,8 +1537,24 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
         handle = await submit(client, job, db.name, run_id=scan.run_id)
         await dispatch(client, db, db.name)
         assert await db.manual_queue.count_documents({"dispatched": True}) == 1
-        async with asyncio.timeout(40), worker(client, steps, db.name):
-            assert await handle.result() == scan.ref
+        initial = LostAcknowledgement(db, provider)
+        async with asyncio.timeout(45):
+            async with worker(client, initial, db.name):
+                await initial.saved.wait()
+            await db.projects.update_one(
+                {"_id": handbook}, {"$set": {"revision": 2, "threatModel": None}}
+            )
+            async with worker(client, steps, db.name):
+                assert await handle.result() == scan.ref
+        assert await load_plan(db, scan.ref) == frozen
+        context = await db.project_contexts.find_one({"_id": frozen.threat_ref})
+        assert context and context["threatModel"] == marker
+        assert all(marker.encode() not in r.content for r in provider.requests)
+        assert all(
+            marker.encode() not in e.SerializeToString()
+            for e in (await handle.fetch_history()).events
+        )
+        assert marker not in (await http.get(detail)).text
         assert len(provider.requests) == (10 if engine == AGENT_ENGINE else 5)
         assert len(await load_report(db, scan.ref)) == 15
         assert await db.runs.find_one({"_id": scan.run_id, "projectId": handbook})
@@ -1334,11 +1562,20 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
             assert (await start(key)).json()["runId"] == scan.run_id
         assert lookups == before
         await db.providers.insert_one(selected)
+        assert (await start(str(uuid4()))).status_code == 412
+        # Legacy receipts still work after an edit, but cannot authorize the new revision.
+        await db.manual_requests.update_many(
+            {}, {"$unset": {"held": "", "projectRevision": ""}}
+        )
+        assert (await start(first, revision=2)).status_code == 412
         new_repo = Repository(name=PIN.repository.name, commit=head)
         monkeypatch.setattr(
             f"{__name__}.PIN", PIN.model_copy(update={"repository": new_repo})
         )
-        next_scan = Scan.model_validate_json((await start(str(uuid4()), None)).content)
+        next_scan = Scan.model_validate_json(
+            (await start(str(uuid4()), None, revision=2)).content
+        )
+        assert (await load_plan(db, next_scan.ref)).project_revision == 2
         assert next_scan.request.repository == new_repo and next_scan.ref != scan.ref
         item = await db.manual_queue.find_one({"_id": handbook})
         assert (
@@ -1355,13 +1592,26 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
 
         # An in-flight slot from before the catalog still blocks a second run.
         await db.manual_queue.delete_one({"_id": handbook})
+        item.pop("projectRevision")
         await db.manual_queue.insert_one({**item, "_id": JOB.project})
         await db.runs.update_one(
             {"_id": next_scan.run_id}, {"$unset": {"projectId": ""}}
         )
-        assert await approved(db, next_scan.ref, Job.model_validate(item["job"]))
-        assert (await start(str(uuid4()), None)).json()["runId"] == next_scan.run_id
+        legacy = Job.model_validate(item["job"])
+        assert await approved(db, next_scan.ref, legacy)
+        assert (await start(str(uuid4()), None, revision=2)).status_code == 412
         assert lookups == before + 1
+
+        def no_access(request: httpx2.Request) -> httpx2.Response:
+            assert request.url.path == "/repos/example/handbook"
+            return httpx2.Response(404)
+
+        steps.github = httpx2.MockTransport(no_access)
+        calls = len(provider.requests)
+        with pytest.raises(ProviderFailure, match="public access"):
+            await steps.run(next_scan.ref, legacy)
+        assert len(provider.requests) == calls
+        assert (await load_scan(db, next_scan.ref)).state == "failed"
 
 
 @pytest.fixture
@@ -2004,7 +2254,7 @@ async def test_lost_correction_is_not_repeated_on_redelivery(
 @pytest.mark.parametrize(
     ("change", "reason"),
     [
-        ("private", "Source"),
+        ("private", "Cannot verify public access and repository identity"),
         ("revoked", "approval changed"),
         ("model", "approval changed"),
         ("provider", "original worker"),
@@ -2327,6 +2577,27 @@ async def test_reading_stops_without_publication(
     assert await db.project_reviews.count_documents({}) == 0
 
 
+class LostAcknowledgement(HostedSteps):
+    def __init__(
+        self,
+        db: Database,
+        provider: Double,
+        engines: tuple[ReviewEngine, ...] = (FIXED_ENGINE, AGENT_ENGINE),
+    ) -> None:
+        super().__init__(
+            db,
+            github=httpx2.MockTransport(github),
+            provider=httpx2.MockTransport(provider.respond),
+            engines=engines,
+        )
+        self.saved = asyncio.Event()
+
+    async def run_stage(self, ref: ScanRef, job: Job, stage: Stage) -> None:
+        await super().run_stage(ref, job, stage)
+        self.saved.set()
+        activity.raise_complete_async()
+
+
 @pytest.mark.usefixtures("handbook")
 @pytest.mark.parametrize("engine", [FIXED_ENGINE, STAND_IN], ids=["fixed", "defer"])
 async def test_pinned_route_survives_worker_replacement(
@@ -2342,27 +2613,15 @@ async def test_pinned_route_survives_worker_replacement(
     monkeypatch.setitem(HOSTED, job.project, plan)
     if engine == STAND_IN:
         provider.outputs[1:] = [DEFERRED.model_dump()]
-    saved = asyncio.Event()
-
-    class LostAcknowledgement(HostedSteps):
-        async def run_stage(self, ref: ScanRef, job: Job, stage: Stage) -> None:
-            await super().run_stage(ref, job, stage)
-            saved.set()
-            activity.raise_complete_async()
 
     client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
     other = STAND_IN if engine == FIXED_ENGINE else FIXED_ENGINE
-    first = LostAcknowledgement(
-        db,
-        github=httpx2.MockTransport(github),
-        provider=httpx2.MockTransport(provider.respond),
-        engines=(engine, other),
-    )
+    first = LostAcknowledgement(db, provider, (engine, other))
     replacement = provider.steps(db, (other, engine))
     async with asyncio.timeout(45):
         async with worker(client, first, db.name):
             handle = await submit(client, job, db.name)
-            await saved.wait()
+            await first.saved.wait()
         async with worker(client, replacement, db.name):
             ref = await handle.result()
     await replacement.run(ref, job)
@@ -2443,24 +2702,13 @@ async def test_worker_replay_after_checkpoint(
 ) -> None:
     job = with_spares(monkeypatch, base=base)
     provider.outputs.insert(0, invalid_assessment("untrusted-id"))
-    saved = asyncio.Event()
-
-    class LostAcknowledgement(HostedSteps):
-        async def run_stage(self, ref: ScanRef, job: Job, stage: Stage) -> None:
-            await super().run_stage(ref, job, stage)
-            saved.set()
-            activity.raise_complete_async()
 
     client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
-    first = LostAcknowledgement(
-        db,
-        github=httpx2.MockTransport(github),
-        provider=httpx2.MockTransport(provider.respond),
-    )
+    first = LostAcknowledgement(db, provider)
     async with asyncio.timeout(45):
         async with worker(client, first, db.name):
             handle = await submit(client, job, db.name)
-            await saved.wait()
+            await first.saved.wait()
         ref = ScanRef(run_id=handle.id.removeprefix("review:"))
         assert len((await load_scan(db, ref)).documents) == 8
         async with worker(client, provider.steps(db), db.name):

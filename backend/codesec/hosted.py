@@ -36,7 +36,7 @@ from codesec.review import (
     ReportProposal,
 )
 from codesec.review_contract import ReviewEngine
-from codesec.snapshot import MAX_BYTES, snapshot
+from codesec.snapshot import MAX_BYTES, RepositoryUnavailable, snapshot
 from codesec.stages import FIXED_ENGINE
 from codesec.storage import (
     _VERSION,
@@ -253,6 +253,8 @@ class HostedSteps:
             )
         except httpx2.HTTPError:
             problem = f"{stage}: GitHub source request failed"
+        except RepositoryUnavailable:
+            problem = f"{stage}: Cannot verify public access and repository identity"
         except ValueError:
             problem = f"{stage}: Source, checkpoint or publication validation failed"
         else:
