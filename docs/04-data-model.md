@@ -66,7 +66,11 @@ Generate internal [JSON Schema from Pydantic](https://docs.pydantic.dev/latest/c
 
 ## Project configuration and revision history
 
-The API accepts project commands. The application commits each change as a new `ProjectRevision` and moves one mutable `ProjectHead` forward. The read model `Project` joins them and expands its run references into summaries.
+**Local MVP.** The [project catalog](../backend/codesec/project_catalog.py) keeps one current `projects` document per project. Its `_id` is a BSON ObjectId. The public project ID is a fixed, unique `slug` reserved even after archiving. The document holds a display name, revision starting at 1, archive flag, optional private Markdown threat model and ordered repositories with numeric GitHub IDs, branches, modes and file rules. Runs and reports stay separate. The MVP does not keep a revision for every unused edit.
+
+New application runs store the ObjectId in `runs.projectId`. A standalone run stores null. Only records missing the field predate the catalog: resolve those by the [original six repository names](../backend/codesec/projects.py), never by run ID prefixes or current repository membership. Reading an old report leaves it intact. Manual queue slots use the ObjectId; workers can also finish older slots keyed by slug.
+
+**Full revision design.** The examples below use string IDs and describe a separate history of every configuration change. The API accepts project commands. The application commits each change as a new `ProjectRevision` and moves one mutable `ProjectHead` forward. The read model `Project` joins them and expands its run references into summaries.
 
 ### What changes and what stays fixed
 
@@ -89,7 +93,7 @@ The API accepts project commands. The application commits each change as a new `
 }
 ```
 
-R-92 is the latest attempt. R-91 remains the comparable baseline. The partial run used changed scope. A failed or partial **full** run would set `fullDue`. The separate `nextScheduledFull` flag survives a manual success.
+R-92 is the latest attempt. R-91 remains the comparable baseline. R-92 used changed scope. A **full** run that failed or left coverage gaps would set `fullDue`. The separate `nextScheduledFull` flag survives a manual success.
 
 **Write conflict** · Compare the submitted `expectedVersion` to the current head inside the [transaction](#what-must-survive-a-restart). A version mismatch cannot create a revision or move a deadline.
 
@@ -129,7 +133,7 @@ A run is one accepted request. A delivery, an attempt and a review unit have dif
 
 For a scan, the `runs` document is the scan document. Its `_id` is the application's `runId`, independent of Temporal's execution IDs. The scan Workflow takes a repository and validated scan configuration. It returns only a `ScanRef`, for example `{"runId":"R-92"}`. A caller can resolve this reference in MongoDB after the Workflow history expires.
 
-Keep the scan state, timestamps, pinned input references and links to generated documents on the scan. Do not embed results. Link each output as it becomes available, including progress, inventory, coverage, register and individual report documents. Use linked manifests for growing sets such as observations and evidence. Even a partial scan must link to every output it saved. A missing output is distinct from a linked, empty result.
+Keep the scan state, timestamps, pinned input references and links to generated documents on the scan. Do not embed results. Link each output as it becomes available, including progress, inventory, coverage, register and individual report documents. Use linked manifests for growing sets such as observations and evidence. Even a failed scan must link to every output it saved. A missing output is distinct from a linked, empty result.
 
 The API assembles the public values below from the scan and its linked records. Counters, findings and coverage in an API response do not require copies in the scan document.
 
@@ -142,19 +146,19 @@ The API assembles the public values below from the scan and its linked records. 
 | `RunControl` | Store the project sequence, Temporal Workflow ID, execution generation, plan revision, engine pin, inventory and budget references. Scheduled runs also carry the schedule revision and first and last covered slots. Temporal tracks Activity attempts and heartbeats. |
 | `EnginePin` | Freeze the implementation ID, build, interface revision, prompt and policy versions, primary model and provider, profile revisions and optional checker profile at acceptance. Never switch builds within a run. |
 
-### RunSummary for the partial review
+### RunSummary for a finished review with coverage gaps
 
 ```json
 {
   "id": "R-92", "projectId": "orders", "kind": "scan", "trigger": "schedule",
-  "scope": "changed", "state": "partial",
+  "scope": "changed", "state": "complete",
   "requestedAt": "2026-12-19T03:00:00Z", "startedAt": "2026-12-19T03:00:00Z",
   "finishedAt": "2026-12-19T03:04:00Z", "newFindings": 0,
   "newObservations": 1, "message": "Could not refresh demo/platform."
 }
 ```
 
-Start `queued`, then enter `running` on the first valid claim. Retries preserve the sequence. A capacity wait consumes no attempt. A superseded scheduled request may go directly to `skipped`. Final states are `complete`, `partial`, `failed` and `skipped`.
+Start `queued`, then enter `running` on the first valid claim. Retries preserve the sequence. A capacity wait consumes no attempt. A superseded scheduled request may go directly to `skipped`. Started runs end `complete` or `failed`. Record coverage separately. A complete scan can have gaps. Keep `partial` only when reading or replaying historical records.
 
 **One writer** · Check the active execution generation and plan revision before accepting a result. A late reply cannot alter a terminal run. A fresh review gets a new ID even if every commit is unchanged.
 

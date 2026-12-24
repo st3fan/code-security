@@ -150,7 +150,8 @@ def section(doc: ReportDocument) -> list[str]:
     elif isinstance(content, Progress):
         parts.extend(
             [
-                f"Coverage: {content.outcome}",
+                f"Review: {'failed' if content.outcome == 'failed' else 'complete'}",
+                f"Chapters assessed: {7 - len(content.unassessed)} of 7",
                 *content.unassessed,
                 *content.missing,
                 content.next_step or "",

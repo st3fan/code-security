@@ -56,7 +56,15 @@ class Coverage(ScanValue):
             and self.supplied_lines == self.available_lines
             and all(
                 p.disposition
-                in ("eligible", "image", "audio", "binary", "symlink", "submodule")
+                in (
+                    "eligible",
+                    "filtered",
+                    "image",
+                    "audio",
+                    "binary",
+                    "symlink",
+                    "submodule",
+                )
                 for p in self.paths
             )
         )
@@ -145,7 +153,7 @@ def _paths(
         file = files[item.path]
         status = item.disposition
         count = 0
-        if file.deferred:
+        if file.deferred and status != "filtered":
             status = (
                 "deferred-requests" if file.deferred == "requests" else "deferred-bytes"
             )

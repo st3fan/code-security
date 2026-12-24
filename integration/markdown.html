@@ -3,7 +3,7 @@
 <title>Review Markdown checks</title>
 <main></main>
 <script type="module">
-  import { coverageGaps, evidenceList, evidenceReferences, inline, prose } from '../frontend/content.js';
+  import { coverageGaps, evidenceList, evidenceReferences, inline, prose, scanStatus } from '../frontend/content.js';
 
   const main = document.querySelector('main');
   const title = inline('**Check** [`config`](#history)');
@@ -60,6 +60,13 @@ Keep *both* values and **compare** them.
   check(narrative.querySelector('p strong').textContent === 'Unknown', 'gap emphasis');
   check(narrative.querySelector('p + p code').textContent === 'release', 'gap paragraphs');
   check(narrative.querySelectorAll('li').length === 2, 'unassessed chapters');
+  check(narrative.textContent.includes('deployment'), 'identify the unassessed chapter');
+  const checkpoint = { state: 'partial', documents: [{ key: 'observation-register' }] };
+  const published = { state: 'partial', documents: [...checkpoint.documents, { key: '13-validation' }] };
+  check(scanStatus(checkpoint) === 'failed' && scanStatus(checkpoint, null) === 'failed', 'interrupted history and detail');
+  check(scanStatus(published) === 'complete' && scanStatus(published, [{}]) === 'complete', 'published history and detail');
+  check(scanStatus(published, null) === 'failed', 'detail requires a verified report');
+  check(scanStatus({ ...published, state: 'failed' }) === 'failed', 'no usable evidence');
   check(coverageGaps({ missing: [], unassessed: [] }, {}).textContent === 'No gaps recorded.', 'empty gaps');
   check(!main.querySelector('a, img, iframe, script, [src], [href], [onerror]'), 'active content');
   check(prose(null) === null && prose('Plain text').textContent === 'Plain text', 'plain fields');

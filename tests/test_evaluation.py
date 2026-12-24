@@ -173,7 +173,7 @@ async def test_paired_replay_is_stable_and_keeps_incomplete_work_visible() -> No
             assert baseline.report_outcome is other.report_outcome is None
         else:
             assert baseline.last_completed == other.last_completed == "reconcile"
-            assert baseline.report_outcome == other.report_outcome == "partial"
+            assert baseline.report_outcome == other.report_outcome == "complete"
             assert other.simulated_calls == (
                 "observe",
                 "classify",
@@ -291,7 +291,7 @@ async def test_readers_separate_delivery_from_completed_work() -> None:
             else:
                 assert (
                     run.last_completed == "reconcile"
-                    and run.report_outcome == "partial"
+                    and run.report_outcome == "complete"
                 )
                 assert case.interactive and len(case.interactive.retained) == 3
                 assert (

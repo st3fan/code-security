@@ -1,5 +1,6 @@
-import { coverageGaps, el, evidenceList, evidenceReferences, inline, prose } from './content.js';
+import { coverageGaps, el, evidenceList, evidenceReferences, inline, prose, scanStatus } from './content.js';
 import { modelLabel, modelPicker, renderCatalog } from './models.js';
+import { renderProjects } from './projects.js';
 
 const main = document.querySelector('main');
 const nav = document.querySelector('nav');
@@ -107,13 +108,16 @@ function configurationNav() {
   menu.hidden = false;
   if (!nav.childElementCount) {
     const history = link('#history', icon('history'), 'Run history');
-    if (location.hash !== '#models') history.setAttribute('aria-current', 'page');
+    if (!['#models', '#projects'].includes(location.hash)) history.setAttribute('aria-current', 'page');
     nav.append(title('Review'), history);
     if (params.has('run')) nav.append(link('#summary', icon('summary'), 'Selected review'));
   }
-  const models = link('#models', icon('models'), 'Models');
-  if (location.hash === '#models') models.setAttribute('aria-current', 'page');
-  nav.append(title('Configuration'), models);
+  nav.append(title('Configuration'));
+  for (const [hash, image, caption] of [['#projects', 'repo', 'Projects'], ['#models', 'models', 'Models']]) {
+    const item = link(hash, icon(image), caption);
+    if (location.hash === hash) item.setAttribute('aria-current', 'page');
+    nav.append(item);
+  }
 }
 
 function fields(values) {
@@ -179,7 +183,7 @@ function costCard(scan, usage) {
   const totals = usage?.totals;
   const cost = totals?.cost;
   const status = costLabel(scan, cost);
-  const heading = el('div', 'spread', title('Cost'), el('span', 'cost-note', `${provider} · ${model}`));
+  const heading = el('div', 'row spread', title('Cost'), el('span', 'cost-note', `${provider} · ${model}`));
   if (!cost?.attempts) return card(heading, text(status === 'Simulated' ? 'Simulated scan.' :
     active(scan) ? 'Waiting for the first model request.' : 'No model usage recorded.'));
 
@@ -322,7 +326,9 @@ function renderReport(report, scan, usage, engine) {
       case 'groups': return card(title('Groups'), groups.groups.length ? groups.groups.map(group =>
         fields({ [group.id]: prose(group.goal), Members: group.members.map(observationLink) })) : text('No grouped observations.'),
         fields({ Ungrouped: groups.ungrouped.map(observationLink) }));
-      case 'progress': return [costCard(scan, usage), card(title('Assessment progress'), progress.missing.map(text),
+      case 'progress': return [costCard(scan, usage), card(
+        title(`Coverage: ${chapters.length - progress.unassessed.length} of ${chapters.length} chapters assessed`),
+        progress.missing.map(text),
         fields({ 'Next step': progress.nextStep }), chapters.map(key => el('div', 'check', chapterLink(key),
           el('span', '', assessed(key) ? 'Assessed' : 'Unassessed')))),
         card(title('Review details'), fields({ Commit: progress.request.repository.commit, Engine: engineName(engine),
@@ -361,8 +367,8 @@ dialog.oncancel = event => { if (cancelRun.disabled) event.preventDefault(); };
 dialog.onclose = () => { if (!dialog.open) picker.replaceChildren(); };
 newRun.onclick = () => {
   toggleMenu(false);
-  const { enabled } = manual;
-  const repository = projects.selectedOptions[0].text;
+  const { enabled, projectRevision } = manual;
+  const repository = projects.selectedOptions[0].dataset.repository;
   document.querySelector('#run-title').textContent = enabled ? 'Start a full review?' : 'Manual runs unavailable';
   const details = document.querySelector('#run-details');
   engines.hidden = picker.hidden = !enabled;
@@ -372,7 +378,7 @@ newRun.onclick = () => {
     engines.querySelector('[checked]').checked = true;
     details.replaceChildren(fields({ Repository: repository, Revision: 'Latest commit on the default branch' }));
   } else {
-    details.replaceChildren(text(`Manual runs are off for ${repository}. Enable this project on the development server and worker to start a review.`));
+    details.replaceChildren(text(manual.problem ?? `Manual runs are off for ${repository}. Enable this project on the development server and worker to start a review.`));
   }
   cancelRun.textContent = enabled ? 'Cancel' : 'Close';
   cancelRun.disabled = false;
@@ -401,7 +407,7 @@ newRun.onclick = () => {
     try {
       const response = await fetch(`/v1/projects/${projects.value}/runs`, {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key, 'If-Match': `"${revision}"` },
-        body: JSON.stringify({ scope: 'full', engine, providerId, model }), signal: AbortSignal.timeout(75000),
+        body: JSON.stringify({ scope: 'full', engine, providerId, model, projectRevision }), signal: AbortSignal.timeout(75000),
       });
       const body = await response.json();
       if (response.ok) {
@@ -412,7 +418,6 @@ newRun.onclick = () => {
       runStatus.textContent = typeof body.detail === 'string' ? body.detail : 'Could not queue the run.';
       if (response.status === 409 || response.status === 412) {
         queueRun.hidden = true;
-        runStatus.textContent += ' Close and reopen to load the latest choices.';
       }
     } catch {
       runStatus.textContent = 'Could not confirm submission. Retry to check the same request without starting a duplicate.';
@@ -498,7 +503,29 @@ function rawDetails(scan, execution, previous) {
   main.append(el('div', 'stack', el('div', 'row', el('code', '', scan.runId), more('summary', 'Back to review')), root));
 }
 
+function progressMessage(scan, execution, status) {
+  if (execution?.problem === 'Provider returned HTTP 524') {
+    const stages = {
+      read: 'reading', assess: 'assessment', observe: 'observation', classify: 'classification',
+      consolidate: 'consolidation', report: 'report generation',
+    };
+    const stage = stages[execution.attempts.at(-1)?.stage];
+    const { provider } = scan.request.config;
+    const name = { homelab: 'Homelab', openai: 'OpenAI', deepseek: 'DeepSeek', kimi: 'Kimi' }[provider] ?? provider;
+    return [title(`Gateway timeout${stage ? ` during ${stage}` : ''} (HTTP 524)`),
+      text(`The gateway timed out waiting for ${name} to respond. The model may still be processing the request.`),
+      text('Check the inference server’s load and the gateway timeout settings, or choose a faster model for a new run.')];
+  }
+  const message = {
+    queued: 'Queued. Waiting for the review worker.', running: 'Waiting for the review to finish.',
+    failed: 'The scan failed before publication.',
+    skipped: 'The scan was skipped.', complete: 'This scan has no published report.',
+  };
+  return [title(message[status]), execution?.problem && text(execution.problem)];
+}
+
 function renderReview({ scan, engine, report, execution, usage }) {
+  const status = scanStatus(scan, report);
   const previous = main.querySelector('.raw');
   const debug = development && location.hash.split('/')[0] === '#debug';
   const details = metadata(scan, engine);
@@ -511,7 +538,7 @@ function renderReview({ scan, engine, report, execution, usage }) {
     details.append(el('span', '', icon('progress'), attempts));
   }
   const heading = el('div', 'heading', el('div', '', el('div', 'row', el('h1', '', debug ? 'Raw scan details' : 'Security review'),
-    chip(scan.state)), details));
+    chip(status)), details));
   main.replaceChildren(heading);
   nav.replaceChildren();
   fixture.hidden = scan.request.config.provider !== 'fixture' && !execution?.simulated;
@@ -522,12 +549,7 @@ function renderReview({ scan, engine, report, execution, usage }) {
     heading.append(download);
     renderReport(report, scan, usage, engine);
   } else if (!debug) {
-    const message = {
-      queued: 'Queued. Waiting for the review worker.', running: 'Waiting for the review to finish.',
-      partial: 'Review interrupted before publication.', failed: 'The scan failed before publication.',
-      skipped: 'The scan was skipped.', complete: 'This scan has no published report.',
-    };
-    main.append(el('div', 'stack', card(title(message[scan.state]), execution?.problem && text(execution.problem),
+    main.append(el('div', 'stack', card(progressMessage(scan, execution, status),
       scan.state === 'queued' && manual ? text('If the run stays queued, check Temporal and the review worker.') : null,
       text(`Run ${scan.runId} · ${scan.documents.length} saved records`),
       active(scan) ? text('Checking for updates every 5 seconds.') : more('history', 'Run history')),
@@ -565,30 +587,52 @@ let retry = 5000;
 let current;
 let generation = 0;
 
-async function load() {
+async function load(savedMessage) {
   const request = ++generation;
   clearTimeout(timer);
   try {
     if (!projects.length) {
-      const options = await get('projects');
+      const options = (await get('projects')).filter(p => !p.archived || p.id === params.get('project'));
       if (request !== generation) return;
-      projects.replaceChildren(...options.map(p => new Option(p.repository, p.id)));
+      projects.replaceChildren(...options.map(p => {
+        const name = p.name ?? p.repository;
+        const option = new Option(p.archived ? `Archived: ${name}` : name, p.id);
+        option.dataset.repository = p.repository;
+        return option;
+      }));
+      projects.disabled = !options.length;
+      if (projects.disabled) projects.add(new Option('No active projects', ''));
       if (params.has('project')) projects.value = params.get('project');
       manual = options[projects.selectedIndex]?.manual;
     }
-    if (location.hash === '#models') {
+    if (location.hash === '#models' || location.hash === '#projects') {
       polling = false;
       fixture.hidden = true;
       nav.replaceChildren();
       configurationNav();
-      renderCatalog(main, icon);
-      if (manual && !current) {
+      if (location.hash === '#projects') {
+        renderProjects(main, icon, savedMessage, message => {
+          projects.replaceChildren();
+          manual = null;
+          runControls();
+          load(message);
+        });
+      } else {
+        renderCatalog(main, icon);
+      }
+      if (manual) {
         const runs = await get(`projects/${projects.value}/runs`).catch(() => null);
         if (request === generation && runs) runControls(runs.find(active));
       }
       return;
     }
-    if (!projects.value) throw new Error(projects.length ? 'Project not found.' : 'No projects configured.');
+    if (projects.disabled && !params.has('project')) {
+      nav.replaceChildren();
+      configurationNav();
+      main.replaceChildren(el('h1', '', 'Run history'), card(text('All projects are archived. You can still open saved review links.')));
+      return;
+    }
+    if (!projects.value) throw new Error('Project not found.');
     const showHistory = location.hash === '#history';
     let run = params.get('run');
     if (showHistory || !run || (manual && !current)) {
@@ -606,7 +650,7 @@ async function load() {
           const status = costLabel(scan, cost);
           const amount = el('span', 'run-cost', cost?.estimatedNanodollars == null ?
             `Cost: ${status.toLowerCase()}` : [el('small', '', status), price(cost)]);
-          const a = link(urlFor(scan.runId), el('div', '', scan.runId, metadata(scan, scan.engine)), amount, chip(scan.state), icon('arrow'));
+          const a = link(urlFor(scan.runId), el('div', '', scan.runId, metadata(scan, scan.engine)), amount, chip(scanStatus(scan)), icon('arrow'));
           a.className = 'run';
           return a;
         }) : text('Awaiting first scan.')));
@@ -620,9 +664,8 @@ async function load() {
       }
     }
     if (!current || current.scan.runId !== run || active(current.scan)) {
-      const review = await get(`runs/${encodeURIComponent(run)}`);
+      const review = await get(`runs/${encodeURIComponent(run)}?project=${encodeURIComponent(projects.value)}`);
       if (request !== generation) return;
-      if (review.scan.request.repository.name !== projects.selectedOptions[0].text) throw new Error('Run not found.');
       current = review;
     }
     polling = active(current.scan);

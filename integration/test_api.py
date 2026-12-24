@@ -3,33 +3,42 @@
 import asyncio
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+from bson import ObjectId
 from httpx2 import ASGITransport, AsyncClient
 from pydantic import TypeAdapter
+from pymongo.errors import DuplicateKeyError
 
-from codesec import catalog
+from codesec import catalog, project_catalog, snapshot
 from codesec.api import Review, app, database
 from codesec.domain import Repository, Scan, ScanConfig, ScanRef, ScanRequest
 from codesec.fixtures import REQUEST
-from codesec.projects import EERO_MCP, JUICE_SHOP, SOLOID, WEBGOAT, projects
-from codesec.publication import load_report, run_direct, save_assessment
+from codesec.project_catalog import Project, ProjectRepository
+from codesec.projects import CATALOG, EERO_MCP, HELLO_WEB, JUICE_SHOP, SOLOID, WEBGOAT
+from codesec.publication import load_report, publish_review, run_direct, save_assessment
+from codesec.report import Progress
 from codesec.scripted import MODELS, source_for
-from codesec.stages import assess
+from codesec.stages import assess, propose
 from codesec.storage import Database, create_scan, load_scan, transition_scan
 
 pytestmark = pytest.mark.asyncio
 START = datetime(2026, 12, 20, tzinfo=UTC)
 REF = ScanRef(run_id="example")
+SETTINGS = "/v1/project-settings"
+ORIGIN = {"Origin": "http://127.0.0.1:8080"}
 
 
 @pytest_asyncio.fixture
 async def client(
     db: Database, monkeypatch: pytest.MonkeyPatch
 ) -> AsyncIterator[AsyncClient]:
+    await project_catalog.initialize(db)
     monkeypatch.setitem(app.dependency_overrides, database, lambda: db)
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://127.0.0.1:8080"
@@ -56,6 +65,292 @@ async def test_read_only_origin_and_static_files(client: AsyncClient) -> None:
         assert (await client.get(path, headers=headers)).status_code == 403
     for method in ("POST", "PATCH", "DELETE"):
         assert (await client.request(method, path)).status_code == 405
+
+
+async def test_project_seed_is_atomic_and_archived_slugs_stay_reserved(
+    db: Database, tmp_path: Path
+) -> None:
+    invalid = tmp_path / "invalid.json"
+    seed = project_catalog.DEFAULTS.read_text().rstrip()[:-1]
+    invalid.write_text(seed + ', {"slug":"Invalid"}]')
+    with pytest.raises(ValueError):
+        await project_catalog.initialize(db, invalid)
+    assert await db.projects.count_documents({}) == 0
+    await asyncio.gather(*(project_catalog.initialize(db) for _ in range(4)))
+    rows = await db.projects.find().sort("_id").to_list()
+    assert [row["slug"] for row in rows] == list(CATALOG)
+    for row, pin in zip(rows, CATALOG.values(), strict=True):
+        assert isinstance(row["_id"], ObjectId)
+        assert row["revision"] == 1 and row["archived"] is False
+        assert project_catalog.saved(row.copy()).repositories == (
+            ProjectRepository(
+                repository=pin.repository.name, repository_id=pin.repository_id
+            ),
+        )
+    await db.projects.update_many({}, {"$set": {"archived": True}})
+    with pytest.raises(DuplicateKeyError):
+        await db.projects.insert_one({**rows[0], "_id": ObjectId(), "archived": False})
+    await project_catalog.initialize(db, invalid)
+    assert await db.projects.find().sort("_id").to_list() == [
+        {**row, "archived": True} for row in rows
+    ]
+
+
+async def test_project_settings_permissions(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CODESEC_EDIT_PROJECTS", raising=False)
+    monkeypatch.setenv("CODESEC_EDIT_MODELS", "1")
+    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "hello-web")
+    assert not (await client.get(SETTINGS)).json()["editable"]
+    url = f"{SETTINGS}/hello-web"
+    assert (await client.get(url)).status_code == 403
+    for method, path in (("POST", SETTINGS), ("PUT", url), ("PATCH", url)):
+        response = await client.request(method, path, headers=ORIGIN, json={})
+        assert response.status_code == 405
+
+    monkeypatch.delenv("CODESEC_EDIT_MODELS")
+    monkeypatch.delenv("CODESEC_MANUAL_PROJECTS")
+    monkeypatch.setenv("CODESEC_EDIT_PROJECTS", "1")
+    assert (await client.get(SETTINGS)).json()["editable"]
+    for path in ("/v1/providers", "/v1/projects/hello-web/runs"):
+        assert (await client.post(path, headers=ORIGIN, json={})).status_code == 405
+    for headers in (
+        {},
+        {"Origin": "https://other.test"},
+        ORIGIN | {"Sec-Fetch-Site": "cross-site"},
+    ):
+        assert (
+            await client.post(SETTINGS, headers=headers, json={})
+        ).status_code == 403
+    assert (
+        await client.post(SETTINGS, headers=ORIGIN, content="{}")
+    ).status_code == 415
+    assert (await client.delete(url, headers=ORIGIN)).status_code == 405
+
+
+def match_revision(revision: int) -> dict[str, str]:
+    return ORIGIN | {"If-Match": f'"{revision}"'}
+
+
+@pytest.fixture
+def project_editor(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+    ids = {
+        HELLO_WEB.repository.name: HELLO_WEB.repository_id,
+        "example/docs": 42,
+        "example/site": 43,
+    }
+
+    async def public_branch(name: str, branch: str | None) -> tuple[str, int]:
+        if branch == "timeout":
+            raise TimeoutError
+        if name.lower() not in ids or branch not in (None, "main"):
+            raise ValueError
+        return name.lower(), ids[name.lower()]
+
+    monkeypatch.setattr(snapshot, "public_branch", public_branch)
+    monkeypatch.setenv("CODESEC_EDIT_PROJECTS", "1")
+    return ids
+
+
+async def test_invalid_project_edits_are_atomic(
+    client: AsyncClient, project_editor: dict[str, int]
+) -> None:
+    url = f"{SETTINGS}/hello-web"
+    before = (await client.get(url)).json()
+    match = match_revision(before["revision"])
+    site = {"repository": "example/site"}
+    docs = {"repository": "example/docs"}
+    draft = {"slug": "hello-web", "name": "New", "repositories": [site]}
+    assert (await client.put(url, headers=match, json=draft)).status_code == 422
+    edit = draft | {"threatModel": "do-not-echo"}
+    assert (await client.put(url, headers=ORIGIN, json=edit)).status_code == 422
+    unquoted = ORIGIN | {"If-Match": "1"}
+    assert (await client.put(url, headers=unquoted, json=edit)).status_code == 412
+    project_editor[HELLO_WEB.repository.name] += 1
+    project_editor["example/alias"] = project_editor["example/site"]
+    for invalid in (
+        {"slug": "renamed"},
+        {"repositories": [{"repository": HELLO_WEB.repository.name}]},
+        {"repositories": [site, {"repository": "example/alias"}]},
+        {"repositories": [site | {"mode": "context"}]},
+        {"repositories": [site | {"repositoryId": 43}]},
+        {"repositories": [site, {"repository": "https://github.com/example/docs"}]},
+        {"repositories": [site, docs | {"exclude": ["../private"]}]},
+        {"repositories": [site, docs | {"branch": "missing"}]},
+    ):
+        response = await client.put(url, headers=match, json=edit | invalid)
+        assert response.status_code == 422 and "do-not-echo" not in response.text
+    transient = edit | {"repositories": [site, docs | {"branch": "timeout"}]}
+    assert (await client.put(url, headers=match, json=transient)).status_code == 503
+    assert (await client.get(url)).json() == before
+
+
+async def test_concurrent_project_edits_have_one_winner(
+    db: Database, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Both requests must read the same revision before either can write.
+    barrier = asyncio.Barrier(2)
+
+    async def public_branch(name: str, branch: str | None) -> tuple[str, int]:
+        await asyncio.wait_for(barrier.wait(), timeout=5)
+        return name, HELLO_WEB.repository_id
+
+    monkeypatch.setattr(snapshot, "public_branch", public_branch)
+    monkeypatch.setenv("CODESEC_EDIT_PROJECTS", "1")
+    url = f"{SETTINGS}/hello-web"
+    match = match_revision(1)
+    drafts = [
+        {
+            "slug": "hello-web",
+            "name": name,
+            "repositories": [{"repository": HELLO_WEB.repository.name}],
+            "threatModel": f"# {name}",
+        }
+        for name in ("First", "Second")
+    ]
+    responses = await asyncio.gather(
+        *(client.put(url, headers=match, json=d) for d in drafts)
+    )
+    statuses = [response.status_code for response in responses]
+    assert sorted(statuses) == [204, 412]
+    winner = drafts[statuses.index(204)]
+    saved = (await client.get(url)).json()
+    assert saved["revision"] == 2 and saved["name"] == winner["name"]
+    assert saved["threatModel"] == winner["threatModel"]
+    assert await db.runs.count_documents({}) == 0
+    assert await db.manual_queue.count_documents({}) == 0
+
+
+@pytest.mark.usefixtures("project_editor")
+async def test_project_ownership_survives_edits_and_archive(
+    db: Database, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = await project_catalog.find(db, "hello-web")
+    assert original
+    shared = {
+        "slug": "shared",
+        "name": "Shared",
+        "repositories": [{"repository": "ST3FAN/hello-web"}],
+    }
+    assert (await client.post(SETTINGS, headers=ORIGIN, json=shared)).status_code == 422
+    shared["threatModel"] = None
+    invalid = shared | {"slug": "bad--slug"}
+    assert (
+        await client.post(SETTINGS, headers=ORIGIN, json=invalid)
+    ).status_code == 422
+    created = await client.post(SETTINGS, headers=ORIGIN, json=shared)
+    assert created.status_code == 201 and created.json() == {"slug": "shared"}
+    sibling = await project_catalog.find(db, "shared")
+    assert sibling and sibling.repositories == original.repositories
+    assert await db.runs.count_documents({}) == 0
+    request = ScanRequest(repository=HELLO_WEB.repository, config=REQUEST.config)
+    legacy = ScanRef(run_id="shared-older")
+    await create_scan(db, legacy, request, START)
+    await db.runs.update_one({"_id": legacy.run_id}, {"$unset": {"projectId": ""}})
+    await transition_scan(db, legacy, "running", START)
+    await create_scan(db, REF, request, START, project_id=original.id)
+    with pytest.raises(ValueError, match="Conflicting"):
+        await create_scan(db, REF, request, START, project_id=sibling.id)
+    await create_scan(
+        db, ScanRef(run_id="hello-web-new"), request, START, project_id=sibling.id
+    )
+    await create_scan(db, ScanRef(run_id="standalone"), request, START)
+    assert (await client.get("/v1/runs/standalone")).status_code == 404
+    context = {
+        "repository": "example/docs",
+        "mode": "context",
+        "branch": None,
+        "include": ["src/**", "docs/**"],
+        "exclude": ["src/private/**"],
+    }
+    primary = {
+        "repository": "example/site",
+        "mode": "scan",
+        "branch": "main",
+        "include": ["src/**"],
+        "exclude": ["src/generated/**"],
+    }
+    edit = {
+        "slug": original.slug,
+        "name": "New name",
+        "repositories": [context, primary],
+        "threatModel": "## Private assumptions",
+    }
+    url = f"{SETTINGS}/hello-web"
+    match = match_revision(original.revision)
+    assert (await client.put(url, headers=match, json=edit)).status_code == 204
+    details = (await client.get(url)).json()
+    assert details == {
+        **edit,
+        "repositories": [
+            context | {"repositoryId": 42},
+            primary | {"repositoryId": 43},
+        ],
+        "revision": 2,
+        "archived": False,
+    }
+    archive = {"archived": True}
+    assert (await client.patch(url, headers=match, json=archive)).status_code == 412
+    archived = await client.patch(url, headers=match_revision(2), json=archive)
+    assert archived.status_code == 204
+    assert (await client.post(SETTINGS, headers=ORIGIN, json=edit)).status_code == 409
+    await project_catalog.initialize(db)
+    saved = await project_catalog.find(db, original.slug)
+    assert saved and saved.id == original.id and saved.revision == 3
+    docs, site = (repo.rules for repo in saved.repositories)
+    assert docs.selects("docs/a") and not site.selects("docs/a")
+    assert docs.selects("src/generated/a") and not site.selects("src/generated/a")
+    assert site.selects("src/private/a") and not docs.selects("src/private/a")
+    monkeypatch.delenv("CODESEC_EDIT_PROJECTS")
+    settings = await client.get(SETTINGS)
+    assert settings.json()["projects"][0]["archived"]
+    assert "threatModel" not in settings.text
+    assert "Private assumptions" not in settings.text
+    assert (await client.get(url)).status_code == 403
+    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "hello-web,shared")
+    projects = await client.get("/v1/projects")
+    assert "Private assumptions" not in projects.text
+    assert projects.json()[0] == {
+        "id": "hello-web",
+        "name": "New name",
+        "archived": True,
+        "repository": "example/site",
+    }
+    for slug, expected in (
+        ("hello-web", {legacy.run_id, REF.run_id}),
+        ("shared", {"hello-web-new"}),
+    ):
+        history = await client.get(f"/v1/projects/{slug}/runs")
+        assert "Private assumptions" not in history.text
+        assert {s["runId"] for s in history.json()} == expected
+        for run in expected:
+            path = f"/v1/runs/{run}"
+            unscoped = await client.get(path)
+            assert (
+                unscoped.status_code == 200
+                and "Private assumptions" not in unscoped.text
+            )
+            assert (
+                await client.get(f"{path}?project={slug}")
+            ).content == unscoped.content
+            wrong = "shared" if slug == "hello-web" else "hello-web"
+            assert (await client.get(f"{path}?project={wrong}")).status_code == 404
+
+    monkeypatch.setenv("CODESEC_EDIT_PROJECTS", "1")
+    restored = await client.patch(
+        url, headers=match_revision(3), json={"archived": False}
+    )
+    assert restored.status_code == 204
+    assert (await client.get(url)).json() == details | {"revision": 4}
+    settings = await client.get(SETTINGS)
+    assert "threatModel" not in settings.text
+    assert "Private assumptions" not in settings.text
+    cleared = await client.put(
+        url, headers=match_revision(4), json=edit | {"threatModel": None}
+    )
+    assert cleared.status_code == 204
+    assert (await client.get(url)).json()["threatModel"] is None
 
 
 async def test_seed_only_an_empty_catalog(db: Database, tmp_path: Path) -> None:
@@ -139,9 +434,11 @@ async def test_provider_crud(
     assert await db.providers.count_documents({}) == 4
 
 
+@pytest.mark.usefixtures("project_editor")
 async def test_manual_run_boundary(
     db: Database, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr("codesec.manual.prepare", AsyncMock(side_effect=AssertionError))
     await catalog.initialize(db)
     choices = (await client.get("/v1/providers")).json()["providers"]
     sol = next(p for p in choices if p["name"] == "OpenAI")
@@ -159,9 +456,12 @@ async def test_manual_run_boundary(
     monkeypatch.setenv("LLM_PROVIDER", "OPENAI")
     monkeypatch.setenv("LLM_MODEL_OPENAI", "gpt-6.2-sol")
     options = (await client.get("/v1/projects")).json()
-    assert options[0]["manual"] == {"enabled": True}
+    assert options[0]["manual"] == {"enabled": True, "projectRevision": 1}
     assert not options[1]["manual"]["enabled"]
     assert (await client.post(path, json=full)).status_code == 403
+    assert (
+        await client.post(path, headers=headers, json=full | {"projectRevision": 2})
+    ).status_code == 412
     for invalid in (
         {"Origin": "https://other.test"},
         {"Sec-Fetch-Site": "cross-site"},
@@ -201,10 +501,48 @@ async def test_manual_run_boundary(
         full | {"engine": "other"},
         full | {"engine": {"id": "conversation-v4", "build": "2"}},
         full | {"engine": None},
+        full | {"projectRevision": True},
     ):
         assert (
             await client.post(path, headers=headers, json=invalid)
         ).status_code == 422
+    original = await project_catalog.find(db, "hello-web")
+    assert original
+    edit = {
+        "slug": original.slug,
+        "name": original.name,
+        "repositories": [
+            {"repository": original.primary.repository, "include": ["src/**"]}
+        ],
+        "threatModel": None,
+    }
+    updated = await client.put(
+        f"{SETTINGS}/hello-web", headers=match_revision(1), json=edit
+    )
+    assert updated.status_code == 204
+    problem = (await client.get(SETTINGS)).json()["projects"][0]["problem"]
+    option = (await client.get("/v1/projects")).json()[0]["manual"]
+    assert problem and option == {"enabled": False, "problem": problem}
+    assert (await client.post(path, headers=headers, json=full)).status_code == 412
+    repo = original.primary.model_dump()
+    other = {"repository": "example/docs", "repositoryId": 42, "mode": "context"}
+    for repos in (
+        [repo | {"repositoryId": 42}],
+        [repo | {"repository": "example/site"}],
+        [repo | {"branch": "feature"}],
+        [repo | {"exclude": ["generated/**"]}],
+        [repo, other],
+    ):
+        await db.projects.update_one(
+            {"_id": original.id}, {"$set": {"repositories": repos}}
+        )
+        option = (await client.get("/v1/projects")).json()[0]["manual"]
+        assert not option["enabled"] and option["problem"]
+        assert (await client.post(path, headers=headers, json=full)).status_code == 412
+    await db.projects.update_one(
+        {"_id": original.id}, {"$set": {"repositories": [repo], "archived": True}}
+    )
+    assert (await client.post(path, headers=headers, json=full)).status_code == 412
     assert await db.runs.count_documents({}) == 0
 
 
@@ -227,22 +565,31 @@ async def test_catalog_isolates_histories_and_hides_saved_fixtures(
         assert (await client.get(path)).json() == []
         request = ScanRequest(repository=pin.repository, config=config)
         ref = ScanRef(run_id=f"{project}-run")
-        await create_scan(db, ref, request, START)
+        await create_scan(
+            db,
+            ref,
+            request,
+            START,
+            project_id=await project_catalog.identity(db, project),
+        )
         scans = TypeAdapter(list[Scan]).validate_json((await client.get(path)).content)
         assert scans == [await load_scan(db, ref)]
 
 
-@pytest.fixture
-def scripted_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "codesec.api.configured_projects",
-        lambda: {**projects(), "orders": REQUEST.repository.name},
+@pytest_asyncio.fixture
+async def orders(db: Database, client: AsyncClient) -> ObjectId:
+    project = Project(
+        slug="orders",
+        name="Orders",
+        repositories=(
+            ProjectRepository(repository=REQUEST.repository.name, repository_id=1),
+        ),
     )
+    return (await db.projects.insert_one(project_catalog.record(project))).inserted_id
 
 
-@pytest.mark.usefixtures("scripted_catalog")
 async def test_project_history_and_interruption(
-    db: Database, client: AsyncClient
+    db: Database, client: AsyncClient, orders: ObjectId
 ) -> None:
     path = "/v1/projects/orders/runs"
     assert (await client.get(path)).json() == []
@@ -254,8 +601,14 @@ async def test_project_history_and_interruption(
     )
     await create_scan(db, ScanRef(run_id="hidden"), other, START)
     assert (await client.get("/v1/runs/hidden")).status_code == 404
-    await create_scan(db, REF, REQUEST, START)
-    await create_scan(db, ScanRef(run_id="a"), REQUEST, START + timedelta(seconds=1))
+    await create_scan(db, REF, REQUEST, START, project_id=orders)
+    await create_scan(
+        db,
+        ScanRef(run_id="a"),
+        REQUEST,
+        START + timedelta(seconds=1),
+        project_id=orders,
+    )
     assert (await client.get("/v1/projects/hello-web/runs")).json() == []
     assert (await client.get("/v1/projects/omlx-gateway/runs")).json() == []
     scans = TypeAdapter(list[Scan]).validate_json((await client.get(path)).content)
@@ -265,21 +618,72 @@ async def test_project_history_and_interruption(
     await save_assessment(
         db, REF, await assess(source_for(REF, REQUEST), MODELS["assess"])
     )
-    for state in ("running", "partial"):
-        if state == "partial":
-            await transition_scan(db, REF, "partial", START)
+    for state in ("running", "failed", "partial"):
+        if state == "failed":
+            await transition_scan(db, REF, "failed", START)
+        elif state == "partial":
+            await db.runs.update_one(
+                {"_id": REF.run_id}, {"$set": {"state": "partial"}}
+            )
         result = Review.model_validate_json(
             (await client.get("/v1/runs/example")).content
         )
         assert result.scan.state == state and len(result.scan.documents) == 8
         assert result.report is None
+        history = (await client.get(path)).json()[1]
+        assert history["state"] == state
+        assert not any(d["key"] == "13-validation" for d in history["documents"])
 
 
-@pytest.mark.usefixtures("scripted_catalog")
+@pytest_asyncio.fixture
+async def scripted_report(db: Database, orders: ObjectId) -> None:
+    await run_direct(db, REF, REQUEST)
+    await db.runs.update_one({"_id": REF.run_id}, {"$set": {"projectId": orders}})
+
+
+@pytest.mark.usefixtures("scripted_report")
+async def test_historical_publication_survives_export_and_redelivery(
+    db: Database, client: AsyncClient
+) -> None:
+    docs = await load_report(db, REF)
+    progress = docs[-2].content
+    assert isinstance(progress, Progress) and progress.outcome == "complete"
+    assert progress.unassessed
+    # Recreate the pre-change record and its original digest independently of replay.
+    old = (
+        docs[-2]
+        .model_dump_json()
+        .replace('"outcome":"complete"', '"outcome":"partial"')
+    )
+    await db.report_entries.update_one(
+        {"ref.key": "00-progress"}, {"$set": {"content.outcome": "partial"}}
+    )
+    await db.project_reviews.update_one(
+        {"documents.key": "00-progress"},
+        {"$set": {"documents.$.sha256": sha256(old.encode()).hexdigest()}},
+    )
+    path = "/v1/runs/example"
+    assert (await client.get(path)).status_code == 409  # scan still says complete
+    await db.runs.update_one({"_id": REF.run_id}, {"$set": {"state": "partial"}})
+    history = (await client.get("/v1/projects/orders/runs")).json()[0]
+    assert history["state"] == "partial"
+    assert history["documents"][-1]["key"] == "13-validation"
+    export = await client.get(path)
+    assert export.json()["scan"]["state"] == "partial"
+    assert export.json()["report"][-2]["content"]["outcome"] == "partial"
+    assessment = await assess(source_for(REF, REQUEST), MODELS["assess"])
+    assert await publish_review(db, REF, await propose(assessment)) == REF
+    assert (await client.get(path)).content == export.content
+    await db.report_entries.update_one(
+        {"ref.key": "00-progress"}, {"$set": {"content.unassessed": []}}
+    )
+    assert (await client.get(path)).status_code == 409
+
+
+@pytest.mark.usefixtures("scripted_report")
 async def test_only_verified_reports_are_served(
     db: Database, client: AsyncClient
 ) -> None:
-    await run_direct(db, REF, REQUEST)
     path = "/v1/runs/example"
     result = Review.model_validate_json((await client.get(path)).content)
     assert result.scan == await load_scan(db, REF)

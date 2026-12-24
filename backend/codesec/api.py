@@ -17,7 +17,7 @@ from pymongo import AsyncMongoClient
 from pymongo.errors import DuplicateKeyError, PyMongoError
 from starlette.middleware.base import RequestResponseEndpoint
 
-from codesec import catalog
+from codesec import catalog, project_catalog
 from codesec.debug import Capture, Part, capture_key, development
 from codesec.discovery import discover
 from codesec.domain import HostedModel, Identifier, Scan, ScanRef, ScanValue
@@ -27,18 +27,19 @@ from codesec.manual import (
     PreparationError,
     enqueue,
     manual_projects,
+    supported_scope,
 )
+from codesec.project_plan import ProjectChanged
 from codesec.projects import (
     AttemptLog,
     Execution,
     ProviderFailure,
     execution,
 )
-from codesec.projects import projects as configured_projects
 from codesec.publication import load_report, read_record
 from codesec.report import ReportDocument
 from codesec.stages import FIXED_ENGINE
-from codesec.storage import MONGO_URI, Database, Record, _payload, list_scans, load_scan
+from codesec.storage import MONGO_URI, Database, Record, _payload, list_scans
 from codesec.usage import Cost, UsageSummary, cost, summarize
 
 ORIGINS: set[str] = {"http://127.0.0.1:8080", "http://localhost:8080"}
@@ -48,6 +49,10 @@ if preview := os.environ.get("CODESEC_PREVIEW_ORIGIN"):
 
 class ManualRun(ScanValue):
     enabled: bool
+    project_revision: int | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    problem: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class FullReview(ScanValue):
@@ -55,11 +60,15 @@ class FullReview(ScanValue):
     engine: ManualEngine = "fixed-v4"
     provider_id: Identifier
     model: HostedModel
+    # Older clients could only confirm the original unedited configuration.
+    project_revision: int = Field(default=1, strict=True, gt=0)
 
 
 class Project(ScanValue):
     id: Identifier
     repository: str
+    name: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    archived: bool = Field(default=False, exclude_if=lambda value: not value)
     manual: ManualRun | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -95,6 +104,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             os.environ.get("CODESEC_DATABASE", "codesec_example")
         ]
         await catalog.initialize(app.state.database)
+        await project_catalog.initialize(app.state.database)
         yield
 
 
@@ -112,6 +122,10 @@ DB = Annotated[Database, Depends(database)]
 
 def editable() -> bool:
     return os.getenv("CODESEC_EDIT_MODELS") == "1"
+
+
+def projects_editable() -> bool:
+    return os.getenv("CODESEC_EDIT_PROJECTS") == "1"
 
 
 def discovery_enabled() -> bool:
@@ -132,6 +146,8 @@ async def local_only(request: Request, call_next: RequestResponseEndpoint) -> Re
             allowed = discovery_enabled() and request.method == "POST"
         elif path.startswith("/v1/providers"):
             allowed = editable() and request.method in ("POST", "PUT", "DELETE")
+        elif path.startswith("/v1/project-settings"):
+            allowed = projects_editable() and request.method in ("POST", "PUT", "PATCH")
         else:
             allowed = request.method == "POST" and bool(manual_projects())
         if not allowed:
@@ -252,17 +268,144 @@ async def discover_models(provider_id: Identifier, db: DB, version: Revision) ->
     return {"models": models, "unavailable": provider.unavailable(models)}
 
 
-@app.get("/v1/projects")
-async def projects() -> list[Project]:
-    enabled = manual_projects()
-    return [
-        Project(
-            id=key,
-            repository=name,
-            manual=ManualRun(enabled=key in enabled) if enabled else None,
+SCOPE_PROBLEM = (
+    "Manual runs are available only for the six initial projects with their "
+    "original repository, default branch and no file filters."
+)
+
+
+@app.get("/v1/project-settings")
+async def project_settings(db: DB) -> Record:
+    entries = []
+    async for row in db.projects.find({}, {"threatModel": 0}).sort("_id"):
+        item = project_catalog.saved(row)
+        entries.append(
+            {
+                **item.model_dump(exclude={"id", "threat_model"}),
+                "problem": None
+                if item.archived or supported_scope(item)
+                else SCOPE_PROBLEM,
+            }
         )
-        for key, name in configured_projects().items()
-    ]
+    return {"editable": projects_editable(), "projects": entries}
+
+
+async def project_by_slug(
+    slug: project_catalog.Slug, db: DB
+) -> project_catalog.SavedProject:
+    if not projects_editable():
+        raise HTTPException(403, "Project editing is disabled.")
+    item = await project_catalog.find(db, slug)
+    if not item:
+        raise HTTPException(404, "Project not found.")
+    return item
+
+
+@app.get("/v1/project-settings/{slug}")
+async def edit_details(
+    item: Annotated[project_catalog.SavedProject, Depends(project_by_slug)],
+) -> Record:
+    return item.model_dump(exclude={"id"})
+
+
+async def resolve_project(
+    body: project_catalog.Draft, previous: project_catalog.SavedProject | None = None
+) -> project_catalog.Project:
+    try:
+        return await body.resolve(previous)
+    except project_catalog.InvalidRepository as exc:
+        raise HTTPException(422, str(exc)) from None
+    except project_catalog.GitHubUnavailable:
+        raise HTTPException(
+            503, "GitHub could not verify the repositories. Try again later."
+        ) from None
+
+
+@app.post("/v1/project-settings", status_code=201)
+async def add_project(body: project_catalog.Draft, db: DB) -> Record:
+    conflict = "slug: This slug is already in use, including archived projects."
+    if await db.projects.find_one({"slug": body.slug}, {"_id": 1}):
+        raise HTTPException(409, conflict)
+    item = await resolve_project(body)
+    try:
+        await db.projects.insert_one(project_catalog.record(item))
+    except DuplicateKeyError:
+        raise HTTPException(409, conflict) from None
+    return {"slug": item.slug}
+
+
+STALE_PROJECT = (
+    "This project changed in another session. Copy your edits before reloading."
+)
+
+
+async def current_project(
+    item: Annotated[project_catalog.SavedProject, Depends(project_by_slug)],
+    if_match: Annotated[str, Header()],
+) -> project_catalog.SavedProject:
+    if if_match != f'"{item.revision}"':
+        raise HTTPException(412, STALE_PROJECT)
+    return item
+
+
+CurrentProject = Annotated[project_catalog.SavedProject, Depends(current_project)]
+
+
+async def update_project(
+    db: Database, item: project_catalog.SavedProject, changes: Record
+) -> None:
+    result = await db.projects.update_one(
+        {"_id": item.id, "revision": item.revision},
+        {"$set": changes, "$inc": {"revision": 1}},
+    )
+    if not result.matched_count:
+        raise HTTPException(412, STALE_PROJECT)
+
+
+@app.put("/v1/project-settings/{slug}", status_code=204)
+async def edit_project(
+    body: project_catalog.Draft, db: DB, item: CurrentProject
+) -> None:
+    if item.slug != body.slug:
+        raise HTTPException(422, "slug: A saved project's slug cannot change.")
+    project = await resolve_project(body, item)
+    await update_project(db, item, project.model_dump(exclude={"slug"}))
+
+
+class Archive(ScanValue):
+    archived: bool = Field(strict=True)
+
+
+@app.patch("/v1/project-settings/{slug}", status_code=204)
+async def archive_project(body: Archive, db: DB, item: CurrentProject) -> None:
+    await update_project(db, item, body.model_dump())
+
+
+@app.get("/v1/projects")
+async def projects(db: DB) -> list[Project]:
+    enabled = manual_projects()
+    entries: list[Project] = []
+    async for row in db.projects.find({}, {"threatModel": 0}).sort("_id"):
+        project = project_catalog.saved(row)
+        repository = project.primary.repository
+        manual = None
+        if enabled and not project.archived:
+            if not supported_scope(project):
+                manual = ManualRun(enabled=False, problem=SCOPE_PROBLEM)
+            else:
+                manual = ManualRun(
+                    enabled=project.slug in enabled, project_revision=project.revision
+                )
+        entries.append(
+            Project(
+                id=project.slug,
+                repository=repository,
+                archived=project.archived,
+                name=project.name if project.name != repository else None,
+                manual=manual,
+            )
+        )
+    return entries
 
 
 @app.post("/v1/projects/{project}/runs", status_code=202)
@@ -277,7 +420,7 @@ async def new_run(
     if project not in manual_projects():
         raise HTTPException(403, "Manual runs are not enabled for this project.")
     try:
-        scan = await enqueue(
+        ref = await enqueue(
             db,
             project,
             idempotency_key,
@@ -285,17 +428,22 @@ async def new_run(
             body.provider_id,
             version,
             body.model,
+            body.project_revision,
         )
+    except ProjectChanged:
+        raise HTTPException(
+            412,
+            "The project changed or its scope is unavailable. Reload before continuing.",
+        ) from None
     except EngineConflict:
         raise HTTPException(
             409, "Another run took precedence. Reload to check its progress."
         ) from None
     except ProviderFailure as exc:
         raise HTTPException(503, str(exc)) from None
-    except PreparationError:
-        raise HTTPException(
-            502, "Could not prepare the latest commit from GitHub. No run started."
-        ) from None
+    except PreparationError as exc:
+        raise HTTPException(502, str(exc)) from None
+    scan = await project_catalog.visible_scan(db, ref, project)
     response.headers["Location"] = f"/v1/runs/{scan.run_id}"
     return scan
 
@@ -315,10 +463,10 @@ async def requested_engines(db: Database, ids: list[str]) -> dict[str, str]:
 
 @app.get("/v1/projects/{project}/runs")
 async def history(project: Identifier, db: DB) -> list[HistoryEntry]:
-    configured = configured_projects()
-    if project not in configured:
+    settings = await project_catalog.find(db, project)
+    if not settings:
         raise HTTPException(404, "Project not found.")
-    scans = await list_scans(db, configured[project])
+    scans = await list_scans(db, settings.run_filter())
     ids = [s.run_id for s in scans if s.request.config.provider != "fixture"]
     costs: dict[str, Cost] = {}
     engines: dict[str, str] = {}
@@ -345,14 +493,11 @@ async def history(project: Identifier, db: DB) -> list[HistoryEntry]:
     ]
 
 
-async def visible_scan(ref: ScanRef, db: Database) -> Scan:
+async def visible_scan(ref: ScanRef, db: Database, project: str | None = None) -> Scan:
     try:
-        scan = await load_scan(db, ref)
+        return await project_catalog.visible_scan(db, ref, project)
     except LookupError:
         raise HTTPException(404, "Run not found.") from None
-    if scan.request.repository.name not in configured_projects().values():
-        raise HTTPException(404, "Run not found.")
-    return scan
 
 
 async def debug_scan(run_id: Identifier, db: DB) -> Scan:
@@ -392,9 +537,11 @@ async def raw_call(scan: DebugScan, slot: int, part: Part, db: DB) -> Capture:
 
 
 @app.get("/v1/runs/{run_id}")
-async def review(run_id: Identifier, db: DB, response: Response) -> Review:
+async def review(
+    run_id: Identifier, db: DB, response: Response, project: Identifier | None = None
+) -> Review:
     ref = ScanRef(run_id=run_id)
-    scan = await visible_scan(ref, db)
+    scan = await visible_scan(ref, db, project)
     if development():
         response.headers["X-Codesec-Development"] = "1"
     report = None

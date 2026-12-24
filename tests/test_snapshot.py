@@ -7,10 +7,12 @@ import pytest
 
 from codesec.coverage import coverage
 from codesec.domain import Repository, ScanRef
-from codesec.inventory import inventory
+from codesec.file_rules import FileRules
+from codesec.inventory import Inventory, inventory
+from codesec.project_catalog import ProjectRepository
 from codesec.projects import whole_repository_plan
 from codesec.reader import Scope, SourceReader
-from codesec.snapshot import MAX_BYTES, File, Pin, snapshot
+from codesec.snapshot import MAX_BYTES, Entry, File, Pin, public_branch, snapshot
 from examples.inventory import regular
 
 pytestmark = pytest.mark.asyncio
@@ -24,14 +26,197 @@ def anonymous(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("CODESEC_GITHUB_TOKEN", raising=False)
 
 
-def public_tree(files: tuple[File, ...], reads: list[str]) -> httpx2.MockTransport:
+@pytest.mark.parametrize("branch", [None, "feature/fix#1"])
+async def test_public_branch_reads_only_exact_metadata(
+    monkeypatch: pytest.MonkeyPatch, branch: str | None
+) -> None:
+    monkeypatch.setenv("GH_TOKEN", "ignored")
+    if branch:
+        monkeypatch.setenv("CODESEC_GITHUB_TOKEN", TOKEN)
+    calls: list[str] = []
+    base = f"https://api.github.com/repos/{NAME}"
+
+    def github(request: httpx2.Request) -> httpx2.Response:
+        assert request.method == "GET"
+        assert request.headers["accept-encoding"] == "identity"
+        assert request.headers.get("authorization") == (
+            f"Bearer {TOKEN}" if branch else None
+        )
+        calls.append(str(request.url))
+        if str(request.url) == base:
+            return httpx2.Response(
+                200,
+                json={
+                    **META,
+                    "full_name": "Demo/Orders",
+                    "default_branch": "release/v2",
+                },
+            )
+        return httpx2.Response(200, json={"name": branch or "release/v2"})
+
+    result = await public_branch(NAME, branch, transport=httpx2.MockTransport(github))
+    assert result == ("Demo/Orders", 7)
+    encoded = "feature%2Ffix%231" if branch else "release%2Fv2"
+    assert calls == [base, f"{base}/branches/{encoded}"]
+
+
+@pytest.mark.parametrize(
+    "name,branch",
+    [
+        ("../orders", None),
+        ("demo/orders/branches", None),
+        ("https://other.test", None),
+        ("a/" + "b" * 256, None),
+        (NAME, ""),
+        (NAME, "-x"),
+        (NAME, "HEAD"),
+        (NAME, "@"),
+        (NAME, "a@{b"),
+        (NAME, "a..b"),
+        (NAME, "a//b"),
+        (NAME, "a/b."),
+        (NAME, "a/../b"),
+        (NAME, "a/.b"),
+        (NAME, "a.lock/b"),
+        (NAME, "a b"),
+        (NAME, "a\nb"),
+        (NAME, "a\\b"),
+        (NAME, "a~1"),
+        (NAME, "a?b"),
+        (NAME, "a*"),
+        (NAME, "x" * 256),
+    ],
+)
+async def test_public_branch_rejects_unsafe_input_before_request(
+    name: str, branch: str | None
+) -> None:
+    def unexpected(request: httpx2.Request) -> httpx2.Response:
+        pytest.fail("Invalid input must not reach GitHub")
+
+    with pytest.raises(ValueError):
+        await public_branch(name, branch, transport=httpx2.MockTransport(unexpected))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"visibility": "internal"},
+        {"private": True},
+        {"private": 0},
+        {"id": 0},
+        {"id": True},
+        {"id": "7"},
+        {"full_name": "other/orders"},
+        {"default_branch": None},
+        {"default_branch": ""},
+        {"default_branch": "../bad"},
+    ],
+)
+async def test_public_branch_requires_public_identity_and_valid_default(
+    change: dict[str, object],
+) -> None:
+    def github(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.path == f"/repos/{NAME}"
+        return httpx2.Response(200, json={**META, "default_branch": "main", **change})
+
+    with pytest.raises(ValueError):
+        await public_branch(NAME, None, transport=httpx2.MockTransport(github))
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"{",
+        b"{}",
+        b'{"name":"Main"}',
+        b'{"name":"main"}' + b" " * 65536,
+        b'{"name":"main","echo":"' + TOKEN.encode() + b'"}',
+    ],
+    ids=["malformed", "missing", "different-case", "oversized", "credential"],
+)
+async def test_public_branch_rejects_invalid_branch_response(
+    monkeypatch: pytest.MonkeyPatch, body: bytes
+) -> None:
+    monkeypatch.setenv("CODESEC_GITHUB_TOKEN", TOKEN)
+
+    def github(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path.endswith(NAME):
+            return httpx2.Response(200, json=META)
+        assert request.url.path == f"/repos/{NAME}/branches/main"
+        return httpx2.Response(200, content=body)
+
+    with pytest.raises(ValueError) as error:
+        await public_branch(NAME, "main", transport=httpx2.MockTransport(github))
+    assert TOKEN not in str(error.value)
+
+
+@pytest.mark.parametrize("status", [301, 403, 404, 422])
+@pytest.mark.parametrize("endpoint", ["", "/branches/main"])
+async def test_public_branch_rejects_inaccessible_without_redirects(
+    status: int, endpoint: str
+) -> None:
+    def github(request: httpx2.Request) -> httpx2.Response:
+        if endpoint and request.url.path == f"/repos/{NAME}":
+            return httpx2.Response(200, json=META)
+        assert str(request.url) == f"https://api.github.com/repos/{NAME}{endpoint}"
+        return httpx2.Response(status, headers={"Location": "https://other.test"})
+
+    with pytest.raises(ValueError):
+        await public_branch(NAME, "main", transport=httpx2.MockTransport(github))
+
+
+@pytest.mark.parametrize(
+    "status,headers",
+    [
+        (401, {}),
+        (403, {"X-RateLimit-Remaining": "0"}),
+        (403, {"Retry-After": "30"}),
+        (429, {}),
+        (503, {}),
+    ],
+)
+async def test_public_branch_propagates_github_failures(
+    monkeypatch: pytest.MonkeyPatch, status: int, headers: dict[str, str]
+) -> None:
+    monkeypatch.setenv("CODESEC_GITHUB_TOKEN", TOKEN)
+
+    def github(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(status, headers=headers, content=TOKEN)
+
+    with pytest.raises(httpx2.HTTPStatusError) as error:
+        await public_branch(NAME, "main", transport=httpx2.MockTransport(github))
+    assert error.value.response.status_code == status
+    assert "authorization" not in error.value.request.headers
+    assert TOKEN not in str(error.value)
+
+
+async def test_public_branch_token_config_and_timeouts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def timeout(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ReadTimeout("Timed out")
+
+    transport = httpx2.MockTransport(timeout)
+    monkeypatch.setenv("CODESEC_GITHUB_TOKEN", TOKEN + "\n")
+    with pytest.raises(httpx2.HTTPError, match="token format") as config:
+        await public_branch(NAME, None, transport=transport)
+    assert TOKEN not in str(config.value)
+    monkeypatch.setenv("CODESEC_GITHUB_TOKEN", TOKEN)
+    with pytest.raises(httpx2.ReadTimeout) as error:
+        await public_branch(NAME, None, transport=transport)
+    assert "authorization" not in error.value.request.headers
+
+
+def public_tree(
+    files: tuple[File, ...], reads: list[str], *, name: str = NAME, repo_id: int = 7
+) -> httpx2.MockTransport:
     tree = "b" * 40
     by_path = {f.entry.path: f for f in files}
 
     def github(request: httpx2.Request) -> httpx2.Response:
         path = request.url.path
-        if path.endswith(NAME):
-            return httpx2.Response(200, json=META)
+        if path.endswith(name):
+            return httpx2.Response(200, json={**META, "id": repo_id, "full_name": name})
         if "/commits/" in path:
             return httpx2.Response(
                 200, json={"sha": "a" * 40, "commit": {"tree": {"sha": tree}}}
@@ -43,9 +228,9 @@ def public_tree(files: tuple[File, ...], reads: list[str]) -> httpx2.MockTranspo
             )
         assert request.url.host == "raw.githubusercontent.com"
         assert "authorization" not in request.headers
-        name = path.rsplit("/", 1)[1]
-        reads.append(name)
-        data = by_path[name].data
+        relative = path.removeprefix(f"/{name}/{'a' * 40}/")
+        reads.append(relative)
+        data = by_path[relative].data
         if data is None:
             return httpx2.Response(404)
         if "range" in request.headers:
@@ -54,6 +239,88 @@ def public_tree(files: tuple[File, ...], reads: list[str]) -> httpx2.MockTranspo
         return httpx2.Response(200, content=data)
 
     return httpx2.MockTransport(github)
+
+
+async def test_repository_rules_precede_downloads_probes_and_continuation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    files = (
+        regular("src/generated/api.rs", b"x"),
+        regular("src/lib.rs", b"source"),
+        regular("src/net/io.rs", b"more source"),
+        regular("tests/lib.rs", b"test"),
+        File(
+            Entry(
+                path="src/generated/large.rs",
+                mode="100755",
+                size=MAX_BYTES + 1,
+                sha="f" * 40,
+            ),
+            None,
+        ),
+    )
+    api = ProjectRepository(
+        repository=NAME,
+        repository_id=7,
+        include=("src/**/*.rs", "src/*", "src/lib.rs"),
+        exclude=("src/generated/**",),
+    )
+    docs = ProjectRepository(
+        repository="demo/docs",
+        repository_id=8,
+        mode="context",
+        include=("src/generated/api.rs",),
+    )
+    reads: list[str] = []
+    transport = public_tree(files, reads)
+    monkeypatch.setattr("codesec.snapshot.MAX_READS", 1)
+    first = await snapshot(NAME, "main", rules=api.rules, transport=transport)
+    assert reads == ["src/lib.rs"]
+    with pytest.raises(ValueError, match="original file rules"):
+        await snapshot(
+            NAME, first.pin, rules=FileRules(), resume=first, transport=transport
+        )
+    second = await snapshot(NAME, first.pin, resume=first, transport=transport)
+    assert reads == ["src/lib.rs", "src/net/io.rs"]
+    frozen = Inventory.model_validate_json(inventory(second).model_dump_json())
+    assert frozen.rules == api.rules
+    assert [(p.path, p.disposition) for p in frozen.files] == [
+        ("src/generated/api.rs", "filtered"),
+        ("src/generated/large.rs", "filtered"),
+        ("src/lib.rs", "eligible"),
+        ("src/net/io.rs", "eligible"),
+        ("tests/lib.rs", "filtered"),
+    ]
+    assert not any(p.gap for p in frozen.files)
+    reads.clear()
+    monkeypatch.setattr("codesec.snapshot.MAX_READS", 10)
+    replay = await snapshot(NAME, first.pin, rules=frozen.rules, transport=transport)
+    assert inventory(replay) == frozen
+    assert reads == ["src/lib.rs", "src/net/io.rs"]
+    reads.clear()
+    other = await snapshot(
+        docs.repository,
+        "main",
+        rules=docs.rules,
+        transport=public_tree(files, reads, name=docs.repository, repo_id=8),
+    )
+    assert other.pin.repository_id == 8 and reads == ["src/generated/api.rs"]
+    assert [
+        p.path for p in inventory(other).files if p.disposition == "eligible"
+    ] == reads
+
+
+async def test_zero_match_never_falls_back_to_the_whole_repository() -> None:
+    reads: list[str] = []
+    tree = await snapshot(
+        NAME,
+        "main",
+        rules=FileRules(include=("absent/**",)),
+        transport=public_tree((regular("main", b"text"),), reads),
+    )
+    assert not reads and inventory(tree).files[0].disposition == "filtered"
+    with pytest.raises(ValueError, match="No eligible primary source"):
+        whole_repository_plan(tree, "development")
 
 
 async def test_documented_default_after_first_128_files() -> None:

@@ -38,7 +38,7 @@ async def test_fixed_assessment_handoff() -> None:
     (row,) = links.rows
     assert row.register_id == entry.id and row.observation_ids == ("OBS-001",)
     progress = by_key["00-progress"]
-    assert isinstance(progress, Progress) and progress.outcome == "partial"
+    assert isinstance(progress, Progress) and progress.outcome == "complete"
     assert progress.missing == ("production.toml: unavailable",)
     checks = by_key["13-validation"]
     assert isinstance(checks, Validation)
@@ -65,7 +65,7 @@ async def test_swap_changes_the_draft_but_not_the_source_or_report_contract() ->
     previous = original["00-progress"]
     assert isinstance(previous, Progress) and "06-deployment" in previous.unassessed
     progress = docs["00-progress"]
-    assert isinstance(progress, Progress) and progress.outcome == "partial"
+    assert isinstance(progress, Progress) and progress.outcome == "complete"
     assert progress.missing == previous.missing == ("production.toml: unavailable",)
     assert "06-deployment" not in progress.unassessed
     assert docs["12-reconciliation"] == original["12-reconciliation"]

@@ -8,6 +8,7 @@ from functools import partial
 import httpx2
 from pydantic import ValidationError
 
+from codesec import project_catalog
 from codesec.citations import ReadContext
 from codesec.debug import save_captures
 from codesec.domain import ScanRef, ScanValue
@@ -35,7 +36,7 @@ from codesec.review import (
     ReportProposal,
 )
 from codesec.review_contract import ReviewEngine
-from codesec.snapshot import MAX_BYTES, snapshot
+from codesec.snapshot import MAX_BYTES, RepositoryUnavailable, snapshot
 from codesec.stages import FIXED_ENGINE
 from codesec.storage import (
     _VERSION,
@@ -55,7 +56,9 @@ async def read_approved(
     *,
     session: Session | None = None,
 ) -> ReadContext:
-    tree = await snapshot(plan.pin.repository.name, plan.pin, transport=github)
+    tree = await snapshot(
+        plan.pin.repository.name, plan.pin, rules=plan.rules, transport=github
+    )
     files = inventory(tree)
     scope = Scope(scan=ref, reader="assessment", pin=plan.pin)
     limits = DEFAULT_LIMITS
@@ -174,7 +177,13 @@ class HostedSteps:
         if current.interrupted:
             raise ProviderFailure(current.problem or "Review was interrupted")
         if index == 0:
-            await create_scan(self.db, ref, plan.request, datetime.now(UTC))
+            await create_scan(
+                self.db,
+                ref,
+                plan.request,
+                datetime.now(UTC),
+                project_id=await project_catalog.identity(self.db, job.project),
+            )
         scan = await load_scan(self.db, ref)
         if scan.request != plan.request:
             raise ValueError("Conflicting hosted scan")
@@ -244,6 +253,8 @@ class HostedSteps:
             )
         except httpx2.HTTPError:
             problem = f"{stage}: GitHub source request failed"
+        except RepositoryUnavailable:
+            problem = f"{stage}: Cannot verify public access and repository identity"
         except ValueError:
             problem = f"{stage}: Source, checkpoint or publication validation failed"
         else:

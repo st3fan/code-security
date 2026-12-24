@@ -110,6 +110,13 @@ def saved(row: Record) -> SavedProvider:
     return SavedProvider.model_validate({"id": row["_id"], **_payload(row)})
 
 
+def load_defaults(path: Path = DEFAULTS) -> list[Provider]:
+    providers = TypeAdapter(list[Provider]).validate_json(path.read_bytes())
+    if not providers or len({p.name.lower() for p in providers}) != len(providers):
+        raise ValueError("Expected distinct provider names in models.json")
+    return providers
+
+
 async def initialize(db: Database, path: Path = DEFAULTS) -> None:
     await db.providers.create_index(
         "name", unique=True, collation=Collation("en", strength=2)
@@ -118,9 +125,7 @@ async def initialize(db: Database, path: Path = DEFAULTS) -> None:
     async def seed(session: AsyncClientSession) -> None:
         if await db.providers.find_one({}, {"_id": 1}, session=session):
             return
-        providers = TypeAdapter(list[Provider]).validate_json(path.read_bytes())
-        if not providers or len({p.name.lower() for p in providers}) != len(providers):
-            raise ValueError("Expected distinct provider names in models.json")
+        providers = load_defaults(path)
         await db.providers.insert_many([record(p) for p in providers], session=session)
 
     async with db.client.start_session() as session:

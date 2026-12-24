@@ -9,10 +9,19 @@ from typing import Literal
 from urllib.parse import quote
 
 import httpx2
-from pydantic import BaseModel, Field, PositiveInt, TypeAdapter, field_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    PositiveInt,
+    StrictBool,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+)
 
 from codesec.content import SAMPLE_BYTES, BinaryKind, classify_content
 from codesec.domain import GitId, Repository, RepositoryName, ScanValue
+from codesec.file_rules import FileRules
 
 MAX_BYTES = 4 * 1024 * 1024
 MAX_READS = 128
@@ -24,16 +33,25 @@ class Pin(ScanValue):
     tree: GitId
 
 
-class DefaultBranch(ScanValue):
+class BranchHead(ScanValue):
     repository_id: PositiveInt
+    branch: str | None = None
+
+
+class RepositoryUnavailable(ValueError):
+    """Public access or the expected repository identity could not be confirmed."""
 
 
 class _Metadata(BaseModel):
     id: PositiveInt
     full_name: RepositoryName
     visibility: Literal["public"]
-    private: Literal[False]
+    private: StrictBool
     default_branch: str | None = None
+
+
+class _Branch(BaseModel):
+    name: str
 
 
 class _Object(BaseModel):
@@ -90,6 +108,22 @@ class Snapshot:
     pin: Pin
     files: tuple[File, ...]
     resumed: bool = False
+    rules: FileRules = field(default_factory=FileRules)
+    branch: str | None = None
+
+
+def _client(transport: httpx2.AsyncBaseTransport | None) -> httpx2.AsyncClient:
+    return httpx2.AsyncClient(
+        transport=transport,
+        trust_env=False,
+        follow_redirects=False,
+        headers={"Accept-Encoding": "identity"},
+        timeout=10,
+    )
+
+
+class _InvalidToken(ValueError):
+    pass
 
 
 async def _get(client: httpx2.AsyncClient, url: str, limit: int) -> bytes:
@@ -100,7 +134,9 @@ async def _get(client: httpx2.AsyncClient, url: str, limit: int) -> bytes:
         else None
     )
     if token and not re.fullmatch(r"[!-~]+", token):
-        raise ValueError("Invalid GitHub token format")
+        raise _InvalidToken("Invalid GitHub token format")
+    if token and token in url:
+        raise ValueError("GitHub URL contains credentials")
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     async with client.stream("GET", url, headers=headers) as response:
         if not response.is_success:
@@ -116,6 +152,80 @@ async def _get(client: httpx2.AsyncClient, url: str, limit: int) -> bytes:
         if token and token.encode() in data:
             raise ValueError("GitHub response contains credentials")
         return bytes(data)
+
+
+async def _metadata(client: httpx2.AsyncClient, base: str, name: str) -> _Metadata:
+    try:
+        meta = _Metadata.model_validate_json(
+            await _get(client, base, 65536), strict=True
+        )
+    except ValidationError:
+        raise RepositoryUnavailable("Cannot verify public repository") from None
+    if meta.private or meta.full_name.lower() != name.lower():
+        raise RepositoryUnavailable("Repository identity changed")
+    return meta
+
+
+def _checked_branch(branch: str | None) -> str:
+    if (
+        not isinstance(branch, str)
+        or len(branch.encode()) > 255
+        or branch in ("@", "HEAD")
+        or branch.startswith("-")
+        or branch.endswith(".")
+        or ".." in branch
+        or "@{" in branch
+        or re.search(r"[\x00-\x20\x7f~^:?*\[\\]", branch)
+        or any(
+            not part or part.startswith(".") or part.endswith(".lock")
+            for part in branch.split("/")
+        )
+    ):
+        raise ValueError("Invalid GitHub branch")
+    return branch
+
+
+async def public_branch(
+    name: str,
+    branch: str | None,
+    *,
+    transport: httpx2.AsyncBaseTransport | None = None,
+) -> tuple[str, int]:
+    """Verify a public repository and an exact branch without resolving a commit."""
+    try:
+        name = TypeAdapter(RepositoryName).validate_python(name, strict=True)
+        if len(name) > 255:
+            raise ValueError("Invalid GitHub repository name")
+        if branch is not None:
+            _checked_branch(branch)
+        base = f"https://api.github.com/repos/{name}"
+        async with asyncio.timeout(20), _client(transport) as client:
+            meta = await _metadata(client, base, name)
+            if branch is None:
+                branch = _checked_branch(meta.default_branch)
+            url = f"{base}/branches/{quote(branch, safe='')}"
+            result = _Branch.model_validate_json(await _get(client, url, 65536))
+            if result.name != branch:
+                raise ValueError("GitHub did not return the requested branch")
+            return meta.full_name, meta.id
+    except ValidationError:
+        raise ValueError("Invalid GitHub repository or branch") from None
+    except _InvalidToken as exc:
+        raise httpx2.HTTPError(str(exc)) from None
+    except httpx2.HTTPStatusError as exc:
+        response = exc.response
+        status = response.status_code
+        if status == 403 and (
+            response.headers.get("x-ratelimit-remaining") == "0"
+            or "retry-after" in response.headers
+        ):
+            raise
+        if response.is_redirect or status in (400, 403, 404, 409, 410, 422, 451):
+            raise ValueError("Inaccessible GitHub repository or branch") from None
+        raise
+    except httpx2.RequestError as exc:
+        exc.request.headers.pop("Authorization", None)
+        raise
 
 
 async def _blob(client: httpx2.AsyncClient, url: str, entry: Entry, limit: int) -> File:
@@ -148,7 +258,11 @@ async def _blob(client: httpx2.AsyncClient, url: str, entry: Entry, limit: int) 
 
 
 async def _files(
-    client: httpx2.AsyncClient, pin: Pin, tree: _Tree, resume: Snapshot | None
+    client: httpx2.AsyncClient,
+    pin: Pin,
+    tree: _Tree,
+    rules: FileRules,
+    resume: Snapshot | None,
 ) -> tuple[File, ...]:
     if tree.sha != pin.tree or len({e.path for e in tree.tree}) != len(tree.tree):
         raise ValueError("Inconsistent Git tree")
@@ -163,6 +277,9 @@ async def _files(
     reads = 0
     # Read smaller files first, before spending remaining requests on oversized probes.
     for entry in sorted(entries.values(), key=lambda e: (e.size or 0, e.path)):
+        if not rules.selects(entry.path):
+            files.append(File(entry, None))
+            continue
         prior = previous.get(entry.path)
         if prior and not prior.deferred:
             files.append(prior)
@@ -192,40 +309,46 @@ async def _files(
 
 async def snapshot(
     name: str,
-    revision: str | Pin | DefaultBranch,
+    revision: str | Pin | BranchHead,
     *,
+    rules: FileRules | None = None,
     resume: Snapshot | None = None,
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> Snapshot:
     """Read one bounded batch. Only an explicit resume advances beyond the first."""
     if resume and revision != resume.pin:
         raise ValueError("Continuation requires the original pin")
+    if rules is None:
+        rules = resume.rules if resume else FileRules()
+    elif resume and rules != resume.rules:
+        raise ValueError("Continuation requires the original file rules")
     name = TypeAdapter(RepositoryName).validate_python(name)
     base = f"https://api.github.com/repos/{name}"
-    async with (
-        asyncio.timeout(60),
-        httpx2.AsyncClient(
-            transport=transport,
-            trust_env=False,
-            follow_redirects=False,
-            headers={"Accept-Encoding": "identity"},
-            timeout=10,
-        ) as client,
-    ):
-        meta = _Metadata.model_validate_json(await _get(client, base, 65536))
-        if meta.full_name.lower() != name.lower() or (
-            not isinstance(revision, str) and revision.repository_id != meta.id
-        ):
-            raise ValueError("Repository identity changed")
-        if isinstance(revision, DefaultBranch):
-            if not meta.default_branch:
-                raise ValueError("Missing default branch")
-            ref = f"heads/{meta.default_branch}"
+    async with asyncio.timeout(60), _client(transport) as client:
+        try:
+            meta = await _metadata(client, base, name)
+        except httpx2.HTTPStatusError as exc:
+            if not isinstance(revision, str) and (
+                exc.response.is_redirect
+                or exc.response.status_code in (401, 403, 404, 410)
+            ):
+                raise RepositoryUnavailable("Cannot verify public repository") from None
+            raise
+        if not isinstance(revision, str) and revision.repository_id != meta.id:
+            raise RepositoryUnavailable("Repository identity changed")
+        branch = None
+        if isinstance(revision, BranchHead):
+            if name != meta.full_name:
+                raise RepositoryUnavailable("Canonical repository name changed")
+            branch = _checked_branch(
+                meta.default_branch if revision.branch is None else revision.branch
+            )
+            ref = f"heads/{branch}"
         else:
             ref = revision.repository.commit if isinstance(revision, Pin) else revision
         if (
             not ref
-            or len(ref) > 255
+            or (branch is None and len(ref) > 255)
             or any(s in ("", ".", "..") for s in ref.split("/"))
         ):
             raise ValueError("Invalid revision")
@@ -244,5 +367,7 @@ async def snapshot(
         tree = _Tree.model_validate_json(
             await _get(client, f"{base}/git/trees/{pin.tree}?recursive=1", MAX_BYTES)
         )
-        files = await _files(client, pin, tree, resume)
-        return Snapshot(pin, files, resumed=resume is not None)
+        files = await _files(client, pin, tree, rules, resume)
+        return Snapshot(
+            pin, files, resumed=resume is not None, rules=rules, branch=branch
+        )

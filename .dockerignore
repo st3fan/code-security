@@ -3,6 +3,7 @@
 !uv.lock
 !backend/codesec/*.py
 !backend/codesec/models.json
+!backend/codesec/projects.json
 !examples/hosted.py
 !frontend/*.js
 !frontend/*.html

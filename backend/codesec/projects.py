@@ -1,7 +1,6 @@
 """Local approvals. A queue message cannot select arbitrary files or a provider URL."""
 
 import os
-from hashlib import sha256
 from typing import Literal, Self
 
 from pydantic import BaseModel, Field, NonNegativeInt, PositiveInt, model_validator
@@ -23,6 +22,7 @@ from codesec.domain import (
     ScanValue,
     supported_model,
 )
+from codesec.file_rules import FileRules
 from codesec.fixtures import REQUEST
 from codesec.inventory import inventory
 from codesec.reader import DEFAULT_LIMITS, lines, source_files
@@ -141,6 +141,8 @@ class HostedPlan(ScanValue):
     whole_repository_digest: str | None = Field(
         default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None
     )
+    rules: FileRules = Field(default=FileRules(), exclude_if=FileRules.empty)
+    filtered_count: NonNegativeInt = Field(default=0, exclude_if=lambda n: n == 0)
     budget: ReviewBudget
 
     @property
@@ -172,6 +174,11 @@ class HostedPlan(ScanValue):
 
     @model_validator(mode="after")
     def check_approval(self) -> Self:
+        if not self.rules.empty() or self.filtered_count:
+            if self.whole_repository_digest is None:
+                raise ValueError("File rules require a whole-repository approval")
+            if any(not self.rules.selects(e.path) for e in self.excerpts):
+                raise ValueError("Approved excerpt outside the file rules")
         if "read" in self.stages and self.whole_repository_digest is None:
             raise ValueError("Interactive reading requires a whole-repository approval")
         if "read" in self.stages and self.reading_turns < 2:
@@ -226,7 +233,9 @@ def whole_repository_plan(
         protocol=selection.protocol,
         target=target,
         excerpts=excerpts,
-        whole_repository_digest=sha256(files.model_dump_json().encode()).hexdigest(),
+        whole_repository_digest=files.digest,
+        rules=files.rules,
+        filtered_count=sum(item.disposition == "filtered" for item in files.files),
         budget=budget,
     )
 
@@ -284,6 +293,8 @@ async def execution(db: Database, ref: ScanRef) -> Execution | None:
     return Execution.model_validate(_payload(state)) if state else None
 
 
+# Original repository identities for legacy history and manual source approval.
+# Application settings live in MongoDB and cannot extend these permissions.
 CATALOG: dict[str, Pin] = {
     "hello-web": HELLO_WEB,
     "omlx-gateway": OMLX_GATEWAY,
@@ -292,10 +303,3 @@ CATALOG: dict[str, Pin] = {
     "webgoat": WEBGOAT,
     "juice-shop": JUICE_SHOP,
 }
-
-
-def projects() -> dict[str, str]:
-    return {
-        **{key: pin.repository.name for key, pin in CATALOG.items()},
-        **{key: plan.pin.repository.name for key, plan in HOSTED.items()},
-    }

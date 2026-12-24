@@ -16,11 +16,13 @@ Use `object` and narrow unknown values before use. Avoid `Any`, untyped dictiona
 
 ## Local application
 
-Run Code Security from a Git checkout. Keep the MVP project list and schedule definitions in Python. Start MongoDB and Temporal with [Docker Compose](docs/guide.md#local-development). Run the Python worker separately from the API so reviews can continue when the UI is offline.
+Run Code Security from a Git checkout. Store current project settings in MongoDB and keep schedule definitions in Python. Start MongoDB and Temporal with [Docker Compose](docs/guide.md#local-development). Run the Python worker separately from the API so reviews can continue when the UI is offline.
 
-Serve a read-only UI by default with FastAPI, Uvicorn and plain HTML, CSS and JavaScript. Bind to loopback only. Show projects, run history, progress, coverage gaps and observations with their evidence. Open each review at its executive summary. Link the recommendations, supporting chapters and checks even when the review has no findings. The MVP has no accounts, authentication, project administration or triage actions.
+Serve a read-only UI by default with FastAPI, Uvicorn and plain HTML, CSS and JavaScript. Bind to loopback only. Show projects, run history, progress, coverage gaps and observations with their evidence. Open each review at its executive summary. Link the recommendations, supporting chapters and checks even when the review has no findings. The MVP has no accounts, authentication or triage actions.
 
-Allow two same-origin development actions by explicit, independent opt-in: editing the model catalog and requesting one full review of an enabled project. DEBUG grants neither permission. Confirm remote processing and charges before submission. Resolve the latest default-branch commit at confirmation, then freeze the plan, including the provider, endpoint, protocol and exact model ID.
+Require independent, explicit opt-in for each same-origin development action: editing local project settings, editing the model catalog and requesting one full review of an enabled project. DEBUG grants none of these permissions. Confirm remote processing and charges before submission. Resolve the latest default-branch commit at confirmation, then freeze the plan, including the provider, endpoint, protocol and exact model ID.
+
+Seed an empty project catalog from [projects.json](backend/codesec/projects.json). Use a native BSON ObjectId for ownership and a permanent unique slug for links and operator permissions. Keep threat models local by default. Project edits cannot authorize new source, start a run or move earlier reviews.
 
 Store provider settings and static model IDs in MongoDB. Seed only an empty catalog at startup. Keep credentials in the worker. Catalog edits cannot authorize new credential destinations. For both discovery and inference the worker must verify the provider, HTTPS endpoint and token variable against trusted configuration and refuse redirects. Discovery sends no source code.
 

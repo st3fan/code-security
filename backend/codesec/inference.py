@@ -29,7 +29,7 @@ _ADAPTERS: dict[str, type[ProviderCall]] = {
 }
 
 
-def _stage_ids(inputs: ScanValue) -> list[str]:
+def stage_ids(inputs: ScanValue) -> list[str]:
     # Each draft refers to one set of IDs, as values or required object keys.
     if isinstance(inputs, Classified):
         inputs = inputs.observations
@@ -86,7 +86,7 @@ class HostedCall:
     ) -> None:
         plan = job.plan
         spans = context.log.spans
-        if context.expected.pin != plan.pin:
+        if context.expected.pin != plan.pin or context.inventory.rules != plan.rules:
             raise ValueError("Read outside the approved excerpts")
         self.view: View | None = None
         self.register: str | None = None
@@ -150,7 +150,7 @@ class HostedCall:
             ids = [e.id for e in self.view.evidence]
         else:
             data = outbound(inputs, self.source, register=self.register)
-            ids = _stage_ids(inputs)
+            ids = stage_ids(inputs)
         if self.correction:
             task += (
                 f" Previous proposal rejected: {self.correction.feedback}. "

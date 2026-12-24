@@ -8,7 +8,7 @@ The [MVP](../TECHNOLOGY.md#local-application) opens each review at its executive
 
 Start on Open findings. Use the [HTTP client](03-architecture-and-standalone-review.md#the-frontend-uses-only-http) for all four views. The project selector applies to Findings, [Needs Review](#needs-review) and Runs. Show the unfiltered pending count on the badge.
 
-**Screen example** · Orders shows four open findings. F-104 is High and marked stale. The partial-scan warning links to R-92. Selecting the row opens the finding detail.
+**Screen example** · Orders shows four open findings. F-104 is High and marked stale. The coverage warning links to R-92. Selecting the row opens the finding detail.
 
 ### Find an issue and return to the same row
 
@@ -34,13 +34,13 @@ Copy fix brief returns the finding ID, affected commits, goal, tests and stale-e
 
 In `/projects/orders/runs?run=R-92`, `run` selects a row. Fetch `GET /v1/runs/R-92` for [coverage and gaps](#reading-coverage-from-the-api). R-92 added one [queue item](#needs-review) and no findings.
 
-**Screen example** · R-92 · Partial · 3 of 4 units finished. Components 2/2, rechecks 0/1 and independent checks 1/1. U-3 needs demo/platform for F-104. Zero new findings and one new observation. R-91 remains the last complete scan. R-90 was skipped.
+**Screen example** · R-92 · Complete · 3 of 4 units finished. Components 2/2, rechecks 0/1 and independent checks 1/1. U-3 needs demo/platform for F-104. Zero new findings and one new observation. R-91 remains the full-coverage baseline. R-90 was skipped.
 
 | State | What the browser shows |
 | :---- | :---- |
 | **Queued or running** | Poll every five seconds while visible. Back off on errors. Show a dash before planning. Counts may grow while the scan runs. |
-| **Complete** | Show the final counts and scope. Only a comparable full scan advances the baseline. Reassessments have no coverage. |
-| **Partial or failed** | Identify unfinished units and show the reason for each. Distinguish unknown coverage from zero completed units. |
+| **Complete** | Show final counts, scope and the reason for each gap. Only a comparable full scan without gaps advances the baseline. Reassessments have no coverage. |
+| **Failed** | Show the failure reason and saved work. Distinguish unknown coverage from zero completed units. |
 | **Skipped** | Explain why no review was due. Keep the previous baseline. |
 
 Stop polling on a terminal result. The observation link filters the current queue by run. A later human decision leaves R-92 at three of four units.
@@ -157,11 +157,11 @@ Expect 202 with a run summary and a `Location` such as `/v1/runs/R-93`. Poll tha
 
 ### Interpret the run
 
-Run detail shows frozen `independentVerification`, pinned commits, `threatModelRevision` and [coverage](#reading-coverage-from-the-api). A partial scan cannot verify a fix. Administrative reassessments leave the full baseline unchanged.
+Run detail shows frozen `independentVerification`, pinned commits, `threatModelRevision` and [coverage](#reading-coverage-from-the-api). Incomplete coverage cannot verify a fix. Administrative reassessments leave the full baseline unchanged.
 
 ## Reading coverage from the API
 
-Read `GET /v1/runs/R-92` to explain the partial [run](#runs-and-coverage). Orders explicitly enabled the checker. The `coverage` object below counts one independent check.
+Read `GET /v1/runs/R-92` to explain the [coverage gap](#runs-and-coverage). Orders explicitly enabled the checker. The `coverage` object below counts one independent check.
 
 ```json
 {
@@ -191,7 +191,7 @@ Read `GET /v1/runs/R-92` to explain the partial [run](#runs-and-coverage). Order
 
 With verification off, keep `independentChecks` at 0/0. Coverage is null before planning, on planning failure, for skipped runs and for reassessments. Sum all three unit types. List one gap per unfinished unit at finalization.
 
-**Retry test** · Given 24 of 24 component reviews, 11 of 12 rechecks and 6 of 6 independent checks, the total is 41 of 42. Replaying a completed unit leaves it at 41. Finishing the missing recheck before finalization brings it to 42. If retries run out first, finalize as partial.
+**Retry test** · Given 24 of 24 component reviews, 11 of 12 rechecks and 6 of 6 independent checks, the total is 41 of 42. Replaying a completed unit leaves it at 41. Finishing the missing recheck before finalization brings it to 42. If retries run out first, keep the gap visible at 41 of 42 even if the review publishes successfully.
 
 ## Record a review decision
 

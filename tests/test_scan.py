@@ -78,7 +78,7 @@ def test_link_retries_conflicts_and_ownership(queued: Scan) -> None:
         link_document(transition(other, "running", STARTED), ref)
 
 
-@pytest.mark.parametrize("outcome", ["complete", "partial", "failed", "skipped"])
+@pytest.mark.parametrize("outcome", ["complete", "failed", "skipped"])
 def test_terminal_scans_preserve_links_and_reject_changes(
     queued: Scan, outcome: Outcome
 ) -> None:
@@ -103,8 +103,8 @@ def test_interruption_uses_committed_links(queued: Scan) -> None:
     running = transition(queued, "running", STARTED)
     assert interrupt(running, FINISHED).state == "failed"
     saved = register(queued.run_id, "D-1", ()).ref
-    partial = interrupt(link_document(running, saved), FINISHED)
-    assert partial.state == "partial" and partial.documents == (saved,)
+    failed = interrupt(link_document(running, saved), FINISHED)
+    assert failed.state == "failed" and failed.documents == (saved,)
 
 
 def test_scan_must_start_before_producing_output(queued: Scan) -> None:

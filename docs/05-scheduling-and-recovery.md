@@ -48,7 +48,7 @@ The Toronto worker stops after Friday's review and restarts at 09:00 on Monday, 
 
 On schedule or scope change, pause or resume, replace the schedule revision and deadline atomically. Mark superseded queued scheduled runs `skipped` and clear only their matching outstanding IDs. Preserve active and manual runs. A name or verification edit leaves deadlines intact.
 
-Set `nextScheduledFull` on creation, resume or scope change. Consume it only when the first matching scheduled review starts. Recheck scope at first claim and upgrade to full if needed. Set `fullDue` after a partial or failed full scan for the current scope. Clear it only on a comparable full success. A manual success leaves `nextScheduledFull` intact.
+Set `nextScheduledFull` on creation, resume or scope change. Consume it only when the first matching scheduled review starts. Recheck scope at first claim and upgrade to full if needed. Set `fullDue` after a failed full scan or one with coverage gaps for the current scope. Clear it only on a comparable success with full coverage. A manual success leaves `nextScheduledFull` intact.
 
 ## Which run is allowed to write?
 
@@ -76,9 +76,9 @@ Keep orchestration deterministic. Use [durable agent execution](06-agent-led-sec
 | Outcome | Public behaviour |
 | :---- | :---- |
 | `queued` or `running` | Keep one run ID. Unknown counts are null. Once started, stay `running` during retries and include retry timing in `message`. |
-| `complete` | The backend verified [all required work](06-agent-led-security-review.md#how-the-backend-determines-completion). Zero observations is valid. Only a comparable full success advances `lastCompleteScan`. |
-| `partial` | Some required units finished. Identify each gap. Never infer a fix from missing work. |
-| `failed` or `skipped` | Fail if planning fails or no required unit finishes. Skip only when nothing is due, including superseded scheduled work. Keep the baseline. |
+| `complete` | The review finished its required stages and published a usable, validated report. Zero observations is valid. Show [coverage gaps](06-agent-led-security-review.md#how-the-backend-determines-completion) separately. Only a comparable success with full coverage advances `lastCompleteScan`. |
+| `failed` | The scan started but stopped before publication, failed validation or produced no usable assessment. Preserve saved work and the reason. |
+| `skipped` | The scan never started, for example because a newer request superseded it. Keep the baseline. |
 
 ## Recovery tests
 
