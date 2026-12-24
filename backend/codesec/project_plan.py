@@ -23,8 +23,15 @@ from codesec.domain import (
     supported_model,
 )
 from codesec.inventory import Inventory, inventory
+from codesec.pricing import rate_label
 from codesec.project_catalog import ProjectRepository, SavedProject, Slug
-from codesec.projects import CombinedPlan, Job, ProjectJob, whole_repository_plan
+from codesec.projects import (
+    CombinedPlan,
+    CweModel,
+    Job,
+    ProjectJob,
+    whole_repository_plan,
+)
 from codesec.review_contract import EngineRoute
 from codesec.snapshot import BranchHead, Pin, RepositoryUnavailable, Snapshot, snapshot
 from codesec.storage import _VERSION, Database, _payload
@@ -87,6 +94,10 @@ class RepositoryPlan(ScanValue):
 
 class ProjectPlan(ScanValue):
     cwe_version: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    cwe_model: CweModel | None = Field(default=None, exclude_if=lambda v: v is None)
+    quoted_rates: dict[Literal["review", "cwe"], str] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     project_id: InstanceOf[ObjectId]
     project: Slug
     project_revision: PositiveInt
@@ -105,6 +116,16 @@ class ProjectPlan(ScanValue):
 
     @model_validator(mode="after")
     def check_scope(self) -> Self:
+        if (
+            self.cwe_model
+            and self.cwe_model.provider_id == self.provider_id
+            and (
+                self.cwe_model.provider_revision != self.provider_revision
+                or self.cwe_model.target != self.target
+                or self.cwe_model.selection.provider != self.selection.provider
+            )
+        ):
+            raise ValueError("Inconsistent destinations for the same provider")
         if self.approved_threat_digest and not self.threat_ref:
             raise ValueError("Missing approved threat model reference")
         ids = [r.source.repository_id for r in self.repositories]
@@ -134,6 +155,7 @@ class ProjectPlan(ScanValue):
         return ProjectJob(
             plan=CombinedPlan(
                 cwe_version=self.cwe_version,
+                cwe_model=self.cwe_model,
                 request=request,
                 engine=self.engine,
                 selection=self.selection,
@@ -149,6 +171,7 @@ class ProjectPlan(ScanValue):
             not repo.problem
             and self.project == job.project
             and self.cwe_version == job.plan.cwe_version
+            and self.cwe_model == job.plan.cwe_model
             and self.engine == job.plan.engine
             and self.severity_scale == job.plan.severity_scale
             and self.selection == job.plan.selection
@@ -199,6 +222,7 @@ async def prepare(
     *,
     share_threat: bool = False,
     cwe_version: str | None = None,
+    cwe_model: CweModel | None = None,
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> Prepared:
     """Check the entire trusted scope before the first read, including context."""
@@ -266,10 +290,18 @@ async def prepare(
                     selection=selection,
                     target=provider.target,
                     cwe_version=cwe_version,
+                    cwe_model=cwe_model,
                 ),
             )
     plan = ProjectPlan(
         cwe_version=cwe_version,
+        cwe_model=cwe_model,
+        quoted_rates={
+            "review": rate_label(selection),
+            "cwe": rate_label(cwe_model.selection),
+        }
+        if cwe_model
+        else None,
         project_id=project.id,
         project=project.slug,
         project_revision=project.revision,

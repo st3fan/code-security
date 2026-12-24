@@ -22,7 +22,16 @@ from temporalio.worker import Replayer
 from codesec import catalog, cwe_catalog, project_catalog
 from codesec.api import Review, app, database
 from codesec.discovery import manual_queue
-from codesec.domain import OPENAI_SOL, Repository, Scan, ScanRef, ScanRequest
+from codesec.domain import (
+    DEEPSEEK_FLASH,
+    DEEPSEEK_PRO,
+    OPENAI_SOL,
+    TRUSTED_TARGETS,
+    Repository,
+    Scan,
+    ScanRef,
+    ScanRequest,
+)
 from codesec.file_rules import FileRules
 from codesec.hosted import HostedSteps
 from codesec.hosted_workflow import HostedScan, MapCwe
@@ -34,6 +43,7 @@ from codesec.projects import (
     HOSTED,
     STAGES,
     Budget,
+    CweModel,
     Excerpt,
     HostedPlan,
     Job,
@@ -186,7 +196,8 @@ class Double:
         text = args if isinstance(args, str) else json.dumps(args)
         if request.url.host == "api.openai.com":
             return self.responses_api(text)
-        name = json.loads(request.content)["tools"][0]["function"]["name"]
+        payload = json.loads(request.content)
+        name = payload["tools"][0]["function"]["name"]
         call = {
             "id": "call_1",
             "type": "function",
@@ -216,7 +227,7 @@ class Double:
             json={
                 "id": "chatcmpl_test",
                 "object": "chat.completion",
-                "model": "other" if self.failure == "model" else PLAN.model,
+                "model": "other" if self.failure == "model" else payload["model"],
                 "created": 1797966000,
                 "choices": [choice, choice] if self.failure == "choices" else [choice],
                 "usage": {
@@ -1317,9 +1328,11 @@ async def queued_project(
     engine: ManualEngine,
     *,
     share: bool = False,
+    deepseek: bool = False,
+    cwe_revision: str | None = None,
 ) -> tuple[ScanRef, ProjectJob]:
     await catalog.initialize(db)
-    row = await db.providers.find_one({"name": "OpenAI"})
+    row = await db.providers.find_one({"name": "DeepSeek" if deepseek else "OpenAI"})
     assert row
     selected = catalog.saved(row)
     scope = tuple(
@@ -1354,10 +1367,15 @@ async def queued_project(
         engine,
         selected.id,
         selected.revision,
-        OPENAI_SOL.model,
+        DEEPSEEK_FLASH.model if deepseek else OPENAI_SOL.model,
         1,
         confirmed_scope=grant,
         threat_destination=selected.endpoint if share else None,
+        cwe_version=cwe_catalog.VERSION if cwe_revision else None,
+        cwe_revision=cwe_revision,
+        cwe_destination=TRUSTED_TARGETS["deepseek"].endpoint
+        if cwe_revision and not deepseek
+        else None,
     )
     return ref, (await load_plan(db, ref)).combined_job()
 
@@ -1800,9 +1818,15 @@ async def test_pinned_assumptions_survive_worker_replacement(
     assert len(await load_report(db, ref)) == 15
 
 
-@pytest.mark.parametrize("share", [False, True])
+@pytest.mark.parametrize(
+    "share,dedicated", [(False, False), (True, False), (True, True)]
+)
 async def test_project_confirmation_through_temporal(
-    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, share: bool
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    share: bool,
+    dedicated: bool,
 ) -> None:
     await catalog.initialize(db)
     selected = await db.providers.find_one({"name": "OpenAI"})
@@ -1894,6 +1918,26 @@ async def test_project_confirmation_through_temporal(
         if share:
             body.update(consent)
             body["cweVersion"] = manual["cweVersion"]
+            if dedicated:
+                monkeypatch.setenv("CODESEC_EDIT_MODELS", "1")
+                mapper = next(
+                    p
+                    for p in (await http.get("/v1/providers")).json()["providers"]
+                    if p["name"] == "DeepSeek"
+                )
+                saved = await http.put(
+                    "/v1/providers/cwe/selection",
+                    headers={"If-Match": '"initial"'},
+                    json={
+                        "choice": {
+                            "providerId": mapper["id"],
+                            "providerRevision": mapper["revision"],
+                            "model": DEEPSEEK_FLASH.model,
+                        }
+                    },
+                )
+                body["cweRevision"] = saved.json()["revision"]
+                body["cweDestination"] = mapper["endpoint"]
             provider.outputs.insert(2, {"links": [link]})
             provider.outputs.insert(
                 -1,
@@ -1975,6 +2019,15 @@ async def test_project_confirmation_through_temporal(
         if share:
             assert index["items"][0]["cwe"]["status"] == "not-applicable"
             assert review["usage"]["stages"]["cwe"]["reportedAttempts"] == 1
+            if dedicated:
+                assert review["execution"]["job"]["plan"]["cweModel"][
+                    "selection"
+                ] == list(DEEPSEEK_FLASH)
+                assert provider.requests[-2].url.host == "api.deepseek.com"
+                assert provider.requests[-1].url.host == "api.openai.com"
+                await Replayer(
+                    workflows=[HostedScan, MapCwe], data_converter=client.data_converter
+                ).replay_workflow(await handle.fetch_history())
         else:
             assert "cwe" not in index["items"][0]
         assert review["threatContext"] == {
@@ -4079,6 +4132,150 @@ async def test_development_does_not_resend_an_unconfirmed_request(
     with pytest.raises(ProviderFailure, match="no checkpoint"):
         await provider.steps(db).run(REF, DEV)
     assert len(provider.requests) == 1
+
+
+async def test_dedicated_cwe_requires_manual_development_approval(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    choice = CweModel(
+        preference_revision="pref",
+        provider_id="classifier",
+        provider_revision="rev",
+        selection=OPENAI_SOL,
+        target=TRUSTED_TARGETS["openai"],
+    )
+    with pytest.raises(ProviderFailure, match="Unapproved CWE"):
+        CweModel.model_validate(
+            {
+                **choice.model_dump(),
+                "selection": OPENAI_SOL._replace(protocol="responses"),
+            }
+        ).check_target()
+    plan = whole_repository_plan(
+        Snapshot(PIN, FILES),
+        "development",
+        selection=DEEPSEEK_FLASH,
+        target=TRUSTED_TARGETS["deepseek"],
+        cwe_version=cwe_catalog.VERSION,
+        cwe_model=choice,
+    )
+    for change in ({"budget": BUDGET}, {"target": None}, {"cweVersion": None}):
+        with pytest.raises(ValueError, match="manual development"):
+            HostedPlan.model_validate(plan.model_dump() | change)
+    monkeypatch.setitem(HOSTED, JOB.project, plan)
+    with pytest.raises(ValueError, match="approval"):
+        await provider.steps(db).run_stage(
+            REF, Job(project=JOB.project, plan=plan), "assess"
+        )
+    assert not provider.requests
+
+
+@pytest.mark.parametrize(
+    "case", ["same", "cross", "missing-key", "wrong-model", "revoked", "changed"]
+)
+async def test_dedicated_cwe_isolated_and_pinned_on_resume(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    await catalog.initialize(db)
+    row = await db.providers.find_one({"name": "DeepSeek"})
+    assert row
+    classifier = catalog.saved(row)
+    preference = await catalog.save_cwe(
+        db,
+        catalog.CweSettings(
+            choice=catalog.CweChoice(
+                provider_id=classifier.id,
+                provider_revision=classifier.revision,
+                model=DEEPSEEK_PRO.model,
+            )
+        ),
+        "initial",
+    )
+    same = case == "same"
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "fixed-v4",
+        share=True,
+        deepseek=same,
+        cwe_revision=preference.revision,
+    )
+    assert job.plan.cwe_model and job.plan.cwe_model.selection == DEEPSEEK_PRO
+    provider.outputs.insert(2, {"links": []})
+    steps = project_steps(db, provider)
+    for stage in STAGES[:-1]:
+        await steps.run_stage(ref, job, stage)
+    assert b"Private threat text" in provider.requests[2].content
+    if case == "missing-key":
+        monkeypatch.delenv("LLM_API_KEY_DEEPSEEK")
+    elif case == "revoked":
+        monkeypatch.delitem(TRUSTED_TARGETS, "deepseek")
+    elif case == "changed":
+        monkeypatch.setitem(TRUSTED_TARGETS, "deepseek", TRUSTED_TARGETS["openai"])
+    else:
+        provider.outputs.insert(
+            -1,
+            {
+                "status": "search",
+                "id": None,
+                "query": "CWE-862",
+                "rationale": "Compare checks.",
+            },
+        )
+    if case == "wrong-model":
+        provider.failure = "model"
+    success = case in ("same", "cross")
+    assert await steps.cwe_turn(ref, "OBS-001", False) == success
+    provider.failure = None
+    await catalog.save_cwe(db, catalog.CweSettings(choice=None), preference.revision)
+    if success:
+        with monkeypatch.context() as revoked:
+            revoked.delenv("CODESEC_MANUAL_PROJECTS")
+            assert not await steps.cwe_turn(ref, "OBS-001", True)
+            assert len(provider.requests) == 6
+        provider.outputs.insert(
+            -1,
+            {
+                "status": "not-applicable",
+                "id": None,
+                "query": None,
+                "rationale": "Checklist gap only.",
+            },
+        )
+    # Resume from the saved search (or unavailable result), not current settings.
+    await project_steps(db, provider).run(ref, job)
+    docs = await load_report(db, ref)
+    index = next(doc.content for doc in docs if isinstance(doc.content, Index))
+    result = index.items[0].cwe
+    assert result and result.status == ("not-applicable" if success else "unavailable")
+    assert len(provider.requests) == len(provider.outputs)
+    for i, request in enumerate(provider.requests):
+        mapping = 5 <= i < len(provider.requests) - 1
+        model = DEEPSEEK_PRO if mapping else job.plan.selection
+        assert json.loads(request.content)["model"] == model.model
+        assert str(request.url).startswith(
+            TRUSTED_TARGETS[model.provider].endpoint + "/"
+        )
+        key = SECRET if mapping or same else SOL_SECRET
+        assert request.headers["authorization"] == f"Bearer {key}"
+        if mapping:
+            assert b"Private threat text" not in request.content
+            assert b"Extra documentation" not in request.content
+            assert b"assumptions" not in request.content
+    state = await execution(db, ref)
+    assert state and state.job == job
+    if case in ("revoked", "changed"):
+        assert "cwe" not in summarize(state).stages
+        assert len(provider.requests) == 6
+        return
+    assert summarize(state).stages["cwe"].cost.attempts == (2 if success else 1)
+    if success:
+        for attempt in state.attempts:
+            assert attempt.usage and attempt.usage.estimate
+            expected = (
+                442_002 if attempt.stage == "cwe" else 118_863 if same else 1_858_500
+            )
+            assert attempt.usage.estimate.nanodollars == expected
 
 
 @pytest.mark.parametrize("number", [862, 863])

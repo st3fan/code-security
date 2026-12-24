@@ -75,7 +75,10 @@ dialog h2 { font-size: 21px; margin-bottom: 18px; }
 dialog dl { grid-template-columns: 90px 1fr; }
 dialog .row { justify-content: end; margin-top: 22px; gap: 10px; }
 dialog fieldset { border: 0; min-width: 0; padding: 0; margin: 20px 0 0; }
-#confirm-run { width: min(560px, 100% - 32px); }
+#confirm-run { width: min(640px, 100% - 32px); }
+#run-cwe { margin-top: 18px; }
+#run-cwe h3, .classification .spread { margin-bottom: 8px; }
+.classification .spread { flex-wrap: wrap; }
 #run-details .repo-summary { margin: 10px 0; }
 #run-details .chip { font-size: 12px; letter-spacing: normal; }
 .permission { user-select: all; overflow-wrap: anywhere; }
@@ -93,15 +96,15 @@ dialog select, .editor-fields input, .cwe-editor input[type=search] {
 .editor-fields + .model-status, #run-picker > :not(:first-child, :empty), .discovery { margin-top: 12px; }
 #run-picker > .button { margin-top: 8px; }
 #run-engine legend { padding: 0; font-weight: 550; }
-#run-engine label, #run-threat label {
+:is(#run-engine, #run-threat, #run-cwe) label {
   display: flex; align-items: start; gap: 10px; padding: 11px 12px; margin-top: 8px;
   border: 1px solid var(--line); border-radius: 9px; cursor: pointer; font-weight: 600;
 }
 #run-threat { margin-top: 16px; }
-#run-engine:enabled label:hover, #run-threat label:hover { border-color: #b4afff; }
-:is(#run-engine, #run-threat) label:has(:checked) { border-color: var(--purple); background: #f6f6ff; }
-:is(#run-engine, #run-threat) input { margin: 3px 0 0; width: 16px; height: 16px; flex: none; accent-color: var(--purple); cursor: inherit; }
-:is(#run-engine, #run-threat) small { display: block; color: var(--muted); font-size: 13px; font-weight: 400; }
+:is(#run-engine:enabled, #run-threat, #run-cwe) label:hover { border-color: #b4afff; }
+:is(#run-engine, #run-threat, #run-cwe) label:has(:checked) { border-color: var(--purple); background: #f6f6ff; }
+:is(#run-engine, #run-threat, #run-cwe) input { margin: 3px 0 0; width: 16px; height: 16px; flex: none; accent-color: var(--purple); cursor: inherit; }
+:is(#run-engine, #run-threat, #run-cwe) small { display: block; color: var(--muted); font-size: 13px; font-weight: 400; }
 #run-engine:disabled label { cursor: default; }
 #run-engine:disabled label:not(:has(:checked)) { opacity: .65; }
 .notice { display: flex; gap: 10px; padding: 12px; margin-top: 20px; color: #784200; background: #fff6e1; border-radius: 9px; font-size: 13px; }

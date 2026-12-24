@@ -86,6 +86,7 @@ async def read_approved(
                 target=plan.target,
                 severity_scale=plan.severity_scale,
                 cwe_version=plan.cwe_version,
+                cwe_model=plan.cwe_model,
             )
             != plan
         ):
@@ -172,7 +173,11 @@ class HostedSteps:
             raise ValueError("Duplicate engine pin")
 
     async def _approved(self, ref: ScanRef, job: Job | ProjectJob) -> bool:
-        if isinstance(job, Job) and HOSTED.get(job.project) == job.plan:
+        if (
+            isinstance(job, Job)
+            and job.plan.cwe_model is None
+            and HOSTED.get(job.project) == job.plan
+        ):
             return True
         return await approved(self.db, ref, job)
 
@@ -555,8 +560,12 @@ class HostedSteps:
             source=assessment.source, entries=assessment.register_entries
         ):
             return False
-        plan.check_selection()
-        adapter = provider_for(job, self.provider)
+        try:
+            plan.check_selection()
+            adapter = provider_for(job, self.provider, cwe=True)
+        except ProviderFailure:
+            # Publication marks missing classifications unavailable.
+            return False
         key = {
             "_id": ref.run_id,
             "completed": current.completed,

@@ -4,6 +4,33 @@
 
 The [MVP](../TECHNOLOGY.md#local-application) opens each review at its executive summary. FastAPI serves progress, coverage, evidence and [published documents](04-data-model.md#publishing-a-review) from MongoDB. No Temporal connection or report directory is needed to read them. The inbox and write operations below belong to full v1.
 
+## Choose a model for CWE classification
+
+The [CWE classification setting](guide.md#choose-a-cwe-classifier) applies to future manual reviews across projects. **Use review model** is the default and reset option. A dedicated model changes only the mapper, including its optional second call. It never changes the review model or reclassifies a saved report.
+
+Use the existing catalog picker. Show the provider, endpoint and exact model ID. Only readers with model editing enabled can save or reset this preference. Save against the displayed preference and provider revisions. If another editor changes either, reload before saving. Saving a preference neither runs inference nor grants permission to send evidence anywhere.
+
+### Confirm where evidence goes
+
+Show both model selections together before queueing a review. Explain that each distinct observation adds up to two calls, including the optional refinement. The classifier receives the observation, its cited excerpts and source locations, local candidate definitions and any refinement query. It does not receive the review conversation or threat document. Observation text can still reveal project context.
+
+| Selection at confirmation | What the reader should do |
+| :---- | :---- |
+| Use review model | Show the inherited target and call allowance. Preserve existing behaviour. |
+| Another model on the same trusted provider and endpoint | Show both model IDs and prices separately. Do not imply the review model's price applies to both. |
+| A different provider or endpoint | Require a separate unchecked consent naming the destination and data. Switching either target clears consent. Approval to share a threat document with the reviewer never covers the classifier. |
+| Removed, untrusted or stale selection | Block submission. Explain which choice needs refreshing or resetting. Never silently switch to the review model. |
+
+For example, a local review with a hosted classifier must say **“Send each observation and its cited evidence to [provider, endpoint] for CWE classification using [model ID]”** before submission. Declining leaves the run unqueued. The operator can select **Use review model** in Models to keep both stages local.
+
+### Keep confirmed runs reproducible
+
+Recheck both catalog selections and the preference revision when accepting the run. Include both targets and consent in the request identity. A retry of the accepted request returns the same run. Changed inputs require a new confirmation. Freeze the provider, endpoint, protocol, model ID, revisions and displayed rates for each stage. Never store credential values in the plan.
+
+On resume, use the frozen selections, subject to the worker's current destination and credential checks. Keep historical plans without a separate selection on their original model. If the classifier becomes unavailable after acceptance, retain the review and mark the affected mappings unavailable. Never redirect a request to another model.
+
+Attribute requests, tokens and estimated costs to the model that handled each attempt. Keep each estimate with its rate revision. Capped plans reject dedicated models because their budget covers only one price schedule. Use the [classification pilot](10-operations-and-evaluation.md#how-often-does-the-mapper-choose-the-right-cwe) to compare candidates separately from review quality.
+
 ## Findings inbox
 
 Start on Open findings. Use the [HTTP client](03-architecture-and-standalone-review.md#the-frontend-uses-only-http) for all four views. The project selector applies to Findings, [Needs Review](#needs-review) and Runs. Show the unfiltered pending count on the badge.

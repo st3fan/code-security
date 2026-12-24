@@ -13,10 +13,10 @@ from pymongo.errors import DuplicateKeyError
 
 from codesec import catalog, cwe_catalog, project_catalog
 from codesec.discovery import discover
-from codesec.domain import Scan, ScanRef, supported_model
+from codesec.domain import ModelSelection, Scan, ScanRef, supported_model
 from codesec.project_catalog import ProjectRepository
 from codesec.project_plan import ProjectChanged, load_plan, prepare, save_plan
-from codesec.projects import CATALOG, Job, ProjectJob, ProviderFailure
+from codesec.projects import CATALOG, CweModel, Job, ProjectJob, ProviderFailure
 from codesec.reading import AGENT_ENGINE
 from codesec.stages import FIXED_ENGINE
 from codesec.storage import Database, Record, _scan_record
@@ -76,6 +76,28 @@ def sharing_allowed(scope: str) -> bool:
     }
 
 
+async def checked_model(
+    db: Database, provider: catalog.SavedProvider, model: str
+) -> ModelSelection:
+    if provider.problem:
+        raise ProviderFailure(provider.problem)
+    selection = supported_model(provider.name.lower(), model)
+    if not selection:
+        raise catalog.CatalogChanged
+    models = (
+        provider.models if provider.source == "static" else await discover(db, provider)
+    )
+    if not any(entry.id == model for entry in models):
+        raise catalog.CatalogChanged
+    return selection
+
+
+def separate_destination(provider_id: str, classifier: CweModel | None) -> str | None:
+    if classifier and classifier.provider_id != provider_id:
+        return classifier.target.endpoint
+    return None
+
+
 async def approved(db: Database, ref: ScanRef, job: Job | ProjectJob) -> bool:
     grants = manual_projects().get(job.project)
     if not grants:
@@ -120,6 +142,12 @@ async def approved(db: Database, ref: ScanRef, job: Job | ProjectJob) -> bool:
         and frozen.engine.pin.id == record["engine"]
         and frozen.selection.model == record["model"]
         and frozen.cwe_version == record.get("cweVersion")
+        and (
+            not frozen.cwe_model
+            or frozen.cwe_model.preference_revision == record.get("cweRevision")
+        )
+        and separate_destination(frozen.provider_id, frozen.cwe_model)
+        == record.get("cweDestination")
         and record.get("threatDestination")
         == (frozen.target.endpoint if frozen.approved_threat_digest else None)
         and record.get("confirmedScope", job.project) == scope
@@ -144,6 +172,8 @@ async def enqueue(
     *,
     confirmed_scope: str | None = None,
     cwe_version: str | None = None,
+    cwe_revision: str | None = None,
+    cwe_destination: str | None = None,
     threat_destination: str | None = None,
 ) -> ScanRef:
     """Concurrent confirmations share one run, including after a lost response."""
@@ -154,6 +184,8 @@ async def enqueue(
         "revision": revision,
         "model": model,
         "cweVersion": cwe_version,
+        "cweRevision": cwe_revision,
+        "cweDestination": cwe_destination,
         "threatDestination": threat_destination,
     }
 
@@ -187,8 +219,6 @@ async def enqueue(
         raise ProjectChanged
 
     provider = await catalog.current(db, provider_id, revision)
-    if provider.problem:
-        raise ProviderFailure(provider.problem)
     if threat_destination is not None and (
         not settings.threat_model
         or confirmed_scope is None
@@ -196,12 +226,28 @@ async def enqueue(
         or threat_destination != provider.endpoint
     ):
         raise ProjectChanged
-    if not supported_model(provider.name.lower(), model):
+    await checked_model(db, provider, model)
+    classifier = None
+    preference = None
+    if cwe_version is not None:
+        preference = await catalog.cwe_preference(db)
+        # Readers predating model settings only confirmed the initial inherited model.
+        if preference.revision != (cwe_revision or "initial"):
+            raise catalog.CatalogChanged
+        if selected := preference.choice:
+            target = await catalog.current(
+                db, selected.provider_id, selected.provider_revision
+            )
+            classifier = CweModel(
+                preference_revision=preference.revision,
+                provider_id=target.id,
+                provider_revision=target.revision,
+                selection=await checked_model(db, target, selected.model),
+                target=target.target,
+            )
+    elif cwe_revision is not None:
         raise catalog.CatalogChanged
-    models = (
-        provider.models if provider.source == "static" else await discover(db, provider)
-    )
-    if not any(entry.id == model for entry in models):
+    if cwe_destination != separate_destination(provider.id, classifier):
         raise catalog.CatalogChanged
 
     slot = {"_id": settings.id}
@@ -230,6 +276,7 @@ async def enqueue(
                 model,
                 share_threat=threat_destination is not None,
                 cwe_version=cwe_version,
+                cwe_model=classifier,
             )
         except ValueError:
             raise PreparationError from None
@@ -272,6 +319,14 @@ async def enqueue(
             raise ProjectChanged
         if not await db.providers.find_one(
             {"_id": provider_id, "revision": revision}, {"_id": 1}, session=session
+        ):
+            raise catalog.CatalogChanged
+        if preference and await catalog.cwe_preference(db, session) != preference:
+            raise catalog.CatalogChanged
+        if classifier and not await db.providers.find_one(
+            {"_id": classifier.provider_id, "revision": classifier.provider_revision},
+            {"_id": 1},
+            session=session,
         ):
             raise catalog.CatalogChanged
         current = await db.manual_queue.find_one(slot, projection, session=session)

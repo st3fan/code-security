@@ -15,18 +15,34 @@ from httpx2 import ASGITransport, AsyncClient
 from pydantic import TypeAdapter
 from pymongo.errors import DuplicateKeyError
 
-from codesec import catalog, cwe_catalog, project_catalog, snapshot
+from codesec import (
+    catalog,
+    cwe_catalog,
+    manual,
+    project_catalog,
+    project_plan,
+    snapshot,
+)
 from codesec.api import Review, app, database
 from codesec.cwe_result import CweResult
 from codesec.domain import Repository, Scan, ScanConfig, ScanRef, ScanRequest
 from codesec.fixtures import REQUEST
 from codesec.project_catalog import Project, ProjectRepository
-from codesec.projects import CATALOG, EERO_MCP, HELLO_WEB, JUICE_SHOP, SOLOID, WEBGOAT
+from codesec.projects import (
+    CATALOG,
+    EERO_MCP,
+    HELLO_WEB,
+    JUICE_SHOP,
+    SOLOID,
+    WEBGOAT,
+    Job,
+)
 from codesec.publication import load_report, publish_review, run_direct, save_assessment
 from codesec.report import Progress
 from codesec.scripted import MODELS, source_for
 from codesec.stages import assess, propose
 from codesec.storage import Database, create_scan, load_scan, transition_scan
+from examples.inventory import regular
 
 pytestmark = pytest.mark.asyncio
 START = datetime(2026, 12, 20, tzinfo=UTC)
@@ -490,6 +506,213 @@ async def test_provider_crud(
     match["If-Match"] = f'"{updated.json()["revision"]}"'
     assert (await client.delete(url, headers=match)).status_code == 204
     assert await db.providers.count_documents({}) == 4
+
+
+async def test_cwe_preference_permissions_and_revisions(
+    db: Database, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await catalog.initialize(db)
+    path = "/v1/providers/cwe/selection"
+    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "hello-web")
+    monkeypatch.setenv("CODESEC_EDIT_CWE", "1")
+    monkeypatch.delenv("CODESEC_EDIT_MODELS", raising=False)
+    info = (await client.get("/v1/providers")).json()
+    assert info["cwePreference"] == {
+        "revision": "initial",
+        "choice": None,
+        "problem": None,
+    }
+    provider = next(p for p in info["providers"] if p["name"] == "DeepSeek")
+    assert "$0.15 uncached input / $0.6 output" in provider["rates"]["deepseek-flash"]
+    choice = {
+        "providerId": provider["id"],
+        "providerRevision": provider["revision"],
+        "model": "deepseek-flash",
+    }
+    headers = ORIGIN | {"If-Match": '"initial"'}
+    body = {"choice": choice}
+    assert (await client.put(path, headers=headers, json=body)).status_code == 405
+    monkeypatch.setenv("CODESEC_EDIT_MODELS", "1")
+    assert (
+        await client.put(path, headers={"If-Match": '"initial"'}, json=body)
+    ).status_code == 403
+    for invalid, status in (
+        ({"endpoint": "https://other.test"}, 422),
+        ({"providerRevision": "stale"}, 412),
+        ({"model": "unknown"}, 412),
+    ):
+        assert (
+            await client.put(path, headers=headers, json={"choice": choice | invalid})
+        ).status_code == status
+    writes = await asyncio.gather(
+        *(client.put(path, headers=headers, json=body) for _ in range(2))
+    )
+    assert sorted(r.status_code for r in writes) == [200, 412]
+    saved = next(r.json() for r in writes if r.status_code == 200)
+    assert saved["choice"] == choice and not saved["problem"]
+    await db.providers.delete_one({"_id": provider["id"]})
+    assert (await client.get("/v1/providers")).json()["cwePreference"]["problem"]
+    assert (
+        await client.put(path, headers=headers, json={"choice": None})
+    ).status_code == 412
+    headers["If-Match"] = f'"{saved["revision"]}"'
+    reset = (await client.put(path, headers=headers, json={"choice": None})).json()
+    assert reset["choice"] is None and reset["revision"] not in (
+        "initial",
+        saved["revision"],
+    )
+    assert not await db.runs.find_one({})
+
+
+@pytest.mark.parametrize("cross_provider", [True, False])
+async def test_cwe_confirmation_and_frozen_consent(
+    db: Database,
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    cross_provider: bool,
+) -> None:
+    await catalog.initialize(db)
+    monkeypatch.setenv("CODESEC_EDIT_MODELS", "1")
+    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "hello-web")
+    tree = snapshot.Snapshot(
+        HELLO_WEB, (regular("readme.txt", b"synthetic"),), branch="main"
+    )
+    read = AsyncMock(return_value=tree)
+    monkeypatch.setattr(project_plan, "snapshot", read)
+    providers = {
+        p["name"]: p for p in (await client.get("/v1/providers")).json()["providers"]
+    }
+    reviewer = providers["OpenAI" if cross_provider else "DeepSeek"]
+    mapper = providers["DeepSeek"]
+    choice = {
+        "providerId": mapper["id"],
+        "providerRevision": mapper["revision"],
+        "model": "deepseek-v4-pro",
+    }
+    path = "/v1/providers/cwe/selection"
+    saved = await client.put(
+        path, headers=ORIGIN | {"If-Match": '"initial"'}, json={"choice": choice}
+    )
+    revision = saved.json()["revision"]
+    url = "/v1/projects/hello-web/runs"
+    headers = ORIGIN | {
+        "Idempotency-Key": str(uuid4()),
+        "If-Match": f'"{reviewer["revision"]}"',
+    }
+    body = {
+        "scope": "full",
+        "providerId": reviewer["id"],
+        "model": reviewer["models"][0]["id"],
+        "cweVersion": cwe_catalog.VERSION,
+        "cweRevision": revision,
+        "cweDestination": mapper["endpoint"] if cross_provider else None,
+    }
+    for invalid in (
+        {"cweDestination": None if cross_provider else mapper["endpoint"]},
+        {"cweDestination": "https://other.test"},
+        {"cweRevision": "initial"},
+        {"cweRevision": None},
+    ):
+        assert (
+            await client.post(url, headers=headers, json=body | invalid)
+        ).status_code == 412
+    read.assert_not_called()
+    accepted = await client.post(url, headers=headers, json=body)
+    assert accepted.status_code == 202, accepted.text
+    ref = ScanRef(run_id=accepted.json()["runId"])
+    plan = await project_plan.load_plan(db, ref)
+    row = await db.manual_queue.find_one({"runId": ref.run_id})
+    assert row
+    job = Job.model_validate(row["job"])
+    assert (
+        plan.cwe_model
+        and plan.cwe_model == job.plan.cwe_model == plan.combined_job().plan.cwe_model
+    )
+    assert (
+        plan.cwe_model.selection.model == choice["model"]
+        and plan.selection.model == body["model"]
+    )
+    assert plan.cwe_model.target.endpoint == mapper["endpoint"]
+    assert plan.quoted_rates == {
+        "review": reviewer["rates"][body["model"]],
+        "cwe": mapper["rates"][choice["model"]],
+    }
+    reset = await client.put(
+        path, headers=ORIGIN | {"If-Match": f'"{revision}"'}, json={"choice": None}
+    )
+    assert reset.status_code == 200
+    assert await manual.approved(db, ref, job)
+    assert (
+        await client.post(url, headers=headers, json=body)
+    ).json() == accepted.json()
+    assert (
+        await client.post(
+            url, headers=headers, json=body | {"cweRevision": reset.json()["revision"]}
+        )
+    ).status_code == 409
+    read.assert_awaited_once()
+    await db.manual_queue.update_one(
+        {"runId": ref.run_id}, {"$set": {"cweDestination": "https://other.test"}}
+    )
+    assert not await manual.approved(db, ref, job)
+
+
+async def test_classifier_rechecked_at_confirmation_and_after_source_reads(
+    db: Database, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await catalog.initialize(db)
+    monkeypatch.setenv("CODESEC_EDIT_MODELS", "1")
+    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "hello-web")
+    providers = {
+        p["name"]: p for p in (await client.get("/v1/providers")).json()["providers"]
+    }
+    reviewer, mapper = providers["OpenAI"], providers["Homelab"]
+    available = (catalog.Model(id="local-model"),)
+    discovery = AsyncMock(side_effect=[available, (), available])
+    monkeypatch.setattr(manual, "discover", discovery)
+    choice = {
+        "providerId": mapper["id"],
+        "providerRevision": mapper["revision"],
+        "model": "local-model",
+    }
+    saved = await client.put(
+        "/v1/providers/cwe/selection",
+        headers=ORIGIN | {"If-Match": '"initial"'},
+        json={"choice": choice},
+    )
+    revision = saved.json()["revision"]
+
+    async def reset_during_preparation(
+        *args: object, **kwargs: object
+    ) -> snapshot.Snapshot:
+        await catalog.save_cwe(db, catalog.CweSettings(choice=None), revision)
+        return snapshot.Snapshot(
+            HELLO_WEB, (regular("readme.txt", b"synthetic"),), branch="main"
+        )
+
+    monkeypatch.setattr(project_plan, "snapshot", reset_during_preparation)
+    for _ in range(2):
+        response = await client.post(
+            "/v1/projects/hello-web/runs",
+            headers=ORIGIN
+            | {
+                "Idempotency-Key": str(uuid4()),
+                "If-Match": f'"{reviewer["revision"]}"',
+            },
+            json={
+                "scope": "full",
+                "providerId": reviewer["id"],
+                "model": "gpt-6.2-sol",
+                "cweVersion": cwe_catalog.VERSION,
+                "cweRevision": revision,
+                "cweDestination": mapper["endpoint"],
+            },
+        )
+        assert response.status_code == 412
+    assert discovery.await_count == 3
+    assert (await catalog.cwe_preference(db)).choice is None
+    assert not await db.runs.find_one({})
+    assert not await db.manual_requests.find_one({})
 
 
 @pytest.mark.usefixtures("project_editor")

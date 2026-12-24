@@ -37,6 +37,7 @@ from codesec.manual import (
     EngineConflict,
     ManualEngine,
     PreparationError,
+    checked_model,
     enqueue,
     manual_projects,
     permission,
@@ -91,6 +92,8 @@ class ManualRun(ScanValue):
 class FullReview(ScanValue):
     scope: Literal["full"]
     cwe_version: str | None = None
+    cwe_revision: Identifier | None = None
+    cwe_destination: str | None = None
     engine: ManualEngine = "fixed-v4"
     provider_id: Identifier
     model: HostedModel
@@ -327,11 +330,12 @@ async def inconsistent(request: Request, error: ValueError) -> JSONResponse:
 
 @app.get("/v1/providers")
 async def providers(db: DB) -> Record:
-    entries = [catalog.saved(row).view() async for row in db.providers.find()]
+    entries = [catalog.saved(row) async for row in db.providers.find()]
     return {
         "editable": editable(),
         "discoveryEnabled": discovery_enabled(),
-        "providers": entries,
+        "providers": [entry.view() for entry in entries],
+        "cwePreference": (await catalog.cwe_preference(db)).view(entries),
     }
 
 
@@ -349,6 +353,23 @@ def revision(if_match: Annotated[str, Header()]) -> str:
 
 
 Revision = Annotated[str, Depends(revision)]
+
+
+@app.put("/v1/providers/cwe/selection")
+async def edit_cwe_selection(
+    body: catalog.CweSettings, db: DB, version: Revision
+) -> Record:
+    providers = []
+    if choice := body.choice:
+        provider = await catalog.current(
+            db, choice.provider_id, choice.provider_revision
+        )
+        try:
+            await checked_model(db, provider, choice.model)
+        except ProviderFailure as exc:
+            raise HTTPException(503, str(exc)) from None
+        providers.append(provider)
+    return (await catalog.save_cwe(db, body, version)).view(providers)
 
 
 @app.put("/v1/providers/{provider_id}")
@@ -571,6 +592,8 @@ async def new_run(
             body.project_revision,
             confirmed_scope=body.confirmed_scope,
             cwe_version=body.cwe_version,
+            cwe_revision=body.cwe_revision,
+            cwe_destination=body.cwe_destination,
             threat_destination=body.threat_destination,
         )
     except ProjectChanged:

@@ -1,6 +1,6 @@
 import { coverageGaps, cweLabel, cweMapping, el, evidenceList, evidenceReferences, inline, prose, repositoryProblems, scanStatus } from './content.js';
 import { renderHome } from './home.js';
-import { modelLabel, modelPicker, renderCatalog } from './models.js';
+import { classifier, modelLabel, modelPicker, rate, renderCatalog } from './models.js';
 import { editableMapping, effectiveCwe } from './cwe.js';
 import { renderProjects, repositoryList } from './projects.js';
 import { historyPath, parsePath, projectPath, runPath } from './routes.js';
@@ -214,12 +214,16 @@ function costLabel(scan, cost) {
   return active(scan) ? 'Cost so far' : 'Estimated cost';
 }
 
-function costCard(scan, usage) {
+function costCard(scan, usage, execution) {
   const { provider, model } = scan.request.config;
+  const cwe = execution?.job.plan.cweModel?.selection;
+  const review = `${provider} · ${model}`;
+  const mapping = cwe && `${cwe[0]} · ${cwe[1]}`;
   const totals = usage?.totals;
   const cost = totals?.cost;
   const status = costLabel(scan, cost);
-  const heading = el('div', 'row spread', title('Cost'), el('span', 'cost-note', `${provider} · ${model}`));
+  const heading = el('div', 'row spread', title('Cost'), el('span', 'cost-note',
+    cwe ? `Review: ${review} / CWE: ${mapping}` : review));
   if (!cost?.attempts) return card(heading, text(status === 'Simulated' ? 'Simulated scan.' :
     active(scan) ? 'Waiting for the first model request.' : 'No model usage recorded.'));
 
@@ -245,7 +249,8 @@ function costCard(scan, usage) {
     const count = group.cost.attempts;
     const partial = group.reportedAttempts < count;
     const subtotal = group.cost.pricedAttempts > 0 && group.cost.pricedAttempts < count;
-    return el('tr', '', el('th', '', label(stage), count > 1 ? el('small', '', `${count} attempts`) : null),
+    return el('tr', '', el('th', '', label(stage), cwe ? el('small', '', stage === 'cwe' ? mapping : review) : null,
+      count > 1 ? el('small', '', `${count} attempts`) : null),
       el('td', '', tokens(group.inputTokens), partial && group.reportedAttempts ? el('small', '', 'Subtotal') : null),
       el('td', '', tokens(group.outputTokens), partial && group.reportedAttempts ? el('small', '', 'Subtotal') : null),
       el('td', '', price(group.cost), subtotal ? el('small', '', 'Subtotal') : null));
@@ -473,7 +478,7 @@ function renderReport({ report, scan, usage, engine, projectScope, threatContext
         const cited = new Set(chapters.flatMap(key => docs[key].evidenceIds));
         // The scope card already lists inventory gaps. Keep additional assessment gaps here.
         const inventory = new Set(source.coverage ? source.missing : []);
-        return [readingRejections(execution), threatCard(scan, threatContext, assumptions), scopeCard(projectScope, source.coverage, evidence, cited), costCard(scan, usage), card(
+        return [readingRejections(execution), threatCard(scan, threatContext, assumptions), scopeCard(projectScope, source.coverage, evidence, cited), costCard(scan, usage, execution), card(
           title(`Coverage: ${chapters.length - progress.unassessed.length} of ${chapters.length} chapters assessed`),
           progress.missing.filter(gap => !inventory.has(gap)).map(text),
           fields({ 'Next step': progress.nextStep }), chapters.map(key => el('div', 'check', chapterLink(key),
@@ -524,10 +529,12 @@ function confirmRun() {
   const slug = confirmation.slug;
   const { projectRevision, repositories, confirmedScope, threatModel, cweVersion } = manual;
   const threat = document.querySelector('#run-threat');
-  threat.hidden = true;
+  const mapping = document.querySelector('#run-cwe');
+  mapping.hidden = threat.hidden = true;
   const consent = el('input', '');
   consent.type = 'checkbox';
   consent.autocomplete = 'off';
+  const share = consent.cloneNode();
   const enabled = manual.enabled && !!repositories?.length;
   const name = projects.selectedOptions[0].text;
   document.querySelector('#run-title').textContent = enabled ? 'Start a full review?' : 'Manual runs unavailable';
@@ -539,8 +546,6 @@ function confirmRun() {
     engines.querySelector('[checked]').checked = true;
     details.replaceChildren(el('div', 'spread', el('strong', '', name), el('span', 'model-status', `Revision ${projectRevision}`)),
       repositoryList(repositories), el('p', 'model-status', 'Use the latest commit on each branch. Context provides background only.'));
-    if (cweVersion) details.append(el('p', 'model-status',
-      `CWE mapping (catalog ${cweVersion}) adds up to two calls per distinct observation to the selected model. The catalog is local. No data goes to MITRE.`));
   } else {
     details.replaceChildren(text(manual.enabled ? 'Restart the API and worker with the project update before confirming this run.' :
       manual.problem ?? `Manual runs are off for ${name}. Enable this project on the development server and worker to start a review.`));
@@ -555,8 +560,10 @@ function confirmRun() {
   dialog.scrollTop = 0;
   if (!enabled) return;
   let selection;
-  modelPicker(picker, (provider, model) => {
-    consent.checked = false;
+  modelPicker(picker, (provider, model, catalog) => {
+    share.checked = consent.checked = false;
+    mapping.hidden = !cweVersion || !model;
+    mapping.replaceChildren();
     threat.hidden = !model;
     queueRun.disabled = runNotice.hidden = !model;
     if (!model) return;
@@ -569,12 +576,41 @@ function confirmRun() {
       threat.replaceChildren(el('p', 'model-status', threatModel === 'absent' ? 'No threat model configured.' : 'The threat model stays local.'));
     }
     document.querySelector('#run-provider').replaceChildren(el('strong', '', provider.name),
-      ` (${provider.endpoint}) using ${modelLabel(model)} (`, el('code', '', model), ')');
+      ` (${provider.endpoint}) using ${modelLabel(model)} (`, el('code', '', model), `). ${rate(provider, model)}`);
+    if (!cweVersion) return;
+    const cwe = classifier(catalog);
+    mapping.append(el('h3', '', 'CWE classification'));
+    if (cwe.problem) {
+      queueRun.disabled = true;
+      mapping.append(el('p', 'notice', `${cwe.problem} Update or reset CWE classification in Configuration → Models.`));
+      return;
+    }
+    selection.cweRevision = cwe.revision;
+    const target = cwe.provider ?? provider;
+    const id = cwe.choice?.model ?? model;
+    const destination = `${target.name} (${target.endpoint})`;
+    const separate = target.id !== provider.id;
+    mapping.append(el('p', '', cwe.choice ? 'Dedicated model' : 'Use review model', ' · ',
+      el('code', '', id), ` · ${rate(target, id)}`),
+    el('p', 'model-status', `CWE mapping (catalog ${cweVersion}) adds up to two calls per distinct observation. `,
+      'The classifier receives the observation, cited excerpts, source locations, local candidate definitions and any refinement query. ',
+      'Observations may reveal project context. The review conversation and private threat model stay out of these calls. No data goes to MITRE.'));
+    if (separate) {
+      selection.cweDestination = target.endpoint;
+      queueRun.disabled = true;
+      share.onchange = () => { queueRun.disabled = !share.checked; };
+      mapping.append(el('label', '', share, el('span', '',
+        `Send each observation and its cited evidence to ${destination} for CWE classification using `, el('code', '', id),
+        el('small', '', 'Required for this run. To keep both stages together, choose Use review model in Models.'))));
+    } else {
+      mapping.append(el('p', 'model-status', `Same destination as the review: ${destination}.`));
+    }
   });
   const key = crypto.randomUUID();
   queueRun.onclick = async () => {
-    consent.disabled = engines.disabled = picker.disabled = cancelRun.disabled = queueRun.disabled = true;
-    const { providerId, revision, model, endpoint } = selection;
+    const { providerId, revision, model, endpoint, cweRevision, cweDestination } = selection;
+    if (cweDestination && !share.checked) return;
+    share.disabled = consent.disabled = engines.disabled = picker.disabled = cancelRun.disabled = queueRun.disabled = true;
     const threatDestination = threatModel === 'optional' && consent.checked ? endpoint : undefined;
     const engine = engines.querySelector(':checked').value;
     queueRun.textContent = 'Preparing…';
@@ -584,7 +620,7 @@ function confirmRun() {
       const response = await fetch(`/v1/projects/${slug}/runs`, {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key, 'If-Match': `"${revision}"` },
         body: JSON.stringify({ scope: 'full', engine, providerId, model, projectRevision, confirmedScope, threatDestination,
-          cweVersion }),
+          ...(cweVersion && { cweVersion, cweRevision, cweDestination }) }),
         signal: AbortSignal.timeout(15000 + 60000 * repositories.length),
       });
       const body = await response.json();
@@ -726,7 +762,8 @@ function progressMessage(scan, execution, status) {
       consolidate: 'consolidation', report: 'report generation', assumptions: 'private assessment', cwe: 'CWE mapping',
     };
     const stage = stages[execution.attempts.at(-1)?.stage];
-    const { provider } = scan.request.config;
+    const provider = execution.attempts.at(-1)?.stage === 'cwe' && execution.job.plan.cweModel
+      ? execution.job.plan.cweModel.selection[0] : scan.request.config.provider;
     const name = { homelab: 'Homelab', openai: 'OpenAI', deepseek: 'DeepSeek', kimi: 'Kimi' }[provider] ?? provider;
     return [title(`Gateway timeout${stage ? ` during ${stage}` : ''} (HTTP 524)`),
       text(`The gateway timed out waiting for ${name} to respond. The model may still be processing the request.`),
@@ -771,7 +808,7 @@ function renderReview(review) {
       scan.state === 'queued' && manual ? text('If the run stays queued, check Temporal and the review worker.') : null,
       text(`Run ${scan.runId} · ${scan.documents.length} saved records`),
       active(scan) ? text('Checking for updates every 5 seconds.') : link(historyPath(page.slug), 'Run history', icon('arrow'))),
-      readingRejections(execution), threatCard(scan, threatContext, execution?.assumptions), scopeCard(projectScope), costCard(scan, usage)));
+      readingRejections(execution), threatCard(scan, threatContext, execution?.assumptions), scopeCard(projectScope), costCard(scan, usage, execution)));
   }
   if (!report) {
     const progress = reviewLink('progress', icon('progress'), 'Progress');

@@ -89,9 +89,17 @@ export async function modelPicker(root, select) {
     return;
   }
   if (!message.isConnected) return;
+  const preferred = 'gpt-6.2-sol';
+  const initial = catalog.providers.find(p => !p.problem && p.name.toLowerCase() === 'openai' && p.source === 'static' &&
+    p.models.some(m => m.id === preferred) && !unavailable(p.unavailable, preferred));
+  populatePicker(root, catalog, (provider, model) => select(provider, model, catalog),
+    initial && { providerId: initial.id, model: preferred });
+}
+
+function populatePicker(root, catalog, select, initial) {
   const { providers, discoveryEnabled } = catalog;
   if (!providers.length) {
-    message.textContent = 'No providers configured. See Configuration → Models.';
+    root.replaceChildren(status('No providers configured. See Configuration → Models.'));
     return;
   }
   const provider = el('select', '', new Option('Choose a provider', ''),
@@ -133,11 +141,23 @@ export async function modelPicker(root, select) {
   }
 
   provider.onchange = () => choose();
-  const preferred = 'gpt-6.2-sol';
-  const initial = providers.find(p => !p.problem && p.name.toLowerCase() === 'openai' && p.source === 'static' &&
-    p.models.some(m => m.id === preferred) && !unavailable(p.unavailable, preferred));
-  if (initial) provider.value = initial.id;
-  choose(initial && preferred);
+  if (initial) provider.value = initial.providerId;
+  choose(initial?.model);
+}
+
+export function classifier({ cwePreference, providers }) {
+  const preference = cwePreference ?? { revision: 'initial', choice: null, problem: null };
+  const { choice, problem } = preference;
+  if (!choice) return preference;
+  const provider = providers.find(p => p.id === choice.providerId);
+  const stale = !provider || provider.revision !== choice.providerRevision ||
+    (provider.source === 'static' && !provider.models.some(m => m.id === choice.model));
+  const reason = stale ? 'The saved provider or model has changed.' : provider.problem || unavailable(provider.unavailable, choice.model);
+  return { ...preference, provider, problem: problem || reason };
+}
+
+export function rate(provider, model) {
+  return Object.hasOwn(provider.rates ?? {}, model) ? provider.rates[model] : 'Price unknown';
 }
 
 function input(value = '') {
@@ -184,6 +204,40 @@ export function renderCatalog(main, icon) {
     };
     catalog.append(dialog);
     dialog.showModal();
+  }
+
+  function classification(data) {
+    const { revision, choice, provider, problem } = classifier(data);
+    function edit() {
+      const mode = el('select', '', new Option('Use review model', 'review'), new Option('Choose a dedicated model', 'dedicated'));
+      mode.value = choice ? 'dedicated' : 'review';
+      const picker = el('div', '');
+      const preview = status();
+      let selected;
+      mode.onchange = () => {
+        picker.replaceChildren();
+        selected = null;
+        preview.textContent = '';
+        picker.hidden = mode.value === 'review';
+        if (!picker.hidden) populatePicker(picker, data, (record, model) => {
+          selected = model ? { providerId: record.id, providerRevision: record.revision, model } : null;
+          preview.textContent = model ? `${record.endpoint} · ${model} · ${rate(record, model)}` : '';
+        }, problem ? null : choice);
+      };
+      editor('CWE classification', [el('label', '', 'Model for future reviews', mode), picker, preview,
+        status('Saving sends no evidence. Each review requires separate approval to share data with another provider.')], () => {
+        if (mode.value === 'dedicated' && !selected) throw new Error('Choose an available provider and model.');
+        return request('PUT', { id: 'cwe', revision }, { choice: selected }, '/selection');
+      });
+      mode.onchange();
+    }
+    return el('section', 'card classification', el('div', 'spread', el('h2', '', 'CWE classification'),
+      data.editable ? button('Change', edit, 'Change CWE classification') : null),
+    choice ? el('p', '', el('strong', '', provider?.name ?? choice.providerId), ' · ', el('code', '', choice.model)) :
+      el('p', '', 'Use review model'),
+    problem ? el('p', 'notice', `${problem} Update or reset the choice before starting a review.`) :
+      choice ? status(`${provider.endpoint} · ${rate(provider, choice.model)}`) : null,
+    status('Applies only to CWE mapping in future reviews across all projects.'));
   }
 
   function editProvider(provider) {
@@ -298,6 +352,7 @@ export function renderCatalog(main, icon) {
         heading.append(el('span', 'chip', 'Read-only'));
       }
       message.textContent = result || '';
+      catalog.append(classification(data));
       if (!providers.length) {
         catalog.append(el('section', 'card', el('h2', '', 'No providers configured'),
           el('p', '', editable ? 'Add a provider to configure review models.' : 'The model catalog is read-only.')));
