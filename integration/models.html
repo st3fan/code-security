@@ -60,6 +60,16 @@
     return { status, ok: status < 400, headers, json: async () => structuredClone(data) };
   }
   window.fetch = async (url, options = {}) => {
+    if (url === '/v1/project-summaries') {
+      const counts = { critical: null, high: 0, medium: 0, low: 0, informational: 0 };
+      const review = { runId: 'empty', finishedAt: '2026-12-12T00:00:00Z', counts };
+      return response([
+        { id: 'z', name: 'Zero', repositories: [], archived: false, state: 'complete', review },
+        { id: 'a', name: 'Alpha', repositories: [], archived: false, state: null, review: null },
+        { id: 'p', name: 'Project P', repositories: ['a/b', 'a/docs'], archived: true, state: 'failed',
+          review: { ...review, runId: 'critical', scopeChanged: true, counts: { ...counts, critical: 1, high: 1, medium: 1, informational: 1 } } },
+      ]);
+    }
     if (url === '/v1/projects' && project.archived) return response([{ id: 'p', name: project.name, archived: true }]);
     if (url === '/v1/projects') return response([{ id: 'p', name: 'Project P', repository: 'a/b', manual: {
       enabled: true, threatModel: 'optional', projectRevision: project.revision, repositories: project.repositories, confirmedScope: 'p@approved' } }]);
@@ -125,6 +135,8 @@
   check(paths[0] === `/projects/hello-web/runs/${uuid}` && new Set(paths).size === ids.length, 'simple distinct run URLs');
   check(paths.every((url, i) => parsePath(url).run === ids[i]), 'reserved and legacy IDs round trip');
   check(parsePath(`${paths[0]}/chapters/05-dependencies`).section === '05-dependencies', 'chapter');
+  check(!path && find('main h1').textContent === 'Projects', 'start on the project list without redirecting');
+  await navigate('/projects/p');
   check(path === '/projects/p' && find('nav a[href="/configuration/models"]') && find('main').textContent.includes('Awaiting first scan'), 'empty history');
   check(find('#debug-mode').hidden, 'debug is opt-in');
   check(modelLabel('kimi-k3') === 'Kimi K3' && modelLabel('gpt-6.2-sol') === 'GPT 6.2 Sol', 'labels');
@@ -356,5 +368,37 @@
   find('.run').click();
   await turn();
   check(path === '/projects/p/runs/old' && find('.meta').textContent.includes(exact), 'archived review');
+
+  await navigate('/');
+  const names = () => [...document.querySelectorAll('tbody a')].map(a => a.textContent).join(',');
+  check(names() === 'Alpha,Zero,Project P' && find('.project').hidden && find('#history').hidden, 'home has no selected project');
+  check(find('tbody a').pathname === '/projects/a/runs' && find('tbody').textContent.includes('Scope changed'), 'history fallback and scope warning');
+  const total = find('thead th:last-child button');
+  total.focus();
+  total.click();
+  check(names() === 'Project P,Zero,Alpha' && find('.sum span').textContent === '4', 'sort canonical totals, missing last');
+  total.click();
+  check(names() === 'Zero,Project P,Alpha' && document.activeElement === total && find('[aria-sort=ascending]') === total.parentNode, 'reverse and retain focus');
+  const [statusFilter, severityFilter, sort] = document.querySelectorAll('.project-filters select');
+  check(sort.value === 'total', 'mobile sort follows headers');
+  change(sort, 'critical');
+  check(find('[aria-sort=descending]').textContent.includes('Critical'), 'headers follow mobile sort');
+  change(severityFilter, 'none');
+  check(names() === 'Zero', 'no observations excludes never scanned');
+  change(statusFilter, 'archived');
+  check(!names() && find('main').textContent.includes('No matching projects'), 'no match');
+  change(severityFilter, 'critical');
+  const search = find('input[type=search]');
+  search.value = 'DOCS';
+  search.dispatchEvent(new Event('input'));
+  check(names() === 'Project P', 'combine secondary repository, archive and severity');
+  find('tbody a').click();
+  await turn();
+  check(path === '/projects/p/runs/critical' && find('.heading'), 'open matching report');
+  find('.brand').click();
+  await turn();
+  check(names() === 'Project P' && find('input[type=search]').value === 'DOCS', 'keep the view on return');
+  find('.match-count button').click();
+  check(names() === 'Alpha,Zero,Project P', 'reset filters and sort');
   document.title = 'Passed';
 </script>

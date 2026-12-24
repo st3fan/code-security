@@ -74,7 +74,9 @@ docker compose up -d --wait mongo
 uv run --locked uvicorn codesec.api:app --host 127.0.0.1 --port 8080
 ```
 
-Open [Code Security](http://127.0.0.1:8080/). The reader selects the first active project. Choose a project to open its latest saved review or select **Run history** to revisit an earlier one. **Awaiting first scan** means there are no saved runs for that project. Opening the reader never starts a scan.
+Open [Code Security](http://127.0.0.1:8080/) to compare projects. Search by project or repository name and filter by status or severity. Select a column header to sort, then select it again to reverse the order. On narrow screens use **Sort by**. The Code Security logo returns to the list with your filters and sort order intact.
+
+Each row opens the completed review behind its date and counts, even if a newer scan failed or is still running. A dash means the review did not use that severity. **None found** matches completed reviews with zero observations. Projects without a report open **Run history** instead. Opening the reader never starts a scan.
 
 Bookmark `/projects/hello-web` to see the latest run each time. Once the review opens, the address bar identifies that specific run. Copy it to return to the same review and section later. For example:
 

@@ -1,4 +1,5 @@
 import { coverageGaps, cweLabel, cweMapping, el, evidenceList, evidenceReferences, inline, prose, repositoryProblems, scanStatus } from './content.js';
+import { renderHome } from './home.js';
 import { modelLabel, modelPicker, renderCatalog } from './models.js';
 import { renderProjects, repositoryList } from './projects.js';
 import { historyPath, parsePath, projectPath, runPath } from './routes.js';
@@ -774,15 +775,25 @@ let generation = 0;
 async function load(savedMessage) {
   const request = ++generation;
   clearTimeout(timer);
+  main.classList.toggle('home', !!page.home);
+  document.querySelector('.project').hidden = !!page.home;
+  document.querySelector('#settings').hidden = !page.home;
   try {
     const slug = page.slug ?? history.state?.project;
-    if (!projects.length || (slug && slug !== selected) || projects.value !== selected) {
+    if (page.home || !projects.length || (slug && slug !== selected) || projects.value !== selected) {
       // A slow project switch must not leave the previous report or actions under the new URL.
       selected = current = manual = null;
       historyLink.hidden = fixture.hidden = true;
       runControls();
       nav.replaceChildren();
       main.replaceChildren(text('Loading…'));
+      if (page.home) {
+        menu.hidden = true;
+        projects.replaceChildren();
+        const summaries = await get('project-summaries');
+        if (request === generation) renderHome(main, summaries);
+        return;
+      }
       const options = (await get('projects')).filter(p => !p.archived || p.id === slug);
       if (request !== generation) return;
       projects.replaceChildren(...options.map(p => {
@@ -820,14 +831,7 @@ async function load(savedMessage) {
       }
       return;
     }
-    if (projects.disabled && !page.slug) {
-      nav.replaceChildren();
-      configurationNav();
-      main.replaceChildren(el('h1', '', 'Run history'), card(text('All projects are archived. You can still open saved review links.')));
-      return;
-    }
     if (!selected) throw new Error('Project not found.');
-    if (!page.slug) replacePath(projectPath(selected));
     if (!page.run || (manual && !current)) {
       const runs = await get(`projects/${selected}/runs`);
       if (request !== generation) return;
@@ -874,10 +878,10 @@ async function load(savedMessage) {
     if (request !== generation) return;
     retry = Math.min(60000, retry * 2);
     nav.replaceChildren();
-    configurationNav();
+    if (!page.home) configurationNav();
     const retryLink = link(location.href, 'Retry');
     retryLink.onclick = event => { event.preventDefault(); load(); };
-    main.replaceChildren(card(title('Review unavailable'), text(error.message), retryLink));
+    main.replaceChildren(card(title(page.home ? 'Projects unavailable' : 'Review unavailable'), text(error.message), retryLink));
   } finally {
     if (request === generation && polling && !document.hidden) timer = setTimeout(load, retry);
   }
@@ -910,7 +914,7 @@ document.addEventListener('click', event => {
   if (event.defaultPrevented || event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
   const a = event.target.closest('a[href]');
   if (!a || a.target || a.hasAttribute('download') || a.origin !== location.origin) return;
-  if (!a.pathname.startsWith('/projects/') && !a.pathname.startsWith('/configuration/')) return;
+  if (a.pathname !== '/' && !a.pathname.startsWith('/projects/') && !a.pathname.startsWith('/configuration/')) return;
   event.preventDefault();
   navigate(a.pathname + a.search);
 });
