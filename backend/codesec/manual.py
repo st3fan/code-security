@@ -11,7 +11,7 @@ from bson import ObjectId
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.errors import DuplicateKeyError
 
-from codesec import catalog, project_catalog
+from codesec import catalog, cwe_catalog, project_catalog
 from codesec.discovery import discover
 from codesec.domain import Scan, ScanRef, supported_model
 from codesec.project_catalog import ProjectRepository
@@ -104,7 +104,7 @@ async def approved(db: Database, ref: ScanRef, job: Job | ProjectJob) -> bool:
     ):
         return False
     if "projectRevision" not in record:
-        return isinstance(job, Job)  # Original single-repository queue format.
+        return isinstance(job, Job) and job.plan.cwe_version is None
     try:
         frozen = await load_plan(db, ref)
     except LookupError, ValueError:
@@ -119,6 +119,7 @@ async def approved(db: Database, ref: ScanRef, job: Job | ProjectJob) -> bool:
         and frozen.provider_revision == record["revision"]
         and frozen.engine.pin.id == record["engine"]
         and frozen.selection.model == record["model"]
+        and frozen.cwe_version == record.get("cweVersion")
         and record.get("threatDestination")
         == (frozen.target.endpoint if frozen.approved_threat_digest else None)
         and record.get("confirmedScope", job.project) == scope
@@ -142,6 +143,7 @@ async def enqueue(
     project_revision: int,
     *,
     confirmed_scope: str | None = None,
+    cwe_version: str | None = None,
     threat_destination: str | None = None,
 ) -> ScanRef:
     """Concurrent confirmations share one run, including after a lost response."""
@@ -151,6 +153,7 @@ async def enqueue(
         "providerId": provider_id,
         "revision": revision,
         "model": model,
+        "cweVersion": cwe_version,
         "threatDestination": threat_destination,
     }
 
@@ -174,6 +177,8 @@ async def enqueue(
     existing = await db.manual_requests.find_one(receipt, {"_id": 0})
     if existing:
         return matching_run(existing)
+    if cwe_version is not None and cwe_version != cwe_catalog.VERSION:
+        raise ProjectChanged
     if (
         settings.archived
         or settings.revision != project_revision
@@ -224,6 +229,7 @@ async def enqueue(
                 provider,
                 model,
                 share_threat=threat_destination is not None,
+                cwe_version=cwe_version,
             )
         except ValueError:
             raise PreparationError from None

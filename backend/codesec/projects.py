@@ -131,6 +131,7 @@ def development_model() -> ModelSelection:
 class HostedPlan(ScanValue):
     pin: Pin
     severity_scale: SeverityScale = "four-level"
+    cwe_version: str | None = Field(default=None, exclude_if=lambda v: v is None)
     # Missing only on the original five-stage wire format.
     engine: EngineRoute | None = Field(default=None, exclude_if=lambda v: v is None)
     provider: HostedProvider
@@ -233,6 +234,7 @@ def whole_repository_plan(
     selection: ModelSelection | None = None,
     target: ProviderTarget | None = None,
     severity_scale: SeverityScale = CURRENT_SEVERITY_SCALE,
+    cwe_version: str | None = None,
 ) -> HostedPlan:
     """Freeze exact ranges and the entire inventory, including gaps, for approval."""
     if source.resumed:
@@ -242,6 +244,7 @@ def whole_repository_plan(
     return HostedPlan(
         pin=source.pin,
         severity_scale=severity_scale,
+        cwe_version=cwe_version,
         engine=engine,
         provider=selection.provider,
         model=selection.model,
@@ -268,6 +271,7 @@ class Job(ScanValue):
 
 
 class CombinedPlan(ScanValue):
+    cwe_version: str | None = Field(default=None, exclude_if=lambda v: v is None)
     request: ProjectRequest
     engine: EngineRoute
     selection: ModelSelection
@@ -336,7 +340,7 @@ class Assumptions(ScanValue):
         return type(self)(links=tuple(merged.values()))
 
 
-type AttemptStage = Stage | Literal["assumptions"]
+type AttemptStage = Stage | Literal["assumptions", "cwe"]
 
 
 class Attempt(ScanValue):
@@ -365,7 +369,7 @@ class Execution(AttemptLog):
 
 async def execution(db: Database, ref: ScanRef) -> Execution | None:
     state = await db.hosted_runs.find_one(
-        {"_id": ref.run_id}, {"checkpoint": 0, "session": 0}
+        {"_id": ref.run_id}, {"checkpoint": 0, "session": 0, "cwe": 0}
     )
     return Execution.model_validate(_payload(state)) if state else None
 

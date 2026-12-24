@@ -18,7 +18,7 @@ from pymongo import AsyncMongoClient
 from pymongo.errors import DuplicateKeyError, PyMongoError
 from starlette.middleware.base import RequestResponseEndpoint
 
-from codesec import catalog, project_catalog
+from codesec import catalog, cwe_catalog, project_catalog
 from codesec.debug import Capture, Part, capture_key, development
 from codesec.discovery import discover
 from codesec.domain import (
@@ -58,6 +58,7 @@ if preview := os.environ.get("CODESEC_PREVIEW_ORIGIN"):
 
 class ManualRun(ScanValue):
     enabled: bool
+    cwe_version: str | None = Field(default=None, exclude_if=lambda v: v is None)
     threat_model: Literal["absent", "local", "optional"] | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
@@ -75,6 +76,7 @@ class ManualRun(ScanValue):
 
 class FullReview(ScanValue):
     scope: Literal["full"]
+    cwe_version: str | None = None
     engine: ManualEngine = "fixed-v4"
     provider_id: Identifier
     model: HostedModel
@@ -446,6 +448,7 @@ async def projects(db: DB) -> list[Project]:
             if scope in enabled.get(project.slug, set()):
                 manual = ManualRun(
                     enabled=True,
+                    cwe_version=cwe_catalog.VERSION,
                     threat_model=(
                         "absent"
                         if not has_threat
@@ -500,6 +503,7 @@ async def new_run(
             body.model,
             body.project_revision,
             confirmed_scope=body.confirmed_scope,
+            cwe_version=body.cwe_version,
             threat_destination=body.threat_destination,
         )
     except ProjectChanged:

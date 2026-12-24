@@ -38,6 +38,18 @@ _ADAPTERS: dict[str, type[ProviderCall]] = {
 }
 
 
+def provider_for(
+    job: Job | ProjectJob, transport: httpx2.AsyncBaseTransport | None
+) -> ProviderCall:
+    plan = job.plan
+    protocol = plan.selection.protocol
+    if protocol not in _ADAPTERS:
+        raise ProviderFailure("Unsupported hosted model selection")
+    return _ADAPTERS[protocol](
+        plan.budget, transport, selection=plan.selection, target=plan.target
+    )
+
+
 def stage_ids(inputs: ScanValue) -> list[str]:
     # Each draft refers to one set of IDs, as values or required object keys.
     if isinstance(inputs, Classified):
@@ -140,12 +152,7 @@ class HostedCall:
         self.approved = approved
         self.called = False
         self.correction = correction
-        protocol = plan.selection.protocol
-        if protocol not in _ADAPTERS:
-            raise ProviderFailure("Unsupported hosted model selection")
-        self.adapter = _ADAPTERS[protocol](
-            plan.budget, transport, selection=plan.selection, target=plan.target
-        )
+        self.adapter = provider_for(job, transport)
 
     def _prepare_single(
         self,

@@ -177,6 +177,33 @@ export function inline(value) {
   return formatted(value);
 }
 
+export function cweLabel(cwe) {
+  if (!cwe) return null;
+  const labels = {
+    'not-applicable': 'No applicable CWE',
+    'insufficient-evidence': 'Insufficient evidence for CWE mapping',
+    unavailable: 'CWE unavailable',
+  };
+  return el('span', 'cwe-label', cwe.status === 'matched'
+    ? [el('strong', '', `CWE-${cwe.id}`), ` · ${cwe.name}`]
+    : labels[cwe.status] ?? labels.unavailable);
+}
+
+export function cweMapping(cwe) {
+  if (!cwe) return null;
+  const heading = cweLabel(cwe);
+  let reference = heading;
+  if (cwe.status === 'matched' && Number.isSafeInteger(cwe.id) && cwe.id > 0) {
+    reference = el('a', 'cwe-link', heading, ' ↗');
+    reference.href = `https://cwe.mitre.org/data/definitions/${cwe.id}.html`;
+    reference.target = '_blank';
+    reference.rel = 'noopener noreferrer';
+    reference.title = 'CWE definition on MITRE (opens in a new tab)';
+  }
+  return el('div', 'cwe-mapping', reference, el('p', '', cwe.rationale),
+    el('small', '', `CWE catalog ${cwe.version}`));
+}
+
 export function scanStatus(scan, report) {
   if (scan.state !== 'partial') return scan.state;
   // History has only links. The final validation link commits with the manifest.

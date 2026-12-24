@@ -4,6 +4,9 @@ from collections import Counter
 from graphlib import CycleError, TopologicalSorter
 from typing import Literal
 
+from pydantic import Field
+
+from codesec.cwe_result import CweResult
 from codesec.domain import DocumentRef, Request, ScanRef, ScanValue
 from codesec.review import (
     Assessment,
@@ -71,6 +74,7 @@ class Item(ScanValue):
     group_id: str | None
     related: tuple[str, ...]
     depends_on: tuple[str, ...]
+    cwe: CweResult | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class Index(ScanValue):
@@ -232,7 +236,11 @@ def _progress(original: Assessment, *, legacy: bool = False) -> Progress:
 
 
 def reconcile(
-    original: Assessment, proposal: ReportProposal, *, legacy: bool = False
+    original: Assessment,
+    proposal: ReportProposal,
+    *,
+    legacy: bool = False,
+    cwe: dict[str, CweResult] | None = None,
 ) -> tuple[ReportDocument, ...]:
     """Compare the independently saved assessment with the handoff, then derive the indexes."""
     stage = proposal.consolidated
@@ -247,6 +255,13 @@ def reconcile(
             f"Assessment changed; restore original sections and register entries: {changed}"
         )
     canonical = canonical_set(stage)
+    if cwe is not None:
+        if cwe.keys() != {item.id for item in canonical.items}:
+            raise ValueError(
+                "CWE results must match the exact canonical observation IDs"
+            )
+        if len({result.version for result in cwe.values()}) > 1:
+            raise ValueError("CWE results must use a consistent catalog version")
     groups = tuple(
         Group(id=f"GRP-{i:03}", **g.model_dump())
         for i, g in enumerate(canonical.groups, 1)
@@ -268,6 +283,7 @@ def reconcile(
             group_id=memberships.get(item.id),
             related=tuple(sorted(related[item.id])),
             depends_on=tuple(sorted(dependencies[item.id])),
+            cwe=cwe[item.id] if cwe is not None else None,
         )
         for item in canonical.items
     )
@@ -374,6 +390,12 @@ def validate_documents(
         item.rating.severity == "critical" for item in index.items
     ):
         errors.append("Critical is outside the approved severity scale")
+    mapped = [item.cwe for item in index.items if item.cwe is not None]
+    if mapped and (
+        len(mapped) != len(index.items)
+        or len({result.version for result in mapped}) != 1
+    ):
+        errors.append("Incomplete or inconsistent CWE results")
     if (
         len(ids) != len(index.items)
         or summary.observations != len(ids)

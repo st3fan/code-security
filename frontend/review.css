@@ -284,8 +284,17 @@ main > * { max-width: 1220px; margin-inline: auto; }
 .observations-list details { border-top: 1px solid var(--line); }
 .observations-list details + details { margin-top: 0; }
 .observations-list .chip { margin-left: auto; flex: none; }
+.observations-list details[open] > summary { margin-bottom: 6px; }
 .observations-list dl { border: 0; padding-top: 0; }
 .observations-list details > a { margin: 14px 0 18px; }
+.observation-title { min-width: 0; }
+.cwe-label { display: block; margin-top: 4px; color: var(--muted); font-size: 12px; font-weight: 400; overflow-wrap: anywhere; }
+.cwe-label strong { color: var(--link); font-weight: 600; white-space: nowrap; }
+.cwe-mapping .cwe-label { display: inline; margin: 0; color: inherit; font-size: inherit; }
+.cwe-mapping p { margin-top: 6px; }
+.cwe-mapping small { display: block; margin-top: 6px; color: var(--muted); font-size: 12px; }
+.card a.cwe-link { display: inline; margin: 0; }
+.action > .cwe-label { margin-bottom: 8px; }
 .raw details details { border-left: 1px solid var(--line); padding-left: clamp(8px, 1.5vw, 22px); margin-left: 8px; }
 .raw details[open] { padding-bottom: 12px; }
 .raw pre { max-height: 55vh; overflow: auto; white-space: pre-wrap; padding: 16px; border-radius: 8px; background: #f5f6fc; font-size: 13px; }

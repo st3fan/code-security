@@ -10,6 +10,7 @@ from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.errors import OperationFailure
 
 from codesec.citations import verify_citations
+from codesec.cwe_result import CweResult
 from codesec.domain import (
     Outcome,
     Repository,
@@ -118,6 +119,32 @@ async def test_publication_rollback_retry_and_conflict(db: Database) -> None:
         )
     assert await load_scan(db, REF) == published
     assert await db.project_reviews.count_documents({}) == 1
+
+
+async def test_cwe_is_part_of_the_sealed_report(db: Database) -> None:
+    await start(db)
+    assessment = await assess(source_for(REF, REQUEST), MODELS["assess"])
+    await save_assessment(db, REF, assessment)
+    proposal = await propose(assessment)
+    result = CweResult(
+        status="not-applicable",
+        id=None,
+        name=None,
+        version="5.0",
+        rationale="The gap is limited to the checklist.",
+    )
+    for _ in range(2):
+        await publish_review(db, REF, proposal, cwe={"OBS-001": result})
+    with pytest.raises(ValueError, match="Conflicting"):
+        await publish_review(db, REF, proposal)
+    await load_report(db, REF)
+    changed = await db.report_entries.update_one(
+        {"ref.key": "11-observation-index"},
+        {"$set": {"content.items.0.cwe.rationale": "Changed"}},
+    )
+    assert changed.modified_count == 1
+    with pytest.raises(ValueError, match="manifest"):
+        await load_report(db, REF)
 
 
 async def test_fresh_reader_and_repeat_need_no_inference(
