@@ -9,6 +9,7 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.settings import ModelSettings
 
 from codesec.domain import ScanValue
+from codesec.homelab import HomelabClient
 from codesec.pricing import chat_usage
 from codesec.provider import ProviderCall, native_schema
 
@@ -37,10 +38,15 @@ class ChatCall(ProviderCall):
     def configure[T: ScanValue](
         self, http: httpx2.AsyncClient, key: str, ids: list[str], output: type[T]
     ) -> tuple[OpenAIChatModel, ModelSettings, NativeOutput[T]]:
-        provider = OpenAIProvider(
-            api_key=key, base_url=self.target.endpoint, http_client=http
-        )
-        provider.client.max_retries = 0
+        if self.selection.provider == "homelab":
+            client = HomelabClient(http, key, self)
+            self.stream = client.decoder
+            provider = OpenAIProvider(openai_client=client)
+        else:
+            provider = OpenAIProvider(
+                api_key=key, base_url=self.target.endpoint, http_client=http
+            )
+            provider.client.max_retries = 0
         return (
             _StageModel(self.selection.model, provider, ids),
             {"request_timeout": self.read_timeout},

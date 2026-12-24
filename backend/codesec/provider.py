@@ -3,11 +3,20 @@
 import json
 import os
 from abc import ABC, abstractmethod
+from collections.abc import AsyncIterable
 from copy import deepcopy
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 import httpx2
-from pydantic_ai import Agent, NativeOutput, ToolOutput, UsageLimits
+from pydantic_ai import (
+    Agent,
+    AgentStreamEvent,
+    NativeOutput,
+    RunContext,
+    ToolOutput,
+    UsageLimits,
+)
 from pydantic_ai.exceptions import (
     ModelRequestTimeout,
     ModelTimeoutError,
@@ -29,7 +38,18 @@ from codesec.domain import (
 from codesec.projects import ProviderFailure, ReviewBudget, Usage
 from codesec.review import OutputRule, RejectedOutput
 
+if TYPE_CHECKING:
+    from codesec.homelab import HomelabStream
+
 _TOKEN_NAMES = frozenset(target.token_env for target in TRUSTED_TARGETS.values())
+
+
+async def _drain(
+    ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]
+) -> None:
+    # Request streaming from Pydantic AI without publishing intermediate output.
+    async for _ in events:
+        pass
 
 
 def secrets() -> tuple[str, ...]:
@@ -121,6 +141,7 @@ class ProviderCall(ABC):
             raise ProviderFailure("Hosted model configuration mismatch")
         self.budget = budget
         self.transport = transport
+        self.stream: HomelabStream | None = None
         self.usage: Usage | None = None
         self.captures: dict[Part, Capture] = {}
 
@@ -131,6 +152,16 @@ class ProviderCall(ABC):
 
     @abstractmethod
     def check_response(self, response: httpx2.Response, name: str) -> str | None: ...
+
+    def usage_problem(self) -> str | None:
+        if self.usage is None:
+            return "Provider did not complete the response"
+        if self.budget != "development" and (
+            self.usage.prompt_tokens > self.budget.input_tokens
+            or self.usage.completion_tokens > self.budget.output_tokens
+        ):
+            return "Provider token limit reached"
+        return None
 
     def check_configuration(self, selected: ModelSelection) -> str:
         suffix = self.selection.provider.upper()
@@ -175,6 +206,8 @@ class ProviderCall(ABC):
             # Both SDKs can read ambient OpenAI account metadata.
             request.headers.pop("OpenAI-Organization", None)
             request.headers.pop("OpenAI-Project", None)
+            if self.stream:
+                request.headers["Accept-Encoding"] = "identity"
             if request.headers.get("authorization") != f"Bearer {key}" or any(
                 s.encode() in request.content
                 or (s != key and any(s in v for v in request.headers.values()))
@@ -215,24 +248,27 @@ class ProviderCall(ABC):
                         )
                         failure = f"Provider rejected the {kind} schema (HTTP {response.status_code})"
                 raise ProviderFailure()
+            if self.stream:
+                failure = "Provider stream interrupted or invalid"
+                media = response.headers.get("content-type", "").partition(";")[0]
+                if (
+                    media.strip().lower() != "text/event-stream"
+                    or response.headers.get("content-encoding", "identity")
+                    != "identity"
+                ):
+                    raise ProviderFailure()
+                return
             raw = await response.aread()
             if any(s.encode() in raw for s in sensitive):
                 raise ProviderFailure()
             if development():
                 self.captures["response"] = capture(raw, sensitive)
-            problem = self.check_response(response, output.__name__)
+            problem = (
+                self.check_response(response, output.__name__) or self.usage_problem()
+            )
             if problem:
                 failure = problem
-            elif self.usage is None:
-                failure = "Provider did not complete the response"
-            elif budget != "development" and (
-                self.usage.prompt_tokens > budget.input_tokens
-                or self.usage.completion_tokens > budget.output_tokens
-            ):
-                failure = "Provider token limit reached"
-            else:
-                return
-            raise ProviderFailure()
+                raise ProviderFailure()
 
         try:
             async with httpx2.AsyncClient(
@@ -254,10 +290,19 @@ class ProviderCall(ABC):
                     output_type=result_type,
                     model_settings=settings,
                     usage_limits=limits,
+                    event_stream_handler=_drain if self.stream else None,
                 )
                 encoded = result.output.model_dump_json()
-                if self.usage is None or any(s in encoded for s in sensitive):
+                if self.usage is None or any(
+                    s in encoded or json.dumps(s, ensure_ascii=False)[1:-1] in encoded
+                    for s in sensitive
+                ):
                     raise ProviderFailure()
+                if self.stream:
+                    if not self.stream.complete:
+                        raise ProviderFailure()
+                    if development():
+                        self.captures["response"] = capture(encoded.encode(), sensitive)
                 return result.output
         except RejectedOutput:
             raise
@@ -270,4 +315,6 @@ class ProviderCall(ABC):
                 "Provider returned no usable structured output"
             ) from None
         except Exception:  # noqa: BLE001 - never propagate SDK headers or response bodies
+            if self.stream and self.stream.problem:
+                failure = self.stream.problem
             raise ProviderFailure(failure) from None
