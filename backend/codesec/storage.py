@@ -14,10 +14,11 @@ from pymongo.errors import DuplicateKeyError
 from codesec.domain import (
     DocumentRef,
     Outcome,
+    ProjectRequest,
+    Request,
     Scan,
     ScanDocument,
     ScanRef,
-    ScanRequest,
     interrupt,
     link_document,
     transition,
@@ -35,6 +36,10 @@ _VERSION = "1"
 
 
 def _scan_record(scan: Scan, project_id: ObjectId | None) -> Record:
+    if isinstance(scan.request, ProjectRequest) and scan.request.project_id != str(
+        project_id
+    ):
+        raise ValueError("Project request belongs to a different owner")
     return {
         "_id": scan.run_id,
         "projectId": project_id,
@@ -70,6 +75,10 @@ def _parse_scan(record: Record) -> Scan:
     if project_id is not None and not isinstance(project_id, ObjectId):
         raise ValueError("Invalid project identity")
     scan = Scan.model_validate({**_payload(record), "runId": run_id})
+    if isinstance(scan.request, ProjectRequest) and scan.request.project_id != str(
+        project_id
+    ):
+        raise ValueError("Project request belongs to a different owner")
     if scan.model_fields_set != Scan.model_fields.keys():
         raise ValueError("Incomplete scan record")
     return scan
@@ -110,7 +119,7 @@ async def load_document(db: Database, ref: DocumentRef) -> ScanDocument:
 async def create_scan(
     db: Database,
     ref: ScanRef,
-    request: ScanRequest,
+    request: Request,
     at: datetime,
     *,
     project_id: ObjectId | None = None,
@@ -154,7 +163,7 @@ async def transition_scan(
 
 
 async def interrupt_scan(
-    db: Database, ref: ScanRef, request: ScanRequest, at: datetime
+    db: Database, ref: ScanRef, request: Request, at: datetime
 ) -> None:
     """Do not close another request if creation failed on a conflicting ID."""
     try:

@@ -1,6 +1,7 @@
 """Freeze a project at confirmation. Only the existing single-source job can run."""
 
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import Literal, Self
 
 import httpx2
@@ -12,14 +13,16 @@ from codesec.catalog import SavedProvider
 from codesec.domain import (
     Identifier,
     ModelSelection,
+    ProjectRequest,
     ProviderTarget,
+    ScanConfig,
     ScanRef,
     ScanValue,
     supported_model,
 )
 from codesec.inventory import Inventory, inventory
 from codesec.project_catalog import ProjectRepository, SavedProject, Slug
-from codesec.projects import Job, whole_repository_plan
+from codesec.projects import CombinedPlan, Job, ProjectJob, whole_repository_plan
 from codesec.review_contract import EngineRoute
 from codesec.snapshot import BranchHead, Pin, RepositoryUnavailable, Snapshot, snapshot
 from codesec.storage import _VERSION, Database, _payload
@@ -101,6 +104,31 @@ class ProjectPlan(ScanValue):
         ):
             raise ValueError("Expected ordered, distinct repositories and a primary")
         return self
+
+    def combined_job(self) -> ProjectJob:
+        # Bind every public setting and inventory without copying private context
+        # or Mongo-specific values into a checkpoint or report.
+        public = self.model_dump_json(exclude={"project_id", "threat_ref"})
+        request = ProjectRequest(
+            version=2,
+            project_id=str(self.project_id),
+            project=self.project,
+            project_revision=self.project_revision,
+            plan_digest=sha256(f"{self.project_id}:{public}".encode()).hexdigest(),
+            config=ScanConfig(
+                scope="full",
+                provider=self.selection.provider,
+                model=self.selection.model,
+            ),
+        )
+        return ProjectJob(
+            plan=CombinedPlan(
+                request=request,
+                engine=self.engine,
+                selection=self.selection,
+                target=self.target,
+            )
+        )
 
     def matches(self, job: Job) -> bool:
         if len(self.repositories) != 1:

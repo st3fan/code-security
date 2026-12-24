@@ -4,7 +4,7 @@ from collections import Counter
 from graphlib import CycleError, TopologicalSorter
 from typing import Literal
 
-from codesec.domain import DocumentRef, ScanRef, ScanRequest, ScanValue
+from codesec.domain import DocumentRef, Request, ScanRef, ScanValue
 from codesec.review import (
     Assessment,
     Chapter,
@@ -28,7 +28,7 @@ class Register(ScanValue):
 
 
 class Progress(ScanValue):
-    request: ScanRequest
+    request: Request
     prompt_revision: str
     knowledge_base: str
     stage: Literal["reconciled"]
@@ -199,8 +199,20 @@ def _breakdown(items: tuple[Item, ...]) -> tuple[Bucket, ...]:
 def _progress(original: Assessment, *, legacy: bool = False) -> Progress:
     gaps = tuple(s.chapter for s in original.sections if not s.evidence_ids)
     missing = original.source.missing
+    cited = {e for section in original.sections for e in section.evidence_ids}
+    missing += tuple(
+        f"{repo.repository}: no evidence cited in the assessment"
+        for repo in original.source.coverage
+        if repo.supplied and cited.isdisjoint(repo.supplied)
+    )
     outcome: Literal["complete", "partial", "failed"] = "complete"
-    if len(gaps) == len(original.sections):
+    if not cited or (
+        original.source.coverage
+        and not any(
+            repo.mode == "scan" and not cited.isdisjoint(repo.supplied)
+            for repo in original.source.coverage
+        )
+    ):
         outcome = "failed"
     elif legacy and (gaps or missing):
         # Reproduce the original bytes for sealed reports and lost acknowledgments.
@@ -397,12 +409,17 @@ def validate_documents(
         ).prepare()
     except CycleError as exc:
         errors.append(f"Dependency cycle: {exc.args[1]}")
+    primary = original.primary_entries
     for item in index.items:
         key = item.observation.id
         if (
             item.rating.observation_id != key
             or membership.get(key) != item.group_id
             or not set(item.observation.register_ids) <= register_ids
+            or (
+                original.source.coverage
+                and primary.isdisjoint(item.observation.register_ids)
+            )
             or set(item.related) != {b for a, b in related if a == key}
             or set(item.depends_on) != {b for a, b in dependencies if a == key}
         ):

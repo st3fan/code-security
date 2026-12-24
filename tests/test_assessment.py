@@ -99,6 +99,7 @@ async def test_strategy_citations_require_a_read_but_not_a_true_claim() -> None:
 
 async def test_hosted_assessment_does_not_trust_a_strategy_name() -> None:
     source = await example_source()
+    assert isinstance(source.request, ScanRequest)
     request = ScanRequest(
         repository=source.request.repository,
         config=ScanConfig(

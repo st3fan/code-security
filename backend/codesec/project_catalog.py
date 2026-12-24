@@ -11,7 +11,7 @@ from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.errors import DuplicateKeyError
 
 from codesec import snapshot
-from codesec.domain import RepositoryName, Scan, ScanRef, ScanValue
+from codesec.domain import RepositoryName, Scan, ScanRef, ScanRequest, ScanValue
 from codesec.file_rules import FilePattern, FileRules
 from codesec.projects import CATALOG
 from codesec.storage import _VERSION, Database, Record, _parse_scan, _payload, _scan_row
@@ -180,6 +180,8 @@ async def visible_scan(db: Database, ref: ScanRef, slug: str | None) -> Scan:
     owner = row.get("projectId")
     scan = _parse_scan(row)
     if legacy:
+        if not isinstance(scan.request, ScanRequest):
+            raise LookupError("Missing project owner")
         original = next(
             (
                 key

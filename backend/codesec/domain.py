@@ -93,6 +93,18 @@ class ScanRequest(ScanValue):
     config: ScanConfig
 
 
+class ProjectRequest(ScanValue):
+    version: Literal[2]
+    project_id: str = Field(pattern=r"^[0-9a-f]{24}$")
+    project: Identifier
+    project_revision: int = Field(gt=0)
+    plan_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    config: ScanConfig
+
+
+type Request = ScanRequest | ProjectRequest
+
+
 class ScanRef(ScanValue):
     run_id: Identifier
 
@@ -111,7 +123,7 @@ class ScanDocument(ScanValue):
 class Scan(ScanValue):
     run_id: Identifier
     kind: Literal["scan"] = "scan"
-    request: ScanRequest
+    request: Request
     # Historical records retain their original state, including on retry.
     state: Literal["queued", "running", "partial"] | Outcome = "queued"
     requested_at: AwareDatetime
