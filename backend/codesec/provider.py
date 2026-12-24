@@ -80,13 +80,13 @@ def credential(token_env: str) -> str:
 
 def stage_schema(schema: ObjectJsonSchema, ids: list[str]) -> ObjectJsonSchema:
     schema = deepcopy(schema)
-    slots = {"ratings": "RatingDraft", "recommendations": "ActionDraft"}
-    for field, definition in slots.items():
+    for field in ("ratings", "recommendations"):
         if field not in schema["properties"]:
             continue
+        item = schema["properties"][field]["additionalProperties"]
         schema["properties"][field] = {
             "type": "object",
-            "properties": {key: {"$ref": f"#/$defs/{definition}"} for key in ids},
+            "properties": {key: item for key in ids},
             "required": ids,
             "additionalProperties": False,
         }

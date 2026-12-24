@@ -18,6 +18,7 @@ from codesec.review import (
     ConsolidationProposal,
     Observations,
     ReportProposal,
+    ReviewInput,
     Section,
     assemble_assessment,
 )
@@ -143,6 +144,32 @@ async def test_recheck_saved_proposal_against_independent_register() -> None:
         Validation(checks=checks.checks[:-1]).require_pass()
     with pytest.raises(ValueError, match="unchecked"):
         Validation(checks=(checks.checks[0], *incomplete.checks[1:])).require_pass()
+
+
+@pytest.mark.asyncio
+async def test_unmarked_review_rejects_critical_even_when_counts_agree() -> None:
+    raw = SOURCE.model_dump()
+    raw["request"]["config"].pop("severityScale")
+    source = ReviewInput.model_validate(raw)
+    assert source.model_dump() == raw
+    assessment = await assess(source, MODELS["assess"])
+    proposal = await propose(assessment)
+    checkpoint = proposal.consolidated.classified.model_dump()
+    checkpoint["ratings"][0]["severity"] = "critical"
+    with pytest.raises(ValueError, match="outside the approved severity scale"):
+        Classified.model_validate(checkpoint)
+
+    docs = reconcile(assessment, proposal)
+    records = {d.ref.key: d.model_dump(mode="json") for d in docs[:-1]}
+    records["11-observation-index"]["content"]["items"][0]["rating"]["severity"] = (
+        "critical"
+    )
+    for bucket in records["09-executive-summary"]["content"]["breakdown"]:
+        if bucket["dimension"] == "severity":
+            bucket["label"] = "critical"
+    changed = tuple(ReportDocument.model_validate(v) for v in records.values())
+    with pytest.raises(ValueError, match="outside the approved severity scale"):
+        validate_documents(assessment, changed).require_pass()
 
 
 @pytest.mark.asyncio

@@ -370,6 +370,10 @@ def validate_documents(
         errors.append("Assessment or ownership mismatch")
     ids = {i.observation.id for i in index.items}
     register_ids = {entry.id for entry in original.register_entries}
+    if original.source.request.config.severity_scale == "four-level" and any(
+        item.rating.severity == "critical" for item in index.items
+    ):
+        errors.append("Critical is outside the approved severity scale")
     if (
         len(ids) != len(index.items)
         or summary.observations != len(ids)

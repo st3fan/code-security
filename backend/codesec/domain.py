@@ -31,10 +31,18 @@ class Repository(ScanValue):
     commit: GitId
 
 
+# Unmarked plans and requests must still serialize to their original sealed bytes.
+SeverityScale = Annotated[
+    Literal["four-level", "five-level"], Field(exclude_if=lambda v: v == "four-level")
+]
+CURRENT_SEVERITY_SCALE: SeverityScale = "five-level"
+
+
 class ScanConfig(ScanValue):
     scope: Literal["full", "changed"]
     provider: Identifier
     model: str = Field(pattern=r"^\S+$")
+    severity_scale: SeverityScale = "four-level"
 
 
 type HostedProvider = Literal["deepseek", "openai", "kimi", "homelab"]

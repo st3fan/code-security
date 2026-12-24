@@ -3,6 +3,7 @@
 from typing import Literal
 
 from codesec.domain import (
+    CURRENT_SEVERITY_SCALE,
     DocumentRef,
     Repository,
     ScanConfig,
@@ -13,7 +14,12 @@ from codesec.domain import (
 
 REQUEST = ScanRequest(
     repository=Repository(name="demo/orders", commit="a" * 40),
-    config=ScanConfig(scope="full", provider="fixture", model="scripted"),
+    config=ScanConfig(
+        scope="full",
+        provider="fixture",
+        model="scripted",
+        severity_scale=CURRENT_SEVERITY_SCALE,
+    ),
 )
 
 type Step = Literal["inventory", "register"]

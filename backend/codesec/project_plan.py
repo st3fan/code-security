@@ -11,6 +11,7 @@ from pymongo.asynchronous.client_session import AsyncClientSession
 
 from codesec.catalog import SavedProvider
 from codesec.domain import (
+    CURRENT_SEVERITY_SCALE,
     Identifier,
     ModelSelection,
     ProjectRequest,
@@ -18,6 +19,7 @@ from codesec.domain import (
     ScanConfig,
     ScanRef,
     ScanValue,
+    SeverityScale,
     supported_model,
 )
 from codesec.inventory import Inventory, inventory
@@ -89,6 +91,7 @@ class ProjectPlan(ScanValue):
     project_revision: PositiveInt
     name: str
     engine: EngineRoute
+    severity_scale: SeverityScale = "four-level"
     provider_id: Identifier
     provider_revision: Identifier
     selection: ModelSelection
@@ -124,6 +127,7 @@ class ProjectPlan(ScanValue):
                 scope="full",
                 provider=self.selection.provider,
                 model=self.selection.model,
+                severity_scale=self.severity_scale,
             ),
         )
         return ProjectJob(
@@ -143,6 +147,7 @@ class ProjectPlan(ScanValue):
             not repo.problem
             and self.project == job.project
             and self.engine == job.plan.engine
+            and self.severity_scale == job.plan.severity_scale
             and self.selection == job.plan.selection
             and self.target == job.plan.target
             and repo.pin == job.plan.pin
@@ -264,6 +269,7 @@ async def prepare(
         project_revision=project.revision,
         name=project.name,
         engine=engine,
+        severity_scale=CURRENT_SEVERITY_SCALE,
         provider_id=provider.id,
         provider_revision=provider.revision,
         selection=selection,

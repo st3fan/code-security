@@ -6,7 +6,7 @@ from pydantic import TypeAdapter
 
 from codesec.assessment import FIXED_V4, AssessmentStrategy, InferAssessment
 from codesec.citations import ReadContext, verify_citations
-from codesec.domain import ScanRef, ScanValue
+from codesec.domain import ScanConfig, ScanRef, ScanRequest, ScanValue
 from codesec.fixtures import REQUEST
 from codesec.inventory import inventory
 from codesec.reader import Scope, SourceReader
@@ -53,7 +53,16 @@ async def example_source(
             await reader.read_lines(file.entry.path, 1, 1)
     return verify_citations(
         ReadContext(tree, plan, scope, reader.log),
-        REQUEST,
+        # The exports-v1 recordings pin both the original request and instructions.
+        ScanRequest(
+            repository=REQUEST.repository,
+            config=ScanConfig(
+                scope="full",
+                provider="fixture",
+                model="scripted",
+                severity_scale="four-level",
+            ),
+        ),
         tuple(
             Citation(id=f"E{i}", span_id=span.id, extent="file")
             for i, span in enumerate(reader.log.spans, 1)

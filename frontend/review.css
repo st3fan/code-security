@@ -180,6 +180,8 @@ main > * { max-width: 1220px; margin-inline: auto; }
 .heading .chip::before, .legend span::before { content: ''; width: 7px; height: 7px; background: currentColor; border-radius: 50%; }
 .medium { color: #975500; background: #fff1cd; }
 .failed, .high { background: #ffe6e6; color: #ac2838; }
+.dot.critical { color: #80002e; }
+.chip.critical { background: #80002e; color: white; }
 .complete { background: #ddf6ed; color: var(--green); }
 .informational { background: #eaf2ff; color: #305ab2; }
 .layout, .stack { display: grid; gap: var(--gap); min-width: 0; align-content: start; }
