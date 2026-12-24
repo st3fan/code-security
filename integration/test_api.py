@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
@@ -16,9 +17,10 @@ from codesec.api import Review, app, database
 from codesec.domain import Repository, Scan, ScanConfig, ScanRef, ScanRequest
 from codesec.fixtures import REQUEST
 from codesec.projects import EERO_MCP, JUICE_SHOP, SOLOID, WEBGOAT, projects
-from codesec.publication import load_report, run_direct, save_assessment
+from codesec.publication import load_report, publish_review, run_direct, save_assessment
+from codesec.report import Progress
 from codesec.scripted import MODELS, source_for
-from codesec.stages import assess
+from codesec.stages import assess, propose
 from codesec.storage import Database, create_scan, load_scan, transition_scan
 
 pytestmark = pytest.mark.asyncio
@@ -265,14 +267,61 @@ async def test_project_history_and_interruption(
     await save_assessment(
         db, REF, await assess(source_for(REF, REQUEST), MODELS["assess"])
     )
-    for state in ("running", "partial"):
-        if state == "partial":
-            await transition_scan(db, REF, "partial", START)
+    for state in ("running", "failed", "partial"):
+        if state == "failed":
+            await transition_scan(db, REF, "failed", START)
+        elif state == "partial":
+            await db.runs.update_one(
+                {"_id": REF.run_id}, {"$set": {"state": "partial"}}
+            )
         result = Review.model_validate_json(
             (await client.get("/v1/runs/example")).content
         )
         assert result.scan.state == state and len(result.scan.documents) == 8
         assert result.report is None
+        history = (await client.get(path)).json()[1]
+        assert history["state"] == state
+        assert not any(d["key"] == "13-validation" for d in history["documents"])
+
+
+@pytest.mark.usefixtures("scripted_catalog")
+async def test_historical_publication_survives_export_and_redelivery(
+    db: Database, client: AsyncClient
+) -> None:
+    await run_direct(db, REF, REQUEST)
+    docs = await load_report(db, REF)
+    progress = docs[-2].content
+    assert isinstance(progress, Progress) and progress.outcome == "complete"
+    assert progress.unassessed
+    # Recreate the pre-change record and its original digest independently of replay.
+    old = (
+        docs[-2]
+        .model_dump_json()
+        .replace('"outcome":"complete"', '"outcome":"partial"')
+    )
+    await db.report_entries.update_one(
+        {"ref.key": "00-progress"}, {"$set": {"content.outcome": "partial"}}
+    )
+    await db.project_reviews.update_one(
+        {"documents.key": "00-progress"},
+        {"$set": {"documents.$.sha256": sha256(old.encode()).hexdigest()}},
+    )
+    path = "/v1/runs/example"
+    assert (await client.get(path)).status_code == 409  # scan still says complete
+    await db.runs.update_one({"_id": REF.run_id}, {"$set": {"state": "partial"}})
+    history = (await client.get("/v1/projects/orders/runs")).json()[0]
+    assert history["state"] == "partial"
+    assert history["documents"][-1]["key"] == "13-validation"
+    export = await client.get(path)
+    assert export.json()["scan"]["state"] == "partial"
+    assert export.json()["report"][-2]["content"]["outcome"] == "partial"
+    assessment = await assess(source_for(REF, REQUEST), MODELS["assess"])
+    assert await publish_review(db, REF, await propose(assessment)) == REF
+    assert (await client.get(path)).content == export.content
+    await db.report_entries.update_one(
+        {"ref.key": "00-progress"}, {"$set": {"content.unassessed": []}}
+    )
+    assert (await client.get(path)).status_code == 409
 
 
 @pytest.mark.usefixtures("scripted_catalog")

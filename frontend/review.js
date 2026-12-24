@@ -1,4 +1,4 @@
-import { coverageGaps, el, evidenceList, evidenceReferences, inline, prose } from './content.js';
+import { coverageGaps, el, evidenceList, evidenceReferences, inline, prose, scanStatus } from './content.js';
 import { modelLabel, modelPicker, renderCatalog } from './models.js';
 
 const main = document.querySelector('main');
@@ -322,7 +322,9 @@ function renderReport(report, scan, usage, engine) {
       case 'groups': return card(title('Groups'), groups.groups.length ? groups.groups.map(group =>
         fields({ [group.id]: prose(group.goal), Members: group.members.map(observationLink) })) : text('No grouped observations.'),
         fields({ Ungrouped: groups.ungrouped.map(observationLink) }));
-      case 'progress': return [costCard(scan, usage), card(title('Assessment progress'), progress.missing.map(text),
+      case 'progress': return [costCard(scan, usage), card(
+        title(`Coverage: ${chapters.length - progress.unassessed.length} of ${chapters.length} chapters assessed`),
+        progress.missing.map(text),
         fields({ 'Next step': progress.nextStep }), chapters.map(key => el('div', 'check', chapterLink(key),
           el('span', '', assessed(key) ? 'Assessed' : 'Unassessed')))),
         card(title('Review details'), fields({ Commit: progress.request.repository.commit, Engine: engineName(engine),
@@ -498,7 +500,7 @@ function rawDetails(scan, execution, previous) {
   main.append(el('div', 'stack', el('div', 'row', el('code', '', scan.runId), more('summary', 'Back to review')), root));
 }
 
-function progressMessage(scan, execution) {
+function progressMessage(scan, execution, status) {
   if (execution?.problem === 'Provider returned HTTP 524') {
     const stages = {
       read: 'reading', assess: 'assessment', observe: 'observation', classify: 'classification',
@@ -513,13 +515,14 @@ function progressMessage(scan, execution) {
   }
   const message = {
     queued: 'Queued. Waiting for the review worker.', running: 'Waiting for the review to finish.',
-    partial: 'Review interrupted before publication.', failed: 'The scan failed before publication.',
+    failed: 'The scan failed before publication.',
     skipped: 'The scan was skipped.', complete: 'This scan has no published report.',
   };
-  return [title(message[scan.state]), execution?.problem && text(execution.problem)];
+  return [title(message[status]), execution?.problem && text(execution.problem)];
 }
 
 function renderReview({ scan, engine, report, execution, usage }) {
+  const status = scanStatus(scan, report);
   const previous = main.querySelector('.raw');
   const debug = development && location.hash.split('/')[0] === '#debug';
   const details = metadata(scan, engine);
@@ -532,7 +535,7 @@ function renderReview({ scan, engine, report, execution, usage }) {
     details.append(el('span', '', icon('progress'), attempts));
   }
   const heading = el('div', 'heading', el('div', '', el('div', 'row', el('h1', '', debug ? 'Raw scan details' : 'Security review'),
-    chip(scan.state)), details));
+    chip(status)), details));
   main.replaceChildren(heading);
   nav.replaceChildren();
   fixture.hidden = scan.request.config.provider !== 'fixture' && !execution?.simulated;
@@ -543,7 +546,7 @@ function renderReview({ scan, engine, report, execution, usage }) {
     heading.append(download);
     renderReport(report, scan, usage, engine);
   } else if (!debug) {
-    main.append(el('div', 'stack', card(progressMessage(scan, execution),
+    main.append(el('div', 'stack', card(progressMessage(scan, execution, status),
       scan.state === 'queued' && manual ? text('If the run stays queued, check Temporal and the review worker.') : null,
       text(`Run ${scan.runId} · ${scan.documents.length} saved records`),
       active(scan) ? text('Checking for updates every 5 seconds.') : more('history', 'Run history')),
@@ -622,7 +625,7 @@ async function load() {
           const status = costLabel(scan, cost);
           const amount = el('span', 'run-cost', cost?.estimatedNanodollars == null ?
             `Cost: ${status.toLowerCase()}` : [el('small', '', status), price(cost)]);
-          const a = link(urlFor(scan.runId), el('div', '', scan.runId, metadata(scan, scan.engine)), amount, chip(scan.state), icon('arrow'));
+          const a = link(urlFor(scan.runId), el('div', '', scan.runId, metadata(scan, scan.engine)), amount, chip(scanStatus(scan)), icon('arrow'));
           a.className = 'run';
           return a;
         }) : text('Awaiting first scan.')));

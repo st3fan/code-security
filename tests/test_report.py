@@ -63,26 +63,31 @@ def empty(assessment: Assessment) -> ReportProposal:
     )
 
 
-@pytest.mark.parametrize("outcome", ["complete", "partial", "failed"])
-def test_empty_actions_do_not_decide_coverage(outcome: str) -> None:
-    source = SOURCE
+@pytest.mark.parametrize(
+    ("assessed", "missing", "outcome"),
+    [
+        (7, (), "complete"),
+        (7, (".gitignore: unread",), "complete"),
+        (7, ("src/app.py: unread",), "complete"),
+        (6, (".gitignore: unread", "LICENSE: unread"), "complete"),
+        (1, (), "complete"),
+        (0, (), "failed"),
+    ],
+)
+def test_empty_actions_do_not_decide_coverage(
+    assessed: int, missing: tuple[str, ...], outcome: str
+) -> None:
+    source = SOURCE.model_copy(update={"missing": missing})
     sections = assemble_assessment(SOURCE, DRAFT).sections
-    if outcome == "complete":
-        source = SOURCE.model_copy(update={"missing": ()})
-        sections = tuple(
-            s.model_copy(update={"evidence_ids": ("E1",)}) for s in sections
+    sections = tuple(
+        Section(
+            chapter=s.chapter,
+            evidence_ids=("E1",) if i < assessed else (),
+            strengths=(),
+            limitations=() if i < assessed else ("No input supplied.",),
         )
-    elif outcome == "failed":
-        source = SOURCE.model_copy(update={"evidence": ()})
-        sections = tuple(
-            Section(
-                chapter=s.chapter,
-                evidence_ids=(),
-                strengths=(),
-                limitations=("No input supplied.",),
-            )
-            for s in sections
-        )
+        for i, s in enumerate(sections)
+    )
     assessment = Assessment(source=source, sections=sections, register_entries=())
     proposal = ReportProposal.model_validate_json(empty(assessment).model_dump_json())
     docs = reconcile(assessment, proposal)
@@ -95,8 +100,19 @@ def test_empty_actions_do_not_decide_coverage(outcome: str) -> None:
     assert isinstance(summary, Summary) and summary.observations == 0
     progress = by_key["00-progress"]
     assert isinstance(progress, Progress) and progress.outcome == outcome
-    assert progress.missing == source.missing
-    assert bool(progress.next_step) == (outcome != "complete")
+    assert progress.missing == missing
+    assert progress.unassessed == tuple(s.chapter for s in sections[assessed:])
+    assert bool(progress.next_step) == (assessed < 7 or bool(missing))
+
+    # The historical outcome was valid only with usable evidence and a coverage gap.
+    old_progress = progress.model_copy(update={"outcome": "partial"})
+    old_doc = docs[-2].model_copy(update={"content": old_progress})
+    checks = validate_documents(assessment, (*docs[:-2], old_doc))
+    if assessed and (assessed < 7 or missing):
+        checks.require_pass()
+    else:
+        with pytest.raises(ValueError, match="completeness"):
+            checks.require_pass()
 
 
 @pytest.mark.asyncio

@@ -154,8 +154,7 @@ main > * { max-width: 1220px; margin-inline: auto; }
 .meta .icon, .arrow { width: 16px; height: 16px; }
 .chip { display: inline-flex; align-items: center; gap: 7px; padding: 3px 10px; border-radius: 20px; font-size: 12px; font-weight: 600; background: #eeedff; color: var(--link); }
 .heading .chip::before, .legend span::before { content: ''; width: 7px; height: 7px; background: currentColor; border-radius: 50%; }
-.partial, .medium { color: #975500; background: #fff1cd; }
-.partial::before { color: #e69813; }
+.medium { color: #975500; background: #fff1cd; }
 .failed, .high { background: #ffe6e6; color: #ac2838; }
 .complete { background: #ddf6ed; color: var(--green); }
 .informational { background: #eaf2ff; color: #305ab2; }

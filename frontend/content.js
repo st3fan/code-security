@@ -127,9 +127,19 @@ export function inline(value) {
   return formatted(value);
 }
 
+export function scanStatus(scan, report) {
+  if (scan.state !== 'partial') return scan.state;
+  // History has only links. The final validation link commits with the manifest.
+  const published = report === undefined ? scan.documents.some(d => d.key === '13-validation') : report !== null;
+  return published ? 'complete' : 'failed';
+}
+
 export function coverageGaps({ missing, unassessed }, source) {
   // Inventory gaps contain literal repository paths, even when they resemble Markdown.
   const items = missing.map(gap => el('li', '', source.provenance ? gap : prose(gap, 4)));
-  if (unassessed.length) items.push(el('li', '', `Missing evidence for ${unassessed.length} of 7 chapters.`));
+  if (unassessed.length) {
+    const names = unassessed.map(key => key.slice(3).replaceAll('-', ' '));
+    items.push(el('li', '', `No evidence for ${names.join(', ')}.`));
+  }
   return items.length ? el('div', 'prose', el('ul', '', items)) : el('p', '', 'No gaps recorded.');
 }

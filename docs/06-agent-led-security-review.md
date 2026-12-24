@@ -314,13 +314,13 @@ Store a stable unit ID, kind, subject, question, required inputs and result refe
 2. **Distinguish uncertainty from missing work.** On R-91 the available code left delivery uncertain after all required reads. On R-92 a required read failed. Keep that inconclusive recheck for history and leave its unit unfinished. Human decisions never count as units.
 3. **Finalize once.** Wait for active retries. Reconcile the latest plan and inventory. Check the attempt and plan revision, count distinct finished units and save atomically. Reject late writes. Show one [gap per unfinished unit](09-web-interface-and-api.md#reading-coverage-from-the-api).
 
-**Terminal states** · A scan is `complete` when all units in a nonempty plan finish, `partial` when some finish and `failed` when none finish or planning fails. Use `skipped` only when no work is due. Only a comparable full success advances `lastCompleteScan`.
+**Terminal states** · A scan is `complete` when the required stages finish and publish a validated report with usable evidence. Count unfinished coverage units as gaps, even on a complete scan. A started scan is `failed` if it stops before publication or has no usable assessment. Use `skipped` only before work starts. Only a comparable successful full scan without coverage gaps advances `lastCompleteScan`.
 
 ## What the project review returns
 
 Give the engineering team one answer at project level, even when there are no new findings. Compute counts from the reviewed records, show which obligations remain open, and distinguish the latest attempt from the last full baseline.
 
-### Example / Orders after the partial run
+### Example / Orders after a review with gaps
 
 **The destination remains uncertain.** Orders writes a customer note to its local log. Current supporting code was unavailable on R-92. Keep the previous human rating and identify E2 as historical.
 
@@ -331,7 +331,7 @@ Give the engineering team one answer at project level, even when there are no ne
 | **Existing findings** | F-104 stays Open. U-3 refreshes E1 in A-04. E2 remains historical. [Verification](#how-the-agent-verifies-a-fix) is inconclusive. The human High rating stands without a new proposal or checker unit. |
 | **New observations** | One. The independent check of O-27 finished. The email in the export audit log needs a human rating. |
 | **Next evidence** | Current source for the access function and any in-scope implementation linking the two logs. Actual deployment is a human question. |
-| **Baseline** | Last complete scan R-91. R-92 has partial coverage and cannot establish a fix. |
+| **Baseline** | R-91 remains the last scan with full coverage. R-92 finished with gaps and cannot establish a fix. |
 
 ### Keep two measures of completion
 
@@ -365,6 +365,6 @@ Validate `FixVerification`. Tie each fact to [current code](02-projects-evidence
 
 Store the result in `fix_verifications` under project, finding and run, with the reviewed version, commit set and input digest. Publish a confirmation only after the scan finishes successfully and the service checks coverage. Expose the latest result in finding detail and retain prior checks in history.
 
-**R-92** · E1 still shows a local write. The agent cannot refresh the supporting code. Record an inconclusive recheck of the full concern and keep E2 historical. Neither a partial run nor a clean inbox can qualify for a fixed resolution.
+**R-92** · E1 still shows a local write. The agent cannot refresh the supporting code. Record an inconclusive recheck of the full concern and keep E2 historical. Neither incomplete coverage nor a clean inbox can qualify for a fixed resolution.
 
 [Previous 05](05-scheduling-and-recovery.md) / [Design index](README.md) / [Next 07](07-public-repositories-and-local-review-data.md)

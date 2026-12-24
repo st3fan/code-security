@@ -91,7 +91,7 @@ async def test_check_citations_before_save_and_publish(db: Database) -> None:
     register_doc = docs[7].content
     progress = docs[-2].content
     assert isinstance(register_doc, Register) and register_doc.source == source
-    assert isinstance(progress, Progress) and progress.outcome == "partial"
+    assert isinstance(progress, Progress) and progress.outcome == "complete"
     assert progress.missing == source.missing
 
 
@@ -110,7 +110,7 @@ async def test_publication_rollback_retry_and_conflict(db: Database) -> None:
     await db.command("collMod", "runs", validator={})
     assert await publish_review(db, REF, proposal) == REF
     published = await load_scan(db, REF)
-    assert published.state == "partial" and len(published.documents) == 15
+    assert published.state == "complete" and len(published.documents) == 15
     assert await publish_review(db, REF, proposal) == REF
     with pytest.raises(ValueError, match="Conflicting"):
         await publish_review(
@@ -263,7 +263,7 @@ async def test_concurrent_writers_keep_both_links_once(db: Database) -> None:
     assert await db.scan_documents.count_documents({}) == 2
 
 
-@pytest.mark.parametrize("outcome", ["complete", "partial", "failed"])
+@pytest.mark.parametrize("outcome", ["complete", "failed"])
 async def test_finalization_is_immutable(db: Database, outcome: Outcome) -> None:
     await start(db)
     await store_document(db, REF, FILES)
