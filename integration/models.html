@@ -71,6 +71,11 @@
     if (url === '/v1/runs/old?project=p') return response({ scan: runs[0], report: null, execution: {
       job: { plan: { budget: 'development' } }, ...failureDetails,
     } });
+    for (const runId of ['saved', 'empty']) {
+      if (url === `/v1/runs/${runId}?project=p`) {
+        return response({ scan: { ...runs[0], runId, state: 'complete' }, report: report(runId === 'empty') });
+      }
+    }
     if (url === '/v1/providers' && options.method === 'GET') return response({ editable, discoveryEnabled, providers });
     writes.push({ url, ...options });
     if (url === '/v1/project-settings/p') return response({ detail: 'Stale project' }, 412);
@@ -78,6 +83,31 @@
     if (url === '/v1/projects/p/runs') return response({ detail: 'Stale selection' }, 412);
     return response(null, 204);
   };
+
+  function report(empty) {
+    const items = (empty ? [] : ['medium', 'high', 'medium', 'informational']).map((severity, i) => ({
+      observation: { id: `OBS-00${i + 1}`, title: `Item ${i + 1}`, current: `Current ${i + 1}`, registerIds: ['REG-001'],
+        verification: 'Verify the export', mitigations: [], limitations: [] },
+      rating: { severity, type: 'control-gap', confidence: 'high', engineeringValue: 'low', effort: 'small' },
+      groupId: i < 2 ? 'G1' : null, related: [], dependsOn: [],
+    }));
+    const recommendations = (empty ? [] : [3, 2, 1, 4]).map(i => ({ observationId: `OBS-00${i}`,
+      nextStep: `Step ${i}`, benefit: 'Repeatability', priorityReason: 'Prerequisite' }));
+    const relationships = empty ? [] : [{ kind: 'duplicate-of', source: 'OBS-005', target: 'OBS-001', rationale: 'Same issue' }];
+    const docs = {
+      '00-progress': { unassessed: [], missing: [] },
+      '08-recommendations': { recommendations },
+      '09-executive-summary': { observations: items.length, duplicates: relationships.length },
+      '10-groups': { groups: empty ? [] : [{ id: 'G1', goal: 'Shared goal', members: ['OBS-001', 'OBS-002'] }], ungrouped: [] },
+      '11-observation-index': { items, relationships },
+      '13-validation': { checks: [] },
+      'observation-register': { entries: [{ id: 'REG-001', chapters: [], evidenceIds: ['E1'] }],
+        source: { evidence: [{ id: 'E1', path: 'example.txt', line: 12 }] } },
+    };
+    for (const key of ['01-project-overview', '02-source-inventory', '03-security-architecture',
+      '04-security-controls', '05-dependencies', '06-deployment', '07-test-coverage']) docs[key] = { strengths: [] };
+    return Object.entries(docs).map(([key, content]) => ({ ref: { key }, content }));
+  }
 </script>
 <script type="module">
   import { modelLabel } from '../frontend/models.js';
@@ -207,6 +237,7 @@
   await turn();
   check(path === '/projects/p/runs/old/progress' && find('.meta').textContent.includes(`removed · ${exact}`) &&
     find('nav a[href="/configuration/models"]'), 'unpublished progress');
+  check(!find('nav b, nav .severities'), 'no counts before publication');
   const failure = find('main .card');
   check(failure.querySelector('h2').textContent === 'Gateway timeout during assessment (HTTP 524)', 'last attempt stage');
   check(failure.textContent.includes('waiting for removed') && failure.textContent.includes('faster model'), 'pinned provider and next step');
@@ -230,6 +261,41 @@
   check(find('main').textContent.includes('Turn 2: The register exceeds') && find('main').textContent.includes('Attempt 3') &&
     find('main').textContent.includes('Three corrections'), 'turn vs attempt');
   check(find('#debug-mode').hidden && !find('a[href*="/debug"]'), 'no raw links outside debug');
+
+  const base = '/projects/p/runs/saved';
+  const list = `${base}/observations`;
+  const counts = () => [...document.querySelectorAll('nav b')].map(b => b.textContent).join(',');
+  const titles = () => [...document.querySelectorAll('main summary .inline')].map(s => s.textContent).join(',');
+  await navigate(base);
+  check([...document.querySelectorAll('.action h3 .inline')].map(s => s.textContent).join(',') === 'Item 3,Item 2,Item 1' &&
+    find('main a[href$="/observations"]') && find('a[download]').pathname === '/v1/runs/saved', 'summary keeps the first three actions and export');
+  await navigate(`${base}/recommendations`);
+  check(counts() === '4,1,2,0,1' && !find('nav a[href$="/recommendations"]') && !find('nav a[href$="/groups"] b'), 'one total and four severity counts');
+  check(find('.unrated').textContent.includes('Not rated') && !find('a[href*="severity=critical"]'), 'Critical is unavailable');
+  check(titles() === 'Item 3,Item 2,Item 1,Item 4' && find('main').textContent.includes('OBS-005 Duplicate of OBS-001'), 'priority order excludes aliases');
+  find('nav a[href$="severity=medium"]').click();
+  await turn();
+  check(path === `${list}?severity=medium` && titles() === 'Item 3,Item 1' && counts() === '4,1,2,0,1', 'filter preserves priority and counts');
+  check(find('details dd').textContent === 'Current 3' && find('details dd + dt + dd').textContent === 'Step 3', 'join actions by ID');
+  find('details > a').click();
+  await turn();
+  check(path === `${list}/OBS-003?severity=medium` && find('nav [aria-current]').search === '?severity=medium', 'filtered detail URL');
+  check(['Repeatability', 'Prerequisite', 'Verify the export', 'example.txt:12'].every(s => find('main').textContent.includes(s)), 'detail and evidence');
+  find('main .row a').click();
+  await turn();
+  check(path === `${list}?severity=medium` && titles() === 'Item 3,Item 1', 'return to filter');
+  find('main dd a[href$="/groups"]').click();
+  await turn();
+  check(find('main').textContent.includes('Shared goal') && find('main a[href$="/OBS-002"]'), 'group members');
+  await navigate(`${list}?severity=low`);
+  check(find('main').textContent.includes('No low observations') && !find('main details'), 'supported zero');
+  await navigate(`${list}?severity=critical`);
+  check(find('main').textContent.includes('does not support that severity'), 'unsupported rating is not zero');
+  find('nav a[href$="/observations"]').click();
+  await turn();
+  check(path === list && titles() === 'Item 3,Item 2,Item 1,Item 4', 'clear filter');
+  await navigate('/projects/p/runs/empty/observations');
+  check(counts() === '0,0,0,0,0' && find('main a[href$="/progress"]') && find('main a[href$="/empty"]'), 'empty review retains coverage and summary');
 
   await navigate('/configuration/projects');
   check(find('.project-row a').pathname === '/projects/p/runs', 'project history link');

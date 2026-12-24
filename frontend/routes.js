@@ -16,12 +16,14 @@ export function runPath(slug, runId) {
 }
 
 export function parsePath(path) {
-  const [, root, slug, collection, id, ...parts] = decodeURI(path).split('/');
+  const url = new URL(path, location.href);
+  const [, root, slug, collection, id, ...parts] = decodeURI(url.pathname).split('/');
   if (root === 'configuration') return { configuration: slug };
   if (root !== 'projects') return {};
   if (!collection) return { slug };
   if (!id || id === 'new') return { slug, history: true, confirm: id === 'new' };
   const run = uuid.test(id) ? `${slug}-${id}` : id.replace(/^~/, '');
   const section = parts[0] === 'chapters' ? parts[1] : parts.join('/') || 'summary';
-  return { slug, run, section };
+  const severity = parts[0] === 'observations' ? url.searchParams.get('severity') : null;
+  return { slug, run, section, severity };
 }

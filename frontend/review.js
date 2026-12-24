@@ -19,7 +19,8 @@ const cancelRun = document.querySelector('#cancel-run');
 const queueRun = document.querySelector('#queue-run');
 const runStatus = document.querySelector('#run-status');
 const historyLink = document.querySelector('#history');
-let page = parsePath(location.pathname);
+const browserPath = () => location.pathname + location.search;
+let page = parsePath(browserPath());
 
 function link(href, ...children) {
   const a = el('a', '', ...children);
@@ -37,7 +38,6 @@ const paths = {
   models: 'm12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10',
   plus: 'M12 5v14M5 12h14',
   summary: 'M4 3h6v7H4zM14 3h6v4h-6zM4 14h6v7H4zM14 11h6v10h-6z',
-  recommendations: 'M9 18h6m-5 3h4M9 15c0-3-4-3-4-7a7 6.5 0 0 1 14 0c0 4-4 4-4 7Z',
   observations: 'M2 12Q12-3 22 12 12 27 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0',
   groups: 'm2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5',
   progress: 'M3 12h4l3-9 4 18 3-9h4',
@@ -303,7 +303,12 @@ function renderReport(report, scan, usage, engine, projectScope, threatContext, 
     '10-groups': groups, '11-observation-index': index, 'observation-register': register,
     '12-reconciliation': reconciliation, '13-validation': validation } = docs;
   const [route, id] = page.section.split('/');
-  const itemFor = id => index.items.find(item => item.observation.id === id);
+  const byId = new Map(index.items.map(item => [item.observation.id, item]));
+  const ordered = backlog.recommendations.map(rec => ({ ...byId.get(rec.observationId), rec }));
+  const levels = ['high', 'medium', 'low', 'informational'];
+  const severity = page.severity;
+  const filter = levels.includes(severity) ? `?severity=${severity}` : '';
+  const currentSection = route === 'recommendations' ? 'observations' : route;
   const assessed = key => !progress.unassessed.includes(key);
 
   function section(heading, entries) {
@@ -311,32 +316,37 @@ function renderReport(report, scan, usage, engine, projectScope, threatContext, 
     for (const [key, name, suffix] of entries) {
       const prefix = chapters.includes(key) ? el('small', '', key.slice(0, 2)) : icon(key);
       const a = reviewLink(key, prefix, name, typeof suffix === 'number' ? el('b', '', suffix) : suffix);
-      if (key === route) a.setAttribute('aria-current', 'page');
+      if (key === currentSection && !filter) a.setAttribute('aria-current', 'page');
       nav.append(a);
     }
   }
 
-  section('Review', [['summary', 'Executive summary'], ['recommendations', 'Recommendations', backlog.recommendations.length],
-    ['observations', 'Observations', summary.observations], ['groups', 'Groups', summary.groups]]);
+  section('Review', [['summary', 'Executive summary'], ['observations', 'All observations', ordered.length]]);
+  const filters = el('div', 'severities',
+    el('span', 'unrated', el('span', 'dot'), 'Critical', el('span', '', 'Not rated')));
+  for (const level of levels) {
+    const count = ordered.filter(item => item.rating.severity === level).length;
+    const a = reviewLink(`observations?severity=${level}`, el('span', `dot ${level}`), label(level), el('b', '', count));
+    if (severity === level) a.setAttribute('aria-current', 'page');
+    filters.append(a);
+  }
+  nav.append(filters);
   section('Assessment', chapters.map(key => {
     const state = el('span', 'indicator', icon(assessed(key) ? 'tick' : 'dash'));
     state.title = assessed(key) ? 'Assessed' : 'Unassessed';
     return [key, chapterName(key), state];
   }));
-  section('Records', [['progress', 'Progress'], ['register', 'Observation register'],
+  section('Records', [['progress', 'Progress'], ['groups', 'Groups'], ['register', 'Observation register'],
     ['reconciliation', 'Reconciliation'], ['validation', 'Validation']]);
   if (route === 'debug' && development) return;
 
   const references = evidenceReferences(scan, register.source);
   const evidence = ids => evidenceList(references, ids);
 
-  function action(rec) {
-    const { observation, rating } = itemFor(rec.observationId);
+  function action({ observation, rating }) {
     return el('article', 'action', el('div', 'row', observationLink(observation.id), chip(rating.severity)),
       el('h3', '', reviewLink(`observations/${observation.id}`, inline(observation.title), icon('arrow'))),
-      prose(observation.recommendation, 4), route === 'recommendations' ? fields({
-        'Next step': prose(rec.nextStep, 4), Benefit: prose(rec.benefit, 4), Priority: prose(rec.priorityReason, 4),
-      }) : null);
+      prose(observation.recommendation, 4));
   }
 
   function overview() {
@@ -346,8 +356,8 @@ function renderReport(report, scan, usage, engine, projectScope, threatContext, 
       el('div', 'notes', el('div', '', el('h3', '', icon('validation'), 'Strengths'),
         strengths.length ? strengths.map(s => prose(s, 4, references)) : text('No strengths recorded.')),
       el('div', '', el('h3', '', icon('gap'), 'Coverage gaps'), coverageGaps(progress, register.source))));
-    const actions = card(el('div', 'spread', title('Recommendations'), more('recommendations', 'View all')),
-      backlog.recommendations.length ? backlog.recommendations.slice(0, 3).map(action) : text('No recommendations recorded.'));
+    const actions = card(el('div', 'spread', title('Recommendations'), more('observations', 'View all')),
+      ordered.length ? ordered.slice(0, 3).map(action) : text('No recommendations recorded.'));
     const checks = card(title('Report checks'), validation.checks.map(check =>
       el('div', 'check', icon(check.result === 'pass' ? 'tick' : 'gap'), label(check.category),
         el('span', check.result, check.result === 'pass' ? 'Passed' : label(check.result)))),
@@ -356,14 +366,40 @@ function renderReport(report, scan, usage, engine, projectScope, threatContext, 
       el('aside', 'stack', coverage(progress.unassessed), checks));
   }
 
-  function observationDetail({ observation: o, rating: r, groupId, related, dependsOn }) {
+  function observations() {
+    const all = more('observations', 'View all observations');
+    if (severity && !filter) return card(title('Observations'), text('This review does not support that severity.'), all);
+    const heading = filter ? `${label(severity)} observations` : 'Observations';
+    if (!ordered.length) return card(title(heading), text('No observations recorded. Check what the review covered.'),
+      el('div', 'row', more('summary', 'Executive summary'), more('progress', 'View coverage')));
+    const items = severity ? ordered.filter(item => item.rating.severity === severity) : ordered;
+    if (!items.length) return card(title(heading), text(`No ${severity} observations in this review.`), all);
+    const rows = items.map(({ observation: o, rating: r, rec, groupId }) =>
+      el('details', '', el('summary', '', inline(o.title), chip(r.severity), icon('down')),
+        fields({ Observation: prose(o.current), 'Recommended next step': prose(rec.nextStep),
+          Group: groupId && reviewLink('groups', groupId) }),
+        more(`observations/${o.id}${filter}`, `View ${o.id} and evidence`)));
+    if (rows.length <= 3) rows[0].open = true;
+    const list = el('section', 'card observations-list',
+      el('div', 'spread', title(heading), el('span', 'order', 'In priority order')),
+      severity === 'informational' ? text('No direct security impact was established.') : null,
+      rows, severity ? all : null);
+    if (severity || !index.relationships.length) return list;
+    return [list, card(title('Relationships'), summary.duplicates ? text(`Duplicates: ${summary.duplicates}`) : null,
+      index.relationships.map(r =>
+        el('div', '', `${r.source} ${label(r.kind)} ${r.target}: `, prose(r.rationale))))];
+  }
+
+  function observationDetail({ observation: o, rating: r, rec, groupId, related, dependsOn }) {
     const entries = register.entries.filter(entry => o.registerIds.includes(entry.id));
-    return [card(el('div', 'row', reviewLink('observations', 'Observations'), '/', o.id, chip(r.severity)),
+    const back = reviewLink(`observations${filter}`, filter ? `${label(severity)} observations` : 'All observations');
+    return [card(el('div', 'row', back, '/', o.id, chip(r.severity)),
       title(inline(o.title)), prose(r.rationale), fields({ Expected: prose(o.expected), Current: prose(o.current),
         Applicability: prose(o.applicability),
         'Deployment dependent': o.deploymentDependent == null ? 'Unknown' : o.deploymentDependent ? 'Yes' : 'No',
         Mitigations: narratives(o.mitigations), Limitations: narratives(o.limitations),
-        Recommendation: prose(o.recommendation), Verification: prose(o.verification) })),
+        Recommendation: prose(o.recommendation), 'Next step': prose(rec.nextStep), Benefit: prose(rec.benefit),
+        Priority: prose(rec.priorityReason), Verification: prose(o.verification) })),
       threatCard(scan, threatContext, assumptions, o.id),
       card(title('Evidence'), evidence(entries.flatMap(e => e.evidenceIds)), fields({
         Chapters: [...new Set(entries.flatMap(e => e.chapters))].map(chapterLink),
@@ -384,15 +420,12 @@ function renderReport(report, scan, usage, engine, projectScope, threatContext, 
     }
     switch (route) {
       case 'summary': return overview();
-      case 'recommendations': return card(title('Recommendations'), backlog.recommendations.length ?
-        backlog.recommendations.map(action) : text('No recommendations recorded.'));
-      case 'observations':
-        if (id) return itemFor(id) ? observationDetail(itemFor(id)) : card(title('Observation not found'));
-        return card(title('Observations'), text(`${summary.observations} canonical · ${summary.duplicates} duplicates`),
-          index.items.map(({ observation: o, rating: r }) => el('article', 'action',
-            el('div', 'row', observationLink(o.id), chip(r.severity)),
-            el('h3', '', reviewLink(`observations/${o.id}`, inline(o.title), icon('arrow'))), prose(r.rationale, 4))),
-          index.relationships.map(r => el('div', '', `${r.source} ${label(r.kind)} ${r.target}: `, prose(r.rationale))));
+      case 'recommendations':
+      case 'observations': {
+        if (!id) return observations();
+        const item = ordered.find(item => item.observation.id === id);
+        return item ? observationDetail(item) : card(title('Observation not found'));
+      }
       case 'groups': return card(title('Groups'), groups.groups.length ? groups.groups.map(group =>
         fields({ [group.id]: prose(group.goal), Members: group.members.map(observationLink) })) : text('No grouped observations.'),
         fields({ Ungrouped: groups.ungrouped.map(observationLink) }));
@@ -859,19 +892,19 @@ function showPath(path) {
 
 function navigate(path, replace = false) {
   if (replace) history.replaceState(null, '', path);
-  else if (path !== location.pathname) history.pushState({ project: selected }, '', path);
+  else if (path !== browserPath()) history.pushState({ project: selected }, '', path);
   showPath(path);
 }
 
 projects.onchange = () => navigate(projectPath(projects.value));
-window.onpopstate = () => showPath(location.pathname);
+window.onpopstate = () => showPath(browserPath());
 document.addEventListener('click', event => {
   if (event.defaultPrevented || event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
   const a = event.target.closest('a[href]');
   if (!a || a.target || a.hasAttribute('download') || a.origin !== location.origin) return;
   if (!a.pathname.startsWith('/projects/') && !a.pathname.startsWith('/configuration/')) return;
   event.preventDefault();
-  navigate(a.pathname);
+  navigate(a.pathname + a.search);
 });
 document.onvisibilitychange = () => {
   clearTimeout(timer);
