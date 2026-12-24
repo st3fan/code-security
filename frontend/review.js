@@ -1,5 +1,6 @@
 import { coverageGaps, cweLabel, cweMapping, el, evidenceList, evidenceReferences, inline, prose, repositoryProblems, scanStatus } from './content.js';
 import { modelLabel, modelPicker, renderCatalog } from './models.js';
+import { editableMapping, effectiveCwe } from './cwe.js';
 import { renderProjects, repositoryList } from './projects.js';
 import { historyPath, parsePath, projectPath, runPath } from './routes.js';
 
@@ -296,14 +297,16 @@ function threatCard(scan, context, assumptions, observationId) {
       `Section ${item.section} · ${effects[item.effect]}`)));
 }
 
-function renderReport(report, scan, usage, engine, projectScope, threatContext, execution) {
+function renderReport({ report, scan, usage, engine, projectScope, threatContext, execution, local }) {
   const assumptions = execution?.assumptions;
   const docs = Object.fromEntries(report.map(doc => [doc.ref.key, doc.content]));
   const { '09-executive-summary': summary, '00-progress': progress, '08-recommendations': backlog,
     '10-groups': groups, '11-observation-index': index, 'observation-register': register,
     '12-reconciliation': reconciliation, '13-validation': validation } = docs;
   const [route, id] = page.section.split('/');
-  const byId = new Map(index.items.map(item => [item.observation.id, item]));
+  const byId = new Map(index.items.map(item => [item.observation.id, {
+    ...item, cwe: effectiveCwe(item.cwe, local?.corrections[item.observation.id]),
+  }]));
   const ordered = backlog.recommendations.map(rec => ({ ...byId.get(rec.observationId), rec }));
   const levels = ['high', 'medium', 'low', 'informational'];
   if (scan.request.config.severityScale === 'five-level') levels.unshift('critical');
@@ -398,7 +401,12 @@ function renderReport(report, scan, usage, engine, projectScope, threatContext, 
     const entries = register.entries.filter(entry => o.registerIds.includes(entry.id));
     const back = reviewLink(`observations${filter}`, filter ? `${label(severity)} observations` : 'All observations');
     return [card(el('div', 'row', back, '/', o.id, chip(r.severity)),
-      title(inline(o.title)), cweLabel(cwe), prose(r.rationale), fields({ 'CWE mapping': cweMapping(cwe),
+      title(inline(o.title)), cweLabel(cwe), prose(r.rationale), fields({
+        'CWE mapping': editableMapping(cwe, scan.runId, o.id, local, () => {
+          if (current?.local !== local) return;
+          renderReview(current);
+          main.querySelector('.cwe-mapping > button')?.focus();
+        }),
         Expected: prose(o.expected), Current: prose(o.current),
         Applicability: prose(o.applicability),
         'Deployment dependent': o.deploymentDependent == null ? 'Unknown' : o.deploymentDependent ? 'Yes' : 'No',
@@ -428,7 +436,8 @@ function renderReport(report, scan, usage, engine, projectScope, threatContext, 
       case 'recommendations':
       case 'observations': {
         if (!id) return observations();
-        const item = ordered.find(item => item.observation.id === id);
+        const alias = index.relationships.find(link => link.kind === 'duplicate-of' && link.source === id);
+        const item = ordered.find(item => item.observation.id === (alias?.target ?? id));
         return item ? observationDetail(item) : card(title('Observation not found'));
       }
       case 'groups': return card(title('Groups'), groups.groups.length ? groups.groups.map(group =>
@@ -706,7 +715,8 @@ function progressMessage(scan, execution, status) {
   return [title(message[status]), execution?.problem && text(execution.problem)];
 }
 
-function renderReview({ scan, engine, report, execution, usage, projectScope, threatContext }) {
+function renderReview(review) {
+  const { scan, engine, report, execution, usage, projectScope, threatContext } = review;
   const status = scanStatus(scan, report);
   const previous = main.querySelector('.raw');
   const debug = development && page.section.split('/')[0] === 'debug';
@@ -729,7 +739,8 @@ function renderReview({ scan, engine, report, execution, usage, projectScope, th
     download.download = `${scan.runId}.json`;
     download.className = 'button';
     heading.append(download);
-    renderReport(report, scan, usage, engine, projectScope, threatContext, execution);
+    if (review.local === null) main.append(text('Local CWE changes could not be loaded. Showing the original report. Reload to retry.'));
+    renderReport(review);
   } else if (!debug) {
     main.append(el('div', 'stack', card(progressMessage(scan, execution, status),
       scan.state === 'queued' && manual ? text('If the run stays queued, check Temporal and the review worker.') : null,
@@ -864,6 +875,11 @@ async function load(savedMessage) {
     if (!current || current.scan.runId !== run || active(current.scan)) {
       const review = await get(`runs/${encodeURIComponent(run)}?project=${encodeURIComponent(selected)}`);
       if (request !== generation) return;
+      const index = review.report?.find(doc => doc.ref.key === '11-observation-index');
+      if (index?.content.items.some(item => item.cwe)) {
+        review.local = await get(`runs/${encodeURIComponent(run)}/cwe`).catch(() => null);
+        if (request !== generation) return;
+      }
       current = review;
     }
     polling = active(current.scan);

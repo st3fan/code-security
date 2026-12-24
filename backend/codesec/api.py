@@ -9,7 +9,7 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -46,7 +46,7 @@ from codesec.projects import (
     execution,
 )
 from codesec.publication import load_report, read_record
-from codesec.report import ReportDocument
+from codesec.report import Index, ReportDocument
 from codesec.stages import FIXED_ENGINE
 from codesec.storage import MONGO_URI, Database, Record, _payload, list_scans
 from codesec.usage import Cost, UsageSummary, cost, summarize
@@ -172,6 +172,10 @@ def projects_editable() -> bool:
     return os.getenv("CODESEC_EDIT_PROJECTS") == "1"
 
 
+def cwe_editable() -> bool:
+    return os.getenv("CODESEC_EDIT_CWE") == "1"
+
+
 def discovery_enabled() -> bool:
     return editable() or bool(manual_projects())
 
@@ -192,6 +196,8 @@ async def local_only(request: Request, call_next: RequestResponseEndpoint) -> Re
             allowed = editable() and request.method in ("POST", "PUT", "DELETE")
         elif path.startswith("/v1/project-settings"):
             allowed = projects_editable() and request.method in ("POST", "PUT", "PATCH")
+        elif re.fullmatch(r"/v1/runs/[^/]+/cwe/[^/]+", path):
+            allowed = cwe_editable() and request.method == "PUT"
         else:
             allowed = request.method == "POST" and bool(manual_projects())
         if not allowed:
@@ -607,6 +613,110 @@ async def visible_scan(ref: ScanRef, db: Database, project: str | None = None) -
         return await project_catalog.visible_scan(db, ref, project)
     except LookupError:
         raise HTTPException(404, "Run not found.") from None
+
+
+@app.get("/v1/cwe")
+def search_cwe(q: str) -> tuple[cwe_catalog.Weakness, ...]:
+    if not cwe_editable():
+        raise HTTPException(403, "CWE editing is disabled.")
+    return cwe_catalog.search(q)
+
+
+class ReplaceCwe(ScanValue):
+    revision: int = Field(strict=True, ge=0, lt=2**63 - 1)
+    action: Literal["replace"]
+    id: int = Field(strict=True, gt=0, lt=2**63)
+
+
+class ResetCwe(ScanValue):
+    revision: int = Field(strict=True, ge=0, lt=2**63 - 1)
+    action: Literal["clear", "restore"]
+
+
+class CweCorrection(ScanValue):
+    revision: int = Field(strict=True, gt=0)
+    action: Literal["replace", "clear", "restore"]
+    id: int | None = Field(strict=True, gt=0)
+    name: str | None
+    version: str | None
+
+
+class CweCorrections(ScanValue):
+    editable: bool
+    corrections: dict[Identifier, CweCorrection]
+
+
+async def mapped_observations(run_id: str, db: Database) -> set[str]:
+    ref = ScanRef(run_id=run_id)
+    scan = await visible_scan(ref, db)
+    if not any(doc.key == "13-validation" for doc in scan.documents):
+        return set()
+    try:
+        report = await load_report(db, ref)
+    except LookupError:
+        raise HTTPException(
+            409, "The published report is missing a required record."
+        ) from None
+    return {
+        item.observation.id
+        for doc in report
+        if isinstance(doc.content, Index)
+        for item in doc.content.items
+        if item.cwe is not None
+    }
+
+
+@app.get("/v1/runs/{run_id}/cwe")
+async def run_cwe(run_id: Identifier, db: DB) -> CweCorrections:
+    ids = await mapped_observations(run_id, db)
+    keys = {f"{run_id}:{obs}": obs for obs in ids}
+    corrections = {
+        keys[str(row["_id"])]: CweCorrection.model_validate(_payload(row))
+        async for row in db.cwe_corrections.find({"_id": {"$in": list(keys)}})
+    }
+    return CweCorrections(
+        editable=cwe_editable() and bool(ids), corrections=corrections
+    )
+
+
+@app.put("/v1/runs/{run_id}/cwe/{observation_id}")
+async def correct_cwe(
+    run_id: Identifier,
+    observation_id: Identifier,
+    body: Annotated[ReplaceCwe | ResetCwe, Body(discriminator="action")],
+    db: DB,
+) -> CweCorrection:
+    if observation_id not in await mapped_observations(run_id, db):
+        raise HTTPException(404, "Mapped observation not found.")
+    weakness = None
+    if isinstance(body, ReplaceCwe):
+        matches = cwe_catalog.search(str(body.id))
+        if not matches or matches[0].id != body.id:
+            raise HTTPException(422, "Select an eligible CWE.")
+        weakness = matches[0]
+    correction = CweCorrection(
+        revision=body.revision + 1,
+        action=body.action,
+        id=weakness.id if weakness else None,
+        name=weakness.name if weakness else None,
+        version=cwe_catalog.VERSION if weakness else None,
+    )
+    # Restore is a new revision, not a deletion: old tabs must remain stale.
+    key = f"{run_id}:{observation_id}"
+    row: Record = {"_id": key, "storageVersion": "1", **correction.model_dump()}
+    conflict = "The correction changed. Reload before continuing."
+    if body.revision == 0:
+        try:
+            await db.cwe_corrections.insert_one(row)
+        except DuplicateKeyError:
+            raise HTTPException(409, conflict) from None
+    else:
+        result = await db.cwe_corrections.replace_one(
+            {"_id": key, "storageVersion": "1", "revision": body.revision}, row
+        )
+        if not result.matched_count:
+            raise HTTPException(409, conflict)
+    return correction
 
 
 async def debug_scan(run_id: Identifier, db: DB) -> Scan:

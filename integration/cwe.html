@@ -65,6 +65,13 @@
     cost: { attempts: 2, pricedAttempts: 2, simulated: true, estimatedNanodollars: 0 } };
   const usage = { totals, stages: { cwe: totals } };
   const writes = [];
+  const local = { editable: true, corrections: {} };
+  const candidates = [
+    { id: 315, name: 'Cleartext Storage of Sensitive Information in a Cookie',
+      description: 'The product stores sensitive information in cleartext in a cookie.' },
+    { id: 1004, name: "Sensitive Cookie Without 'HttpOnly' Flag",
+      description: 'The product uses a cookie to store sensitive information, but the cookie is not marked with the HttpOnly flag.' },
+  ];
   const requests = [];
   const response = (data, status = 200) => ({ status, ok: status < 400, headers: new Headers(), json: async () => structuredClone(data) });
   function report() {
@@ -79,7 +86,8 @@
         nextStep: 'Add a focused check and verify the result.', benefit: 'Enforce the intended control.', priorityReason: 'Address the evidenced gap.' })) },
       '09-executive-summary': { summary: 'Review the billing controls and preserve the evidence behind each recommendation.' },
       '10-groups': { groups: [], ungrouped: [] },
-      '11-observation-index': { items: selected, relationships: [] },
+      '11-observation-index': { items: selected, relationships: empty ? [] : [
+        { kind: 'duplicate-of', source: 'OBS-007', target: 'OBS-002', rationale: 'Same cookie.' }] },
       '13-validation': { checks: [{ category: 'structure', result: 'pass' }] },
       'observation-register': { entries: [{ id: 'REG-001', chapters: [], evidenceIds: [] }], source: { evidence: [] } },
     };
@@ -92,6 +100,15 @@
     if (url === '/v1/projects') return response([{ id: 'billing', name: 'Billing example', repository: 'example/billing', manual }]);
     if (url === '/v1/projects/billing/runs' && !options.method) return response([scan]);
     if (url === '/v1/runs/saved?project=billing') return response({ scan, report: report(), usage });
+    if (url === '/v1/runs/saved/cwe') return response(local);
+    if (url === '/v1/cwe?q=cookie') return response(candidates);
+    if (url === '/v1/runs/saved/cwe/OBS-002' && options.method === 'PUT') {
+      const { revision, action, id } = JSON.parse(options.body);
+      if (revision !== (local.corrections['OBS-002']?.revision ?? 0)) return response({}, 409);
+      const match = candidates.find(item => item.id === id);
+      return response(local.corrections['OBS-002'] = { action, revision: revision + 1,
+        id, name: match?.name, version: match && version });
+    }
     if (url === '/v1/providers') return response({ discoveryEnabled: false, providers: [{
       id: 'offline', revision: 'rev-1', name: 'OpenAI', endpoint: 'https://example.invalid/v1',
       source: 'static', models: [{ id: 'gpt-6.2-sol' }], unavailable: {},
@@ -144,6 +161,46 @@
       mapping.querySelector('a').rel === 'noopener noreferrer', 'application-owned MITRE link');
     await navigate(`${root}/observations/OBS-002`);
     check(find('main .cwe-mapping a').href.endsWith('/614.html') && find('main').textContent.includes(definitions[1][6]), 'detail mapping');
+    const edit = () => find('.cwe-mapping > button').click();
+    const click = async caption => {
+      [...document.querySelectorAll('.cwe-editor[open] button')].find(b => b.textContent === caption).click();
+      await turn();
+    };
+    edit();
+    check(document.activeElement.type === 'search', 'focus on catalog search');
+    await click('Cancel');
+    check(!Object.keys(local.corrections).length, 'cancel leaves original intact');
+    await navigate(`${root}/observations/OBS-007`);
+    edit();
+    find('.cwe-editor[open] input').value = 'cookie';
+    await click('Search');
+    find('.cwe-results label:last-child input').click();
+    check(find('.cwe-preview').textContent === candidates[1].description, 'selection previews definition');
+    await click('Save CWE');
+    check(find('.cwe-original').textContent.includes(definitions[1][6]), 'canonical detail retains original reason');
+    await navigate(`${root}/observations`);
+    check(find('.observations-list details:nth-of-type(2) summary').textContent.includes('CWE-1004'), 'list replacement');
+    await navigate(root);
+    check(find('.action:nth-of-type(2) .cwe-label').textContent.includes('Manual'), 'summary identifies manual replacement');
+    local.editable = false;
+    await navigate('/projects/missing/runs');
+    await navigate(`${root}/observations/OBS-002`);
+    check(!find('.cwe-mapping button') && find('.cwe-original'), 'saved correction survives read-only reload');
+    local.editable = true;
+    await navigate('/projects/missing/runs');
+    await navigate(`${root}/observations/OBS-002`);
+    edit();
+    await click('Clear CWE');
+    check(find('main .cwe-label').textContent === 'CWE cleared manually', 'clear distinct from agent verdict');
+    edit();
+    await click('Restore original');
+    check(!find('.cwe-original') && find('main .cwe-label').textContent.includes('614'), 'restore original');
+    edit();
+    local.corrections['OBS-002'].revision++;
+    await click('Clear CWE');
+    check(find('.cwe-editor[open] [role=status]').textContent.includes('Reload') &&
+      find('main .cwe-label').textContent.includes('614'), 'stale edit does not overwrite');
+    await click('Cancel');
     await navigate(root);
     check(document.querySelectorAll('.action > .cwe-label').length === 3, 'summary recommendation cards');
     await navigate(`${root}/progress`);
