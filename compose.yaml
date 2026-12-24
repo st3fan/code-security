@@ -1,7 +1,53 @@
+x-app: &app
+  image: ${COMPOSE_PROJECT_NAME}-app:local
+  pull_policy: never
+  depends_on:
+    mongo:
+      condition: service_healthy
+    temporal:
+      condition: service_healthy
+  environment: &environment
+    CODESEC_MONGO_URI: mongodb://mongo:27017/?replicaSet=rs0&directConnection=true
+    CODESEC_TEMPORAL_ADDRESS: temporal:7233
+    CODESEC_MANUAL_PROJECTS: ${CODESEC_MANUAL_PROJECTS:-}
+    CODESEC_SHARE_THREAT_MODELS: ${CODESEC_SHARE_THREAT_MODELS:-}
+
 services:
+  api:
+    <<: *app
+    build: .
+    command: uvicorn codesec.api:app --host 0.0.0.0 --port 8080
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/')"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  worker:
+    <<: *app
+    command: python -m examples.hosted manual-worker
+    stop_signal: SIGINT
+    environment:
+      <<: *environment
+      CODESEC_WORKER_READY_FILE: /tmp/ready
+      LLM_API_KEY_OPENAI: ${LLM_API_KEY_OPENAI:-}
+      LLM_API_KEY_DEEPSEEK: ${LLM_API_KEY_DEEPSEEK:-}
+      LLM_API_KEY_KIMI: ${LLM_API_KEY_KIMI:-}
+      LLM_API_KEY_HOMELAB: ${LLM_API_KEY_HOMELAB:-}
+    tmpfs: /tmp
+    healthcheck:
+      test: [CMD, python, -c, "import os, time, sys; sys.exit(time.time() - os.stat('/tmp/ready').st_mtime > 30)"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
   mongo:
     image: mongo:8.0.40
     command: [mongod, --replSet, rs0, --bind_ip_all]
+    ulimits:
+      nofile: 64000
     ports:
       - "127.0.0.1:27017:27017"
     volumes:

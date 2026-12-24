@@ -4,7 +4,7 @@
 
 ## Deployment and operations
 
-For [local development](../README.md#local-development), Compose runs the backing services only. MongoDB keeps review data in `mongo-data`. Temporal's development server uses SQLite in `temporal-data` for schedules and execution history. These are separate volumes. Neither is a backup. Keep both services local and use synthetic data for development.
+Compose runs the API, manual worker, MongoDB and Temporal by default. For [host development](guide.md#local-development), start only MongoDB and Temporal. MongoDB keeps review data in `mongo-data`. Temporal's development server uses SQLite in `temporal-data` for schedules and execution history. These are separate volumes. Neither is a backup. Keep both services local and use synthetic data for development.
 
 For the full hosted application, package the API and worker in one image with two commands. Serve the optional frontend as static assets. Only the worker loads a [review engine](03-architecture-and-standalone-review.md#testing-and-replacing-the-engine) and contacts the selected provider. GitHub reads use public access.
 

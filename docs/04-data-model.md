@@ -476,7 +476,7 @@ The replay harness checks sequence, unit and digest before using the sanitized r
 
 ## MongoDB persistence and concurrency
 
-Use one [async PyMongo client](https://www.mongodb.com/docs/languages/python/pymongo-driver/current/reference/migration/) per process and event loop. Use a replica set from the first MVP for [multi-document transactions](https://www.mongodb.com/docs/manual/core/transactions/). The [development setup](../README.md#local-development) has one member and provides no redundancy. Temporal stores execution history separately.
+Use one [async PyMongo client](https://www.mongodb.com/docs/languages/python/pymongo-driver/current/reference/migration/) per process and event loop. Use a replica set from the first MVP for [multi-document transactions](https://www.mongodb.com/docs/manual/core/transactions/). The [development setup](guide.md#local-development) has one member and provides no redundancy. Temporal stores execution history separately.
 
 ### Publishing a review
 

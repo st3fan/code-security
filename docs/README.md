@@ -10,7 +10,7 @@ Review selected public GitHub repositories with an optional threat model and pri
 
 ## Where to start
 
-Start the [local development services](../README.md#local-development) with Docker Compose. Temporal coordinates scheduled reviews. MongoDB stores the review documents that the read-only MVP presents. See [the architecture](03-architecture-and-standalone-review.md), [data model](04-data-model.md) and [delivery plan](11-decisions-and-delivery-plan.md). The standalone CLI is an offline development tool.
+Start the [local development services](guide.md#local-development) with Docker Compose. Temporal coordinates scheduled reviews. MongoDB stores the review documents that the read-only MVP presents. See [the architecture](03-architecture-and-standalone-review.md), [data model](04-data-model.md) and [delivery plan](11-decisions-and-delivery-plan.md). The standalone CLI is an offline development tool.
 
 ## Chapters in reading order
 
