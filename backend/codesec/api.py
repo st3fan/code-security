@@ -210,6 +210,8 @@ async def local_only(request: Request, call_next: RequestResponseEndpoint) -> Re
     )
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Cache-Control"] = "no-store"
+    if development() and request.url.path.startswith("/v1/"):
+        response.headers["X-Codesec-Development"] = "1"
     return response
 
 
@@ -640,12 +642,10 @@ async def raw_call(scan: DebugScan, slot: int, part: Part, db: DB) -> Capture:
 
 @app.get("/v1/runs/{run_id}")
 async def review(
-    run_id: Identifier, db: DB, response: Response, project: Identifier | None = None
+    run_id: Identifier, db: DB, project: Identifier | None = None
 ) -> Review:
     ref = ScanRef(run_id=run_id)
     scan = await visible_scan(ref, db, project)
-    if development():
-        response.headers["X-Codesec-Development"] = "1"
     report = None
     if any(doc.key == "13-validation" for doc in scan.documents) or (
         scan.finished_at is not None

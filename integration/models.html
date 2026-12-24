@@ -44,8 +44,12 @@
     { repository: 'a/docs', repositoryId: 11, branch: null, mode: 'context', include: [], exclude: ['private/**'] },
   ] };
   let projectEditing = false;
+  let debug = false;
+  const saved = { stage: 'read', usage: { prompt_tokens: 12, completion_tokens: 4 } };
+  const failureDetails = { problem: 'Provider returned HTTP 524', attempts: [saved, { stage: 'assess' }] };
   function response(data, status = 200) {
-    return { status, ok: status < 400, headers: new Headers(), json: async () => structuredClone(data) };
+    const headers = new Headers(debug ? { 'X-Codesec-Development': '1' } : {});
+    return { status, ok: status < 400, headers, json: async () => structuredClone(data) };
   }
   window.fetch = async (url, options = {}) => {
     if (url === '/v1/projects') return response([{ id: 'p', name: 'Project P', repository: 'a/b', manual: {
@@ -56,8 +60,7 @@
     }
     if (url === '/v1/projects/p/runs' && !options.method) return response(runs);
     if (url === '/v1/runs/old?project=p') return response({ scan: runs[0], report: null, execution: {
-      job: { plan: { budget: 'development' } }, problem: 'Provider returned HTTP 524',
-      attempts: [{ stage: 'read' }, { stage: 'assess' }],
+      job: { plan: { budget: 'development' } }, ...failureDetails,
     } });
     if (url === '/v1/providers' && options.method === 'GET') return response({ editable, discoveryEnabled, providers });
     writes.push({ url, ...options });
@@ -73,6 +76,7 @@
 
   await turn();
   check(find('nav a[href="#models"]') && find('main').textContent.includes('Awaiting first scan'), 'empty history');
+  check(find('#debug-mode').hidden, 'debug is opt-in');
   check(modelLabel('kimi-k3') === 'Kimi K3' && modelLabel('gpt-6.2-sol') === 'GPT 6.2 Sol', 'labels');
 
   await navigate('models');
@@ -176,15 +180,37 @@
   await turn();
   check(writes.at(-1).method === 'DELETE' && !writes.at(-1).body && !find('.provider'), 'delete and refresh');
 
-  runs.push({ runId: 'old', requestedAt: '2026-01-01T00:00:00Z', state: 'failed', documents: [], request: { repository: { name: 'a/previous', commit: 'abc' },
+  debug = true;
+  runs.push({ runId: 'old', requestedAt: '2026-01-01T00:00:00Z', state: 'running', documents: [], request: { repository: { name: 'a/previous', commit: 'abc' },
     config: { scope: 'full', provider: 'removed', model: exact } } });
   await navigate('history');
+  check(!find('#debug-mode').hidden && find('#debug-mode svg.debug'), 'debug badge in history');
   check(find('.run').textContent.includes(`removed · ${exact}`), 'pinned history');
   await navigate('progress');
   check(find('.meta').textContent.includes(`removed · ${exact}`) && find('nav a[href="#models"]'), 'unpublished progress');
   const failure = find('main .card');
   check(failure.querySelector('h2').textContent === 'Gateway timeout during assessment (HTTP 524)', 'last attempt stage');
   check(failure.textContent.includes('waiting for removed') && failure.textContent.includes('faster model'), 'pinned provider and next step');
+
+  failureDetails.problem = 'Reading attempt has no checkpoint';
+  failureDetails.attempts = [saved, { ...saved, rejection: 'schema' }];
+  await navigate('progress');
+  check(find('main').textContent.includes('no field details') && find('.rejection').textContent.includes('Turn 2') &&
+    find('a[href="#debug/calls/read/1"]').textContent.includes('Attempt 2'), 'historical rejection');
+  await navigate('debug/calls/read/1');
+  check(find('[data-key="calls/read/0"] summary').textContent.includes('Accepted'), 'earlier turn saved');
+  check(find('[data-key="calls/read/1"][open] summary').textContent.includes('Rejected: schema'), 'debug opens rejected attempt');
+  failureDetails.attempts.push({ stage: 'read' });
+  await navigate('progress');
+  check(find('main').textContent.includes('avoid sending the same request twice'), 'uncertain delivery');
+  debug = false;
+  runs[0].state = 'failed';
+  failureDetails.attempts[2] = { ...saved, rejection: 'schema', readingIssue: 'The register exceeds the 2048-character limit' };
+  failureDetails.problem = 'Reading turn 2 [schema]: Three corrections exhausted.';
+  await navigate('progress');
+  check(find('main').textContent.includes('Turn 2: The register exceeds') && find('main').textContent.includes('Attempt 3') &&
+    find('main').textContent.includes('Three corrections'), 'turn vs attempt');
+  check(find('#debug-mode').hidden && !find('a[href^="#debug"]'), 'no raw links outside debug');
 
   await navigate('projects');
   check(find('.project-row') && !find('main button') && !find('main').textContent.includes('Local'), 'projects read-only independently');

@@ -126,6 +126,13 @@ select { appearance: none; padding: 0 38px; width: 100%; min-width: 0; text-over
 .project .down { left: auto; right: 11px; }
 #fixture { color: var(--muted); font-size: 13px; gap: 6px; }
 #fixture .icon { width: 16px; }
+#debug-mode, nav a[href="#debug"][aria-current] { color: #864500; background: #fff1d5; }
+#debug-mode { display: inline-flex; align-items: center; gap: 6px; padding: 5px 9px; border-radius: 7px; font-size: 12px; font-weight: 650; }
+#debug-mode .icon { width: 16px; height: 16px; }
+nav a .debug, .rejection a { color: #864500; }
+.rejection + .rejection { margin-top: 14px; }
+.rejection .row { font-size: 13px; color: var(--muted); }
+.rejection .debug { width: 15px; height: 15px; vertical-align: -2px; margin-right: 5px; }
 
 nav {
   position: fixed;
@@ -395,6 +402,8 @@ dd .prose + .prose { margin-top: 6px; }
 }
 @media (max-width: 820px) {
   aside.stack { grid-template-columns: 1fr; }
+  #debug-mode { padding: 6px; }
+  #debug-mode span { position: absolute; clip-path: inset(50%); }
   #history span { display: none; }
   #new-run, #active-run { padding-inline: 10px; gap: 5px; }
   header:has(#new-run:not([hidden]), #active-run:not([hidden])) #fixture { font-size: 0; gap: 0; }

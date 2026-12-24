@@ -28,7 +28,6 @@ from codesec.review import (
     Citation,
     Classified,
     Observations,
-    OutputRule,
     ReviewInput,
 )
 from codesec.sol import SolCall
@@ -115,7 +114,8 @@ class HostedCall:
         transport: httpx2.AsyncBaseTransport | None = None,
         *,
         approved: Callable[[], Awaitable[bool]],
-        correction: OutputRule | None = None,
+        correction: str | None = None,
+        read_limit: int | None = None,
         session: Session | ProjectSession | None = None,
         assumptions: Assumptions | None = None,
     ) -> None:
@@ -134,7 +134,7 @@ class HostedCall:
                 if context.session.finished:
                     self.register = context.session.history[-1].move.notes
         elif isinstance(plan, HostedPlan) and not isinstance(session, ProjectSession):
-            self._prepare_single(plan, context, session)
+            self._prepare_single(plan, context, session, read_limit)
         else:
             raise TypeError("Mismatched source context")
         self.approved = approved
@@ -148,7 +148,11 @@ class HostedCall:
         )
 
     def _prepare_single(
-        self, plan: HostedPlan, context: ReadContext, session: Session | None
+        self,
+        plan: HostedPlan,
+        context: ReadContext,
+        session: Session | None,
+        read_limit: int | None,
     ) -> None:
         spans = context.log.spans
         if context.expected.pin != plan.pin or context.inventory.rules != plan.rules:
@@ -160,7 +164,11 @@ class HostedCall:
                 self._source = session.source(context, plan.request)
                 self.register = session.history[-1].move.notes
             else:
-                self.view = session.view(context, plan.request, plan.reading_turns)
+                self.view = session.view(
+                    context,
+                    plan.request,
+                    read_limit if read_limit is not None else plan.reading_turns,
+                )
         else:
             if "read" in plan.stages or any(
                 (part.path, part.start, part.end) != (span.path, span.start, span.end)
@@ -272,7 +280,7 @@ class HostedCall:
                 )
         if self.correction:
             task += (
-                f" Previous proposal rejected: {self.correction.feedback}. "
+                f" Previous proposal rejected: {self.correction}. "
                 "Return a complete replacement using the supplied evidence."
             )
         selected = (

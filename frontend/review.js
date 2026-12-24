@@ -7,6 +7,7 @@ const nav = document.querySelector('nav');
 const menu = document.querySelector('#menu');
 const projects = document.querySelector('#projects');
 const fixture = document.querySelector('#fixture');
+const debugMode = document.querySelector('#debug-mode');
 const newRun = document.querySelector('#new-run');
 const activeRun = document.querySelector('#active-run');
 const dialog = document.querySelector('#confirm-run');
@@ -25,7 +26,7 @@ function link(href, ...children) {
 }
 
 const paths = {
-  debug: 'm8 6-6 6 6 6m8-12 6 6-6 6m-3-14-2 16',
+  debug: 'M8 8V7a4 4 0 0 1 8 0v1M9 4 7 2m8 2 2-2M6 11a3 3 0 0 1 3-3h6a3 3 0 0 1 3 3v4a6 6 0 0 1-12 0zM12 13v8M6 10 3 7m3 7H2m5 4-4 3m15-11 3-3m-3 7h4m-5 4 4 3',
   menu: 'M3 5h18M3 12h18M3 19h18',
   repo: 'M6 2h13v20H6a3 3 0 0 1-3-3V5a3 3 0 0 1 3-3ZM3 19q0-3 3-3h13M8 6v6',
   down: 'm7 10 5 5 5-5',
@@ -71,6 +72,7 @@ newRun.prepend(icon('plus'));
 runNotice.prepend(icon('gap'));
 activeRun.prepend(icon('progress'));
 fixture.prepend(icon('flask'));
+debugMode.prepend(icon('debug'));
 menu.append(icon('menu'));
 
 function toggleMenu(open) {
@@ -286,7 +288,8 @@ function threatCard(scan, context, assumptions, observationId) {
       `Section ${item.section} · ${effects[item.effect]}`)));
 }
 
-function renderReport(report, scan, usage, engine, projectScope, threatContext, assumptions) {
+function renderReport(report, scan, usage, engine, projectScope, threatContext, execution) {
+  const assumptions = execution?.assumptions;
   const docs = Object.fromEntries(report.map(doc => [doc.ref.key, doc.content]));
   const { '09-executive-summary': summary, '00-progress': progress, '08-recommendations': backlog,
     '10-groups': groups, '11-observation-index': index, 'observation-register': register,
@@ -390,7 +393,7 @@ function renderReport(report, scan, usage, engine, projectScope, threatContext, 
         const cited = new Set(chapters.flatMap(key => docs[key].evidenceIds));
         // The scope card already lists inventory gaps. Keep additional assessment gaps here.
         const inventory = new Set(source.coverage ? source.missing : []);
-        return [threatCard(scan, threatContext, assumptions), scopeCard(projectScope, source.coverage, evidence, cited), costCard(scan, usage), card(
+        return [readingRejections(execution), threatCard(scan, threatContext, assumptions), scopeCard(projectScope, source.coverage, evidence, cited), costCard(scan, usage), card(
           title(`Coverage: ${chapters.length - progress.unassessed.length} of ${chapters.length} chapters assessed`),
           progress.missing.filter(gap => !inventory.has(gap)).map(text),
           fields({ 'Next step': progress.nextStep }), chapters.map(key => el('div', 'check', chapterLink(key),
@@ -568,17 +571,19 @@ function rawDetails(scan, execution, previous) {
   });
   const stages = new Map();
   const attempts = execution?.attempts ?? [];
-  attempts.forEach(({ stage, rejection, usage }, slot) => {
+  attempts.forEach(({ stage, rejection, readingIssue, usage }, slot) => {
     if (!stages.has(stage)) stages.set(stage, []);
     const group = stages.get(stage);
     const tokens = usage ? ` · ${(usage.prompt_tokens + usage.completion_tokens).toLocaleString()} tokens` : '';
     const accepted = stage === 'assumptions' ? !!execution.assumptions :
+      stage === 'read' ? !!usage && (execution.completed > 0 || attempts[slot + 1]?.stage === 'read') :
       stages.size - Number(stages.has('assumptions')) <= execution.completed && attempts[slot + 1]?.stage !== stage;
     let state = active(scan) && slot === attempts.length - 1 ? 'Pending' : 'Incomplete';
     if (rejection) state = `Rejected: ${rejection}`;
     else if (accepted) state = 'Accepted';
     const id = `calls/${stage}/${slot}`;
     group.push(section(id, `Attempt ${group.length + 1}`, state + tokens,
+      readingIssue ? text(`${readingIssue}.`) : null,
       stage === 'assumptions' ? text('Private request and response are never captured.') :
         [part(slot, 'prompt', 'Prompt'), part(slot, 'response', 'Raw response')], more(`debug/${id}`, 'Link to attempt')));
   });
@@ -590,7 +595,40 @@ function rawDetails(scan, execution, previous) {
   main.append(el('div', 'stack', el('div', 'row', el('code', '', scan.runId), more('summary', 'Back to review')), root));
 }
 
+function readingRejections(execution) {
+  const rejected = new Map();
+  let turn = 1;
+  for (const [slot, attempt] of (execution?.attempts ?? []).entries()) {
+    if (attempt.stage !== 'read') break;
+    if (!attempt.rejection) {
+      turn++;
+      continue;
+    }
+    const reason = attempt.readingIssue ?? (attempt.rejection === 'repeated_id'
+      ? 'The response contained a repeated JSON key' : 'The response did not match the reading schema');
+    const key = `Turn ${turn}: ${reason}.`;
+    if (!rejected.has(key)) rejected.set(key, []);
+    const label = `Attempt ${slot + 1}`;
+    rejected.get(key).push(development ? link(`#debug/calls/read/${slot}`, icon('debug'), label) : label);
+  }
+  if (!rejected.size) return null;
+  return card(title('Rejected reading responses'), Array.from(rejected, ([reason, calls]) =>
+    el('div', 'rejection', text(reason), el('p', 'row', calls.map(call => el('span', '', call))))));
+}
+
 function progressMessage(scan, execution, status) {
+  if (execution?.problem === 'Reading attempt has no checkpoint') {
+    const last = execution.attempts.at(-1);
+    if (last?.stage === 'read' && last.rejection && last.usage && !last.readingIssue) {
+      return [title('Reading stopped after a rejected response'),
+        text('This older run saved the rejection code but no field details. The reader stopped before requesting a correction.')];
+    }
+    return [title('Reading stopped without a checkpoint'),
+      text('The worker could not verify the last reading result. It stopped to avoid sending the same request twice.')];
+  }
+  if (execution?.problem?.startsWith('Reading turn ') && execution.attempts.at(-1)?.rejection) {
+    return [title('Reading stopped after validation failed'), text(execution.problem)];
+  }
   if (execution?.problem === 'Provider returned HTTP 524') {
     const stages = {
       read: 'reading', assess: 'assessment', observe: 'observation', classify: 'classification',
@@ -634,13 +672,13 @@ function renderReview({ scan, engine, report, execution, usage, projectScope, th
     download.download = `${scan.runId}.json`;
     download.className = 'button';
     heading.append(download);
-    renderReport(report, scan, usage, engine, projectScope, threatContext, execution?.assumptions);
+    renderReport(report, scan, usage, engine, projectScope, threatContext, execution);
   } else if (!debug) {
     main.append(el('div', 'stack', card(progressMessage(scan, execution, status),
       scan.state === 'queued' && manual ? text('If the run stays queued, check Temporal and the review worker.') : null,
       text(`Run ${scan.runId} · ${scan.documents.length} saved records`),
       active(scan) ? text('Checking for updates every 5 seconds.') : more('history', 'Run history')),
-      threatCard(scan, threatContext, execution?.assumptions), scopeCard(projectScope), costCard(scan, usage)));
+      readingRejections(execution), threatCard(scan, threatContext, execution?.assumptions), scopeCard(projectScope), costCard(scan, usage)));
   }
   if (!report) {
     const progress = link('#progress', icon('progress'), 'Progress');
@@ -660,7 +698,8 @@ function renderReview({ scan, engine, report, execution, usage, projectScope, th
 
 async function get(path) {
   const response = await fetch(`/v1/${path}`);
-  if (path.startsWith('runs/')) development = response.headers.get('X-Codesec-Development') === '1';
+  development = response.headers.get('X-Codesec-Development') === '1';
+  debugMode.hidden = !development;
   if (!response.ok) {
     const body = await response.json().catch(() => null);
     throw new Error(typeof body?.detail === 'string' ? body.detail : `Could not read the review (${response.status}).`);

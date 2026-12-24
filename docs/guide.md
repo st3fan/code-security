@@ -92,9 +92,11 @@ The reader formats Markdown in report prose. It shows model-provided link labels
 
 The [API](../backend/codesec/api.py) and UI share one origin and read `codesec_example` in MongoDB. Set `CODESEC_DATABASE` to the database containing your reviews if needed. Keep the server on loopback: it has no authentication. The default reader is read-only and needs neither Temporal nor inference.
 
-For **DEBUG → Raw scan details**, start the reader with `CODESEC_DEVELOPMENT=1`. Select a run and expand its metadata, saved documents, execution details or model calls. Open a prompt and raw response together to compare them. The reader fetches each body only when opened. **Export JSON** never includes these captures.
+For **DEBUG → Raw scan details**, start the reader with `CODESEC_DEBUG=1`. An amber bug badge shows when the reader allows debug access. Select a run and expand its metadata, saved documents, execution details or model calls. Open a prompt and raw response together to compare them. The reader fetches each body only when opened. **Export JSON** never includes these captures.
 
-To capture new calls, also set `CODESEC_DEVELOPMENT=1` on the hosted worker or direct runner before scanning. A development request budget alone does not enable capture. Older runs cannot recover missing calls. Prompts can contain source code. Protect the local `debug_captures` collection like the review itself: it persists for the scan’s lifetime, with no independent expiry. Disabling the flag stops capture or access without erasing saved data. When manually removing a scan, remove its captures by `_id.runId` too. Each JSON body is limited to 12 MiB. Headers, HTTP error bodies and bodies containing detected credentials are excluded.
+To capture new calls, also set `CODESEC_DEBUG=1` on the hosted worker or direct runner before scanning. Compose passes this flag to both the reader and worker. Processes started directly still honor `CODESEC_DEVELOPMENT=1` when `CODESEC_DEBUG` is unset. Only the exact value `1` enables debug mode. A development request budget alone does not enable capture. Older runs cannot recover missing calls.
+
+Prompts can contain source code. Protect the local `debug_captures` collection like the review itself: it persists for the scan’s lifetime, with no independent expiry. Disabling the flag stops capture or access without erasing saved data. When manually removing a scan, remove its captures by `_id.runId` too. Each JSON body is limited to 12 MiB. Headers, HTTP error bodies and bodies containing detected credentials are excluded.
 
 ### Configure projects
 
@@ -129,7 +131,7 @@ For dynamic providers, open **Discover models** or select the provider in **New 
 
 Homelab streams replies to the worker so long generations can keep the proxy connection active. A long wait before the first event or between events can still cause HTTP 524. The total request deadline stays at 300 seconds. The worker accepts up to 4 MiB per event and 32 MiB per stream, including reasoning and framing.
 
-The worker requires one assistant answer from the selected model, a normal stop, token usage and `[DONE]`. It validates the final JSON before returning it. An interrupted stream fails the attempt without a retry or fallback. The worker keeps any usage it received and leaves missing usage unknown. For Homelab, DEBUG captures only the validated response JSON, never the stream or reasoning.
+The worker requires one assistant answer from the selected model, a normal stop, token usage and `[DONE]`. It validates the final JSON before returning it. An interrupted stream fails the attempt without a retry or fallback. The worker keeps any usage it received and leaves missing usage unknown. For Homelab, DEBUG can save the final assistant JSON even when it fails schema validation. It excludes malformed JSON, stream events, reasoning and private assessments.
 
 Saving a provider does not authorize a new destination. Only [approved provider, endpoint and token variable combinations](../backend/codesec/domain.py) with a supported adapter can run. Anthropic records and unsupported models remain visible but unavailable. No key or endpoint fallback occurs.
 
@@ -255,7 +257,9 @@ Fixed V4 remains the default, including for the browser button. To select the [e
 
 Pydantic AI proposes one action per turn: list eligible files, search for a literal, read a line range or finish. The host executes only these operations on the pinned snapshot. Listings and search hits supply no evidence. Only verified excerpts and the final register go into the five V4 proposals. Unread or partially read files stay visible as gaps. The model has no shell, filesystem, network or project execution tools.
 
-Each source operation uses the reader's per-turn limits. The conversation has at most 16 turns including finish. Capped plans reserve five more calls for V4, so a ten-request plan allows five reading turns. A stalled or interrupted conversation cannot publish. Each acknowledged turn saves its register, result, read ranges and usage together. Treat `hosted_runs.session` and any opt-in debug captures as private review data. The reader resumes from MongoDB; the conversation stays out of Temporal history and the normal report API.
+Each source operation uses the reader's per-turn limits. The conversation has at most 16 accepted turns including finish. A rejected action counts as a provider attempt but does not advance the turn or change the evidence. The entire reading phase gets up to three corrections in development or one with a capped plan. Capped plans reserve five calls for V4, so a ten-request plan allows five reading attempts including corrections. **Progress** identifies the affected turn and the validation rule. In debug mode, the attempt links open the corresponding model calls.
+
+A stalled or interrupted conversation cannot publish. Each acknowledged turn saves its register, result, read ranges and usage together. The worker can resume after a recorded rejection but stops if it cannot verify the last call. Treat `hosted_runs.session` and any opt-in debug captures as private review data. The reader resumes from MongoDB; the conversation stays out of Temporal history and the normal report API.
 
 ## Swap the assessment strategy offline
 
@@ -585,7 +589,7 @@ Sol allows five minutes per request, with 60 seconds each for connecting, writin
 
 **Only capped runs reserve requests for later stages.** Five requests leave no room for corrections. With six requests, the runner can ask for one replacement across the whole run. Even with more spare requests, it allows only one correction per stage. Corrections share the original budget and deadline.
 
-When a proposal fails validation, the runner saves the stage and a rule code such as `unknown_evidence` or `missing_limitation`. It discards the rejected text. For a correction, it rechecks approval and the public source, then sends the same model the approved input and a fixed explanation of the rule. The replacement must pass the same checks. Refusals, transport failures, token limits and invalid checkpoints never trigger corrections.
+When a proposal fails validation, the runner saves the stage and a rule code such as `unknown_evidence` or `missing_limitation`. Rejected text stays out of the review and subsequent prompts. For a correction, the runner rechecks approval and the public source, then sends the same model the approved input and a fixed explanation of the rule. The replacement must pass the same checks. Refusals, transport failures, token limits and invalid checkpoints never trigger corrections.
 
 Open the project in the [review UI](#open-the-local-review-ui) to see the result or failure reason. `GET /v1/runs/{run_id}` returns the plan, attempts, rejection codes and available token counts even when the run stopped before publication.
 
