@@ -119,6 +119,10 @@ def editable() -> bool:
     return os.getenv("CODESEC_EDIT_MODELS") == "1"
 
 
+def projects_editable() -> bool:
+    return os.getenv("CODESEC_EDIT_PROJECTS") == "1"
+
+
 def discovery_enabled() -> bool:
     return editable() or bool(manual_projects())
 
@@ -137,6 +141,8 @@ async def local_only(request: Request, call_next: RequestResponseEndpoint) -> Re
             allowed = discovery_enabled() and request.method == "POST"
         elif path.startswith("/v1/providers"):
             allowed = editable() and request.method in ("POST", "PUT", "DELETE")
+        elif path.startswith("/v1/project-settings"):
+            allowed = projects_editable() and request.method in ("POST", "PUT", "PATCH")
         else:
             allowed = request.method == "POST" and bool(manual_projects())
         if not allowed:
@@ -257,6 +263,119 @@ async def discover_models(provider_id: Identifier, db: DB, version: Revision) ->
     return {"models": models, "unavailable": provider.unavailable(models)}
 
 
+SCOPE_PROBLEM = (
+    "Manual runs are available only for the six initial projects with their "
+    "original repository, default branch and no file filters."
+)
+
+
+@app.get("/v1/project-settings")
+async def project_settings(db: DB) -> Record:
+    entries = []
+    async for row in db.projects.find({}, {"threatModel": 0}).sort("_id"):
+        item = project_catalog.saved(row)
+        entries.append(
+            {
+                **item.model_dump(exclude={"id", "threat_model"}),
+                "problem": None
+                if item.archived or supported_scope(item)
+                else SCOPE_PROBLEM,
+            }
+        )
+    return {"editable": projects_editable(), "projects": entries}
+
+
+async def project_by_slug(
+    slug: project_catalog.Slug, db: DB
+) -> project_catalog.SavedProject:
+    if not projects_editable():
+        raise HTTPException(403, "Project editing is disabled.")
+    item = await project_catalog.find(db, slug)
+    if not item:
+        raise HTTPException(404, "Project not found.")
+    return item
+
+
+@app.get("/v1/project-settings/{slug}")
+async def edit_details(
+    item: Annotated[project_catalog.SavedProject, Depends(project_by_slug)],
+) -> Record:
+    return item.model_dump(exclude={"id"})
+
+
+async def resolve_project(
+    body: project_catalog.Draft, previous: project_catalog.SavedProject | None = None
+) -> project_catalog.Project:
+    try:
+        return await body.resolve(previous)
+    except project_catalog.InvalidRepository as exc:
+        raise HTTPException(422, str(exc)) from None
+    except project_catalog.GitHubUnavailable:
+        raise HTTPException(
+            503, "GitHub could not verify the repositories. Try again later."
+        ) from None
+
+
+@app.post("/v1/project-settings", status_code=201)
+async def add_project(body: project_catalog.Draft, db: DB) -> Record:
+    conflict = "slug: This slug is already in use, including archived projects."
+    if await db.projects.find_one({"slug": body.slug}, {"_id": 1}):
+        raise HTTPException(409, conflict)
+    item = await resolve_project(body)
+    try:
+        await db.projects.insert_one(project_catalog.record(item))
+    except DuplicateKeyError:
+        raise HTTPException(409, conflict) from None
+    return {"slug": item.slug}
+
+
+STALE_PROJECT = (
+    "This project changed in another session. Copy your edits before reloading."
+)
+
+
+async def current_project(
+    item: Annotated[project_catalog.SavedProject, Depends(project_by_slug)],
+    if_match: Annotated[str, Header()],
+) -> project_catalog.SavedProject:
+    if if_match != f'"{item.revision}"':
+        raise HTTPException(412, STALE_PROJECT)
+    return item
+
+
+CurrentProject = Annotated[project_catalog.SavedProject, Depends(current_project)]
+
+
+async def update_project(
+    db: Database, item: project_catalog.SavedProject, changes: Record
+) -> None:
+    result = await db.projects.update_one(
+        {"_id": item.id, "revision": item.revision},
+        {"$set": changes, "$inc": {"revision": 1}},
+    )
+    if not result.matched_count:
+        raise HTTPException(412, STALE_PROJECT)
+
+
+@app.put("/v1/project-settings/{slug}", status_code=204)
+async def edit_project(
+    body: project_catalog.Draft, db: DB, item: CurrentProject
+) -> None:
+    if item.slug != body.slug:
+        raise HTTPException(422, "slug: A saved project's slug cannot change.")
+    project = await resolve_project(body, item)
+    await update_project(db, item, project.model_dump(exclude={"slug"}))
+
+
+class Archive(ScanValue):
+    archived: bool = Field(strict=True)
+
+
+@app.patch("/v1/project-settings/{slug}", status_code=204)
+async def archive_project(body: Archive, db: DB, item: CurrentProject) -> None:
+    await update_project(db, item, body.model_dump())
+
+
 @app.get("/v1/projects")
 async def projects(db: DB) -> list[Project]:
     enabled = manual_projects()
@@ -267,10 +386,7 @@ async def projects(db: DB) -> list[Project]:
         manual = None
         if enabled and not project.archived:
             if not supported_scope(project):
-                manual = ManualRun(
-                    enabled=False,
-                    problem="Manual runs currently require the original repository, default branch and no file filters.",
-                )
+                manual = ManualRun(enabled=False, problem=SCOPE_PROBLEM)
             else:
                 manual = ManualRun(enabled=project.slug in enabled)
         entries.append(

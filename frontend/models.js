@@ -1,4 +1,4 @@
-import { el } from './content.js';
+import { button, el } from './content.js';
 
 export function modelLabel(id) {
   return id.split(/[-_]+/).filter(Boolean).map(word => {
@@ -34,14 +34,6 @@ async function request(method, provider, data, path = '') {
     throw new Error(typeof error?.detail === 'string' ? error.detail : `Provider request failed (${response.status}).`);
   }
   if (method === 'GET' || path === '/discover') return response.json();
-}
-
-function button(caption, action, name) {
-  const node = el('button', 'button', caption);
-  node.type = 'button';
-  node.onclick = action;
-  if (name) node.setAttribute('aria-label', name);
-  return node;
 }
 
 function status(message) {

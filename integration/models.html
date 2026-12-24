@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>Model catalog checks</title>
+<title>Configuration checks</title>
 <body>
 <script>
   function check(ok, message) {
@@ -39,11 +39,20 @@
   let discover;
   const writes = [];
   const runs = [];
+  const project = { name: 'Project P', slug: 'p', revision: 3, archived: false, repositories: [
+    { repository: 'a/b', repositoryId: 10, branch: 'stable', mode: 'scan', include: ['src/**'], exclude: [] },
+    { repository: 'a/docs', repositoryId: 11, branch: null, mode: 'context', include: [], exclude: ['private/**'] },
+  ] };
+  let projectEditing = false;
   function response(data, status = 200) {
     return { status, ok: status < 400, headers: new Headers(), json: async () => structuredClone(data) };
   }
   window.fetch = async (url, options = {}) => {
     if (url === '/v1/projects') return response([{ id: 'p', name: 'Project P', repository: 'a/b', manual: { enabled: true } }]);
+    if (url === '/v1/project-settings' && options.method === 'GET') return response({ editable: projectEditing, projects: [project] });
+    if (url === '/v1/project-settings/p' && options.method === 'GET') {
+      return response({ ...project, threatModel: '**Local** ![Image](https://example.invalid/test.png)' });
+    }
     if (url === '/v1/projects/p/runs' && !options.method) return response(runs);
     if (url === '/v1/runs/old?project=p') return response({ scan: runs[0], report: null, execution: {
       job: { plan: { budget: 'development' } }, problem: 'Provider returned HTTP 524',
@@ -51,6 +60,7 @@
     } });
     if (url === '/v1/providers' && options.method === 'GET') return response({ editable, discoveryEnabled, providers });
     writes.push({ url, ...options });
+    if (url === '/v1/project-settings/p') return response({ detail: 'Stale project' }, 412);
     if (url === '/v1/providers/two/discover') return new Promise(resolve => { discover = resolve; });
     if (url === '/v1/projects/p/runs') return response({ detail: 'Stale selection' }, 412);
     return response(null, 204);
@@ -162,5 +172,31 @@
   const failure = find('main .card');
   check(failure.querySelector('h2').textContent === 'Gateway timeout during assessment (HTTP 524)', 'last attempt stage');
   check(failure.textContent.includes('waiting for removed') && failure.textContent.includes('faster model'), 'pinned provider and next step');
+
+  await navigate('projects');
+  check(find('.project-row') && !find('main button') && !find('main').textContent.includes('Local'), 'projects read-only independently');
+  projectEditing = true;
+  await navigate('models');
+  await navigate('projects');
+  find('[aria-label="Edit Project P"]').click();
+  await turn();
+  check(find('[name=slug]').readOnly, 'permanent slug');
+  find('.threat-editor button').click();
+  check(find('.threat-preview strong').textContent === 'Local' && !find('.threat-preview img'), 'inert Markdown preview');
+  find('.threat-editor button').click();
+  find('[name=threatModel]').value = '';
+  find('[name=include]').value = 'src/**\n\ntests/**';
+  find('.repo-section button').click();
+  find('[aria-label="Remove repository 3"]').click();
+  find('.project-editor form').requestSubmit();
+  await turn();
+  const update = writes.at(-1);
+  const draft = JSON.parse(update.body);
+  check(update.method === 'PUT' && update.headers['If-Match'] === '"3"' && draft.threatModel === null, 'clear threat model with revision');
+  const [first, second] = draft.repositories;
+  check(draft.repositories.length === 2 && first.branch === 'stable' && !first.exclude.length && !('repositoryId' in first) &&
+    second.branch === null && second.mode === 'context' && !second.include.length && second.exclude[0] === 'private/**', 'independent rules');
+  check(first.include.join(',') === 'src/**,tests/**' && find('.project-footer p').textContent === 'Stale project' &&
+    find('.project-editor[open] [name=include]:enabled').value.includes('tests/**'), 'keep draft on conflict');
   document.title = 'Passed';
 </script>
