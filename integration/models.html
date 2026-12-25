@@ -101,10 +101,11 @@
     }
     if (url === '/v1/providers' && options.method === 'GET') return response({ editable, discoveryEnabled, providers, reviewPreference });
     writes.push({ url, ...options });
-    if (url === '/v1/providers/review/selection' && options.method === 'PUT') {
-      if (options.headers['If-Match'] !== `"${reviewPreference.revision}"`) return response({ detail: 'Reload models.' }, 412);
-      reviewPreference = { revision: `review-${writes.length}`, ...JSON.parse(options.body), problem: null };
-      return response(reviewPreference);
+    if (url === '/v1/providers/selections' && options.method === 'POST') {
+      const { review, cwe } = JSON.parse(options.body);
+      if (cwe || review.revision !== reviewPreference.revision) return response({ detail: 'Reload models.' }, 412);
+      reviewPreference = { revision: `review-${writes.length}`, choice: review.choice, problem: null };
+      return response({ review: reviewPreference });
     }
     if (url === '/v1/project-settings/p') return response({ detail: 'Stale project' }, 412);
     if (url === '/v1/providers/two/discover') return new Promise(resolve => { discover = resolve; });
@@ -179,17 +180,21 @@
   find('.settings-tabs a[href="/configuration/models"]').click();
   await turn();
   check(path === '/configuration/models' && find('.settings-tabs [aria-current=page]').textContent === 'Models', 'open Models from Projects');
+  check([...document.querySelectorAll('.settings-tabs a')].map(a => a.textContent).join() === 'Projects,Providers,Models,OIDC', 'settings tabs');
   check(find('nav:empty') && !find('.breadcrumbs') && ['#menu', '.project', '#history', '#new-run', '#active-run'].every(s => find(s).hidden),
     'settings clear the sidebar, picker and run actions');
-  check(!find('main button') && find('.provider'), 'read-only catalog');
-  check(find('.review-default code').textContent === 'gpt-6.2-sol', 'read-only default');
-  check(!find('details') && !writes.length, 'discovery disabled');
+  check(find('.review-default code').textContent === 'gpt-6.2-sol' && find('.classification') &&
+    !find('main button, main select, .provider'), 'both roles are read-only without catalog controls');
   await navigate('/configuration/cwe');
   check(find('.classification').textContent.includes('Use review model') && find('.read-only') &&
     !find('main button, main details, .provider') && !writes.length, 'read-only classifier without discovery or provider actions');
+  find('.settings-tabs a[href="/configuration/providers"]').click();
+  await turn();
+  check(path === '/configuration/providers' && find('.provider') && !find('main button, .model-settings, details') &&
+    !writes.length, 'read-only providers without discovery or model preferences');
   discoveryEnabled = true;
   await navigate('/projects/p/runs');
-  await navigate('/configuration/models');
+  await navigate('/configuration/providers');
   check(document.querySelectorAll('details').length === 1 && !writes.length, 'only supported providers allow discovery');
   const opened = new Promise(resolve => find('details').addEventListener('toggle', resolve, { once: true }));
   find('details').open = true;
@@ -268,7 +273,7 @@
   editable = true;
   providers = [openai];
   await navigate('/projects/p/runs');
-  await navigate('/configuration/models');
+  await navigate('/configuration/providers');
   find('[aria-label="Edit model gpt_6.2_sol for OPENAI"]').click();
   const id = find('form input');
   id.value = 'gpt-6.2-sol';
@@ -290,17 +295,17 @@
   providers = [openai, dynamic];
   await navigate('/configuration/projects');
   await navigate('/configuration/models');
-  find('.review-default button').click();
-  const [target, selected] = document.querySelectorAll('.model-editor select');
+  check(find('.model-actions .primary').disabled && !find('.model-editor'), 'inline form starts clean');
+  const [target, selected] = document.querySelectorAll('.review-default select');
   change(target, dynamic.id);
-  check(find('.model-editor .primary').disabled, 'cannot save during discovery');
+  check(find('.model-actions .primary').disabled, 'cannot save during discovery');
   discover(response({ models: [{ id: exact }] }));
   await turn();
   change(selected, exact);
-  find('.model-editor .primary').click();
+  find('.model-actions .primary').click();
   await turn();
   check(reviewPreference.choice.providerId === dynamic.id && reviewPreference.choice.providerRevision === dynamic.revision &&
-    find('.review-default code').textContent === exact, 'save discovered default with exact ID and provider revision');
+    selected.value === exact && find('.model-actions .primary').disabled, 'save discovered default with exact ID and provider revision');
 
   project.enabled = true;
   await navigate('/configuration/projects');
@@ -344,11 +349,11 @@
   find('#cancel-run').click();
   await turn();
   await navigate('/configuration/models');
-  find('.review-default button').click();
-  find('.model-editor .model-link').click();
-  find('.model-editor .primary').click();
+  check(find('.review-default .notice').textContent.includes(exact), 'stale default is visible before resetting');
+  find('.review-default .model-link').click();
+  find('.model-actions .primary').click();
   await turn();
-  check(reviewPreference.choice === null && find('.review-default code').textContent === 'gpt-6.2-sol', 'reset to built-in default');
+  check(reviewPreference.choice === null && find('.review-default label:last-child select').value === 'gpt-6.2-sol', 'reset to built-in default');
   project.enabled = false;
   providers = [];
 

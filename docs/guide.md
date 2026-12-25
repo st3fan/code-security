@@ -92,7 +92,7 @@ Bookmark `/projects/hello-web` to see the latest run each time. Once the review 
 
 The browser omits the project prefix from generated run IDs. The API and JSON exports keep the full IDs. Replace old query-string and hash bookmarks with links from **Run history**.
 
-Use the **Global settings** gear in the top right to open **Projects** (`/configuration/projects`). Switch to **Models** (`/configuration/models`), **CWE classification** (`/configuration/cwe`) or **OIDC** (`/configuration/oidc`) without selecting a project, even when all projects are archived. Select the Code Security logo to return to the filtered Projects list.
+Use the **Global settings** gear in the top right to open **Projects** (`/configuration/projects`). Switch to **Providers** (`/configuration/providers`), **Models** (`/configuration/models`) or **OIDC** (`/configuration/oidc`) without selecting a project, even when all projects are archived. Existing `/configuration/cwe` links open the CWE section of **Models**. Select the Code Security logo to return to the filtered Projects list.
 
 The read-only **OIDC** tab shows a development mode banner instead of configuration values. This local version has no sign-in. Anyone who can reach it has all roles and can start reviews if the server allows them. Keep the service on loopback. Editing and manual reviews remain off by default.
 
@@ -146,7 +146,7 @@ For a repository-based policy, use comma-separated `owner/repository` entries or
 
 ### Configure providers and models
 
-Open **Global settings → Models**. At startup the API initializes the `providers` collection from [models.json](../backend/codesec/models.json) only if there are no provider records. It does not contact providers. Removing the last model from a provider leaves it empty. Removing the last provider restores the initial catalog on the next startup.
+Open **Global settings → Providers**. At startup the API initializes the `providers` collection from [models.json](../backend/codesec/models.json) only if there are no provider records. It does not contact providers. Removing the last model from a provider leaves it empty. Removing the last provider restores the initial catalog on the next startup.
 
 To edit the catalog, start the reader with `CODESEC_EDIT_MODELS=1` on a trusted machine. This grants anyone with access to the UI permission to change the catalog, independently of DEBUG and manual runs. Save a static provider, then add individual model IDs. MongoDB stores a list of objects such as `[{"id":"kimi-k3"}]`. Labels are for display only. Enter only the **name** of a token variable. Set its value in the manual worker’s environment.
 
@@ -171,13 +171,15 @@ Saving a provider does not authorize a new destination. Only [approved provider,
 
 ### Choose a default review model
 
-With `CODESEC_EDIT_MODELS=1`, open **Global settings → Models → Default review model → Change**. Choose a provider and model, check the destination and price, then select **Save default**. The choice applies to future manual runs across all projects. Saving may check a dynamic provider’s model list, but it sends no source and starts no review. **Reset to GPT 6.2 Sol** followed by **Save default** restores the built-in OpenAI choice.
+With `CODESEC_EDIT_MODELS=1`, open **Global settings → Models**. Under **Default review model**, choose a provider and model and check the destination and price. **Reset to GPT 6.2 Sol** selects the built-in OpenAI default.
+
+Use **Save changes** to apply your edits to the review default, the CWE classifier or both together. If either edit conflicts with a newer setting, neither edit takes effect. **Discard** reloads the current settings. Dynamic providers may refresh their model lists, but saving sends no source and starts no review.
 
 **New run** preselects the default after checking availability. Choose another model for just that run or select **Use default** to undo the override. If the provider configuration changed or the model is unavailable, choose a model explicitly. The app never substitutes another provider or model. Editing the default does not change an open confirmation, an accepted run, a schedule or a command-line plan.
 
 ### Choose a CWE classifier
 
-In **Global settings → CWE classification**, choose **Change** with `CODESEC_EDIT_MODELS=1` enabled. Select a dedicated provider and model, or reset to **Use review model**. This applies to future manual reviews across all projects. Saving can refresh a dynamic provider’s model list but sends no review data and starts no inference.
+In **Global settings → Models → CWE classification model**, select **Use review model** to follow the model chosen for each run, including one-time overrides. To classify findings with a fixed model instead, select **Use a dedicated model** and choose its provider and model. Select **Save changes** to apply the setting to future manual reviews across all projects.
 
 **New run** shows both destinations, exact model IDs and indicative prices. If the providers differ, you must approve sending each observation and its cited evidence to the second provider for that run. Changing the review model clears this approval. The classifier receives no review conversation or private threat document, but observations and excerpts can disclose project context. To keep a local review local, check both destinations. Supply credentials for both providers only to the worker.
 

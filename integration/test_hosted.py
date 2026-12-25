@@ -4522,18 +4522,15 @@ async def test_dedicated_cwe_isolated_and_pinned_on_resume(
     row = await db.providers.find_one({"name": "DeepSeek"})
     assert row
     classifier = catalog.saved(row)
-    preference = await catalog.save_preference(
-        db,
-        "cwe",
-        catalog.ModelSettings(
-            choice=catalog.ModelChoice(
-                provider_id=classifier.id,
-                provider_revision=classifier.revision,
-                model=DEEPSEEK_PRO.model,
-            )
+    initial = catalog.ModelPreference(
+        revision="initial",
+        choice=catalog.ModelChoice(
+            provider_id=classifier.id,
+            provider_revision=classifier.revision,
+            model=DEEPSEEK_PRO.model,
         ),
-        "initial",
     )
+    preference = (await catalog.save_preferences(db, {"cwe": initial}))["cwe"]
     same = case == "same"
     ref, job = await queued_project(
         db,
@@ -4570,8 +4567,8 @@ async def test_dedicated_cwe_isolated_and_pinned_on_resume(
     success = case in ("same", "cross")
     assert await steps.cwe_turn(ref, "OBS-001", False) == success
     provider.failure = None
-    await catalog.save_preference(
-        db, "cwe", catalog.ModelSettings(choice=None), preference.revision
+    await catalog.save_preferences(
+        db, {"cwe": catalog.ModelPreference(choice=None, revision=preference.revision)}
     )
     if success:
         with monkeypatch.context() as revoked:

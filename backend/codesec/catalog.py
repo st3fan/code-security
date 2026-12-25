@@ -143,34 +143,38 @@ async def model_preference(
     return ModelPreference.model_validate(_payload(row))
 
 
-async def save_preference(
-    db: Database, key: PreferenceKey, settings: ModelSettings, revision: str
-) -> ModelPreference:
-    preference = ModelPreference(revision=uuid4().hex, choice=settings.choice)
+async def save_preferences(
+    db: Database, changes: dict[PreferenceKey, ModelPreference]
+) -> dict[PreferenceKey, ModelPreference]:
+    updated = {
+        key: ModelPreference(revision=uuid4().hex, choice=value.choice)
+        for key, value in changes.items()
+    }
 
     async def save(session: AsyncClientSession) -> None:
-        if (await model_preference(db, key, session)).revision != revision:
-            raise CatalogChanged
-        choice = settings.choice
-        if choice and not await db.providers.find_one(
-            {"_id": choice.provider_id, "revision": choice.provider_revision},
-            {"_id": 1},
-            session=session,
-        ):
-            raise CatalogChanged
-        await db.model_settings.replace_one(
-            {"_id": key},
-            {"storageVersion": _VERSION, **preference.model_dump()},
-            upsert=True,
-            session=session,
-        )
+        for key, change in changes.items():
+            if (await model_preference(db, key, session)).revision != change.revision:
+                raise CatalogChanged
+            choice = change.choice
+            if choice and not await db.providers.find_one(
+                {"_id": choice.provider_id, "revision": choice.provider_revision},
+                {"_id": 1},
+                session=session,
+            ):
+                raise CatalogChanged
+            await db.model_settings.replace_one(
+                {"_id": key},
+                {"storageVersion": _VERSION, **updated[key].model_dump()},
+                upsert=True,
+                session=session,
+            )
 
     async with db.client.start_session() as session:
         try:
             await session.with_transaction(save)
         except DuplicateKeyError:
             raise CatalogChanged from None
-    return preference
+    return updated
 
 
 def record(provider: Provider, provider_id: str | None = None) -> Record:
