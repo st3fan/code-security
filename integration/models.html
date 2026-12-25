@@ -42,6 +42,7 @@
   const restricted = { ...openai, id: 'three', name: 'Kimi', unavailable: { 'kimi-k3.2-flash': 'Special access' },
     models: [{ id: 'constructor' }, { id: 'kimi-k3.2-flash' }] };
   let providers = [openai, dynamic, restricted, { ...dynamic, id: 'four', name: 'Other', problem: 'Unsupported' }];
+  let reviewPreference = { revision: 'initial', choice: null, problem: null };
   let editable = false;
   let discoveryEnabled = false;
   let discover;
@@ -98,8 +99,13 @@
         return response({ scan, report: report(runId) });
       }
     }
-    if (url === '/v1/providers' && options.method === 'GET') return response({ editable, discoveryEnabled, providers });
+    if (url === '/v1/providers' && options.method === 'GET') return response({ editable, discoveryEnabled, providers, reviewPreference });
     writes.push({ url, ...options });
+    if (url === '/v1/providers/review/selection' && options.method === 'PUT') {
+      if (options.headers['If-Match'] !== `"${reviewPreference.revision}"`) return response({ detail: 'Reload models.' }, 412);
+      reviewPreference = { revision: `review-${writes.length}`, ...JSON.parse(options.body), problem: null };
+      return response(reviewPreference);
+    }
     if (url === '/v1/project-settings/p') return response({ detail: 'Stale project' }, 412);
     if (url === '/v1/providers/two/discover') return new Promise(resolve => { discover = resolve; });
     if (url === '/v1/projects/p/runs') return response({ detail: 'Stale selection' }, 412);
@@ -176,6 +182,7 @@
   check(find('nav:empty') && !find('.breadcrumbs') && ['#menu', '.project', '#history', '#new-run', '#active-run'].every(s => find(s).hidden),
     'settings clear the sidebar, picker and run actions');
   check(!find('main button') && find('.provider'), 'read-only catalog');
+  check(find('.review-default code').textContent === 'gpt-6.2-sol', 'read-only default');
   check(!find('details') && !writes.length, 'discovery disabled');
   await navigate('/configuration/cwe');
   check(find('.classification').textContent.includes('Use review model') && find('.read-only') &&
@@ -279,6 +286,71 @@
   find('form').requestSubmit();
   await turn();
   check(writes.at(-1).method === 'DELETE' && !writes.at(-1).body && !find('.provider'), 'delete and refresh');
+
+  providers = [openai, dynamic];
+  await navigate('/configuration/projects');
+  await navigate('/configuration/models');
+  find('.review-default button').click();
+  const [target, selected] = document.querySelectorAll('.model-editor select');
+  change(target, dynamic.id);
+  check(find('.model-editor .primary').disabled, 'cannot save during discovery');
+  discover(response({ models: [{ id: exact }] }));
+  await turn();
+  change(selected, exact);
+  find('.model-editor .primary').click();
+  await turn();
+  check(reviewPreference.choice.providerId === dynamic.id && reviewPreference.choice.providerRevision === dynamic.revision &&
+    find('.review-default code').textContent === exact, 'save discovered default with exact ID and provider revision');
+
+  project.enabled = true;
+  await navigate('/configuration/projects');
+  find('.project-row a[href$="/new"]').click();
+  await turn();
+  const [autoProvider, autoModel] = document.querySelectorAll('#run-picker select');
+  check(autoProvider.value === dynamic.id && !autoModel.value && queue.disabled, 'project row waits for discovery');
+  discover(response({ models: [{ id: exact.toLowerCase() }, { id: exact }] }));
+  await turn();
+  check(autoModel.value === exact && !queue.disabled, 'preselect only the exact discovered ID');
+  find('#run-threat input').click();
+  change(autoProvider, openai.id);
+  change(autoModel, 'gpt_6.2_sol');
+  check(!find('#run-threat input').checked && find('#run-picker').textContent.includes('This run only'), 'override clears consent');
+  find('#run-picker .model-link').click();
+  discover(response({ models: [{ id: exact.toLowerCase() }] }));
+  await turn();
+  check(queue.disabled && find('#run-picker .notice').textContent.includes(exact), 'missing dynamic default needs a choice');
+  find('#cancel-run').click();
+  await turn();
+
+  await navigate('/projects/p/runs');
+  find('#new-run').click();
+  await turn();
+  const [overrideProvider, overrideModel] = document.querySelectorAll('#run-picker select');
+  check(overrideProvider.value === dynamic.id, 'history reopens the saved default');
+  change(overrideProvider, openai.id);
+  change(overrideModel, 'gpt_6.2_sol');
+  discover(response({ models: [{ id: exact }] }));
+  await turn();
+  queue.click();
+  await turn();
+  check(JSON.parse(writes.at(-1).body).model === 'gpt_6.2_sol' && reviewPreference.choice.model === exact,
+    'late discovery cannot replace the override or change the default');
+  find('#cancel-run').click();
+  await turn();
+  providers = [openai, { ...dynamic, revision: 'changed' }];
+  await navigate('/projects/p/runs/new');
+  check(queue.disabled && !find('#run-picker select').value && find('#run-picker .notice').textContent.includes(exact),
+    'stale default never falls back to OpenAI');
+  find('#cancel-run').click();
+  await turn();
+  await navigate('/configuration/models');
+  find('.review-default button').click();
+  find('.model-editor .model-link').click();
+  find('.model-editor .primary').click();
+  await turn();
+  check(reviewPreference.choice === null && find('.review-default code').textContent === 'gpt-6.2-sol', 'reset to built-in default');
+  project.enabled = false;
+  providers = [];
 
   debug = true;
   runs.push({ runId: 'old', requestedAt: '2026-01-01T00:00:00Z', state: 'running', documents: [], request: { repository: { name: 'a/previous', commit: 'abc' },

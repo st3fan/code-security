@@ -516,16 +516,19 @@ async def test_provider_crud(
     assert await db.providers.count_documents({}) == 4
 
 
-async def test_cwe_preference_permissions_and_revisions(
-    db: Database, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("key", ["review", "cwe"])
+async def test_model_preference_permissions_and_revisions(
+    db: Database, client: AsyncClient, monkeypatch: pytest.MonkeyPatch, key: str
 ) -> None:
     await catalog.initialize(db)
-    path = "/v1/providers/cwe/selection"
+    path = f"/v1/providers/{key}/selection"
+    field = f"{key}Preference"
+    other = "cwePreference" if key == "review" else "reviewPreference"
     monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "hello-web")
     monkeypatch.setenv("CODESEC_EDIT_CWE", "1")
     monkeypatch.delenv("CODESEC_EDIT_MODELS", raising=False)
     info = (await client.get("/v1/providers")).json()
-    assert info["cwePreference"] == {
+    assert info[field] == {
         "revision": "initial",
         "choice": None,
         "problem": None,
@@ -558,8 +561,12 @@ async def test_cwe_preference_permissions_and_revisions(
     assert sorted(r.status_code for r in writes) == [200, 412]
     saved = next(r.json() for r in writes if r.status_code == 200)
     assert saved["choice"] == choice and not saved["problem"]
+    await catalog.initialize(db)
+    reloaded = (await client.get("/v1/providers")).json()
+    assert reloaded[field] == saved
+    assert reloaded[other] == info[other]
     await db.providers.delete_one({"_id": provider["id"]})
-    assert (await client.get("/v1/providers")).json()["cwePreference"]["problem"]
+    assert (await client.get("/v1/providers")).json()[field]["problem"]
     assert (
         await client.put(path, headers=headers, json={"choice": None})
     ).status_code == 412
@@ -693,7 +700,9 @@ async def test_classifier_rechecked_at_confirmation_and_after_source_reads(
     async def reset_during_preparation(
         *args: object, **kwargs: object
     ) -> snapshot.Snapshot:
-        await catalog.save_cwe(db, catalog.CweSettings(choice=None), revision)
+        await catalog.save_preference(
+            db, "cwe", catalog.ModelSettings(choice=None), revision
+        )
         return snapshot.Snapshot(
             HELLO_WEB, (regular("readme.txt", b"synthetic"),), branch="main"
         )
@@ -718,7 +727,7 @@ async def test_classifier_rechecked_at_confirmation_and_after_source_reads(
         )
         assert response.status_code == 412
     assert discovery.await_count == 3
-    assert (await catalog.cwe_preference(db)).choice is None
+    assert (await catalog.model_preference(db, "cwe")).choice is None
     assert not await db.runs.find_one({})
     assert not await db.manual_requests.find_one({})
 

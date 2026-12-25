@@ -49,7 +49,7 @@ function discovery(root, provider, show) {
   async function load() {
     refresh.disabled = true;
     message.textContent = `Loading models from ${provider.name}…`;
-    show([]);
+    show([], {}, true);
     try {
       const { models, unavailable: reasons } = await request('POST', provider, {}, '/discover');
       // The provider changed, the dialog closed or the group collapsed.
@@ -76,6 +76,18 @@ function option(label, value, reason) {
   return item;
 }
 
+const builtInModel = 'gpt-6.2-sol';
+
+function reviewDefault({ providers, reviewPreference }) {
+  if (reviewPreference?.choice) return resolvePreference(providers, reviewPreference);
+  const provider = providers.find(p => p.name.toLowerCase() === 'openai' && p.source === 'static' &&
+    !p.problem && p.models.some(m => m.id === builtInModel) && !unavailable(p.unavailable, builtInModel));
+  return {
+    provider, choice: provider && { providerId: provider.id, model: builtInModel },
+    problem: provider ? null : `The built-in default OpenAI · ${builtInModel} is unavailable.`,
+  };
+}
+
 export async function modelPicker(root, select) {
   const message = status('Loading providers…');
   root.replaceChildren(message);
@@ -89,11 +101,31 @@ export async function modelPicker(root, select) {
     return;
   }
   if (!message.isConnected) return;
-  const preferred = 'gpt-6.2-sol';
-  const initial = catalog.providers.find(p => !p.problem && p.name.toLowerCase() === 'openai' && p.source === 'static' &&
-    p.models.some(m => m.id === preferred) && !unavailable(p.unavailable, preferred));
-  populatePicker(root, catalog, (provider, model) => select(provider, model, catalog),
-    initial && { providerId: initial.id, model: preferred });
+  const { choice, provider, problem } = reviewDefault(catalog);
+  const hint = status();
+  function start() {
+    populatePicker(root, catalog, (record, model) => {
+      select(record, model, catalog);
+      hint.replaceChildren();
+      if (!model || problem) return;
+      if (record.id === choice.providerId && model === choice.model) {
+        hint.append('Default review model. You can change it for this run.');
+      } else {
+        const revert = button('Use default', () => {
+          start();
+          root.querySelector('select').focus();
+        });
+        revert.className = 'model-link';
+        hint.append(`This run only. Default: ${provider.name} · ${choice.model}. `, revert);
+      }
+    }, problem ? null : choice);
+    if (problem && catalog.providers.length) {
+      const reason = choice ? `The default model ${choice.model} is unavailable or its provider changed.` : problem;
+      root.prepend(el('p', 'notice', `${reason} Choose a model for this run.`));
+    }
+    root.append(hint);
+  }
+  start();
 }
 
 function populatePicker(root, catalog, select, initial) {
@@ -113,7 +145,7 @@ function populatePicker(root, catalog, select, initial) {
   function choose(preselect) {
     const record = providers.find(p => p.id === provider.value && !providerProblem(p, discoveryEnabled));
     info.replaceChildren();
-    function show(models, reasons) {
+    function show(models, reasons, loading = false) {
       warnings.replaceChildren();
       model.replaceChildren(new Option('Choose a model', ''), ...models.map(({ id }) => {
         const reason = unavailable(reasons, id);
@@ -122,7 +154,12 @@ function populatePicker(root, catalog, select, initial) {
         return option(label, id, reason);
       }));
       model.disabled = !models.length;
-      if (preselect) model.value = preselect;
+      // Discovery clears the list while loading. Apply the initial choice only once.
+      if (preselect && !loading) {
+        if (models.some(m => m.id === preselect) && !unavailable(reasons, preselect)) model.value = preselect;
+        else warnings.append(el('p', 'notice', `${preselect} is unavailable. Choose another model.`));
+        preselect = null;
+      }
       model.onchange = () => select(record, model.selectedOptions[0]?.disabled ? '' : model.value);
       model.onchange();
     }
@@ -146,7 +183,10 @@ function populatePicker(root, catalog, select, initial) {
 }
 
 export function classifier({ cwePreference, providers }) {
-  const preference = cwePreference ?? { revision: 'initial', choice: null, problem: null };
+  return resolvePreference(providers, cwePreference);
+}
+
+function resolvePreference(providers, preference = { revision: 'initial', choice: null, problem: null }) {
   const { choice, problem } = preference;
   if (!choice) return preference;
   const provider = providers.find(p => p.id === choice.providerId);
@@ -158,6 +198,11 @@ export function classifier({ cwePreference, providers }) {
 
 export function rate(provider, model) {
   return Object.hasOwn(provider.rates ?? {}, model) ? provider.rates[model] : 'Price unknown';
+}
+
+function previewChoice(preview, provider, model) {
+  preview.textContent = model ? `${provider.endpoint} · ${model} · ${rate(provider, model)}` : '';
+  return model ? { providerId: provider.id, providerRevision: provider.revision, model } : null;
 }
 
 function input(value = '') {
@@ -174,25 +219,26 @@ function settings({ name, endpoint, flavour, tokenEnv, source, models }) {
 }
 
 export function renderCatalog(catalog, icon, setAction, tab) {
-  function editor(title, fields, submit, remove = false) {
+  function editor(title, fields, submit, { remove = false, reset } = {}) {
     const cancel = button('Cancel', () => dialog.close());
     const save = el('button', remove ? 'button danger' : 'button primary', remove ? 'Delete' : 'Save');
     const feedback = status();
     const controls = el('fieldset', 'editor-fields', fields);
-    const form = el('form', '', el('h2', '', title), controls, feedback, el('div', 'row', cancel, save));
+    const actions = el('fieldset', 'row', reset, cancel, save);
+    const form = el('form', '', el('h2', '', title), controls, feedback, actions);
     const dialog = el('dialog', 'model-editor', form);
     dialog.setAttribute('aria-label', title);
     dialog.onclose = () => dialog.remove();
-    dialog.oncancel = event => { if (save.disabled) event.preventDefault(); };
+    dialog.oncancel = event => { if (controls.disabled) event.preventDefault(); };
     cancel.autofocus = remove;
     form.onsubmit = async event => {
       event.preventDefault();
-      controls.disabled = cancel.disabled = save.disabled = true;
+      controls.disabled = actions.disabled = true;
       feedback.textContent = remove ? 'Deleting…' : 'Saving…';
       try {
         await submit();
       } catch (error) {
-        controls.disabled = cancel.disabled = save.disabled = false;
+        controls.disabled = actions.disabled = false;
         feedback.textContent = error.message;
         return;
       }
@@ -201,6 +247,44 @@ export function renderCatalog(catalog, icon, setAction, tab) {
     };
     catalog.append(dialog);
     dialog.showModal();
+    return save;
+  }
+
+  function reviewCard(data) {
+    const { choice, provider, problem } = reviewDefault(data);
+    const title = 'Default review model';
+    function edit() {
+      const picker = el('div', '');
+      const preview = status();
+      const reset = button(`Reset to ${modelLabel(builtInModel)}`, () => {
+        const original = reviewDefault({ providers: data.providers });
+        show(original.choice);
+        selected = null;
+        save.disabled = false;
+        if (original.problem) preview.textContent = `${original.problem} New runs will require a manual choice.`;
+      });
+      reset.className = 'model-link';
+      let selected;
+      const save = editor(title, [el('p', '', 'Choose the model to preselect for manual runs across all projects.'),
+        picker, preview, status('Saving won’t start a review or change existing runs.')], () =>
+        request('PUT', { id: 'review', revision: data.reviewPreference.revision }, { choice: selected }, '/selection'), { reset });
+      save.textContent = 'Save default';
+      function show(initial) {
+        save.disabled = true;
+        populatePicker(picker, data, (record, model) => {
+          selected = previewChoice(preview, record, model);
+          save.disabled = !model;
+        }, initial);
+      }
+      show(problem ? null : choice);
+      picker.querySelector('select')?.focus();
+    }
+    return el('section', 'card review-default', el('div', 'spread', el('h2', '', title),
+      data.editable ? button('Change', edit, 'Change default review model') : null),
+    choice ? el('p', '', el('strong', '', provider?.name ?? choice.providerId), ' · ', el('code', '', choice.model)) : null,
+    problem ? el('p', 'notice', `${problem} Choose a model for each run or change the default.`) :
+      [status(`${provider.endpoint} · ${rate(provider, choice.model)}`),
+        el('p', '', 'New manual runs across all projects start with this model. You can choose another for a single run.')]);
   }
 
   function classification(data) {
@@ -217,8 +301,7 @@ export function renderCatalog(catalog, icon, setAction, tab) {
         preview.textContent = '';
         picker.hidden = mode.value === 'review';
         if (!picker.hidden) populatePicker(picker, data, (record, model) => {
-          selected = model ? { providerId: record.id, providerRevision: record.revision, model } : null;
-          preview.textContent = model ? `${record.endpoint} · ${model} · ${rate(record, model)}` : '';
+          selected = previewChoice(preview, record, model);
         }, problem ? null : choice);
       };
       editor('CWE classification', [el('label', '', 'Model for future reviews', mode), picker, preview,
@@ -289,14 +372,14 @@ export function renderCatalog(catalog, icon, setAction, tab) {
     function deleteProvider() {
       editor('Delete provider?', [el('p', '', `Remove ${name} and its models? Earlier runs will not change.`),
         providers.length === 1 ? el('p', 'notice', 'This is the last provider. The catalog will stay empty until the next startup, when the initial providers will be loaded again.') : null],
-      () => request('DELETE', provider), true);
+      () => request('DELETE', provider), { remove: true });
     }
     function row(model, reasons) {
       const { id } = model;
       const reason = unavailable(reasons, id);
       function deleteModel() {
         editor('Delete model?', el('p', '', `Remove ${modelLabel(id)} (`, el('code', '', id), `) from ${name}? Earlier runs will not change.`),
-          () => request('PUT', provider, { ...settings(provider), models: models.filter(m => m !== model) }), true);
+          () => request('PUT', provider, { ...settings(provider), models: models.filter(m => m !== model) }), { remove: true });
       }
       return el('li', 'spread model-entry', el('div', '', el('strong', '', modelLabel(id)), el('code', '', id),
         reason ? el('p', 'model-warning', reason) : null),
@@ -347,6 +430,7 @@ export function renderCatalog(catalog, icon, setAction, tab) {
         return;
       }
       if (editable) setAction(button('Add provider', () => editProvider()));
+      catalog.append(reviewCard(data));
       if (!providers.length) {
         catalog.append(el('section', 'card', el('h2', '', 'No providers configured'),
           el('p', '', editable ? 'Add a provider to configure review models.' : 'The model catalog is read-only.')));

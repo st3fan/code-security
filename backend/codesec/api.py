@@ -338,7 +338,10 @@ async def providers(db: DB) -> Record:
         "editable": editable(),
         "discoveryEnabled": discovery_enabled(),
         "providers": [entry.view() for entry in entries],
-        "cwePreference": (await catalog.cwe_preference(db)).view(entries),
+        "reviewPreference": (await catalog.model_preference(db, "review")).view(
+            entries
+        ),
+        "cwePreference": (await catalog.model_preference(db, "cwe")).view(entries),
     }
 
 
@@ -358,9 +361,9 @@ def revision(if_match: Annotated[str, Header()]) -> str:
 Revision = Annotated[str, Depends(revision)]
 
 
-@app.put("/v1/providers/cwe/selection")
-async def edit_cwe_selection(
-    body: catalog.CweSettings, db: DB, version: Revision
+@app.put("/v1/providers/{key}/selection")
+async def edit_model_selection(
+    key: catalog.PreferenceKey, body: catalog.ModelSettings, db: DB, version: Revision
 ) -> Record:
     providers = []
     if choice := body.choice:
@@ -372,7 +375,7 @@ async def edit_cwe_selection(
         except ProviderFailure as exc:
             raise HTTPException(503, str(exc)) from None
         providers.append(provider)
-    return (await catalog.save_cwe(db, body, version)).view(providers)
+    return (await catalog.save_preference(db, key, body, version)).view(providers)
 
 
 @app.put("/v1/providers/{provider_id}")

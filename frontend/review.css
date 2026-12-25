@@ -77,8 +77,12 @@ dialog .row { justify-content: end; margin-top: 22px; gap: 10px; }
 dialog fieldset { border: 0; min-width: 0; padding: 0; margin: 20px 0 0; }
 #confirm-run { width: min(640px, 100% - 32px); }
 #run-cwe { margin-top: 18px; }
-#run-cwe h3, .classification .spread { margin-bottom: 8px; }
-.classification .spread { flex-wrap: wrap; }
+#run-cwe h3, :is(.classification, .review-default) .spread { margin-bottom: 8px; }
+:is(.classification, .review-default) .spread { flex-wrap: wrap; }
+.model-link { background: none; border: 0; padding: 0; font: inherit; font-size: 13px; font-weight: 550; color: var(--link); cursor: pointer; }
+.model-link:hover { text-decoration: underline; }
+.model-editor .model-link { margin-right: auto; min-height: 32px; }
+.model-editor:has(.model-link) { width: min(570px, 100% - 32px); }
 #run-details .repo-summary { margin: 10px 0; }
 #run-details .chip { font-size: 12px; letter-spacing: normal; }
 .permission { user-select: all; overflow-wrap: anywhere; }
@@ -526,6 +530,7 @@ dd .prose + .prose { margin-top: 6px; }
   dl, dialog dl { grid-template-columns: 1fr; gap: 6px; }
   dialog { padding: 20px; }
   .picker-fields { grid-template-columns: 1fr; }
+  .model-editor .model-link { width: 100%; text-align: left; }
   .provider-details { grid-template-columns: auto 1fr; grid-template-rows: none; grid-auto-flow: row; gap: 8px; padding: 12px; }
   .provider-details dt:not(:first-child) { margin-top: 0; }
   .model-entry code { display: block; }

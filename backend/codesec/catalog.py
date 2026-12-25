@@ -103,17 +103,20 @@ class CatalogChanged(Exception):
     pass
 
 
-class CweChoice(ScanValue):
+type PreferenceKey = Literal["review", "cwe"]
+
+
+class ModelChoice(ScanValue):
     provider_id: Identifier
     provider_revision: Identifier
     model: HostedModel
 
 
-class CweSettings(ScanValue):
-    choice: CweChoice | None
+class ModelSettings(ScanValue):
+    choice: ModelChoice | None
 
 
-class CwePreference(CweSettings):
+class ModelPreference(ModelSettings):
     revision: Identifier
 
     def view(self, providers: list[SavedProvider]) -> Record:
@@ -127,24 +130,26 @@ class CwePreference(CweSettings):
             and (p.source == "dynamic" or any(m.id == choice.model for m in p.models))
             for p in providers
         ):
-            problem = "The CWE provider changed or is unavailable. Select a model again or use the review model."
+            problem = "The saved provider or model changed or is unavailable."
         return {**self.model_dump(), "problem": problem}
 
 
-async def cwe_preference(
-    db: Database, session: AsyncClientSession | None = None
-) -> CwePreference:
-    row = await db.model_settings.find_one({"_id": "cwe"}, session=session)
+async def model_preference(
+    db: Database, key: PreferenceKey, session: AsyncClientSession | None = None
+) -> ModelPreference:
+    row = await db.model_settings.find_one({"_id": key}, session=session)
     if row is None:
-        return CwePreference(revision="initial", choice=None)
-    return CwePreference.model_validate(_payload(row))
+        return ModelPreference(revision="initial", choice=None)
+    return ModelPreference.model_validate(_payload(row))
 
 
-async def save_cwe(db: Database, settings: CweSettings, revision: str) -> CwePreference:
-    preference = CwePreference(revision=uuid4().hex, choice=settings.choice)
+async def save_preference(
+    db: Database, key: PreferenceKey, settings: ModelSettings, revision: str
+) -> ModelPreference:
+    preference = ModelPreference(revision=uuid4().hex, choice=settings.choice)
 
     async def save(session: AsyncClientSession) -> None:
-        if (await cwe_preference(db, session)).revision != revision:
+        if (await model_preference(db, key, session)).revision != revision:
             raise CatalogChanged
         choice = settings.choice
         if choice and not await db.providers.find_one(
@@ -154,7 +159,7 @@ async def save_cwe(db: Database, settings: CweSettings, revision: str) -> CwePre
         ):
             raise CatalogChanged
         await db.model_settings.replace_one(
-            {"_id": "cwe"},
+            {"_id": key},
             {"storageVersion": _VERSION, **preference.model_dump()},
             upsert=True,
             session=session,

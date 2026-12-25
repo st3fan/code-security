@@ -169,6 +169,12 @@ The worker requires one assistant answer from the selected model, a normal stop,
 
 Saving a provider does not authorize a new destination. Only [approved provider, endpoint and token variable combinations](../backend/codesec/domain.py) with a supported adapter can run. Anthropic records and unsupported models remain visible but unavailable. No key or endpoint fallback occurs.
 
+### Choose a default review model
+
+With `CODESEC_EDIT_MODELS=1`, open **Global settings → Models → Default review model → Change**. Choose a provider and model, check the destination and price, then select **Save default**. The choice applies to future manual runs across all projects. Saving may check a dynamic provider’s model list, but it sends no source and starts no review. **Reset to GPT 6.2 Sol** followed by **Save default** restores the built-in OpenAI choice.
+
+**New run** preselects the default after checking availability. Choose another model for just that run or select **Use default** to undo the override. If the provider configuration changed or the model is unavailable, choose a model explicitly. The app never substitutes another provider or model. Editing the default does not change an open confirmation, an accepted run, a schedule or a command-line plan.
+
 ### Choose a CWE classifier
 
 In **Global settings → CWE classification**, choose **Change** with `CODESEC_EDIT_MODELS=1` enabled. Select a dedicated provider and model, or reset to **Use review model**. This applies to future manual reviews across all projects. Saving can refresh a dynamic provider’s model list but sends no review data and starts no inference.
@@ -194,7 +200,7 @@ Compose sets the same project list on the API and worker and passes provider key
 New UI runs ignore `LLM_PROVIDER`, `LLM_MODEL_*` and `LLM_BASE_URL_*`.
 
 1. Open [Code Security](http://127.0.0.1:8080/) and select an enabled project.
-2. Select **New run** in the project row or beside **Run history**. Choose a provider and model, then a review engine. **Fixed V4** (the default) uses the same evidence in all five stages. **Conversational** lets the model [choose what to read](#how-the-optional-reading-phase-works) first. It can skip files and make extra paid calls.
+2. Select **New run** in the project row or beside **Run history**. Check the [default review model](#choose-a-default-review-model) or choose another, then select a review engine. **Fixed V4** (the default) uses the same evidence in all five stages. **Conversational** lets the model [choose what to read](#how-the-optional-reading-phase-works) first. It can skip files and make extra paid calls.
 3. Check the project revision, repository roles, branches, filters, destination, exact model ID and cost warning. **Queue run** selects the latest commit on each named or default branch. The server verifies each repository identity and applies the snapshot limits separately. Unavailable repositories appear as gaps. It never substitutes an older commit and refuses to queue without readable primary source.
 4. Follow **Progress**. The API saves the queued scan, exact plan and request receipt together in MongoDB. **Retry** reuses the same request after a lost response. A second tab with the same project revision, provider revision, model, engine and sharing choice opens the outstanding run. A different choice cannot replace it or start a second run. Reload if settings changed before confirmation. Later edits do not change accepted runs.
 

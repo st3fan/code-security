@@ -4522,10 +4522,11 @@ async def test_dedicated_cwe_isolated_and_pinned_on_resume(
     row = await db.providers.find_one({"name": "DeepSeek"})
     assert row
     classifier = catalog.saved(row)
-    preference = await catalog.save_cwe(
+    preference = await catalog.save_preference(
         db,
-        catalog.CweSettings(
-            choice=catalog.CweChoice(
+        "cwe",
+        catalog.ModelSettings(
+            choice=catalog.ModelChoice(
                 provider_id=classifier.id,
                 provider_revision=classifier.revision,
                 model=DEEPSEEK_PRO.model,
@@ -4569,7 +4570,9 @@ async def test_dedicated_cwe_isolated_and_pinned_on_resume(
     success = case in ("same", "cross")
     assert await steps.cwe_turn(ref, "OBS-001", False) == success
     provider.failure = None
-    await catalog.save_cwe(db, catalog.CweSettings(choice=None), preference.revision)
+    await catalog.save_preference(
+        db, "cwe", catalog.ModelSettings(choice=None), preference.revision
+    )
     if success:
         with monkeypatch.context() as revoked:
             revoked.delenv("CODESEC_MANUAL_PROJECTS")

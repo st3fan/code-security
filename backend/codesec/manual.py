@@ -247,7 +247,7 @@ async def enqueue(
     classifier = None
     preference = None
     if cwe_version is not None:
-        preference = await catalog.cwe_preference(db)
+        preference = await catalog.model_preference(db, "cwe")
         # Readers predating model settings only confirmed the initial inherited model.
         if preference.revision != (cwe_revision or "initial"):
             raise catalog.CatalogChanged
@@ -338,7 +338,10 @@ async def enqueue(
             {"_id": provider_id, "revision": revision}, {"_id": 1}, session=session
         ):
             raise catalog.CatalogChanged
-        if preference and await catalog.cwe_preference(db, session) != preference:
+        if (
+            preference
+            and await catalog.model_preference(db, "cwe", session) != preference
+        ):
             raise catalog.CatalogChanged
         if classifier and not await db.providers.find_one(
             {"_id": classifier.provider_id, "revision": classifier.provider_revision},
