@@ -112,7 +112,31 @@ Have reviewers distinguish justified exclusions from lost decisions. Report fals
 
 ## How often does the mapper choose the right CWE?
 
-This proposed pilot starts with an observation and its cited evidence. It measures classification, not whether a review discovers the issue. Compare the [production mapper](../backend/codesec/cwe.py) with the first result of [local catalog search](cwe-catalog.md). A win over search alone tells us what the extra calls bought. The pilot is descriptive, not a release gate.
+The [DeepSeek Flash pilot](../examples/evaluation/cwe_pilot.py) starts with an observation and its cited evidence. It measures classification, not whether a review discovers the issue. Compare the [production mapper](../backend/codesec/cwe.py) with the first result of [local catalog search](cwe-catalog.md). A win over search alone tells us what the extra calls bought. The pilot is descriptive, not a release gate.
+
+### Run the pilot
+
+After `uv sync --locked`, prepare the requests without a key or network connection. Keep the manifest and attempt log together in a private directory.
+
+```sh
+uv run --locked --offline python -m examples.evaluation.cwe_pilot --plan cwe.json
+```
+
+Inspect `requests` and `refinementExample` in the manifest. The example illustrates the second request; its actual query depends on the first response. The SDK sends a strict `Decision` tool request with thinking disabled to `https://api.deepseek.com/beta/chat/completions`. The model sees no previous messages or answers. Check [Flash pricing](https://api-docs.deepseek.com/quick_start/pricing) before approval. At peak uncached rates, 120 requests of at most 16,384 input and 512 output tokens cost at most US$0.663552 against a US$0.70 ceiling. The deadline is 30 minutes, with 60 seconds per request.
+
+**Only after approval of the printed SHA-256**, set `LLM_BASE_URL_DEEPSEEK=https://api.deepseek.com`, `LLM_MODEL_DEEPSEEK=deepseek-flash` and the private `LLM_API_KEY_DEEPSEEK`. Supply the approved digest as `APPROVED_SHA256`. This command spends money:
+
+```sh
+uv run --locked python -m examples.evaluation.cwe_pilot --approve cwe.json "$APPROVED_SHA256"
+```
+
+The runner rebuilds the plan and rejects any change. It creates `cwe-<digest>.attempts.jsonl` exclusively beside the plan and stops on missing usage or a budget violation. Keep this log even after an interruption. Never move the plan to bypass a reservation. To score a complete or interrupted run without sending more requests:
+
+```sh
+uv run --locked --offline python -m examples.evaluation.cwe_pilot --score cwe.json
+```
+
+`reservedCalls` includes uncertain attempts. Unknown totals are `null`. Latencies include both turns for a refined case and exclude cases without a recorded end. Inspect `cases` for errors and rationales alongside the original excerpts.
 
 ### Freeze 60 cases before looking at predictions
 
@@ -123,6 +147,8 @@ This proposed pilot starts with an observation and its cited evidence. It measur
 | 10 ambiguous observations | `insufficient-evidence` | The cited material does not show what the permission helper checks |
 
 Use synthetic, inert examples across access control, data handling, input validation, session management and resource management. Vary wording and include closely related weaknesses. Two reviewers independently label each case using the pinned mapping notes, then resolve disagreements. Replace unresolved cases before freezing the set. Keep separate development cases for tuning. Never use saved reviews, manual corrections or private context as the answer key.
+
+Two independent AI reviewers labeled the [synthetic cases](../examples/evaluation/cwe-cases.json) against CWE 5.0 without search rankings or the [answer key](../examples/evaluation/cwe-key.json). They agreed on all final labels after three replacements and two clarifications. For the review-required classes, B4F lacks authorization entirely, Q9K checks the wrong role despite correct role definitions, and M2C demonstrates uncontrolled graph recursion. No more specific eligible child fits those excerpts. The cases describe behavior directly; performance on these short examples cannot establish accuracy on actual reviews.
 
 ### Approve one bounded batch
 

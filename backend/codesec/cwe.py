@@ -10,7 +10,13 @@ from codesec import cwe_catalog
 from codesec.cwe_result import CweResult
 from codesec.domain import ScanValue
 from codesec.provider import ProviderCall
-from codesec.review import Assessment, Consolidated, Observation, canonical_set
+from codesec.review import (
+    Assessment,
+    Consolidated,
+    Evidence,
+    Observation,
+    canonical_set,
+)
 
 agent = Agent(
     name="cwe_mapper",
@@ -75,12 +81,22 @@ async def classify(
         if entry.id in item.register_ids
         for eid in entry.evidence_ids
     }
-    evidence = [
-        e.model_dump(exclude={"origin": {"span_id"}})
-        for e in assessment.source.evidence
-        if e.id in refs
-    ]
-    candidates = cwe_catalog.search(query or f"{item.title} {item.current}")
+    cited = tuple(e for e in assessment.source.evidence if e.id in refs)
+    return await map_evidence(adapter, item, cited, query)
+
+
+def shortlist(item: Observation, query: str | None) -> tuple[cwe_catalog.Weakness, ...]:
+    return cwe_catalog.search(query or f"{item.title} {item.current}")
+
+
+async def map_evidence(
+    adapter: ProviderCall,
+    item: Observation,
+    cited: tuple[Evidence, ...],
+    query: str | None,
+) -> CweResult | str:
+    candidates = shortlist(item, query)
+    evidence = [e.model_dump(exclude={"origin": {"span_id"}}) for e in cited]
     data = json.dumps(
         {
             "observation": item.model_dump(),
