@@ -145,7 +145,10 @@ function renderSettings() {
   const tabs = el('div', 'settings-tabs');
   tabs.setAttribute('role', 'navigation');
   tabs.setAttribute('aria-label', 'Global settings');
-  for (const [key, image, caption] of [['projects', 'repo', 'Projects'], ['models', 'models', 'Models'], ['oidc', 'key', 'OIDC']]) {
+  for (const [key, image, caption] of [
+    ['projects', 'repo', 'Projects'], ['models', 'models', 'Models'],
+    ['cwe', 'groups', 'CWE classification'], ['oidc', 'key', 'OIDC'],
+  ]) {
     const item = link(`/configuration/${key}`, icon(image), caption);
     if (page.configuration === key) item.setAttribute('aria-current', 'page');
     tabs.append(item);
@@ -163,7 +166,7 @@ function renderSettings() {
     }
   }
   if (page.configuration === 'projects') renderProjects(catalog, icon, setAction);
-  if (page.configuration === 'models') renderCatalog(catalog, icon, setAction);
+  if (page.configuration === 'models' || page.configuration === 'cwe') renderCatalog(catalog, icon, setAction, page.configuration);
   if (page.configuration === 'oidc') {
     setAction(null);
     catalog.append(el('div', 'notice', icon('gap'), el('div', '',
@@ -610,7 +613,7 @@ function confirmRun() {
     mapping.append(el('h3', '', 'CWE classification'));
     if (cwe.problem) {
       queueRun.disabled = true;
-      mapping.append(el('p', 'notice', `${cwe.problem} Update or reset CWE classification in Global settings → Models.`));
+      mapping.append(el('p', 'notice', `${cwe.problem} Update or reset the choice in Global settings → CWE classification.`));
       return;
     }
     selection.cweRevision = cwe.revision;

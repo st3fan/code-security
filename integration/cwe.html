@@ -144,7 +144,7 @@
     empty = view === 'empty';
     if (view === 'cross' || view === 'stale') cwePreference = { revision: 'pref-1', choice,
       problem: view === 'stale' ? 'The saved provider has changed.' : null };
-    await navigate(view === 'models' ? '/configuration/models' : ['preflight', 'cross', 'stale'].includes(view) ? '/projects/billing/runs/new' :
+    await navigate(view === 'cwe' ? '/configuration/cwe' : ['preflight', 'cross', 'stale'].includes(view) ? '/projects/billing/runs/new' :
       view === 'summary' ? root : view === 'detail' ? `${root}/observations/OBS-002` : `${root}/observations`);
   } else {
     check(cweLabel() === null && cweMapping() === null, 'legacy helpers omit absent mapping');
@@ -237,6 +237,11 @@
     find('#cancel-run').click();
     await turn();
     await navigate('/configuration/models');
+    check(find('.provider') && !find('.classification'), 'Models only manages providers and models');
+    find('.settings-tabs a[href="/configuration/cwe"]').click();
+    await turn();
+    check(path === '/configuration/cwe' && find('.settings-tabs [aria-current=page]').textContent === 'CWE classification' &&
+      !find('.provider, .settings-heading button, .read-only'), 'editable classifier without provider management');
     const change = (node, value) => {
       node.value = value;
       node.dispatchEvent(new Event('change'));
@@ -279,9 +284,11 @@
     cwePreference.problem = 'Classifier unavailable';
     await navigate('/projects/billing/runs/new');
     check(queue.disabled && find('#run-cwe').textContent.includes('Classifier unavailable'), 'no silent fallback');
+    check(find('#run-cwe').textContent.includes('Global settings → CWE classification'), 'point to the classifier tab');
     find('#cancel-run').click();
     await turn();
-    await navigate('/configuration/models');
+    await navigate('/configuration/cwe');
+    check(find('.classification .notice').textContent.includes('Classifier unavailable'), 'stale classifier on direct navigation');
     find('.classification button').click();
     change(find('.model-editor select'), 'review');
     find('.model-editor form').requestSubmit();

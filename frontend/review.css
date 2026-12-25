@@ -511,7 +511,9 @@ dd .prose + .prose { margin-top: 6px; }
   .brand { margin-right: auto; }
   .project { order: 1; flex: 1 0 calc(100% - 64px); }
   .project:not([hidden]) ~ :is(#fixture, #debug-mode) { order: 2; }
-  .settings-tabs { justify-content: space-between; gap: 8px; }
+  .settings-tabs { justify-content: space-between; gap: 6px; font-size: 13px; }
+  .settings-tabs a { padding-inline: 0; }
+  .settings-tabs .icon { display: none; }
   .observations-list summary { display: grid; grid-template-columns: 1fr auto; gap: 6px; }
   .observations-list .chip { grid-area: 1 / 1; margin: 0; justify-self: start; }
   .observations-list .down { grid-area: 1 / 2 / 3; }

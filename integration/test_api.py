@@ -96,6 +96,7 @@ async def test_browser_deep_links_are_read_only_and_scoped_to_ui_paths(
     for path in (
         "/configuration/projects",
         "/configuration/models",
+        "/configuration/cwe",
         "/configuration/oidc",
         project,
         f"{project}/runs",

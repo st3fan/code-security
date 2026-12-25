@@ -177,6 +177,9 @@
     'settings clear the sidebar, picker and run actions');
   check(!find('main button') && find('.provider'), 'read-only catalog');
   check(!find('details') && !writes.length, 'discovery disabled');
+  await navigate('/configuration/cwe');
+  check(find('.classification').textContent.includes('Use review model') && find('.read-only') &&
+    !find('main button, main details, .provider') && !writes.length, 'read-only classifier without discovery or provider actions');
   discoveryEnabled = true;
   await navigate('/projects/p/runs');
   await navigate('/configuration/models');

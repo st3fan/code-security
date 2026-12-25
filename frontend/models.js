@@ -173,7 +173,7 @@ function settings({ name, endpoint, flavour, tokenEnv, source, models }) {
   return { name, endpoint, flavour, tokenEnv, source, ...(source === 'static' && { models }) };
 }
 
-export function renderCatalog(catalog, icon, setAction) {
+export function renderCatalog(catalog, icon, setAction, tab) {
   function editor(title, fields, submit, remove = false) {
     const cancel = button('Cancel', () => dialog.close());
     const save = el('button', remove ? 'button danger' : 'button primary', remove ? 'Delete' : 'Save');
@@ -340,9 +340,13 @@ export function renderCatalog(catalog, icon, setAction) {
     try {
       const data = await request('GET');
       const { editable, providers } = data;
-      setAction(editable ? button('Add provider', () => editProvider()) : null);
       message.textContent = result || '';
-      catalog.append(classification(data));
+      if (!editable) setAction(null);
+      if (tab === 'cwe') {
+        catalog.append(classification(data));
+        return;
+      }
+      if (editable) setAction(button('Add provider', () => editProvider()));
       if (!providers.length) {
         catalog.append(el('section', 'card', el('h2', '', 'No providers configured'),
           el('p', '', editable ? 'Add a provider to configure review models.' : 'The model catalog is read-only.')));
