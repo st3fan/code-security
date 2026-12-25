@@ -135,12 +135,12 @@ export function repositoryList(repositories) {
       el('div', '', key === 'include' ? 'Include: ' : 'Exclude: ', repo[key].map(p => el('code', '', p)))))));
 }
 
-export async function renderProjects(main, icon, result, saved) {
-  const heading = el('div', 'spread', el('h1', '', 'Projects'));
+export async function renderProjects(root, icon, setAction, result) {
   const message = el('p', 'model-status', 'Loading projects…');
   message.setAttribute('role', 'status');
-  const root = el('div', 'stack catalog project-catalog', heading, message);
-  main.replaceChildren(root);
+  root.classList.add('project-catalog');
+  setAction();
+  root.replaceChildren(message);
 
   function dialog(title, fields, submit, action = 'Save project') {
     const editing = fields.matches('fieldset');
@@ -167,7 +167,8 @@ export async function renderProjects(main, icon, result, saved) {
         return;
       }
       modal.close();
-      if (root.isConnected) saved(action === 'Save project' ? 'Project saved.' : `Project ${action.toLowerCase()}d.`);
+      if (root.isConnected) renderProjects(root, icon, setAction,
+        action === 'Save project' ? 'Project saved.' : `Project ${action.toLowerCase()}d.`);
     };
     root.append(modal);
     modal.showModal();
@@ -217,12 +218,7 @@ export async function renderProjects(main, icon, result, saved) {
 
   try {
     const { projects, editable } = await request('GET');
-    if (editable) {
-      const add = button('Add project', () => edit());
-      add.prepend(icon('plus'));
-      add.classList.add('primary');
-      heading.append(add);
-    } else heading.append(el('span', 'chip', 'Read-only'));
+    setAction(editable ? button('Add project', () => edit()) : null);
     message.textContent = result ?? '';
     for (const archived of [false, true]) {
       const group = projects.filter(p => p.archived === archived);
@@ -233,6 +229,6 @@ export async function renderProjects(main, icon, result, saved) {
     }
   } catch (error) {
     message.textContent = `Could not load projects. ${error.message}`;
-    root.append(button('Retry', () => renderProjects(main, icon, result, saved)));
+    root.append(button('Retry', () => renderProjects(root, icon, setAction, result)));
   }
 }

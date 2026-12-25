@@ -54,6 +54,7 @@
   let projectEditing = false;
   let debug = false;
   let historyReads = 0;
+  const reads = [];
   const saved = { stage: 'read', usage: { prompt_tokens: 12, completion_tokens: 4 } };
   const failureDetails = { problem: 'Provider returned HTTP 524', attempts: [saved, { stage: 'assess' }] };
   function response(data, status = 200) {
@@ -61,6 +62,7 @@
     return { status, ok: status < 400, headers, json: async () => structuredClone(data) };
   }
   window.fetch = async (url, options = {}) => {
+    if (!options.method || options.method === 'GET') reads.push(url);
     if (url === '/v1/debug/old/temporal') {
       if (++historyReads === 1) return response({ detail: 'Temporal is unavailable.' }, 503);
       const parent = { workflowId: 'review:old', runId: 'parent', name: 'HostedScan', status: 'completed',
@@ -145,13 +147,30 @@
   check(parsePath(`${paths[0]}/chapters/05-dependencies`).section === '05-dependencies', 'chapter');
   check(!path && find('main h1').textContent === 'Projects', 'start on the project list without redirecting');
   check(!find('.breadcrumbs'), 'no redundant trail on the homepage');
+  const gear = find('header a[aria-label="Global settings"]');
+  gear.click();
+  await turn();
+  check(path === '/configuration/projects' && find('.settings-tabs [aria-current=page]').textContent === 'Projects' &&
+    find('.project-row') && !find('.breadcrumbs'), 'gear opens the project catalog without a trail');
+  find('.settings-tabs a[href="/configuration/oidc"]').click();
+  await turn();
+  check(path === '/configuration/oidc' && find('.settings-tabs [aria-current=page]').textContent === 'OIDC' &&
+    find('main').textContent.includes('OpenID Connect is off') && !find('main button, main input'), 'local sign-in status is read-only');
+  check(reads.join(',') === '/v1/project-summaries,/v1/project-settings', 'global pages need no selected project or run');
   await navigate('/projects/p');
   check(find('.breadcrumbs [aria-current]').textContent === 'Project P', 'history identifies the project');
-  check(path === '/projects/p' && find('nav a[href="/configuration/models"]') && find('main').textContent.includes('Awaiting first scan'), 'empty history');
+  check(!gear.hidden && !find('nav a[href^="/configuration/"]') && find('main').textContent.includes('Awaiting first scan'), 'empty history');
   check(find('#debug-mode').hidden, 'debug is opt-in');
   check(modelLabel('kimi-k3') === 'Kimi K3' && modelLabel('gpt-6.2-sol') === 'GPT 6.2 Sol', 'labels');
 
-  await navigate('/configuration/models');
+  check(!find('#new-run').hidden, 'manual runs available in the project');
+  gear.click();
+  await turn();
+  find('.settings-tabs a[href="/configuration/models"]').click();
+  await turn();
+  check(path === '/configuration/models' && find('.settings-tabs [aria-current=page]').textContent === 'Models', 'open Models from Projects');
+  check(find('nav:empty') && !find('.breadcrumbs') && ['#menu', '.project', '#history', '#new-run', '#active-run'].every(s => find(s).hidden),
+    'settings clear the sidebar, picker and run actions');
   check(!find('main button') && find('.provider'), 'read-only catalog');
   check(!find('details') && !writes.length, 'discovery disabled');
   discoveryEnabled = true;
@@ -171,6 +190,7 @@
   check(!find('details img, details li button') && find('details code').textContent === '<img>', 'literal, read-only ID');
   check(find('details .model-warning').textContent === 'Special access', 'discovered restrictions');
 
+  await navigate('/projects/p/runs');
   find('#new-run').click();
   await turn();
   check(path === '/projects/p/runs/new' && find('#confirm-run').open && !writes.some(w => w.url.endsWith('/runs')), 'confirmation only');
@@ -262,7 +282,7 @@
   find('#active-run').click();
   await turn();
   check(path === '/projects/p/runs/old/progress' && find('.meta').textContent.includes(`removed · ${exact}`) &&
-    find('nav a[href="/configuration/models"]'), 'unpublished progress');
+    !gear.hidden && !find('nav a[href^="/configuration/"]'), 'unpublished progress');
   check(!find('nav b, nav .severities'), 'no counts before publication');
   const failure = find('main .card');
   check(failure.querySelector('h2').textContent === 'Gateway timeout during assessment (HTTP 524)', 'last attempt stage');
@@ -382,7 +402,7 @@
   await navigate('/projects/unknown/runs/old');
   check(find('main').textContent.includes('Project not found') && !find('.meta') && find('#history').hidden, 'no fallback project');
   await navigate('/configuration/models');
-  check(find('#projects').disabled && find('main').textContent.includes('No providers configured'), 'models without an active project');
+  check(find('.project').hidden && find('main').textContent.includes('No providers configured'), 'models without an active project');
   await navigate('/configuration/projects');
   check(find('.project-row a').pathname === '/projects/p/runs', 'archived history is linked');
   await navigate('/projects/p/runs');
@@ -420,6 +440,11 @@
   find('.breadcrumbs a[href="/"]').click();
   await turn();
   check(names() === 'Project P' && find('input[type=search]').value === 'DOCS', 'keep the view on return');
+  gear.click();
+  await turn();
+  find('.brand').click();
+  await turn();
+  check(names() === 'Project P' && find('input[type=search]').value === 'DOCS', 'logo returns from settings to filtered projects');
   find('.match-count button').click();
   check(names() === 'Alpha,Zero,Project P', 'reset filters and sort');
   document.title = 'Passed';

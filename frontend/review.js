@@ -8,6 +8,7 @@ import { historyPath, parsePath, projectPath, runPath } from './routes.js';
 const main = document.querySelector('main');
 const nav = document.querySelector('nav');
 const menu = document.querySelector('#menu');
+const settings = document.querySelector('#settings');
 const projects = document.querySelector('#projects');
 const fixture = document.querySelector('#fixture');
 const debugMode = document.querySelector('#debug-mode');
@@ -33,6 +34,9 @@ function link(href, ...children) {
 const paths = {
   debug: 'M8 8V7a4 4 0 0 1 8 0v1M9 4 7 2m8 2 2-2M6 11a3 3 0 0 1 3-3h6a3 3 0 0 1 3 3v4a6 6 0 0 1-12 0zM12 13v8M6 10 3 7m3 7H2m5 4-4 3m15-11 3-3m-3 7h4m-5 4 4 3',
   menu: 'M3 5h18M3 12h18M3 19h18',
+  settings: 'M10 2h4l.7 2.3 2 .9 2.2-1.1 2.8 3-1.2 2.2.7 1.7 1.8.6v2.8l-2.3.8-.9 1.8 1 2-2.8 2.8-2.2-1.1-1.6.6L13.6 23h-3.2l-.6-1.7-1.6-.6L6 21.8 3.2 19l1-2-.9-1.8-2.3-.8v-2.8l1.8-.6.7-1.7-1.2-2.2 2.8-3 2.2 1.1 2-.9zM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0',
+  lock: 'M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3',
+  key: 'M21 7a5 5 0 0 1-6.8 4.7L11 15H8v3H5v3H2v-5l9.4-9.4A5 5 0 0 1 21 7ZM16 7h1',
   repo: 'M6 2h13v20H6a3 3 0 0 1-3-3V5a3 3 0 0 1 3-3ZM3 19q0-3 3-3h13M8 6v6',
   down: 'm7 10 5 5 5-5',
   flask: 'M9 3h6M10 3v7L4 20q0 1 1 1h14q1 0 1-1l-6-10V3M8 14h8',
@@ -78,6 +82,7 @@ activeRun.prepend(icon('progress'));
 fixture.prepend(icon('flask'));
 debugMode.prepend(icon('debug'));
 menu.append(icon('menu'));
+settings.append(icon('settings'));
 
 function toggleMenu(open) {
   menu.setAttribute('aria-expanded', String(open));
@@ -128,19 +133,40 @@ function breadcrumbs(currentPage, ...parents) {
   main.prepend(trail);
 }
 
-function configurationNav() {
-  menu.hidden = false;
-  if (!nav.childElementCount && projects.value) {
-    const history = link(historyPath(projects.value), icon('history'), 'Run history');
-    if (!page.configuration) history.setAttribute('aria-current', 'page');
-    nav.append(title('Review'), history);
-    if (current) nav.append(link(runPath(projects.value, current.scan.runId), icon('summary'), 'Selected review'));
-  }
-  nav.append(title('Configuration'));
-  for (const [key, image, caption] of [['projects', 'repo', 'Projects'], ['models', 'models', 'Models']]) {
+function historyNav() {
+  if (!selected) return;
+  const history = link(historyPath(selected), icon('history'), 'Run history');
+  history.setAttribute('aria-current', 'page');
+  nav.append(title('Review'), history);
+  if (current) nav.append(link(runPath(selected, current.scan.runId), icon('summary'), 'Selected review'));
+}
+
+function renderSettings() {
+  const tabs = el('div', 'settings-tabs');
+  tabs.setAttribute('role', 'navigation');
+  tabs.setAttribute('aria-label', 'Global settings');
+  for (const [key, image, caption] of [['projects', 'repo', 'Projects'], ['models', 'models', 'Models'], ['oidc', 'key', 'OIDC']]) {
     const item = link(`/configuration/${key}`, icon(image), caption);
     if (page.configuration === key) item.setAttribute('aria-current', 'page');
-    nav.append(item);
+    tabs.append(item);
+  }
+  const action = el('div', '');
+  const catalog = el('div', 'stack catalog');
+  main.replaceChildren(el('div', 'spread settings-heading', el('h1', '', 'Global settings'), action), tabs, catalog);
+  function setAction(add) {
+    action.replaceChildren();
+    if (add === null) action.append(el('span', 'read-only', icon('lock'), 'Read-only'));
+    if (add) {
+      add.prepend(icon('plus'));
+      add.classList.add('primary');
+      action.append(add);
+    }
+  }
+  if (page.configuration === 'projects') renderProjects(catalog, icon, setAction);
+  if (page.configuration === 'models') renderCatalog(catalog, icon, setAction);
+  if (page.configuration === 'oidc') {
+    setAction(null);
+    catalog.append(card(title('OpenID Connect is off'), text('This version runs locally without sign-in or group permissions.')));
   }
 }
 
@@ -582,7 +608,7 @@ function confirmRun() {
     mapping.append(el('h3', '', 'CWE classification'));
     if (cwe.problem) {
       queueRun.disabled = true;
-      mapping.append(el('p', 'notice', `${cwe.problem} Update or reset CWE classification in Configuration → Models.`));
+      mapping.append(el('p', 'notice', `${cwe.problem} Update or reset CWE classification in Global settings → Models.`));
       return;
     }
     selection.cweRevision = cwe.revision;
@@ -872,7 +898,6 @@ function renderReview(review) {
     nav.append(title('Review'), progress);
     if (!debug) breadcrumbs('Progress');
   }
-  configurationNav();
   if (development) {
     const item = reviewLink('debug', icon('debug'), 'Raw scan details');
     const history = reviewLink('debug/temporal', icon('clock'), 'Temporal');
@@ -906,24 +931,28 @@ let current;
 let selected;
 let generation = 0;
 
-async function load(savedMessage) {
+async function load() {
   const request = ++generation;
   clearTimeout(timer);
   main.classList.toggle('home', !!page.home);
-  document.querySelector('.project').hidden = !!page.home;
-  document.querySelector('#settings').hidden = !page.home;
+  document.querySelector('.project').hidden = !page.slug;
+  if (page.configuration) settings.setAttribute('aria-current', 'true');
+  else settings.removeAttribute('aria-current');
   try {
-    const slug = page.slug ?? history.state?.project;
-    if (page.home || !projects.length || (slug && slug !== selected) || projects.value !== selected) {
+    const { slug } = page;
+    if (!slug || slug !== selected || projects.value !== selected) {
       // A slow project switch must not leave the previous report or actions under the new URL.
       selected = current = manual = null;
-      historyLink.hidden = fixture.hidden = true;
+      menu.hidden = historyLink.hidden = fixture.hidden = true;
       runControls();
       nav.replaceChildren();
+      projects.replaceChildren();
+      if (page.configuration) {
+        renderSettings();
+        return;
+      }
       main.replaceChildren(text('Loading…'));
       if (page.home) {
-        menu.hidden = true;
-        projects.replaceChildren();
         const summaries = await get('project-summaries');
         if (request === generation) renderHome(main, summaries);
         return;
@@ -936,35 +965,13 @@ async function load(savedMessage) {
       }));
       projects.disabled = !options.length;
       if (projects.disabled) projects.add(new Option('No active projects', ''));
-      if (page.slug || options.some(p => p.id === slug)) projects.value = slug;
+      projects.value = slug;
       selected = projects.value;
       historyLink.hidden = !selected;
       historyLink.href = historyPath(selected);
       newRun.href = `${historyPath(selected)}/new`;
       manual = options[projects.selectedIndex]?.manual;
       runControls();
-    }
-    if (page.configuration) {
-      polling = false;
-      fixture.hidden = true;
-      nav.replaceChildren();
-      configurationNav();
-      if (page.configuration === 'projects') {
-        renderProjects(main, icon, savedMessage, message => {
-          projects.replaceChildren();
-          manual = null;
-          runControls();
-          load(message);
-        });
-      } else {
-        renderCatalog(main, icon);
-      }
-      breadcrumbs(page.configuration === 'projects' ? 'Project settings' : 'Model settings');
-      if (manual) {
-        const runs = await get(`projects/${projects.value}/runs`).catch(() => null);
-        if (request === generation && runs) runControls(runs.find(active));
-      }
-      return;
     }
     if (!selected) throw new Error('Project not found.');
     if (!page.run || (manual && !current)) {
@@ -975,7 +982,7 @@ async function load(savedMessage) {
       if (page.history || (!page.run && !runs.length)) {
         polling = runs.some(active);
         nav.replaceChildren();
-        configurationNav();
+        historyNav();
         fixture.hidden = !runs.length || !runs.every(s => s.request.config.provider === 'fixture');
         main.replaceChildren(el('h1', '', 'Run history'), card(runs.length ? runs.map(scan => {
           const cost = scan.cost;
@@ -1019,11 +1026,12 @@ async function load(savedMessage) {
     if (request !== generation) return;
     retry = Math.min(60000, retry * 2);
     nav.replaceChildren();
-    if (!page.home) configurationNav();
+    historyNav();
     const retryLink = link(location.href, 'Retry');
     retryLink.onclick = event => { event.preventDefault(); load(); };
     main.replaceChildren(card(title(page.home ? 'Projects unavailable' : 'Review unavailable'), text(error.message), retryLink));
   } finally {
+    menu.hidden = !nav.childElementCount;
     if (request === generation && polling && !document.hidden) timer = setTimeout(load, retry);
   }
 }
@@ -1034,13 +1042,15 @@ function replacePath(path) {
 }
 
 function showPath(path) {
+  const switchingTabs = document.activeElement.closest('.settings-tabs');
   page = parsePath(path);
   if (dialog.open) dialog.close();
   toggleMenu(false);
   window.scrollTo(0, 0);
-  main.focus({ preventScroll: true });
   polling = false;
   load();
+  const target = switchingTabs && main.querySelector('.settings-tabs [aria-current]');
+  (target || main).focus({ preventScroll: true });
 }
 
 function navigate(path, replace = false) {

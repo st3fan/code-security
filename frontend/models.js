@@ -99,7 +99,7 @@ export async function modelPicker(root, select) {
 function populatePicker(root, catalog, select, initial) {
   const { providers, discoveryEnabled } = catalog;
   if (!providers.length) {
-    root.replaceChildren(status('No providers configured. See Configuration → Models.'));
+    root.replaceChildren(status('No providers configured. See Global settings → Models.'));
     return;
   }
   const provider = el('select', '', new Option('Choose a provider', ''),
@@ -173,10 +173,7 @@ function settings({ name, endpoint, flavour, tokenEnv, source, models }) {
   return { name, endpoint, flavour, tokenEnv, source, ...(source === 'static' && { models }) };
 }
 
-export function renderCatalog(main, icon) {
-  const catalog = el('div', 'stack catalog');
-  main.replaceChildren(catalog);
-
+export function renderCatalog(catalog, icon, setAction) {
   function editor(title, fields, submit, remove = false) {
     const cancel = button('Cancel', () => dialog.close());
     const save = el('button', remove ? 'button danger' : 'button primary', remove ? 'Delete' : 'Save');
@@ -337,20 +334,13 @@ export function renderCatalog(main, icon) {
   }
 
   async function load(result) {
-    const heading = el('div', 'spread', el('h1', '', 'Models'));
     const message = status('Loading providers…');
-    catalog.replaceChildren(heading, message);
+    setAction();
+    catalog.replaceChildren(message);
     try {
       const data = await request('GET');
       const { editable, providers } = data;
-      if (editable) {
-        const add = button('Add provider', () => editProvider());
-        add.classList.add('primary');
-        add.prepend(icon('plus'));
-        heading.append(add);
-      } else {
-        heading.append(el('span', 'chip', 'Read-only'));
-      }
+      setAction(editable ? button('Add provider', () => editProvider()) : null);
       message.textContent = result || '';
       catalog.append(classification(data));
       if (!providers.length) {

@@ -1063,6 +1063,7 @@ if frontend.is_dir():
     # Only browser routes serve the shell. Leave assets and /v1 errors untouched.
     @app.get("/configuration/projects", include_in_schema=False)
     @app.get("/configuration/models", include_in_schema=False)
+    @app.get("/configuration/oidc", include_in_schema=False)
     @app.get("/projects/{slug}", include_in_schema=False)
     @app.get("/projects/{slug}/runs", include_in_schema=False)
     @app.get("/projects/{slug}/runs/{run_id}", include_in_schema=False)
