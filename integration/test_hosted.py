@@ -198,15 +198,21 @@ class Double:
             return self.responses_api(text)
         payload = json.loads(request.content)
         name = payload["tools"][0]["function"]["name"]
-        call = {
-            "id": "call_1",
-            "type": "function",
-            "function": {
-                "name": "wrong" if self.failure == "misnamed" else name,
-                "arguments": {} if self.failure == "malformed" else text,
-            },
-        }
         count = {"missing": 0, "multiple": 2}.get(self.failure or "", 1)
+        outputs = (
+            [json.dumps(a) for a in args] if isinstance(args, tuple) else [text] * count
+        )
+        calls = [
+            {
+                "id": f"call_{i}",
+                "type": "function",
+                "function": {
+                    "name": "wrong" if self.failure == "misnamed" else name,
+                    "arguments": {} if self.failure == "malformed" else output,
+                },
+            }
+            for i, output in enumerate(outputs, 1)
+        ]
         reason = (
             self.failure
             if self.failure in ("content_filter", "length", "unknown", "stop")
@@ -219,7 +225,7 @@ class Double:
                 "role": "assistant",
                 "content": text if self.failure in ("text", "missing") else None,
                 "refusal": "No" if self.failure == "refuse" else None,
-                "tool_calls": [call] * count,
+                "tool_calls": calls,
             },
         }
         return httpx2.Response(
@@ -1396,14 +1402,18 @@ def project_read(key: int, path: str = "policy.txt") -> dict[str, object]:
     }
 
 
-@pytest.mark.parametrize("engine", ["fixed-v4", "conversation-v4"])
+@pytest.mark.parametrize(
+    "engine,deepseek",
+    [("fixed-v4", False), ("conversation-v4", False), ("conversation-v4", True)],
+)
 async def test_combined_project_report(
     db: Database,
     provider: Double,
     monkeypatch: pytest.MonkeyPatch,
     engine: ManualEngine,
+    deepseek: bool,
 ) -> None:
-    ref, job = await queued_project(db, monkeypatch, engine)
+    ref, job = await queued_project(db, monkeypatch, engine, deepseek=deepseek)
     with monkeypatch.context() as disabled:
         for grants in (
             job.project,
@@ -1457,6 +1467,15 @@ async def test_combined_project_report(
                 "action": {"kind": "finish"},
             },
         ]
+        if deepseek:
+            provider.outputs[2] = tuple(
+                {
+                    "register": f"Rejected notes {key}",
+                    "repositoryId": key,
+                    "action": {"kind": "list"},
+                }
+                for key in (11, 12)
+            )
 
         class LostReader(HostedSteps):
             async def _approved(self, ref: ScanRef, job: Job | ProjectJob) -> bool:
@@ -1472,12 +1491,24 @@ async def test_combined_project_report(
             ).run_stage(ref, job, "read")
         stopped = await execution(db, ref)
         assert stopped and stopped.attempts[-1].rejection == OutputRule.SCHEMA
+        if deepseek:
+            assert stopped.attempts[-1].reading_issue == ReadingIssue.MULTIPLE
     for stage in job.plan.stages[:-1]:
         await project_steps(db, provider).run_stage(ref, job, stage)
     if engine == "conversation-v4":
         assert b"Previous proposal rejected" in provider.requests[3].content
         assert b"Rejected notes" not in provider.requests[3].content
         assert b"Previous proposal rejected" not in provider.requests[4].content
+        if deepseek:
+            before, retry = [
+                json.loads(r.content)["messages"] for r in provider.requests[2:4]
+            ]
+            assert before[-1] == retry[-1]
+            assert "exactly one output tool call" in str(before[:-1])
+            assert ReadingIssue.MULTIPLE in str(retry[:-1])
+            assert b"exactly one output tool call" not in provider.requests[-1].content
+        else:
+            assert b"output tool call" not in provider.requests[2].content
     # Lose the worker after persisting the last billable response, before the transaction.
     with monkeypatch.context() as patch:
 
@@ -2753,6 +2784,9 @@ async def test_offline_provider_and_api(
         else:
             assert str(request.url) == "https://api.deepseek.com/beta/chat/completions"
             payload = json.loads(data["messages"][-1]["content"])
+            instructions = " ".join(m["content"] for m in data["messages"][:-1])
+            assert ("remaining register IDs" in instructions) == (stage == "observe")
+            assert ("non-overlapping" in instructions) == (stage == "consolidate")
             (tool,) = data["tools"]
             assert tool["type"] == "function" and tool["function"]["strict"] is True
             assert tool["function"]["name"] == name
@@ -3381,7 +3415,7 @@ async def test_reader_stops_after_three_corrections_across_turns(
     provider.outputs = [
         {},
         provider.outputs[0],
-        {},
+        (provider.outputs[2], provider.outputs[3]),
         {},
         {
             "private-field": "private-value",
@@ -3397,6 +3431,7 @@ async def test_reader_stops_after_three_corrections_across_turns(
     assert b"Previous proposal rejected" not in provider.requests[2].content
     state = await execution(db, REF)
     assert state and all(a.usage for a in state.attempts)
+    assert state.attempts[2].reading_issue == ReadingIssue.MULTIPLE
     assert (
         "private-field" not in state.model_dump_json()
         and "private-value" not in state.model_dump_json()

@@ -711,6 +711,64 @@ async def test_catalog_deepseek_keeps_one_strict_named_tool(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "fault",
+    [
+        "name",
+        "id",
+        "arguments",
+        "json",
+        "duplicate",
+        "text",
+        "refusal",
+        "length",
+        "usage",
+        "tokens",
+    ],
+)
+async def test_multiple_reader_calls_must_be_complete_and_accounted_for(
+    fault: str,
+) -> None:
+    args = '{"register":"Review docs","action":{"kind":"list"}}'
+    first = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "Move", "arguments": args},
+    }
+    second = {
+        "id": "call_1" if fault == "id" else "call_2",
+        "type": "function",
+        "function": {
+            "name": "ProjectMove" if fault == "name" else "Move",
+            "arguments": {
+                "arguments": {},
+                "json": "{}",
+                "duplicate": '{"register":"ignored",' + args[1:],
+            }.get(fault, args),
+        },
+    }
+    body = completion(
+        DEEPSEEK_FLASH.model,
+        reason="length" if fault == "length" else "tool_calls",
+        content="more" if fault == "text" else None,
+        refusal="no" if fault == "refusal" else None,
+        tool_calls=[first, second],
+    ).json()
+    if fault == "usage":
+        del body["usage"]
+    if fault == "tokens":
+        body["usage"].update(completion_tokens=1025, total_tokens=1029)
+    requests: list[httpx2.Request] = []
+    model = call(DEEPSEEK_FLASH, requests, httpx2.Response(200, json=body))
+    with pytest.raises(ProviderFailure):
+        await model.adapter.generate(
+            agent, "{}", [], "Read", Move, selected=DEEPSEEK_FLASH
+        )
+    assert len(requests) == 1 and model.adapter.reading_issue is None
+    assert (model.usage is None) == (fault == "usage")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "response,problem",
     [
         (completion("kimi-k3.1-pro"), "Unexpected provider model"),

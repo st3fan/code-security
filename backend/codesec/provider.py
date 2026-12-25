@@ -4,7 +4,7 @@ import json
 import logging
 import os
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterable
+from collections.abc import AsyncIterable, Mapping
 from copy import deepcopy
 from dataclasses import replace
 from typing import TYPE_CHECKING
@@ -120,6 +120,7 @@ class ProviderCall(ABC):
     default_selection: ModelSelection | None = None
     protocol: HostedProtocol
     path: str
+    output_instructions: Mapping[type[ScanValue], str] = {}
 
     @property
     def read_timeout(self) -> float:
@@ -159,7 +160,9 @@ class ProviderCall(ABC):
     ) -> tuple[Model, ModelSettings, ToolOutput[T] | NativeOutput[T]]: ...
 
     @abstractmethod
-    def check_response(self, response: httpx2.Response, name: str) -> str | None: ...
+    def check_response(
+        self, response: httpx2.Response, output: type[ScanValue]
+    ) -> str | ReadingIssue | None: ...
 
     def usage_problem(self) -> str | None:
         if self.usage is None:
@@ -203,6 +206,8 @@ class ProviderCall(ABC):
         record = not private and development()
         key = self.check_configuration(selected)
         sensitive = secrets()
+        if instruction := self.output_instructions.get(output):
+            task += " " + instruction
         if any(s in data or s in task or s in self.selection.model for s in sensitive):
             raise ProviderFailure("Missing or unsafe provider credential")
         budget = self.budget
@@ -279,9 +284,9 @@ class ProviderCall(ABC):
                 raise ProviderFailure()
             if record:
                 self.captures["response"] = capture(raw, sensitive)
-            problem = (
-                self.check_response(response, output.__name__) or self.usage_problem()
-            )
+            problem = self.check_response(response, output)
+            if problem is None or isinstance(problem, ReadingIssue):
+                problem = self.usage_problem() or problem
             if problem:
                 failure = problem
                 raise ProviderFailure()
@@ -357,6 +362,10 @@ class ProviderCall(ABC):
                 "Provider returned no usable structured output"
             ) from None
         except Exception:  # noqa: BLE001 - never propagate SDK headers or response bodies
+            # The SDK wraps exceptions from HTTP response hooks.
+            if isinstance(failure, ReadingIssue):
+                self.reading_issue = failure
+                raise RejectedOutput(OutputRule.SCHEMA) from None
             if self.stream and self.stream.problem:
                 failure = self.stream.problem
             raise ProviderFailure(failure) from None

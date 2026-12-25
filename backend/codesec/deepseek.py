@@ -1,5 +1,6 @@
 """DeepSeek Flash and V4 Pro with one named strict output tool."""
 
+from collections.abc import Mapping
 from dataclasses import replace
 
 import httpx2
@@ -9,10 +10,18 @@ from pydantic_ai.models.deepseek import DeepSeekChatModel
 from pydantic_ai.providers.deepseek import DeepSeekModelProfile, DeepSeekProvider
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
 
+from codesec.cwe import Decision
 from codesec.domain import DEEPSEEK_FLASH, TRUSTED_TARGETS, ScanValue
 from codesec.pricing import deepseek_usage
 from codesec.projects import ProviderFailure
 from codesec.provider import ProviderCall, stage_schema
+from codesec.reading import Move, ProjectMove, ReadingIssue
+from codesec.review import ConsolidationDraft, ObservationDraft, check_json_keys
+
+_ONE_ACTION = (
+    "Make exactly one output tool call per turn. Choose one action even when several "
+    "files or repositories look useful. Wait for the result before choosing another."
+)
 
 
 class _StageModel(DeepSeekChatModel):
@@ -50,6 +59,26 @@ class DeepSeekCall(ProviderCall):
     path = "/beta/chat/completions"
     base_url = TRUSTED_TARGETS[DEEPSEEK_FLASH.provider].endpoint
     endpoint = base_url + path
+    output_instructions: Mapping[type[ScanValue], str] = {
+        Move: _ONE_ACTION,
+        ProjectMove: (
+            f"{_ONE_ACTION} Sample source lines from each scan repository while turns "
+            "permit. Reserve the last turn for finish."
+        ),
+        ObservationDraft: (
+            "Write the decisions first. Put only the remaining register IDs in exclusions, "
+            "once each. If every register ID appears in a decision, return exclusions: []."
+        ),
+        ConsolidationDraft: (
+            "Use equivalents only for exact duplicates, in disjoint sets. Treat each "
+            "set as a single ID for links and groups. Use relationships for secondary "
+            "connections. Groups are optional and strictly non-overlapping. Form a few "
+            "broad groups. Each observation ID may appear ONCE across the entire groups "
+            "array. When adding a group, omit all IDs used by earlier groups. Skip the "
+            "group if fewer than two unused IDs remain."
+        ),
+        Decision: "Keep the CWE rationale brief: one sentence of at most 500 characters.",
+    }
 
     def configure[T: ScanValue](
         self, http: httpx2.AsyncClient, key: str, ids: list[str], output: type[T]
@@ -70,7 +99,9 @@ class DeepSeekCall(ProviderCall):
             ToolOutput(output, name=output.__name__, strict=True),
         )
 
-    def check_response(self, response: httpx2.Response, name: str) -> str | None:
+    def check_response(
+        self, response: httpx2.Response, output: type[ScanValue]
+    ) -> str | ReadingIssue | None:
         body = response.json()
         if body.get("usage") is not None:
             created = (
@@ -92,20 +123,39 @@ class DeepSeekCall(ProviderCall):
             return "Provider token limit reached"
         if reason != "tool_calls":
             return "Provider did not complete the response"
-        match message.get("tool_calls"):
-            case [
-                {
+        invalid = "Expected one named output tool call"
+        calls = message.get("tool_calls")
+        if (
+            message.get("role") != "assistant"
+            or message.get("content") not in (None, "")
+            or message.get("server_tool_calls")
+            or message.get("function_call")
+            or not isinstance(calls, list)
+            or not calls
+        ):
+            return invalid
+        seen: set[str] = set()
+        for call in calls:
+            match call:
+                case {
                     "type": "function",
                     "id": str(call_id),
-                    "function": {"name": tool_name, "arguments": str()},
-                }
-            ] if (
-                call_id.strip()
-                and tool_name == name
-                and message.get("role") == "assistant"
-                and message.get("content") in (None, "")
-                and not message.get("server_tool_calls")
-                and not message.get("function_call")
-            ):
+                    "function": {"name": name, "arguments": str(arguments)},
+                } if (
+                    call_id.strip() and call_id not in seen and name == output.__name__
+                ):
+                    seen.add(call_id)
+                case _:
+                    return invalid
+            if len(calls) == 1:
                 return None
-        return "Expected one named output tool call"
+            # Never let the SDK pick a winner. Only a set of well-formed reader
+            # proposals can use the host's bounded correction path.
+            if not issubclass(output, Move):
+                return invalid
+            try:
+                check_json_keys(arguments)
+                output.model_validate_json(arguments, strict=True, by_name=False)
+            except ValueError:
+                return invalid
+        return ReadingIssue.MULTIPLE

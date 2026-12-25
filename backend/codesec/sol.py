@@ -45,7 +45,9 @@ class SolCall(ProviderCall):
             NativeOutput(output, name=output.__name__, strict=True),
         )
 
-    def check_response(self, response: httpx2.Response, name: str) -> str | None:
+    def check_response(
+        self, response: httpx2.Response, output: type[ScanValue]
+    ) -> str | None:
         body = response.json()
         if (usage := body.get("usage")) is not None:
             tier = (
