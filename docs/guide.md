@@ -276,8 +276,10 @@ The model makes each judgment once. Python builds the saved records:
 - Assessment cites strengths and concerns by chapter. The same citations populate the chapters and register. A limitation alone leaves a chapter unassessed.
 - Observation names each action’s contributing concerns. Python derives the reverse links and rejects omissions and conflicting exclusions.
 - Classification fills one rating per observation ID in one request. The response order cannot move a rating to another observation.
-- Consolidation identifies equivalent decisions. Python keeps the earliest member and its rating, combines supporting references, limitations and mitigations, and resolves group membership and links. Related decisions stay separate.
+- Consolidation identifies equivalent decisions and names shared goals once in `groupGoals`. In `assignments`, each observation gets one goal number (starting at 1) or `null` for standalone work. Equivalent observations must agree and count as one decision. Each goal needs at least two distinct decisions.
 - Reporting fills one action per canonical ID and ranks it, lowest number first. Python rejects ties, orders the backlog and keeps verification on the original observation. An empty backlog still needs a summary.
+
+Python keeps the earliest equivalent observation and its rating, combines supporting references, limitations and mitigations, and resolves links to that observation. It builds groups and member lists in observation order. The draft goal numbers never become report IDs. Related decisions stay separate and can have different primary goals.
 
 Python rejects duplicate JSON keys, unknown references and contradictory links before publication. It cannot decide whether a citation supports a claim, two decisions really are equivalent or the proposed priority makes sense. Review those judgments against the source. A separately approved live comparison should hold the commit, excerpts, provider, model and limits fixed, then compare rejected stages, corrections, usage and human-checked evidence. Mock responses only test the contracts.
 
@@ -344,7 +346,7 @@ The [answer key](../examples/evaluation/scoring.py) maps a small set of known ph
 
 Read support alongside omissions. The stand-in supports all five claims it makes, but omits ten of fifteen expected facts. The reference deliberately includes errors to test the scorer. Totals sum numerators and denominators over finished cases. Lower contradiction and omission counts are better. A zero denominator means not applicable. Actions must match the expected next step and verification together. `empty` checks for a justified exclusion separately. **These checks cannot rank real reviewers.** New phrasing needs a label, and real claims and actions need a blinded human review.
 
-Each [recording](../examples/evaluation/exports-v1.json) maps a case ID and strategy revision to SHA-256 digests of the input and each simulated call (instructions, input JSON and scripted reply, separated by NUL). Missing, mismatched or unused steps stop replay. To revise the fixtures, update the cases and revision, review the answer key separately and use `uv run --locked --offline python -m examples.evaluation.record` to print candidate digests for a new recording. Keep the previous recording and results.
+Each [recording](../examples/evaluation/exports-v2.json) maps a case ID and strategy revision to SHA-256 digests of the input and each simulated call (instructions, input JSON and scripted reply, separated by NUL). Missing, mismatched or unused steps stop replay. To revise the fixtures, update the cases and revision, review the answer key separately and use `uv run --locked --offline python -m examples.evaluation.record` to print candidate digests for a new recording. Keep the previous recording and results.
 
 ### Compare fixed, staged and on-demand reading
 
@@ -359,7 +361,7 @@ The [reader comparison](../examples/evaluation/readers.py) reuses the six cases,
 
 All five finished cases tie between B and C. Both retain A's eleven supported facts and recover four more. The sixth case finishes the assessment but stops before observation, so it earns no report score. Coverage stays partial even when all available text was supplied. The JSON includes the synthetic excerpts, read attempts, delivered ranges, notes, exclusions, gaps and paired changes. `localSeconds` measures local preparation and replay after freezing the shared pool. It varies between runs.
 
-B and C construct drafts directly in Python. Only A uses a simulated model call for assessment. No arm uses a live model. **The scores and timings do not establish a quality or cost advantage.** That requires a separately approved, blinded comparison. Hosted reviews still use the fixed strategy. For a new fixture revision, `python -m examples.evaluation.record --readers` prints candidate [recordings](../examples/evaluation/readers-v1.json) for B and C, including a digest of the ordered notes.
+B and C construct drafts directly in Python. Only A uses a simulated model call for assessment. No arm uses a live model. **The scores and timings do not establish a quality or cost advantage.** That requires a separately approved, blinded comparison. Hosted reviews still use the fixed strategy. For a new fixture revision, `python -m examples.evaluation.record --readers` prints candidate [recordings](../examples/evaluation/readers-v2.json) for B and C, including a digest of the ordered notes.
 
 ### Does a fresh evidence check add anything?
 
@@ -557,7 +559,15 @@ Each line reports the stage, HTTP status, schema and application checks, token u
 
 ## Check the hosted runner without sending data
 
-Run `uv run --locked pytest integration/test_hosted.py` with MongoDB and Temporal running. The tests use Pydantic AI's OpenAI and DeepSeek clients with simulated GitHub and model responses. They need no real key. They reopen all 15 records through the API, replace a worker after an unacknowledged assessment and check what remains after a refusal or cancellation.
+Run `uv run --locked pytest integration/test_hosted.py` with MongoDB and Temporal running. The tests exercise the installed provider adapters and SDKs with simulated GitHub and model responses. They need no real keys. They reopen all 15 records through the API, replace a worker after an unacknowledged assessment and check what remains after a refusal or cancellation.
+
+The paid checks above skip reading and use just one observation. For the shared Conversational scenarios, run:
+
+```sh
+uv run --locked pytest integration/test_hosted.py -k 'conversational_grouping or combined_project_report or reader_corrects_finishing_without_source_evidence or reader_provider_failure'
+```
+
+These tests use every supported static model in the default catalog and one simulated Homelab model. They check single-repository and repository-qualified turns, evidence from two repositories, restart, grouping and publication. A first-pass reply and a reply that needs correction must produce the same groups with different request counts. Refusals, missing usage and timeouts must stop without resending the request. This checks how the worker handles replies, not how often a live model will produce a valid one.
 
 `whole_repository_plan` freezes the selected engine's ID, build, contract revision and ordered steps independently of the model. It defaults to `FIXED_ENGINE.route`. The manual API accepts only `fixed-v4` (default) or `conversation-v4` as the `engine` ID. The server supplies the full route. Workers check the exact route against installed code before inference. No engine field on a saved plan means the original five-stage V4 sequence, even if the default later changes. The two-step fixture is installed only by the tests.
 

@@ -28,7 +28,6 @@ from codesec.stages import FIXED_ENGINE, scripted_call
 from codesec.standalone import ReadingInput, proposals
 from examples.evaluation.cases import (
     CASES,
-    GROUPING,
     ORDER,
     POLICY,
     source_for,
@@ -95,7 +94,7 @@ async def run(engine: ReviewEngine) -> tuple[Result, ReportProposal]:
         "assess": CONFLICT.assessment,
         "observe": CONFLICT.observation,
         "classify": CONFLICT.classification,
-        "consolidate": GROUPING,
+        "consolidate": CONFLICT.grouping,
         "report": CONFLICT.report,
     }
 

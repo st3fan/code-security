@@ -43,7 +43,7 @@ SCRIPTED_OUTPUT_TOKENS = 8192
 async def _check_keys(
     ctx: RunContext[None], *, output_context: OutputContext, output: RawOutput
 ) -> RawOutput:
-    # JSON decoders otherwise silently keep the last rating for a repeated ID.
+    # JSON decoders otherwise silently keep the last value for a repeated ID.
     if isinstance(output, str):
         check_json_keys(output)
     return output
@@ -181,10 +181,14 @@ async def consolidate(classified: Classified, model: StageModel) -> Consolidated
         model,
         classified,
         classified.observations.assessment.source,
-        "Put decisions in the same equivalence set only when action, evidence and "
-        "verification agree. Group distinct decisions by shared goal. Express each "
-        "relationship once. A dependency points to a prerequisite, not merely another "
-        "group member. Leave the choice of representative to the host.",
+        "Use disjoint equivalence sets only when action, evidence and verification "
+        "agree. The host chooses the representative. In groupGoals name only the "
+        "clearest shared work, usually one or two broad goals. Each goal needs at "
+        "least two distinct decisions. In assignments give each observation one "
+        "goal number (1 for the first goal, 2 for the second, etc.) or null for "
+        "standalone work. Equivalent IDs count as one decision and must agree. "
+        "Add relationships only when they say more than group membership. Link "
+        "each pair once. A dependency points to a prerequisite.",
         ConsolidationDraft,
     )
     return draft.bind(classified)

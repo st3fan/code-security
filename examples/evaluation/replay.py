@@ -21,7 +21,7 @@ from codesec.domain import ScanValue
 from codesec.report import Progress, reconcile
 from codesec.review import Assessment, AssessmentDraft, ReportProposal, ReviewInput
 from codesec.stages import assess, classify, consolidate, observe, report
-from examples.evaluation.cases import GROUPING, REVISION, Case
+from examples.evaluation.cases import REVISION, Case
 
 type Steps = dict[str, str]
 
@@ -112,7 +112,7 @@ async def scripted_trial(
             classified = await classify(
                 observed, model("classify", case.classification)
             )
-            grouped = await consolidate(classified, model("consolidate", GROUPING))
+            grouped = await consolidate(classified, model("consolidate", case.grouping))
             proposal = await report(grouped, model("report", case.report))
             docs = reconcile(assessment, proposal)
             progress = next(d.content for d in docs if isinstance(d.content, Progress))

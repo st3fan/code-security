@@ -80,11 +80,15 @@ def credential(token_env: str) -> str:
 
 def stage_schema(schema: ObjectJsonSchema, ids: list[str]) -> ObjectJsonSchema:
     schema = deepcopy(schema)
-    for field in ("ratings", "recommendations"):
-        if field not in schema["properties"]:
+    properties = schema["properties"]
+    no_pairs = "assignments" in properties and len(ids) < 2
+    for field in ("ratings", "assignments", "recommendations"):
+        if field not in properties:
             continue
-        item = schema["properties"][field]["additionalProperties"]
-        schema["properties"][field] = {
+        item = (
+            {"type": "null"} if no_pairs else properties[field]["additionalProperties"]
+        )
+        properties[field] = {
             "type": "object",
             "properties": {key: item for key in ids},
             "required": ids,
@@ -92,8 +96,8 @@ def stage_schema(schema: ObjectJsonSchema, ids: list[str]) -> ObjectJsonSchema:
         }
     if "Identifier" in schema.get("$defs", {}) and ids:
         schema["$defs"]["Identifier"] = {"type": "string", "enum": ids}
-    elif not ids:
-        for prop in schema["properties"].values():
+    if not ids or no_pairs:
+        for prop in properties.values():
             if prop.get("type") == "array":
                 prop["maxItems"] = 0
     return schema

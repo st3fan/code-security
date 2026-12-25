@@ -134,7 +134,12 @@ MODELS = {
     "observe": scripted(ObservationDraft(decisions=(CHECK,), exclusions=())),
     "classify": scripted(ClassificationDraft(ratings={"OBS-001": RATING})),
     "consolidate": scripted(
-        ConsolidationDraft(equivalents=(), relationships=(), groups=())
+        ConsolidationDraft(
+            equivalents=(),
+            group_goals=(),
+            assignments={"OBS-001": None},
+            relationships=(),
+        )
     ),
     "report": scripted(
         ReportDraft(

@@ -70,7 +70,11 @@ _FEEDBACK = {
     OutputRule.TARGET: "Link distinct decisions once and avoid dependency cycles",
     OutputRule.DUPLICATE: "Use disjoint equivalence sets of known observations",
     OutputRule.CANONICAL: "Use canonical IDs on both sides of non-duplicate relationships",
-    OutputRule.GROUP: "Assign each canonical ID to at most one primary group",
+    OutputRule.GROUP: (
+        "Give every ID a primary group number from groupGoals (starting at 1) or "
+        "null. Equivalent IDs must agree. List each goal once and assign at least "
+        "two distinct decisions to it"
+    ),
     OutputRule.RECOMMENDATIONS: "Give each canonical observation one action with a distinct priority",
 }
 
@@ -550,8 +554,9 @@ class Link(ScanValue):
 
 class ConsolidationDraft(ScanValue):
     equivalents: tuple[Equivalence, ...]
+    group_goals: tuple[Text, ...]
+    assignments: dict[str, Annotated[int, Field(strict=True, gt=0)] | None]
     relationships: tuple[Link, ...]
-    groups: tuple[GroupProposal, ...]
 
     def bind(self, classified: Classified) -> Consolidated:
         order = {item.id: i for i, item in enumerate(classified.observations.items)}
@@ -602,24 +607,32 @@ class ConsolidationDraft(ScanValue):
         except graphlib.CycleError:
             raise RejectedOutput(OutputRule.TARGET) from None
 
-        groups: list[GroupProposal] = []
-        for group in self.groups:
-            if not _unique(group.members) <= order.keys():
+        # Draft numbers refer to goals. Observation order determines published IDs.
+        goals = dict(enumerate(self.group_goals, 1))
+        if (
+            len(set(self.group_goals)) != len(goals)
+            or self.assignments.keys() != order.keys()
+        ):
+            raise RejectedOutput(OutputRule.GROUP)
+        groups: dict[int, list[str]] = {}
+        for key, representative in representatives.items():
+            number = self.assignments[key]
+            if number != self.assignments[representative]:
                 raise RejectedOutput(OutputRule.GROUP)
-            canonical = {representatives[m] for m in group.members}
-            if len(canonical) < 2:
-                raise RejectedOutput(OutputRule.GROUP)
-            groups.append(
-                GroupProposal(
-                    goal=group.goal,
-                    members=tuple(sorted(canonical, key=order.__getitem__)),
-                )
-            )
-        groups.sort(key=lambda g: order[g.members[0]])
+            if key == representative and number is not None:
+                groups.setdefault(number, []).append(key)
+        if groups.keys() != goals.keys() or any(
+            len(members) < 2 for members in groups.values()
+        ):
+            raise RejectedOutput(OutputRule.GROUP)
         return Consolidated(
             classified=classified,
             proposal=ConsolidationProposal(
-                relationships=tuple(links), groups=tuple(groups)
+                relationships=tuple(links),
+                groups=tuple(
+                    GroupProposal(goal=goals[number], members=tuple(members))
+                    for number, members in groups.items()
+                ),
             ),
         )
 

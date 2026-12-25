@@ -26,10 +26,11 @@ from codesec.review import (
     ConsolidationDraft,
     Equivalence,
     Exclusion,
-    GroupProposal,
     Link,
     ObservationDraft,
     Observations,
+    OutputRule,
+    RejectedOutput,
     ReportDraft,
     ReportProposal,
     ReviewInput,
@@ -133,17 +134,14 @@ async def test_resume_each_stage_with_only_saved_records() -> None:
         equivalents=(
             Equivalence(members=("OBS-002", "OBS-001"), rationale="Same check."),
         ),
+        group_goals=("Maintain export checks",),
+        assignments=dict.fromkeys(ratings.ratings, 1),
         relationships=(
             Link(
                 kind="related",
                 source="OBS-002",
                 target="OBS-003",
                 rationale="Separate documentation decision.",
-            ),
-        ),
-        groups=(
-            GroupProposal(
-                goal="Maintain export checks", members=("OBS-003", "OBS-002")
             ),
         ),
     )
@@ -239,12 +237,8 @@ async def test_resume_each_stage_with_only_saved_records() -> None:
         await consolidate(
             classified,
             scripted(
-                ConsolidationDraft(
-                    equivalents=grouping.equivalents,
-                    relationships=grouping.relationships,
-                    groups=(
-                        GroupProposal(goal="Incorrect", members=("OBS-001", "OBS-002")),
-                    ),
+                grouping.model_copy(
+                    update={"assignments": {**grouping.assignments, "OBS-003": None}}
                 )
             ),
         )
@@ -265,7 +259,11 @@ async def test_no_actions_preserves_limitations_and_test_gaps() -> None:
     classified = await classify(observations, scripted(ClassificationDraft(ratings={})))
     grouped = await consolidate(
         classified,
-        scripted(ConsolidationDraft(equivalents=(), relationships=(), groups=())),
+        scripted(
+            ConsolidationDraft(
+                equivalents=(), group_goals=(), assignments={}, relationships=()
+            )
+        ),
     )
     result = await report(
         grouped,
@@ -379,16 +377,24 @@ async def test_group_indexes_and_conflicts_after_alias_resolution() -> None:
     )
     equivalent = Equivalence(members=(f, b), rationale="Same action")
     link = Link(kind="depends-on", source=d, target=f, rationale="Check first")
-    group = GroupProposal(goal="Checks", members=(f, a))
     draft = ConsolidationDraft(
         equivalents=(equivalent,),
+        group_goals=("Docs", "Checks"),
+        assignments={d: 1, f: 2, e: None, c: 1, b: 2, a: 2},
         relationships=(link,),
-        groups=(GroupProposal(goal="Docs", members=(d, c)), group),
     )
     result = await consolidate(classified, scripted(draft))
     assert result == draft.bind(
         Classified.model_validate_json(classified.model_dump_json())
     )
+    saved = result.model_dump(mode="json")
+    assert saved["proposal"]["groups"] == [
+        {"goal": "Checks", "members": [a, b]},
+        {"goal": "Docs", "members": [c, d]},
+    ]
+    saved["proposal"]["groups"][1]["members"].append(b)
+    with pytest.raises(ValidationError, match="primary group"):
+        Consolidated.model_validate(saved)
     proposal = ReportDraft(
         summary="Two groups",
         recommendations={
@@ -410,7 +416,29 @@ async def test_group_indexes_and_conflicts_after_alias_resolution() -> None:
         {"relationships": (link, link.model_copy(update={"source": b, "target": d}))},
         {"relationships": (link.model_copy(update={"target": "OBS-999"}),)},
         {"relationships": (link, link.model_copy(update={"target": b}))},
-        {"groups": (group, GroupProposal(goal="Overlap", members=(b, c)))},
     ):
         with pytest.raises(ValueError):
             draft.model_copy(update=change).bind(classified)
+    assignments = draft.assignments
+    for change in (
+        {
+            "assignments": {
+                key: number for key, number in assignments.items() if key != e
+            }
+        },
+        {"assignments": {**assignments, "OBS-999": None}},
+        {"assignments": {**assignments, f: 1}},
+        {"assignments": {**assignments, f: None}},
+        {"assignments": {**assignments, c: None}},
+        {"assignments": {**assignments, c: 3, d: 3}},
+        {"group_goals": ("Docs", "Checks", "Unused")},
+        {"group_goals": ("Checks", "Checks")},
+    ):
+        with pytest.raises(RejectedOutput) as failure:
+            draft.model_copy(update=change).bind(classified)
+        assert failure.value.rule == OutputRule.GROUP
+    for invalid in (0, -1, "1", True):
+        with pytest.raises(ValidationError):
+            ConsolidationDraft.model_validate(
+                {**draft.model_dump(), "assignments": {**assignments, a: invalid}}
+            )
