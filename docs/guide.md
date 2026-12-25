@@ -624,7 +624,9 @@ To add a dollar ceiling to a `Budget`, supply `max_microusd` (100,000 means $0.1
 
 The [Sol adapter](../backend/codesec/sol.py) uses Pydantic AI's `NativeOutput` with strict Structured Outputs at `https://api.openai.com/v1/responses`. It sets `store=false`, sends no tools and starts each request without a previous response ID. The response's output token total already includes reasoning tokens. The worker counts this total once against the output limit and records it as completion tokens.
 
-The [DeepSeek adapter](../backend/codesec/deepseek.py) uses Pydantic AI's `ToolOutput` on [DeepSeek's strict beta endpoint](https://api-docs.deepseek.com/guides/tool_calls#strict-mode-beta). The worker appends `/beta/chat/completions` to the approved origin. It disables thinking and requires one named tool call per stage. The arguments are data only. No functions run, and the adapter never falls back to text, the Responses API or another model.
+The [DeepSeek adapter](../backend/codesec/deepseek.py) uses Pydantic AI's `ToolOutput` on [DeepSeek's strict beta endpoint](https://api-docs.deepseek.com/guides/tool_calls#strict-mode-beta). The worker appends `/beta/chat/completions` to the approved origin. It disables thinking and parallel calls and requires one named output per response. The arguments are data only. No functions run, and the adapter never falls back to text, the Responses API or another model.
+
+DeepSeek can still propose several actions in one [reading turn](#how-the-optional-reading-phase-works). If the reply is complete, every call is well formed and usage is within budget, the worker discards all the actions and records the usage. It asks for a single replacement from the same checkpoint if a correction remains. Multiple calls in any other stage stop that stage.
 
 Each stage lists the IDs the model can reference: evidence for assessment, register entries for observation, observations for classification and consolidation, and only canonical observations for reporting. Python still rejects inconsistent proposals. For example, a strict tool can return the same allowed evidence ID twice.
 

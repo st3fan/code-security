@@ -112,7 +112,9 @@ class ChatCall(ProviderCall):
             NativeOutput(output, name=output.__name__, strict=True),
         )
 
-    def check_response(self, response: httpx2.Response, name: str) -> str | None:
+    def check_response(
+        self, response: httpx2.Response, output: type[ScanValue]
+    ) -> str | None:
         body = response.json()
         matched = body.get("model") == self.selection.model
         if (usage := body.get("usage")) is not None:

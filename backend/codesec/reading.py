@@ -67,6 +67,7 @@ class ReadingIssue(StrEnum):
     """Only these descriptions can cross from validation into a retry or report."""
 
     JSON = "The response must be valid JSON"
+    MULTIPLE = "Multiple actions were proposed; choose one and wait for its result"
     REGISTER = "The register must be a string of 1 to 2048 characters"
     LONG_REGISTER = "The register exceeds the 2048-character limit"
     EVIDENCE = "Read source lines from a scan repository before finishing; a listing or search alone is not evidence"
