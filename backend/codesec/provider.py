@@ -120,7 +120,10 @@ class ProviderCall(ABC):
     default_selection: ModelSelection | None = None
     protocol: HostedProtocol
     path: str
-    read_timeout: float = 60
+
+    @property
+    def read_timeout(self) -> float:
+        return 60
 
     def __init__(
         self,
