@@ -1,19 +1,22 @@
 """Run one approved V4 stage at a time, directly or inside a Temporal Activity."""
 
 import asyncio
+from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from time import monotonic
 
 import httpx2
+from bson import BSON
 from pydantic import ValidationError
+from pymongo.common import MAX_BSON_SIZE
 
 from codesec import assessment_v2, cwe, cwe_catalog, project_catalog
 from codesec import conversation_v2 as v2
 from codesec.citations import ReadContext
 from codesec.debug import save_captures
-from codesec.domain import ScanRef, ScanValue
+from codesec.domain import Scan, ScanRef, ScanValue
 from codesec.inference import HostedCall, provider_for
 from codesec.inventory import inventory
 from codesec.manual import approved, permission, sharing_allowed
@@ -54,11 +57,13 @@ from codesec.review import (
     canonical_set,
 )
 from codesec.review_contract import ReviewEngine
+from codesec.review_inputs import InputRef, StorageLimit
 from codesec.snapshot import MAX_BYTES, RepositoryUnavailable, SnapshotLimit, snapshot
 from codesec.stages import FIXED_ENGINE
 from codesec.storage import (
     _VERSION,
     Database,
+    Record,
     _payload,
     create_scan,
     interrupt_scan,
@@ -66,18 +71,54 @@ from codesec.storage import (
     transition_scan,
 )
 
+_WORKER_LIMIT = "Review checkpoint exceeds the BSON storage limit"
+
+
+def _fits_worker(row: Record) -> bool:
+    # Always leave room to acknowledge one reservation with usage, a fixed
+    # rejection code, a safe failure message and the interruption marker.
+    return len(BSON.encode(row)) + 4096 <= MAX_BSON_SIZE
+
+
+def _stage_attempt(row: Record, slot: int, attempt: Record, changes: Record) -> bool:
+    """Size the exact next row. Discard this local copy if the conditional write fails."""
+    ledger = row["attempts"]
+    if not isinstance(ledger, list) or len(ledger) not in (slot, slot + 1):
+        raise ValueError("Invalid attempt slot")
+    # Append the reservation or replace it with its acknowledgement.
+    ledger[slot : slot + 1] = [attempt]
+    for field, value in changes.items():
+        if field.startswith("cwe."):
+            mappings = row.setdefault("cwe", {})
+            assert isinstance(mappings, dict)
+            mappings[field.removeprefix("cwe.")] = value
+        else:
+            row[field] = value
+    return _fits_worker(row)
+
+
+def _assessment_record(checkpoint: object) -> Record:
+    # Each successive result wraps the previous stage, ending at Assessment.
+    for name in ("consolidated", "classified", "observations", "assessment"):
+        if isinstance(checkpoint, dict) and name in checkpoint:
+            checkpoint = checkpoint[name]
+    if not isinstance(checkpoint, dict) or "register" not in checkpoint:
+        raise ValueError("Missing assessment checkpoint")
+    return checkpoint
+
 
 def _check_policy(approved: v2.Policy | None, expected: v2.Policy | None) -> None:
     if approved == expected:
         return
-    # The first build 2 approvals pinned the batch size as a hard context cap.
-    # Accept those exact plans without upgrading them on replay.
-    if (
-        expected
-        and expected.expand_required
-        and approved == expected.model_copy(update={"expand_required": False})
-    ):
-        return
+    if expected and expected.file_backed:
+        # Both generations of inline approvals must replay without changing
+        # either their storage format or their context limits.
+        inline = expected.model_copy(update={"profile": "full-1"})
+        if approved == inline or (
+            inline.expand_required
+            and approved == inline.model_copy(update={"expand_required": False})
+        ):
+            return
     raise ProviderFailure("Review requires its original reading policy")
 
 
@@ -234,6 +275,31 @@ class HostedSteps:
             raise TypeError("Unexpected project checkpoint")
         return await read_approved(ref, job.plan, self.github, session=session)
 
+    async def _expand_checkpoint(
+        self, scan: Scan, checkpoint: object, *, pending_save: Reader | None = None
+    ) -> InputRef:
+        assessment = _assessment_record(checkpoint)
+        link = InputRef.model_validate(assessment.pop("inputRef", None))
+        if link.run_id != scan.run_id or "source" in assessment:
+            raise ValueError("Unexpected checkpoint input")
+        if pending_save is not None and not scan.documents:
+            # The response was acknowledged but the assessment transaction
+            # never committed. save_assessment verifies the digest before writing.
+            assessment["source"] = pending_save.source()
+        else:
+            if not scan.documents or scan.documents[-1].key != "observation-register":
+                raise ValueError("Missing assessment register")
+            doc = await read_record(self.db, scan.documents[-1], expected_input=link)
+            if not isinstance(doc.content, Register):
+                raise ValueError("Invalid assessment register")
+            assessment["source"] = doc.content.source
+            if (
+                Assessment.model_validate(assessment).register_entries
+                != doc.content.entries
+            ):
+                raise ValueError("Checkpoint differs from the saved register")
+        return link
+
     async def run_stage(
         self,
         ref: ScanRef,
@@ -256,18 +322,19 @@ class HostedSteps:
         simulated = self.provider is not None
         runs = self.db.hosted_runs
         key = {"_id": ref.run_id}
+        file_backed = plan.policy is not None and plan.policy.file_backed
         if index == 0:
-            await runs.update_one(
-                key,
-                {
-                    "$setOnInsert": {
-                        "storageVersion": _VERSION,
-                        **Execution(job=job, simulated=simulated).model_dump(),
-                    }
-                },
-                upsert=True,
-            )
-        state = _payload(await runs.find_one(key))
+            initial = {
+                "storageVersion": _VERSION,
+                **Execution(job=job, simulated=simulated).model_dump(),
+            }
+            if file_backed and not _fits_worker({**key, **initial}):
+                raise ProviderFailure(_WORKER_LIMIT)
+            await runs.update_one(key, {"$setOnInsert": initial}, upsert=True)
+        row = await runs.find_one(key)
+        if row is None:
+            raise LookupError("Missing hosted run")
+        state = _payload(row.copy())
         checkpoint = state.pop("checkpoint", None)
         saved_session = state.pop("session", None)
         mappings = state.pop("cwe", {})
@@ -311,6 +378,7 @@ class HostedSteps:
             async with asyncio.timeout(remaining):
                 session = None
                 reader = None
+                input_ref = None
                 if plan.policy:
                     reader = Reader(
                         await self._read(ref, job, None), plan.request, plan.policy
@@ -347,14 +415,27 @@ class HostedSteps:
                         progress = reader.progress()
                         if saved_session is None:
                             # A preflight or first-call failure must leave all paths unread.
+                            row["reading"] = progress.model_dump()
+                            if file_backed and not _fits_worker(row):
+                                raise StorageLimit(_WORKER_LIMIT)
                             await runs.update_one(
                                 {**key, "session": {"$exists": False}},
-                                {"$set": {"reading": progress.model_dump()}},
+                                {"$set": {"reading": row["reading"]}},
                             )
                         elif current.reading != progress:
                             raise ValueError(
                                 "V2 progress differs from accepted deliveries"
                             )
+                    if file_backed and assessed:
+                        # Keep the exact compact row for sizing the next write.
+                        checkpoint = deepcopy(checkpoint)
+                        input_ref = await self._expand_checkpoint(
+                            scan,
+                            checkpoint,
+                            pending_save=reader
+                            if stage == "assess" and current.completed == 2
+                            else None,
+                        )
                 elif saved_session is not None:
                     session = (
                         ProjectSession if isinstance(job, ProjectJob) else Session
@@ -376,10 +457,12 @@ class HostedSteps:
                         session,
                         reader,
                         pause_at,
+                        row if file_backed else None,
+                        input_ref,
                     )
                     if advanced is None:
                         return True
-                    checkpoint, context = advanced
+                    checkpoint, context, input_ref = advanced
                 else:
                     context = (
                         reader.context
@@ -393,6 +476,7 @@ class HostedSteps:
                         ref,
                         Assessment.model_validate(checkpoint),
                         context=context,
+                        input_ref=input_ref,
                     )
                 elif stage == "report":
                     proposal = ReportProposal.model_validate(checkpoint)
@@ -405,7 +489,7 @@ class HostedSteps:
                             proposal.consolidated, plan.cwe_version, mappings
                         ),
                     )
-        except (ProviderFailure, v2.LimitReached, SnapshotLimit) as exc:
+        except (ProviderFailure, v2.LimitReached, SnapshotLimit, StorageLimit) as exc:
             problem = str(exc)
         except TimeoutError:
             problem = (
@@ -417,7 +501,7 @@ class HostedSteps:
             problem = f"{stage}: GitHub source request failed"
         except RepositoryUnavailable:
             problem = f"{stage}: Cannot verify public access and repository identity"
-        except ValueError:
+        except ValueError, LookupError:
             problem = f"{stage}: Source, checkpoint or publication validation failed"
         else:
             return
@@ -474,7 +558,9 @@ class HostedSteps:
         session: Session | ProjectSession | None,
         reader: Reader | None,
         pause_at: float | None,
-    ) -> tuple[ScanValue, ReadContext | ProjectContext] | None:
+        worker: Record | None,
+        input_ref: InputRef | None,
+    ) -> tuple[ScanValue, ReadContext | ProjectContext, InputRef | None] | None:
         job = current.job
         plan = job.plan
         runs = self.db.hosted_runs
@@ -535,9 +621,12 @@ class HostedSteps:
                 calls=calls,
             )
             # Claim this exact slot before I/O, including on Activity redelivery.
+            reservation = Attempt(stage=purpose).model_dump()
+            if worker is not None and not _stage_attempt(worker, slot, reservation, {}):
+                raise StorageLimit(_WORKER_LIMIT)
             reserved = await runs.update_one(
                 {**key, f"attempts.{slot}": {"$exists": False}},
-                {"$push": {"attempts": Attempt(stage=purpose).model_dump()}},
+                {"$push": {"attempts": reservation}},
             )
             if not reserved.matched_count:
                 raise ProviderFailure("Attempt already reserved or stage advanced")
@@ -597,7 +686,7 @@ class HostedSteps:
                     rejection=rejection,
                     reading_issue=model.adapter.reading_issue,
                 )
-                changes: dict[str, object] = {f"attempts.{slot}": attempt.model_dump()}
+                changes: Record = {}
                 if isinstance(result, Assumptions):
                     changes.update(assumptions=result.model_dump())
                 elif isinstance(result, Session | ProjectSession | v2.Session):
@@ -609,7 +698,15 @@ class HostedSteps:
                     assert reader is not None
                     changes.update(session=reader.session.model_dump())
                 elif result is not None:
-                    changes.update(completed=index + 1, checkpoint=result.model_dump())
+                    payload = result.model_dump()
+                    if worker is not None:
+                        if isinstance(result, Assessment):
+                            input_ref = InputRef.for_source(result.source)
+                        assert input_ref is not None
+                        assessment = _assessment_record(payload)
+                        del assessment["source"]
+                        assessment["inputRef"] = input_ref.model_dump()
+                    changes.update(completed=index + 1, checkpoint=payload)
                     if reader and isinstance(result, Assessment):
                         changes.update(session=reader.session.model_dump())
                     if isinstance(result, Consolidated) and assumptions:
@@ -618,6 +715,12 @@ class HostedSteps:
                         ).model_dump()
                 if reader and reader.full and "session" in changes:
                     changes["reading"] = reader.progress().model_dump()
+                acknowledged = attempt.model_dump()
+                if worker is not None and not _stage_attempt(
+                    worker, slot, acknowledged, changes
+                ):
+                    changes = {"interrupted": True, "problem": _WORKER_LIMIT}
+                changes[f"attempts.{slot}"] = acknowledged
                 # Only the latest reservation may acknowledge work. Save its usage
                 # and checkpoint together, even if the worker dies before publication.
                 updated = await runs.update_one(
@@ -628,6 +731,8 @@ class HostedSteps:
                     await save_captures(self.db, ref, slot, model.adapter.captures)
             if not updated.matched_count:
                 raise ProviderFailure("Stale or interrupted attempt")
+            if "interrupted" in changes:
+                raise StorageLimit(_WORKER_LIMIT)
             if isinstance(result, Assumptions):
                 assumptions = result
             elif isinstance(result, Session | ProjectSession) and not result.finished:
@@ -637,9 +742,9 @@ class HostedSteps:
                     context = replace(context, log=result.log)
             elif reader and isinstance(result, v2.Session | v2.Recall):
                 if isinstance(result, v2.Session) and result.finished:
-                    return result, reader.context
+                    return result, reader.context, None
             elif result is not None:
-                return result, context
+                return result, context, input_ref
             attempts += (attempt,)
             if pause_at is not None and monotonic() >= pause_at:
                 return None
@@ -651,15 +756,22 @@ class HostedSteps:
         )
         if not row:
             return []
+        if "inputRef" in _assessment_record(row["checkpoint"]):
+            await self._expand_checkpoint(
+                await load_scan(self.db, ref), row["checkpoint"]
+            )
         stage = Consolidated.model_validate(row["checkpoint"])
         return [item.id for item in canonical_set(stage).items]
 
     async def cwe_turn(self, ref: ScanRef, observation_id: str, refine: bool) -> bool:
         runs = self.db.hosted_runs
-        state = _payload(await runs.find_one({"_id": ref.run_id}, {"session": 0}))
-        saved = cwe.checkpoints.validate_python(state.pop("cwe", {})).get(
-            observation_id
-        )
+        row = await runs.find_one({"_id": ref.run_id})
+        if row is None:
+            raise LookupError("Missing hosted run")
+        state = _payload(row.copy())
+        state.pop("session", None)
+        mappings = state.pop("cwe", {})
+        saved = cwe.checkpoints.validate_python(mappings).get(observation_id)
         checkpoint = state.pop("checkpoint")
         current = Execution.model_validate(state)
         job = current.job
@@ -675,11 +787,15 @@ class HostedSteps:
             return isinstance(saved, str)
         if refine and not isinstance(saved, str):
             return False
+        scan = await load_scan(self.db, ref)
+        file_backed = plan.policy is not None and plan.policy.file_backed
+        if file_backed:
+            checkpoint = deepcopy(checkpoint)
+            await self._expand_checkpoint(scan, checkpoint)
         canonical = canonical_set(Consolidated.model_validate(checkpoint))
         item = next((i for i in canonical.items if i.id == observation_id), None)
         if not item:
             return False
-        scan = await load_scan(self.db, ref)
         slot = len(current.attempts)
         timeout = 300.0
         if plan.budget != "development":
@@ -700,11 +816,12 @@ class HostedSteps:
             or not await self._approved(ref, job)
         ):
             return False
-        register = await read_record(self.db, scan.documents[-1])
-        if register.content != Register(
-            source=assessment.source, entries=assessment.register_entries
-        ):
-            return False
+        if not file_backed:
+            register = await read_record(self.db, scan.documents[-1])
+            if register.content != Register(
+                source=assessment.source, entries=assessment.register_entries
+            ):
+                return False
         try:
             plan.check_selection()
             adapter = provider_for(job, self.provider, cwe=True)
@@ -720,16 +837,21 @@ class HostedSteps:
         # A lost acknowledgement must not dispatch another paid request. Reserve
         # the slot and its fallback together, then replace both on completion.
         fallback = cwe.unavailable(cwe_catalog.VERSION)
+        reservation = Attempt(stage="cwe").model_dump()
+        available = {
+            **key,
+            f"attempts.{slot}": {"$exists": False},
+            path: saved if refine else {"$exists": False},
+        }
+        pending: Record = {path: fallback.model_dump()}
+        if file_backed and not _stage_attempt(row, slot, reservation, pending):
+            await runs.update_one(
+                available, {"$set": {"interrupted": True, "problem": _WORKER_LIMIT}}
+            )
+            return False
         reserved = await runs.update_one(
-            {
-                **key,
-                f"attempts.{slot}": {"$exists": False},
-                path: saved if refine else {"$exists": False},
-            },
-            {
-                "$push": {"attempts": Attempt(stage="cwe").model_dump()},
-                "$set": {path: fallback.model_dump()},
-            },
+            available,
+            {"$push": {"attempts": reservation}, "$set": pending},
         )
         if not reserved.matched_count:
             return False
@@ -740,16 +862,17 @@ class HostedSteps:
                 )
         except ProviderFailure, ValueError, OSError:
             result = fallback
+        attempt = Attempt(stage="cwe", usage=adapter.usage).model_dump()
+        changes: Record = {
+            path: result if isinstance(result, str) else result.model_dump()
+        }
+        if file_backed and not _stage_attempt(row, slot, attempt, changes):
+            changes = {"interrupted": True, "problem": _WORKER_LIMIT}
+            result = fallback
+        changes[f"attempts.{slot}"] = attempt
         updated = await runs.update_one(
             {**key, f"attempts.{slot + 1}": {"$exists": False}},
-            {
-                "$set": {
-                    path: result if isinstance(result, str) else result.model_dump(),
-                    f"attempts.{slot}": Attempt(
-                        stage="cwe", usage=adapter.usage
-                    ).model_dump(),
-                }
-            },
+            {"$set": changes},
         )
         if updated.matched_count and adapter.captures:
             await save_captures(self.db, ref, slot, adapter.captures)

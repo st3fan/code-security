@@ -232,15 +232,20 @@ async def test_full_pass_delivers_every_git_line_once_and_resumes_at_last_range(
 
 @pytest.mark.asyncio
 async def test_full_pass_can_span_downloads_and_keep_long_lines_intact() -> None:
-    # Each file fits one download. Together they exceed 4 MiB. The short line
-    # must not drag the following line into a range too large for the model.
+    # Each file fits one download. Together they exceed the inline allowance.
+    # The short line must not drag the next line into an oversized range.
     pair = b"a" * 3000 + b"\n" + b"b" * 63000 + b"\n"
+    paths = tuple(f"{i}.txt" for i in range(6))
     tree = Snapshot(
         mixed_tree().pin,
-        (regular("a.txt", pair * 32), regular("b.txt", pair * 32)),
+        tuple(regular(path, pair * 32) for path in paths),
         resumed=True,
     )
-    reader = single(tree, policy=v2.policy_for(REQUEST.config))
+    policy = v2.policy_for(REQUEST.config)
+    inline = policy.model_copy(update={"profile": "full-1"})
+    with pytest.raises(v2.LimitReached, match="storage limit"):
+        single(tree, policy=inline).view(0)
+    reader = single(tree, policy=policy)
     calls = 0
     while (view := reader.view(calls)).allowed == ("batch",):
         assert len(view.model_dump_json().encode()) <= reader.policy.input_bytes
@@ -250,7 +255,7 @@ async def test_full_pass_can_span_downloads_and_keep_long_lines_intact() -> None
     await reader.answer(FINISH, calls + 1)
     source = reader.source()
     assert not source.missing
-    for path in ("a.txt", "b.txt"):
+    for path in paths:
         data = b"".join(
             e.excerpt.encode() + b"\n" for e in source.evidence if e.path == path
         )

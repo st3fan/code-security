@@ -4106,18 +4106,135 @@ async def test_v2_reader_and_assessment_use_the_selected_adapter(
     )
 
 
-async def test_v2_reopens_the_original_full_pass_policy_without_expanding_it(
-    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("expand", [False, True])
+async def test_v2_reopens_the_original_full_pass_policy_without_upgrading_it(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, expand: bool
 ) -> None:
     job = v2_job(monkeypatch, provider)
     assert job.plan.policy and job.plan.policy.expand_required
-    original = job.plan.model_dump(exclude={"policy": {"expand_required"}})
+    original = job.plan.model_dump()
+    original["policy"]["profile"] = "full-1"
+    if not expand:
+        del original["policy"]["expandRequired"]
     plan = HostedPlan.model_validate(original)
     assert plan.model_dump() == original
     monkeypatch.setitem(HOSTED, job.project, plan)
     await provider.steps(db).run(REF, Job(project=job.project, plan=plan))
     state = await execution(db, REF)
     assert state and state.completed == 6 and state.job.plan.model_dump() == original
+    assert await db.report_entries.find_one({"content.source": {"$exists": True}})
+    assert not await db.review_inputs.find_one({})
+    assert len(await load_report(db, REF)) == 15
+
+
+@pytest.mark.parametrize("damage", [None, "fingerprint", "file"])
+async def test_v2_resumes_the_assessment_save_then_requires_the_saved_files(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, damage: str | None
+) -> None:
+    job = v2_job(monkeypatch, provider, OPENAI_SOL)
+    plan = job.plan.model_copy(update={"cwe_version": cwe_catalog.VERSION})
+    job = Job(project=job.project, plan=plan)
+    monkeypatch.setitem(HOSTED, job.project, plan)
+    provider.outputs[-1:-1] = [
+        {"status": "search", "id": None, "query": "testing", "rationale": "Check."},
+        {
+            "status": "not-applicable",
+            "id": None,
+            "query": None,
+            "rationale": "Checklist gap only.",
+        },
+    ]
+
+    async def lost(*args: object, **kwargs: object) -> None:
+        raise ConnectionError("Worker stopped before commit")
+
+    await provider.steps(db).run_stage(REF, job, "read")
+    with monkeypatch.context() as patch:
+        patch.setattr("codesec.hosted.save_assessment", lost)
+        with pytest.raises(ConnectionError):
+            await provider.steps(db).run_stage(REF, job, "assess")
+    state = await execution(db, REF)
+    assert state and state.completed == 2 and len(provider.requests) == 5
+    assert not (await load_scan(db, REF)).documents
+    assert not await db.review_inputs.find_one({})
+    row = await db.hosted_runs.find_one({"_id": REF.run_id})
+    assert row and isinstance(row["checkpoint"], dict)
+    link = row["checkpoint"]["inputRef"]
+    assert link["runId"] == REF.run_id and "source" not in row["checkpoint"]
+    if damage == "fingerprint":
+        await db.hosted_runs.update_one(
+            {"_id": REF.run_id}, {"$set": {"checkpoint.inputRef.sha256": "0" * 64}}
+        )
+        with pytest.raises(ProviderFailure, match="checkpoint"):
+            await provider.steps(db).run_stage(REF, job, "assess")
+        assert not await db.review_inputs.find_one({})
+        assert len(provider.requests) == 5
+        return
+
+    await provider.steps(db).run_stage(REF, job, "assess")
+    assert await execution(db, REF) == state
+    assert await db.report_entries.find_one({"content.inputRef": link})
+    assert await db.review_input_files.count_documents({}) == 2
+    if damage == "file":
+        await db.review_input_files.delete_one({"excerpts.id": "E2"})
+        with pytest.raises(ProviderFailure, match="checkpoint"):
+            await provider.steps(db).run(REF, job)
+        assert len(provider.requests) == 5
+        assert not await db.review_input_files.find_one({"excerpts.id": "E2"})
+        assert not await db.project_reviews.find_one({})
+        return
+
+    for stage in ("observe", "classify", "consolidate"):
+        await provider.steps(db).run_stage(REF, job, stage)
+    assert await provider.steps(db).cwe_ids(REF) == ["OBS-001"]
+    assert await provider.steps(db).cwe_turn(REF, "OBS-001", False)
+    # A new worker must refine the saved search, not repeat the first call.
+    await provider.steps(db).run(REF, job)
+    state = await execution(db, REF)
+    assert state and len(provider.requests) == len(state.attempts) == 11
+    assert summarize(state).totals.total_tokens == 11 * 444
+    path = "checkpoint.consolidated.classified.observations.assessment"
+    assert await db.hosted_runs.find_one(
+        {f"{path}.inputRef": link, f"{path}.source": {"$exists": False}}
+    )
+    docs = await load_report(db, REF)
+    register, index = docs[7].content, docs[11].content
+    assert isinstance(register, Register) and isinstance(index, Index)
+    assert index.items[0].cwe and index.items[0].cwe.status == "not-applicable"
+    assert (
+        sha256(register.source.model_dump_json().encode()).hexdigest() == link["sha256"]
+    )
+
+
+async def test_v2_oversized_worker_keeps_usage_without_crediting_delivery(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = v2_job(monkeypatch, provider)
+    # Simulate a nearly full worker document. UTF-8 and the note history put
+    # the accepted reply over the limit even though the source is tiny.
+    monkeypatch.setattr("codesec.hosted.MAX_BSON_SIZE", 16 * 1024)
+    provider.outputs[0] = {
+        "edits": [
+            {
+                "operation": "add",
+                "noteId": None,
+                "kind": "question",
+                "text": "🌻" * 500,
+                "evidenceIds": ["E1"],
+            }
+        ]
+        * 8
+    }
+    with pytest.raises(ProviderFailure, match="BSON"):
+        await provider.steps(db).run(REF, job)
+    state = await execution(db, REF)
+    assert state and state.interrupted and state.completed == 0
+    assert state.reading and not any(f.through for f in state.reading.files)
+    assert len(state.attempts) == len(provider.requests) == 1
+    assert summarize(state).totals.total_tokens == 444
+    assert state.problem and "BSON" in state.problem and "🌻" not in state.problem
+    assert not await db.hosted_runs.find_one({"session": {"$exists": True}})
+    assert not (await load_scan(db, REF)).documents
 
 
 @pytest.mark.usefixtures("handbook")

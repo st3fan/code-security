@@ -163,7 +163,7 @@ def test_v2_reading_policy_preserves_build_one_and_capped_plans() -> None:
         '{"profile":"standard-1","inputBytes":196608,"ceiling":36}'
     )
     full = reading_policy(ROUTE, OPENAI_SOL, "development")
-    assert full and full.profile == "full-1" and full.ceiling is None
+    assert full and full.profile == "full-2" and full.ceiling is None
     budget = Budget(requests=8, input_tokens=32000, output_tokens=4096, seconds=90)
     for route, policy in ((SAMPLED_ROUTE, sampled), (ROUTE, full)):
         capped = reading_policy(route, OPENAI_SOL, budget)

@@ -1,5 +1,6 @@
 """Host-owned coverage, working set and transitions for Conversational V2."""
 
+import asyncio
 import json
 from collections import Counter
 from dataclasses import replace
@@ -48,9 +49,7 @@ from codesec.review import Citation, OutputRule, RejectedOutput, ReviewInput, Ro
 from codesec.review_contract import Infer
 from codesec.snapshot import MAX_BYTES, Pin
 
-# The hosted checkpoint also contains the plan, receipts, usage and report.
-# Reserve 4 MiB of MongoDB's 16 MiB per document for those fields, independently
-# of the per-download limit. Sampled checkpoints keep their original bound.
+# Legacy full-1 approvals embed the source and reserve 4 MiB for other fields.
 _FULL_STORAGE_BYTES = 12 * 1024 * 1024
 
 
@@ -494,7 +493,7 @@ class Reader:
                     continue
                 data = self.data[key][path]
                 total += len(data)
-                if total > _FULL_STORAGE_BYTES:
+                if not self.policy.file_backed and total > _FULL_STORAGE_BYTES:
                     raise LimitReached(
                         "read: Primary text exceeds the evidence storage limit"
                     )
@@ -973,9 +972,11 @@ class Reader:
         return updated
 
     def fits_checkpoint(self, session: Session, archive: dict[str, Excerpt]) -> bool:
+        if self.policy.file_backed:
+            # Only the worker has the complete BSON record, including usage.
+            return True
         size = len(session.model_dump_json().encode())
-        # Earlier approvals checked the assessment history separately. New ones
-        # keep the same combined storage budget across reading and assessment.
+        # The first approvals checked the assessment history separately.
         if session.assessment and not self.policy.expand_required:
             return size <= MAX_BYTES
         size += sum(len(e.excerpt.encode()) for e in archive.values())
@@ -990,5 +991,9 @@ class Reader:
             raise ValueError("V2 checkpoint belongs to another run")
         for turn in saved.history:
             await self.answer(turn.move, turn.call - 1)
+            # Batch replay is CPU-only. Let the worker heartbeat and process
+            # cancellation even when rebuilding a large file-backed review.
+            if self.policy.file_backed:
+                await asyncio.sleep(0)
         if self.session != saved:
             raise ValueError("V2 checkpoint differs from pinned actions and receipts")
