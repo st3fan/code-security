@@ -163,7 +163,9 @@ Kimi receives schemas in its MFJS dialect: action constants become enums, and co
 
 Kimi returns the full answer at once. The worker waits up to 15 minutes per `kimi-k3.1-pro` request and five minutes for `kimi-k3`. A shorter review deadline still wins. Temporal allows 30 minutes per stage, including corrections. Optional CWE calls keep their five-minute limit. A timeout does not trigger another paid request.
 
-Homelab streams replies to the worker so long generations can keep the proxy connection active. A long wait before the first event or between events can still cause HTTP 524. The total request deadline stays at 300 seconds. The worker accepts up to 4 MiB per event and 32 MiB per stream, including reasoning and framing.
+Homelab streams replies to the worker. Each request can take up to 15 minutes in total, with at most five minutes waiting for the next HTTP read. A shorter review deadline still wins. Corrections share the same 30-minute stage limit, and optional CWE calls still have five minutes. A proxy can return HTTP 524 sooner if the connection goes quiet.
+
+For a Homelab timeout, **Progress** shows whether the total deadline expired or the transport timed out, the elapsed time and when the first and last stream events arrived. Keepalive comments do not count as events. The worker accepts up to 4 MiB per event and 32 MiB per stream, including reasoning and framing.
 
 The worker requires one assistant answer from the selected model, a normal stop, token usage and `[DONE]`. It validates the final JSON before returning it. An interrupted stream fails the attempt without a retry or fallback. The worker keeps any usage it received and leaves missing usage unknown. For Homelab, DEBUG can save the final assistant JSON even when it fails schema validation. It excludes malformed JSON, stream events, reasoning and private assessments.
 

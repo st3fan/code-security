@@ -333,8 +333,13 @@ class ProviderCall(ABC):
             if issubclass(output, Move) and exc.rule == OutputRule.SCHEMA:
                 self.reading_issue = ReadingIssue.JSON
             raise
-        except ModelRequestTimeout, ModelTimeoutError:
-            raise ProviderFailure("Provider request timed out") from None
+        except (ModelRequestTimeout, ModelTimeoutError) as exc:
+            problem = "Provider request timed out"
+            if self.stream:
+                problem = self.stream.timeout_problem(
+                    deadline=isinstance(exc, ModelRequestTimeout)
+                )
+            raise ProviderFailure(problem) from None
         except OutputRetriesExceeded as exc:
             if (
                 self.usage is not None
