@@ -145,6 +145,11 @@ function populatePicker(root, catalog, select, initial) {
   function choose(preselect) {
     const record = providers.find(p => p.id === provider.value && !providerProblem(p, discoveryEnabled));
     info.replaceChildren();
+    // Remember the selection only for this provider, even while discovery clears the list.
+    model.onchange = () => {
+      preselect = model.selectedOptions[0]?.disabled ? '' : model.value;
+      select(record, preselect);
+    };
     function show(models, reasons, loading = false) {
       warnings.replaceChildren();
       model.replaceChildren(new Option('Choose a model', ''), ...models.map(({ id }) => {
@@ -154,14 +159,14 @@ function populatePicker(root, catalog, select, initial) {
         return option(label, id, reason);
       }));
       model.disabled = !models.length;
-      // Discovery clears the list while loading. Apply the initial choice only once.
       if (preselect && !loading) {
         if (models.some(m => m.id === preselect) && !unavailable(reasons, preselect)) model.value = preselect;
-        else warnings.append(el('p', 'notice', `${preselect} is unavailable. Choose another model.`));
-        preselect = null;
+        else {
+          warnings.append(el('p', 'notice', `${preselect} is unavailable. Choose another model.`));
+          preselect = null;
+        }
       }
-      model.onchange = () => select(record, model.selectedOptions[0]?.disabled ? '' : model.value);
-      model.onchange();
+      select(record, model.value);
     }
     if (!record) {
       show([]);
@@ -274,6 +279,7 @@ function modelSettings(data, discardChanges) {
     resetting = !!data.reviewPreference.choice;
     primary.show(reviewDefault({ providers: data.providers }));
     update();
+    showEdits();
     primary.picker.querySelector('select')?.focus();
   });
   reset.className = 'model-link';
@@ -298,9 +304,14 @@ function modelSettings(data, discardChanges) {
     reset.hidden = resetting || (!data.reviewPreference.choice && !changes.review);
     discard.hidden = !changes.review && !changes.cwe;
     save.disabled = discard.hidden || (changes.review && !resetting && !source) || (changes.cwe && dedicated.checked && !target);
+  }
+
+  // Only an edit, not a discovery response, supersedes the last save result.
+  function showEdits() {
     feedback.className = 'model-status';
     feedback.textContent = discard.hidden ? '' : 'Unsaved changes';
   }
+  form.onchange = showEdits;
 
   function changeMode() {
     if (dedicated.checked && !mapping.picker.hasChildNodes()) mapping.show(cwe);
@@ -313,6 +324,7 @@ function modelSettings(data, discardChanges) {
     event.preventDefault();
     if (save.disabled || controls.disabled) return;
     controls.disabled = true;
+    feedback.className = 'model-status';
     feedback.textContent = 'Saving…';
     try {
       const saved = await request('POST', null, changes, '/selections');

@@ -10,7 +10,7 @@
   const turn = () => new Promise(resolve => setTimeout(resolve));
   const change = (node, value) => {
     node.value = value;
-    node.dispatchEvent(new Event('change'));
+    node.dispatchEvent(new Event('change', { bubbles: true }));
   };
   // A file:// fixture cannot change its pathname. Exercise real link clicks and
   // record the path the app would put in the browser's history.
@@ -307,15 +307,55 @@
   check(reviewPreference.choice.providerId === dynamic.id && reviewPreference.choice.providerRevision === dynamic.revision &&
     selected.value === exact && find('.model-actions .primary').disabled, 'save discovered default with exact ID and provider revision');
 
+  const refresh = find('.review-default .discovery button');
+  const available = [{ id: exact.toLowerCase() }, { id: exact }];
+  refresh.click();
+  discover(response({ models: available }));
+  await turn();
+  check(selected.value === exact && find('.model-actions .primary').disabled, 'refresh keeps the saved model without creating an edit');
+  change(selected, exact.toLowerCase());
+  refresh.click();
+  check(find('.model-actions .primary').disabled, 'wait for discovery before saving a refreshed draft');
+  discover(response({ models: available }));
+  await turn();
+  check(selected.value === exact.toLowerCase() && !find('.model-actions .primary').disabled &&
+    find('.model-actions p').textContent === 'Unsaved changes', 'refresh keeps the exact draft, not the saved model');
+  refresh.click();
+  discover(response({ models: available, unavailable: { [exact.toLowerCase()]: 'Unsupported model' } }));
+  await turn();
+  check(!selected.value && find('.model-actions .primary').disabled && find('.review-default').textContent.includes('Choose another model'),
+    'a restricted draft needs an explicit replacement');
+
+  find('.model-actions button').click();
+  await turn();
+  find('.classifier-mode label:last-child input').click();
+  change(find('.classification select'), openai.id);
+  change(find('.classification label:last-child select'), 'gpt-6.2-sol');
+  find('.model-actions .primary').click();
+  await turn();
+  check(find('.model-actions .error')?.textContent === 'Reload models.', 'CWE save conflict while loading review models');
+  discover(response({ models: available }));
+  await turn();
+  check(find('.model-actions .error')?.textContent === 'Reload models.' && find('.classification label:last-child select').value === 'gpt-6.2-sol',
+    'late discovery preserves the conflict and the CWE draft');
+  find('.classifier-mode input').click();
+  check(!find('.model-actions .error') && find('.model-actions .primary').disabled, 'editing clears the previous save error');
+
   project.enabled = true;
   await navigate('/configuration/projects');
   find('.project-row a[href$="/new"]').click();
   await turn();
   const [autoProvider, autoModel] = document.querySelectorAll('#run-picker select');
   check(autoProvider.value === dynamic.id && !autoModel.value && queue.disabled, 'project row waits for discovery');
-  discover(response({ models: [{ id: exact.toLowerCase() }, { id: exact }] }));
+  discover(response({ models: available }));
   await turn();
   check(autoModel.value === exact && !queue.disabled, 'preselect only the exact discovered ID');
+  find('#run-threat input').click();
+  find('#run-picker .discovery button').click();
+  check(queue.disabled && !autoModel.value, 'do not queue during refresh');
+  discover(response({ models: available }));
+  await turn();
+  check(autoModel.value === exact && !queue.disabled && !find('#run-threat input').checked, 'refresh restores the model without restoring consent');
   find('#run-threat input').click();
   change(autoProvider, openai.id);
   change(autoModel, 'gpt_6.2_sol');
