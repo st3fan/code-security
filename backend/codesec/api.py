@@ -14,7 +14,7 @@ from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, Resp
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import AwareDatetime, Field, InstanceOf
+from pydantic import AwareDatetime, Field, InstanceOf, ValidationError
 from pymongo import AsyncMongoClient
 from pymongo.errors import DuplicateKeyError, PyMongoError
 from starlette.middleware.base import RequestResponseEndpoint
@@ -338,7 +338,10 @@ async def providers(db: DB) -> Record:
         "editable": editable(),
         "discoveryEnabled": discovery_enabled(),
         "providers": [entry.view() for entry in entries],
-        "cwePreference": (await catalog.cwe_preference(db)).view(entries),
+        "reviewPreference": (await catalog.model_preference(db, "review")).view(
+            entries
+        ),
+        "cwePreference": (await catalog.model_preference(db, "cwe")).view(entries),
     }
 
 
@@ -358,21 +361,37 @@ def revision(if_match: Annotated[str, Header()]) -> str:
 Revision = Annotated[str, Depends(revision)]
 
 
-@app.put("/v1/providers/cwe/selection")
-async def edit_cwe_selection(
-    body: catalog.CweSettings, db: DB, version: Revision
-) -> Record:
+@app.post("/v1/providers/selections")
+async def edit_model_selections(
+    changes: Annotated[
+        dict[catalog.PreferenceKey, catalog.ModelPreference], Body(min_length=1)
+    ],
+    db: DB,
+) -> dict[catalog.PreferenceKey, Record]:
     providers = []
-    if choice := body.choice:
-        provider = await catalog.current(
-            db, choice.provider_id, choice.provider_revision
-        )
-        try:
-            await checked_model(db, provider, choice.model)
-        except ProviderFailure as exc:
-            raise HTTPException(503, str(exc)) from None
-        providers.append(provider)
-    return (await catalog.save_cwe(db, body, version)).view(providers)
+    for change in changes.values():
+        if choice := change.choice:
+            provider = await catalog.current(
+                db, choice.provider_id, choice.provider_revision
+            )
+            try:
+                await checked_model(db, provider, choice.model)
+            except ProviderFailure as exc:
+                raise HTTPException(503, str(exc)) from None
+            providers.append(provider)
+    saved = await catalog.save_preferences(db, changes)
+    return {key: value.view(providers) for key, value in saved.items()}
+
+
+@app.put("/v1/providers/{key}/selection")
+async def edit_model_selection(
+    key: catalog.PreferenceKey, body: catalog.ModelSettings, db: DB, version: Revision
+) -> Record:
+    try:
+        change = catalog.ModelPreference(revision=version, choice=body.choice)
+    except ValidationError:
+        raise catalog.CatalogChanged from None
+    return (await edit_model_selections({key: change}, db))[key]
 
 
 @app.put("/v1/providers/{provider_id}")
@@ -1062,6 +1081,7 @@ frontend = Path(__file__).resolve().parents[2] / "frontend"
 if frontend.is_dir():
     # Only browser routes serve the shell. Leave assets and /v1 errors untouched.
     @app.get("/configuration/projects", include_in_schema=False)
+    @app.get("/configuration/providers", include_in_schema=False)
     @app.get("/configuration/models", include_in_schema=False)
     @app.get("/configuration/cwe", include_in_schema=False)
     @app.get("/configuration/oidc", include_in_schema=False)

@@ -92,7 +92,7 @@ Bookmark `/projects/hello-web` to see the latest run each time. Once the review 
 
 The browser omits the project prefix from generated run IDs. The API and JSON exports keep the full IDs. Replace old query-string and hash bookmarks with links from **Run history**.
 
-Use the **Global settings** gear in the top right to open **Projects** (`/configuration/projects`). Switch to **Models** (`/configuration/models`), **CWE classification** (`/configuration/cwe`) or **OIDC** (`/configuration/oidc`) without selecting a project, even when all projects are archived. Select the Code Security logo to return to the filtered Projects list.
+Use the **Global settings** gear in the top right to open **Projects** (`/configuration/projects`). Switch to **Providers** (`/configuration/providers`), **Models** (`/configuration/models`) or **OIDC** (`/configuration/oidc`) without selecting a project, even when all projects are archived. Existing `/configuration/cwe` links open the CWE section of **Models**. Select the Code Security logo to return to the filtered Projects list.
 
 The read-only **OIDC** tab shows a development mode banner instead of configuration values. This local version has no sign-in. Anyone who can reach it has all roles and can start reviews if the server allows them. Keep the service on loopback. Editing and manual reviews remain off by default.
 
@@ -146,7 +146,7 @@ For a repository-based policy, use comma-separated `owner/repository` entries or
 
 ### Configure providers and models
 
-Open **Global settings → Models**. At startup the API initializes the `providers` collection from [models.json](../backend/codesec/models.json) only if there are no provider records. It does not contact providers. Removing the last model from a provider leaves it empty. Removing the last provider restores the initial catalog on the next startup.
+Open **Global settings → Providers**. At startup the API initializes the `providers` collection from [models.json](../backend/codesec/models.json) only if there are no provider records. It does not contact providers. Removing the last model from a provider leaves it empty. Removing the last provider restores the initial catalog on the next startup.
 
 To edit the catalog, start the reader with `CODESEC_EDIT_MODELS=1` on a trusted machine. This grants anyone with access to the UI permission to change the catalog, independently of DEBUG and manual runs. Save a static provider, then add individual model IDs. MongoDB stores a list of objects such as `[{"id":"kimi-k3"}]`. Labels are for display only. Enter only the **name** of a token variable. Set its value in the manual worker’s environment.
 
@@ -169,9 +169,17 @@ The worker requires one assistant answer from the selected model, a normal stop,
 
 Saving a provider does not authorize a new destination. Only [approved provider, endpoint and token variable combinations](../backend/codesec/domain.py) with a supported adapter can run. Anthropic records and unsupported models remain visible but unavailable. No key or endpoint fallback occurs.
 
+### Choose a default review model
+
+With `CODESEC_EDIT_MODELS=1`, open **Global settings → Models**. Under **Default review model**, choose a provider and model and check the destination and price. **Reset to GPT 6.2 Sol** selects the built-in OpenAI default.
+
+Use **Save changes** to apply your edits to the review default, the CWE classifier or both together. If either edit conflicts with a newer setting, neither edit takes effect. **Discard** reloads the current settings. Dynamic providers may refresh their model lists, but saving sends no source and starts no review.
+
+**New run** preselects the default after checking availability. Choose another model for just that run or select **Use default** to undo the override. If the provider configuration changed or the model is unavailable, choose a model explicitly. The app never substitutes another provider or model. Editing the default does not change an open confirmation, an accepted run, a schedule or a command-line plan.
+
 ### Choose a CWE classifier
 
-In **Global settings → CWE classification**, choose **Change** with `CODESEC_EDIT_MODELS=1` enabled. Select a dedicated provider and model, or reset to **Use review model**. This applies to future manual reviews across all projects. Saving can refresh a dynamic provider’s model list but sends no review data and starts no inference.
+In **Global settings → Models → CWE classification model**, select **Use review model** to follow the model chosen for each run, including one-time overrides. To classify findings with a fixed model instead, select **Use a dedicated model** and choose its provider and model. Select **Save changes** to apply the setting to future manual reviews across all projects.
 
 **New run** shows both destinations, exact model IDs and indicative prices. If the providers differ, you must approve sending each observation and its cited evidence to the second provider for that run. Changing the review model clears this approval. The classifier receives no review conversation or private threat document, but observations and excerpts can disclose project context. To keep a local review local, check both destinations. Supply credentials for both providers only to the worker.
 
@@ -194,7 +202,7 @@ Compose sets the same project list on the API and worker and passes provider key
 New UI runs ignore `LLM_PROVIDER`, `LLM_MODEL_*` and `LLM_BASE_URL_*`.
 
 1. Open [Code Security](http://127.0.0.1:8080/) and select an enabled project.
-2. Select **New run** in the project row or beside **Run history**. Choose a provider and model, then a review engine. **Fixed V4** (the default) uses the same evidence in all five stages. **Conversational** lets the model [choose what to read](#how-the-optional-reading-phase-works) first. It can skip files and make extra paid calls.
+2. Select **New run** in the project row or beside **Run history**. Check the [default review model](#choose-a-default-review-model) or choose another, then select a review engine. **Fixed V4** (the default) uses the same evidence in all five stages. **Conversational** lets the model [choose what to read](#how-the-optional-reading-phase-works) first. It can skip files and make extra paid calls.
 3. Check the project revision, repository roles, branches, filters, destination, exact model ID and cost warning. **Queue run** selects the latest commit on each named or default branch. The server verifies each repository identity and applies the snapshot limits separately. Unavailable repositories appear as gaps. It never substitutes an older commit and refuses to queue without readable primary source.
 4. Follow **Progress**. The API saves the queued scan, exact plan and request receipt together in MongoDB. **Retry** reuses the same request after a lost response. A second tab with the same project revision, provider revision, model, engine and sharing choice opens the outstanding run. A different choice cannot replace it or start a second run. Reload if settings changed before confirmation. Later edits do not change accepted runs.
 

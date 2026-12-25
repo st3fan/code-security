@@ -145,12 +145,13 @@ function renderSettings() {
   const tabs = el('div', 'settings-tabs');
   tabs.setAttribute('role', 'navigation');
   tabs.setAttribute('aria-label', 'Global settings');
+  const tab = page.configuration === 'cwe' ? 'models' : page.configuration;
   for (const [key, image, caption] of [
-    ['projects', 'repo', 'Projects'], ['models', 'models', 'Models'],
-    ['cwe', 'groups', 'CWE classification'], ['oidc', 'key', 'OIDC'],
+    ['projects', 'repo', 'Projects'], ['providers', 'groups', 'Providers'],
+    ['models', 'models', 'Models'], ['oidc', 'key', 'OIDC'],
   ]) {
     const item = link(`/configuration/${key}`, icon(image), caption);
-    if (page.configuration === key) item.setAttribute('aria-current', 'page');
+    if (tab === key) item.setAttribute('aria-current', 'page');
     tabs.append(item);
   }
   const action = el('div', '');
@@ -165,9 +166,9 @@ function renderSettings() {
       action.append(add);
     }
   }
-  if (page.configuration === 'projects') renderProjects(catalog, icon, setAction);
-  if (page.configuration === 'models' || page.configuration === 'cwe') renderCatalog(catalog, icon, setAction, page.configuration);
-  if (page.configuration === 'oidc') {
+  if (tab === 'projects') renderProjects(catalog, icon, setAction);
+  if (tab === 'providers' || tab === 'models') renderCatalog(catalog, icon, setAction, page.configuration);
+  if (tab === 'oidc') {
     setAction(null);
     catalog.append(el('div', 'notice', icon('gap'), el('div', '',
       el('strong', '', 'OpenID Connect is off in development mode'),
@@ -613,7 +614,7 @@ function confirmRun() {
     mapping.append(el('h3', '', 'CWE classification'));
     if (cwe.problem) {
       queueRun.disabled = true;
-      mapping.append(el('p', 'notice', `${cwe.problem} Update or reset the choice in Global settings → CWE classification.`));
+      mapping.append(el('p', 'notice', `${cwe.problem} Update or reset the CWE classification model in Global settings → Models.`));
       return;
     }
     selection.cweRevision = cwe.revision;

@@ -119,11 +119,14 @@
       return response(local.corrections['OBS-002'] = { action, revision: revision + 1,
         id, name: match?.name, version: match && version });
     }
-    if (url === '/v1/providers') return response({ editable: true, discoveryEnabled: false, providers, cwePreference });
-    if (url === '/v1/providers/cwe/selection' && options.method === 'PUT') {
-      preferences.push(options);
-      if (options.headers['If-Match'] !== `"${cwePreference?.revision ?? 'initial'}"`) return response({ detail: 'Reload models.' }, 412);
-      return response(cwePreference = { revision: `pref-${preferences.length}`, ...JSON.parse(options.body), problem: null });
+    if (url === '/v1/providers') return response({ editable: true, discoveryEnabled: false, providers, cwePreference,
+      reviewPreference: { revision: 'initial', choice: null } });
+    if (url === '/v1/providers/selections' && options.method === 'POST') {
+      const changes = JSON.parse(options.body);
+      preferences.push(changes);
+      if (changes.cwe.revision !== (cwePreference?.revision ?? 'initial')) return response({ detail: 'Reload models.' }, 412);
+      cwePreference = { revision: `pref-${preferences.length}`, choice: changes.cwe.choice, problem: null };
+      return response({ cwe: cwePreference });
     }
     if (url === '/v1/projects/billing/runs' && options.method === 'POST') {
       writes.push(JSON.parse(options.body));
@@ -237,22 +240,21 @@
     find('#cancel-run').click();
     await turn();
     await navigate('/configuration/models');
-    check(find('.provider') && !find('.classification'), 'Models only manages providers and models');
-    find('.settings-tabs a[href="/configuration/cwe"]').click();
-    await turn();
-    check(path === '/configuration/cwe' && find('.settings-tabs [aria-current=page]').textContent === 'CWE classification' &&
-      !find('.provider, .settings-heading button, .read-only'), 'editable classifier without provider management');
+    check(find('.review-default select') && find('.classification input:checked') &&
+      !find('.provider, .classification select, .settings-heading button, .read-only'), 'inline classifier follows review by default');
     const change = (node, value) => {
       node.value = value;
       node.dispatchEvent(new Event('change'));
     };
-    find('.classification button').click();
-    change(find('.model-editor select'), 'dedicated');
-    change(find('.model-editor .picker-fields select'), 'lab');
-    change(find('.model-editor .picker-fields label:last-child select'), 'lab-classifier');
-    find('.model-editor form').requestSubmit();
+    find('.classifier-mode label:last-child input').click();
+    check(find('.model-actions .primary').disabled, 'incomplete dedicated choice cannot be saved');
+    change(find('.classification select'), 'lab');
+    change(find('.classification label:last-child select'), 'lab-classifier');
+    check(!find('.classification .model-warning').hidden, 'explain cross-provider approval before saving');
+    find('.model-actions .primary').click();
     await turn();
-    check(JSON.stringify(cwePreference.choice) === JSON.stringify(choice) && find('.classification').textContent.includes(providers[1].endpoint),
+    check(!preferences[0].review && JSON.stringify(cwePreference.choice) === JSON.stringify(choice) &&
+      find('.classification').textContent.includes(providers[1].endpoint),
       'save exact target and provider revision');
     manual.threatModel = 'optional';
     await navigate('/projects/missing/runs');
@@ -284,22 +286,30 @@
     cwePreference.problem = 'Classifier unavailable';
     await navigate('/projects/billing/runs/new');
     check(queue.disabled && find('#run-cwe').textContent.includes('Classifier unavailable'), 'no silent fallback');
-    check(find('#run-cwe').textContent.includes('Global settings → CWE classification'), 'point to the classifier tab');
+    check(find('#run-cwe').textContent.includes('Global settings → Models'), 'point to the Models tab');
     find('#cancel-run').click();
     await turn();
     await navigate('/configuration/cwe');
-    check(find('.classification .notice').textContent.includes('Classifier unavailable'), 'stale classifier on direct navigation');
-    find('.classification button').click();
-    change(find('.model-editor select'), 'review');
-    find('.model-editor form').requestSubmit();
+    check(find('.settings-tabs [aria-current=page]').textContent === 'Models' &&
+      find('.classification .notice').textContent.includes('Classifier unavailable'), 'legacy link opens Models at stale classifier');
+    find('.classifier-mode input').click();
+    find('.model-actions .primary').click();
     await turn();
-    check(cwePreference.choice === null && preferences[1].headers['If-Match'] === '"same"', 'reset against displayed revision');
-    find('.classification button').click();
+    check(cwePreference.choice === null && preferences[1].cwe.revision === 'same', 'reset against displayed revision');
+    change(find('.review-default label:last-child select'), 'mini');
+    find('.classifier-mode label:last-child input').click();
+    change(find('.classification select'), 'lab');
+    change(find('.classification label:last-child select'), 'lab-classifier');
     cwePreference = { revision: 'changed', choice };
-    find('.model-editor form').requestSubmit();
+    find('.model-actions .primary').click();
     await turn();
-    check(find('.model-editor[open]').textContent.includes('Reload models.') && cwePreference.choice === choice, 'stale reset rejected');
-    find('.model-editor').close();
+    check(preferences.length === 3 && preferences[2].review.choice.model === 'mini' && preferences[2].cwe.revision === 'pref-2' &&
+      find('.model-actions .error').textContent.includes('Reload models.') && find('.review-default label:last-child select').value === 'mini' &&
+      cwePreference.choice === choice, 'one save for both settings keeps draft on conflict');
+    find('.model-actions button').click();
+    await turn();
+    check(preferences.length === 3 && find('.review-default label:last-child select').value === 'gpt-6.2-sol' &&
+      find('.classification label:last-child select').value === choice.model, 'discard reloads current settings without writing');
     delete manual.cweVersion;
     // A project switch reloads manual metadata and the saved report.
     await navigate('/projects/missing/runs');

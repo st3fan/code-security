@@ -95,6 +95,7 @@ async def test_browser_deep_links_are_read_only_and_scoped_to_ui_paths(
     run = f"{project}/runs/{uuid4().hex}"
     for path in (
         "/configuration/projects",
+        "/configuration/providers",
         "/configuration/models",
         "/configuration/cwe",
         "/configuration/oidc",
@@ -516,16 +517,19 @@ async def test_provider_crud(
     assert await db.providers.count_documents({}) == 4
 
 
-async def test_cwe_preference_permissions_and_revisions(
-    db: Database, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("key", ["review", "cwe"])
+async def test_model_preference_permissions_and_revisions(
+    db: Database, client: AsyncClient, monkeypatch: pytest.MonkeyPatch, key: str
 ) -> None:
     await catalog.initialize(db)
-    path = "/v1/providers/cwe/selection"
+    path = f"/v1/providers/{key}/selection"
+    field = f"{key}Preference"
+    other = "cwePreference" if key == "review" else "reviewPreference"
     monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "hello-web")
     monkeypatch.setenv("CODESEC_EDIT_CWE", "1")
     monkeypatch.delenv("CODESEC_EDIT_MODELS", raising=False)
     info = (await client.get("/v1/providers")).json()
-    assert info["cwePreference"] == {
+    assert info[field] == {
         "revision": "initial",
         "choice": None,
         "problem": None,
@@ -558,8 +562,12 @@ async def test_cwe_preference_permissions_and_revisions(
     assert sorted(r.status_code for r in writes) == [200, 412]
     saved = next(r.json() for r in writes if r.status_code == 200)
     assert saved["choice"] == choice and not saved["problem"]
+    await catalog.initialize(db)
+    reloaded = (await client.get("/v1/providers")).json()
+    assert reloaded[field] == saved
+    assert reloaded[other] == info[other]
     await db.providers.delete_one({"_id": provider["id"]})
-    assert (await client.get("/v1/providers")).json()["cwePreference"]["problem"]
+    assert (await client.get("/v1/providers")).json()[field]["problem"]
     assert (
         await client.put(path, headers=headers, json={"choice": None})
     ).status_code == 412
@@ -570,6 +578,44 @@ async def test_cwe_preference_permissions_and_revisions(
         saved["revision"],
     )
     assert not await db.runs.find_one({})
+
+
+async def test_inline_model_edits_commit_together(
+    db: Database, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await catalog.initialize(db)
+    path = "/v1/providers/selections"
+    info = (await client.get("/v1/providers")).json()
+    provider = next(p for p in info["providers"] if p["name"] == "DeepSeek")
+    choice = {
+        "providerId": provider["id"],
+        "providerRevision": provider["revision"],
+        "model": "deepseek-v4-pro",
+    }
+    changes = {
+        "review": {"revision": "initial", "choice": choice},
+        "cwe": {"revision": "initial", "choice": choice | {"model": "deepseek-flash"}},
+    }
+    monkeypatch.delenv("CODESEC_EDIT_MODELS", raising=False)
+    assert (await client.post(path, headers=ORIGIN, json=changes)).status_code == 405
+    monkeypatch.setenv("CODESEC_EDIT_MODELS", "1")
+    assert (await client.post(path, json=changes)).status_code == 403
+    for invalid in ({}, {"other": changes["review"]}):
+        assert (
+            await client.post(path, headers=ORIGIN, json=invalid)
+        ).status_code == 422
+    saved = (await client.post(path, headers=ORIGIN, json=changes)).json()
+    for key, change in changes.items():
+        assert saved[key]["choice"] == change["choice"]
+    reset = {"revision": saved["review"]["revision"], "choice": None}
+    conflict = {"review": reset, "cwe": changes["cwe"]}
+    assert (await client.post(path, headers=ORIGIN, json=conflict)).status_code == 412
+    current = (await client.get("/v1/providers")).json()
+    assert current["reviewPreference"] == saved["review"]
+    assert current["cwePreference"] == saved["cwe"]
+    result = await client.post(path, headers=ORIGIN, json={"review": reset})
+    assert result.json()["review"]["choice"] is None
+    assert (await client.get("/v1/providers")).json()["cwePreference"] == saved["cwe"]
 
 
 @pytest.mark.parametrize("cross_provider", [True, False])
@@ -693,7 +739,9 @@ async def test_classifier_rechecked_at_confirmation_and_after_source_reads(
     async def reset_during_preparation(
         *args: object, **kwargs: object
     ) -> snapshot.Snapshot:
-        await catalog.save_cwe(db, catalog.CweSettings(choice=None), revision)
+        await catalog.save_preferences(
+            db, {"cwe": catalog.ModelPreference(choice=None, revision=revision)}
+        )
         return snapshot.Snapshot(
             HELLO_WEB, (regular("readme.txt", b"synthetic"),), branch="main"
         )
@@ -718,7 +766,7 @@ async def test_classifier_rechecked_at_confirmation_and_after_source_reads(
         )
         assert response.status_code == 412
     assert discovery.await_count == 3
-    assert (await catalog.cwe_preference(db)).choice is None
+    assert (await catalog.model_preference(db, "cwe")).choice is None
     assert not await db.runs.find_one({})
     assert not await db.manual_requests.find_one({})
 
