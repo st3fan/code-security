@@ -1,4 +1,3 @@
-#settings { margin-left: auto; }
 nav:empty + main.home { max-width: 1150px; }
 main.home > h1 { margin-bottom: 6px; }
 .home > p:not(.card), .project-results p, .match-count, .project-filters { color: var(--muted); }
@@ -41,8 +40,6 @@ main.home > h1 { margin-bottom: 6px; }
 .project-results p { margin-top: 14px; }
 
 @media (max-width: 850px) {
-  header:has(#settings:not([hidden])) .brand span { display: inline; font-size: 16px; }
-  #settings { padding-inline: 9px; }
   .project-filters { grid-template-columns: 1fr 1fr; gap: 10px; }
   .project-filters > label:first-child, .mobile-sort { grid-column: 1 / -1; }
   .project-filters :is(input, select, button) { font-size: 16px; height: 44px; }
