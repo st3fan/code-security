@@ -7,6 +7,7 @@ import httpx2
 from pydantic import Field
 
 from codesec.citations import ReadContext, resolve_reads
+from codesec.conversation_v2 import Session as V2Session
 from codesec.domain import ProjectRequest, ScanRef, ScanValue
 from codesec.inventory import Inventory
 from codesec.project_plan import ProjectPlan, load_inventory, load_plan
@@ -51,7 +52,7 @@ class ProjectContext:
     plan: ProjectPlan
     inventories: dict[int, Inventory]
     reads: dict[int, ReadContext]
-    session: ProjectSession
+    session: ProjectSession | V2Session
 
     def evidence(self) -> tuple[tuple[Evidence, ...], tuple[RepositoryCoverage, ...]]:
         # Number in delivery order, even when a conversation returns to an earlier repo.
@@ -116,6 +117,8 @@ class ProjectContext:
         )
 
     def view(self) -> View:
+        if not isinstance(self.session, ProjectSession):
+            raise TypeError("Expected a V1 project session")
         return View(
             turns_left=MAX_TURNS - len(self.session.history),
             history=self.session.history,
@@ -128,6 +131,8 @@ class ProjectContext:
         )
 
     async def answer(self, move: ProjectMove) -> ProjectSession:
+        if not isinstance(self.session, ProjectSession):
+            raise TypeError("Expected a V1 project session")
         if self.session.finished:
             raise ValueError("Project reading is complete")
         key = move.repository_id

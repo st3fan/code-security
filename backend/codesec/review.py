@@ -40,6 +40,9 @@ class OutputRule(StrEnum):
     SCHEMA = auto()
     REPEATED_ID = auto()
     UNKNOWN_EVIDENCE = auto()
+    READING_ACTION = auto()
+    NOTE_EDIT = auto()
+    SELECTION = auto()
     UNASSESSED = auto()
     CHAPTER_EVIDENCE = auto()
     MISSING_LIMITATION = auto()
@@ -61,6 +64,9 @@ _FEEDBACK = {
     OutputRule.SCHEMA: "Return all required fields with the types in the output schema",
     OutputRule.REPEATED_ID: "Repeated ID: use each ID only once in its list",
     OutputRule.UNKNOWN_EVIDENCE: "Use only supplied evidence IDs in each section",
+    OutputRule.READING_ACTION: "Choose an allowed action in the current phase and a listed repository, eligible range or known E ID",
+    OutputRule.NOTE_EDIT: "Add with a null noteId or change an active note once. Cite previously delivered E IDs for statements",
+    OutputRule.SELECTION: "Select known E IDs once each, with evidence from every readable scan repository",
     OutputRule.UNASSESSED: "An unassessed section needs a limitation, not claims",
     OutputRule.CHAPTER_EVIDENCE: "A concern cannot cite evidence outside its chapters",
     OutputRule.MISSING_LIMITATION: "An unsupported concern needs a limitation",
