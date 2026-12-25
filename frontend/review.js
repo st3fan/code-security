@@ -646,6 +646,59 @@ function confirmRun() {
 
 let development = false;
 
+function workflowCard(workflow, role, now) {
+  const { name, workflowId, runId, status, startedAt, closedAt } = workflow;
+  const start = new Date(startedAt);
+  const end = closedAt ? new Date(closedAt) : now;
+  const seconds = Math.max(0, Math.floor((end - start) / 1000));
+  const duration = seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+  const state = chip(status);
+  if (status === 'completed') state.classList.add('complete');
+  if (['timed-out', 'terminated', 'canceled'].includes(status)) state.classList.add('medium');
+  return card(el('div', 'spread', title(`${role} · ${name}`), state), fields({
+    'Workflow ID': workflowId, 'Temporal run ID': runId, Started: start.toLocaleString(),
+    [closedAt ? 'Duration' : 'Elapsed']: closedAt || status === 'running' ? duration : 'Unknown',
+    Failure: workflow.failure,
+  }));
+}
+
+function temporalDetails(runId) {
+  const refresh = el('button', 'button', icon('history'), 'Refresh');
+  const result = el('div', 'stack');
+  result.setAttribute('aria-live', 'polite');
+  const root = el('div', 'stack temporal', el('div', 'spread', title('Workflow executions'), refresh), result);
+  root.dataset.run = runId;
+  async function read() {
+    refresh.disabled = true;
+    result.replaceChildren(text('Loading workflow history…'));
+    try {
+      const { parent, children, problems, partial } = await get(`debug/${runId}/temporal`);
+      const now = new Date();
+      result.replaceChildren();
+      if (!parent) {
+        result.append(card(title('No execution found'), text('This scan may not have started in Temporal, or its history may have expired.')));
+        return;
+      }
+      if (partial) result.append(text('History is incomplete. Some workflows or outcomes may be missing.'));
+      const summary = workflowCard(parent, 'Parent', now);
+      if (problems.length) summary.append(el('ul', '', problems.map(problem => el('li', '', problem))));
+      result.append(summary);
+      if (children.length) {
+        const failures = children.filter(child => ['failed', 'timed-out', 'terminated', 'canceled'].includes(child.status));
+        result.append(title(`Child workflows (${children.length})` + (failures.length ? ` · ${failures.length} unsuccessful` : '')),
+          ...children.map(child => workflowCard(child, 'Child', now)));
+      }
+    } catch (error) {
+      result.replaceChildren(card(title('Could not load workflow history'), text(error.message)));
+    } finally {
+      refresh.disabled = false;
+    }
+  }
+  refresh.onclick = read;
+  read();
+  return root;
+}
+
 function rawDetails(scan, execution, previous) {
   const route = page.section;
   const root = el('section', 'card raw');
@@ -782,6 +835,9 @@ function renderReview(review) {
   const status = scanStatus(scan, report);
   const previous = main.querySelector('.raw');
   const debug = development && page.section.split('/')[0] === 'debug';
+  const temporal = page.section === 'debug/temporal';
+  const workflows = main.querySelector('.temporal');
+  const debugTitle = temporal ? 'Temporal' : 'Raw scan details';
   const details = metadata(scan, engine, projectScope);
   if (execution) {
     const { budget } = execution.job.plan;
@@ -791,8 +847,8 @@ function renderReview(review) {
       : `${count} of ${budget.requests} attempts`;
     details.append(el('span', '', icon('progress'), attempts));
   }
-  const heading = el('div', 'heading', el('div', '', el('div', 'row', el('h1', '', debug ? 'Raw scan details' : 'Security review'),
-    chip(status)), details));
+  const heading = el('div', 'heading', el('div', '', el('div', 'row', el('h1', '', debug ? debugTitle : 'Security review'),
+    temporal ? el('span', `chip ${status}`, `Scan: ${label(status)}`) : chip(status)), details));
   main.replaceChildren(heading);
   nav.replaceChildren();
   fixture.hidden = scan.request.config.provider !== 'fixture' && !execution?.simulated;
@@ -819,11 +875,15 @@ function renderReview(review) {
   configurationNav();
   if (development) {
     const item = reviewLink('debug', icon('debug'), 'Raw scan details');
-    nav.append(title('DEBUG'), item);
+    const history = reviewLink('debug/temporal', icon('clock'), 'Temporal');
+    nav.append(title('DEBUG (RUN)'), item, history);
     if (debug) {
-      item.setAttribute('aria-current', 'page');
-      breadcrumbs('Raw scan details', reviewLink('summary', report ? 'Review' : 'Progress'));
-      rawDetails(scan, execution, previous);
+      (temporal ? history : item).setAttribute('aria-current', 'page');
+      breadcrumbs(debugTitle, reviewLink('summary', report ? 'Review' : 'Progress'));
+      if (temporal) {
+        // Scan polling must not trigger additional Temporal reads.
+        main.append(workflows?.dataset.run === scan.runId ? workflows : temporalDetails(scan.runId));
+      } else rawDetails(scan, execution, previous);
     }
   }
 }

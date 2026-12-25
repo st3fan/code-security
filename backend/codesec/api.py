@@ -18,6 +18,7 @@ from pydantic import AwareDatetime, Field, InstanceOf
 from pymongo import AsyncMongoClient
 from pymongo.errors import DuplicateKeyError, PyMongoError
 from starlette.middleware.base import RequestResponseEndpoint
+from temporalio.service import RPCError
 
 from codesec import catalog, cwe_catalog, project_catalog
 from codesec.debug import Capture, Part, capture_key, development
@@ -65,6 +66,7 @@ from codesec.storage import (
     _payload,
     list_scans,
 )
+from codesec.temporal_debug import History, workflow_history
 from codesec.usage import Cost, UsageSummary, cost, summarize
 
 ORIGINS: set[str] = {"http://127.0.0.1:8080", "http://localhost:8080"}
@@ -973,6 +975,16 @@ async def debug_scan(run_id: Identifier, db: DB) -> Scan:
 DebugScan = Annotated[Scan, Depends(debug_scan)]
 
 
+@app.get("/v1/debug/{run_id}/temporal", include_in_schema=False)
+async def temporal(scan: DebugScan) -> History:
+    try:
+        return await workflow_history(scan.run_id)
+    except RPCError, RuntimeError, TimeoutError:
+        raise HTTPException(
+            503, "Temporal is unavailable. Check the connection and retry."
+        ) from None
+
+
 @app.get("/v1/debug/{run_id}/documents/{key}", include_in_schema=False)
 async def raw_document(scan: DebugScan, key: Identifier, db: DB) -> ReportDocument:
     for ref in scan.documents:
@@ -1073,7 +1085,7 @@ if frontend.is_dir():
             or not re.fullmatch(
                 r"progress|recommendations|groups|register|reconciliation|validation"
                 r"|observations(?:/[\w.-]+)?|chapters/0[1-7]-[a-z-]+"
-                r"|debug(?:/documents/[\w.-]+|/calls/[a-z]+/[0-9]+)?",
+                r"|debug(?:/temporal|/documents/[\w.-]+|/calls/[a-z]+/[0-9]+)?",
                 section,
                 re.ASCII,
             )
