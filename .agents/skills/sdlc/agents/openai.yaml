@@ -1,0 +1,4 @@
+interface:
+  display_name: "Stefan's Development Lifecycle"
+  short_description: "Bootstrap guides, define objectives, capture ideas, and plan work"
+  default_prompt: "$sdlc bootstrap"

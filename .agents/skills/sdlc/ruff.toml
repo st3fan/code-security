@@ -1,0 +1,3 @@
+extend = "../../../pyproject.toml"
+# Keep the upstream scripts usable with Python 3.10+, including system python3.
+target-version = "py310"

@@ -23,6 +23,8 @@ jobs:
       - run: uv run --locked ruff check .
       - run: uv run --locked ty check --error-on-warning
       - run: uv run --locked pytest
+      - name: Check bundled SDLC skill
+        run: uv run --locked python -m unittest discover -s .agents/skills/sdlc/tests -v
       - name: Check offline browser fixtures
         run: |
           for fixture in markdown models cwe; do

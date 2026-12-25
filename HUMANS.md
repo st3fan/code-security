@@ -1,7 +1,7 @@
 <!-- sdlc:managed:start -->
 # Working with Stefan's Development Lifecycle
 
-This project uses the **`$sdlc` Codex skill**. Install it once for your user account to use it across repositories. Before any SDLC action, including first-time bootstrap, run Codex from a local clone of the target GitHub repository with working `git` and authenticated `gh`. Then choose an action.
+This project includes the **[`$sdlc` Codex skill](.agents/skills/sdlc/SKILL.md)** in `.agents/skills/sdlc`; a user-wide installation is not required. Before any SDLC action, including first-time bootstrap, run Codex from a local clone of the target GitHub repository with working `git` and authenticated `gh`. Then choose an action.
 
 | What you want | What to type in Codex |
 | --- | --- |
@@ -41,4 +41,4 @@ You can keep all guidance at the repository root. If component guidance helps, p
 
 ## Project-specific human notes
 
-Add any local onboarding commands or project-specific review instructions here. This section is never overwritten by `$sdlc bootstrap`.
+The repository also includes the [`gh-stack` skill](.agents/skills/gh-stack/SKILL.md) for stacked PRs. The skill supplies instructions, not the `gh stack` executable. See [skill setup, prerequisites and updates](.agents/skills/README.md). Neither skill grants permission to merge, rewrite published history, release or deploy.

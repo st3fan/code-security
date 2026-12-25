@@ -1,7 +1,7 @@
 <!-- sdlc:managed:start -->
 # Agent guidance
 
-This repository uses **Stefan's Development Lifecycle**, the user-installed Codex skill `$sdlc`. Invoke `$sdlc bootstrap`, `$sdlc objective`, `$sdlc idea`, or `$sdlc intent` for lifecycle work. The installed skill contains the reusable rules. **Bootstrap proposes changes to these guides in a reviewable PR.**
+This repository uses **Stefan's Development Lifecycle**, the repository-local Codex skill [`$sdlc`](.agents/skills/sdlc/SKILL.md). Invoke `$sdlc bootstrap`, `$sdlc objective`, `$sdlc idea`, or `$sdlc intent` for lifecycle work. The skill contains the reusable rules. **Bootstrap proposes changes to these guides in a reviewable PR.**
 
 - Treat actionable natural-language requests or reports about features, bugs, refactors, maintenance, or investigations as implicit `$sdlc intent` requests. Continue an existing Intent for follow-up work. Informational questions, status requests, merges, releases, and deployments do not create a new Intent. An explicit request to bypass SDLC applies only to that task. Invoking SDLC does not authorize coding.
 - Treat requests to save possible future work as `$sdlc idea` requests. Record the idea in an `Idea:` Issue. Move that Issue into Intent planning only when the human explicitly asks to pursue it, and keep implementation approval separate.
@@ -17,4 +17,5 @@ This repository uses **Stefan's Development Lifecycle**, the user-installed Code
 
 ## Project-specific agent guidance
 
-Add repository-specific build/test commands, architecture constraints, security boundaries, and operational safeguards here. This section is never overwritten by `$sdlc bootstrap`.
+- Use the repository-local [`sdlc`](.agents/skills/sdlc/SKILL.md) and [`gh-stack`](.agents/skills/gh-stack/SKILL.md) skills. See [skill provenance and updates](.agents/skills/README.md) for pinned sources and prerequisites. Preserve repository-local onboarding when reviewing future Bootstrap guide refreshes.
+- Stack commands can rewrite published history, push multiple branches, merge several PRs or delete branches. Check the command's effects against the current approval before running it; the skill's examples do not authorize those actions.
