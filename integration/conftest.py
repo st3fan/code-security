@@ -1,10 +1,19 @@
 from collections.abc import AsyncIterator
 from uuid import uuid4
 
+import pytest
 import pytest_asyncio
 from pymongo import AsyncMongoClient
+from starlette.datastructures import State
 
+from codesec.api import app
 from codesec.storage import MONGO_URI, Database, Record
+
+
+@pytest.fixture(autouse=True)
+def local_reader(monkeypatch: pytest.MonkeyPatch) -> None:
+    # ASGITransport does not run Uvicorn's startup lifespan.
+    monkeypatch.setattr(app, "state", State({"access": "development"}))
 
 
 @pytest_asyncio.fixture

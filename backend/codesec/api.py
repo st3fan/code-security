@@ -16,11 +16,12 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, Field, InstanceOf
 from pymongo import AsyncMongoClient
+from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.errors import DuplicateKeyError, PyMongoError
 from starlette.middleware.base import RequestResponseEndpoint
 from temporalio.service import RPCError
 
-from codesec import catalog, cwe_catalog, project_catalog
+from codesec import access, audit, catalog, cwe_catalog, project_catalog, signin
 from codesec.debug import Capture, Part, capture_key, development
 from codesec.discovery import discover
 from codesec.domain import (
@@ -70,8 +71,6 @@ from codesec.temporal_debug import History, workflow_history
 from codesec.usage import Cost, UsageSummary, cost, summarize
 
 ORIGINS: set[str] = {"http://127.0.0.1:8080", "http://localhost:8080"}
-if preview := os.environ.get("CODESEC_PREVIEW_ORIGIN"):
-    ORIGINS.add(preview.rstrip("/"))
 
 
 class ManualRun(ScanValue):
@@ -208,6 +207,10 @@ class Review(ScanValue):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
+    app.state.access = access.configured_access()
+    if app.state.access == "locked":
+        yield
+        return
     async with AsyncMongoClient[Record](
         MONGO_URI, serverSelectionTimeoutMS=3000
     ) as mongo:
@@ -222,6 +225,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 app = FastAPI(
     lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url="/v1/openapi.json"
 )
+app.state.access = "locked"
 
 
 def database(request: Request) -> Database:
@@ -229,6 +233,13 @@ def database(request: Request) -> Database:
 
 
 DB = Annotated[Database, Depends(database)]
+
+
+def actor(request: Request) -> access.Actor:
+    return request.state.actor
+
+
+User = Annotated[access.Actor, Depends(actor)]
 
 
 def editable() -> bool:
@@ -247,26 +258,76 @@ def discovery_enabled() -> bool:
     return editable() or bool(manual_grants())
 
 
+def may_read(path: str, user: access.Actor) -> bool:
+    if path.startswith("/configuration/") or re.fullmatch(
+        r"/projects/[^/]+/runs/[^/]+/debug(?:/.*)?", path
+    ):
+        return user.admin
+    if re.fullmatch(r"/projects/[^/]+/runs/new", path):
+        return user.run
+    if not path.startswith("/v1/"):
+        return True
+    if path in {"/v1/session", "/v1/project-summaries", "/v1/projects"} or re.fullmatch(
+        r"/v1/(?:projects/[^/]+/runs|runs/[^/]+(?:/cwe)?)", path
+    ):
+        return True
+    if path == "/v1/cwe":
+        return user.triage
+    if path == "/v1/providers":
+        return user.admin or (user.run and bool(manual_grants()))
+    return user.admin
+
+
 @app.middleware("http")
 async def local_only(request: Request, call_next: RequestResponseEndpoint) -> Response:
+    mode: access.Access = request.app.state.access
+    if mode == "locked":
+        return signin.locked()
+    path = request.scope["path"]
+    if path == "/health" and request.method == "GET":
+        return Response(status_code=204)
     host = request.headers.get("host")
     origin = request.headers.get("origin")
+    origins = {mode.settings.origin} if isinstance(mode, access.Sessions) else ORIGINS
     if not any(
-        urlsplit(url).netloc == host and origin in (None, url) for url in ORIGINS
+        urlsplit(url).netloc == host and origin in (None, url) for url in origins
     ):
         return Response(status_code=403)
-    if request.method not in ("GET", "HEAD"):
-        path = request.url.path
-        if path.startswith("/v1/providers/") and path.endswith("/discover"):
+    user = access.DEVELOPER
+    if isinstance(mode, access.Sessions):
+        authenticated = await signin.authenticate(request, mode)
+        if isinstance(authenticated, Response):
+            return authenticated
+        user = authenticated
+    request.state.actor = user
+    if request.method in ("GET", "HEAD"):
+        if not may_read(path, user):
+            return signin.denied(
+                request,
+                403,
+                "Access denied",
+                "Your role does not allow access to this page.",
+            )
+    else:
+        if re.fullmatch(r"/v1/providers/[^/]+/discover", path):
+            permitted = user.admin or (user.run and bool(manual_grants()))
             allowed = discovery_enabled() and request.method == "POST"
-        elif path.startswith("/v1/providers"):
+        elif re.fullmatch(r"/v1/providers(?:/[^/]+|/cwe/selection)?", path):
+            permitted = user.admin
             allowed = editable() and request.method in ("POST", "PUT", "DELETE")
-        elif path.startswith("/v1/project-settings"):
+        elif re.fullmatch(r"/v1/project-settings(?:/[^/]+)?", path):
+            permitted = user.admin
             allowed = projects_editable() and request.method in ("POST", "PUT", "PATCH")
         elif re.fullmatch(r"/v1/runs/[^/]+/cwe/[^/]+", path):
+            permitted = user.triage
             allowed = cwe_editable() and request.method == "PUT"
-        else:
+        elif re.fullmatch(r"/v1/projects/[^/]+/runs", path):
+            permitted = user.run
             allowed = request.method == "POST" and bool(manual_grants())
+        else:
+            permitted, allowed = True, False
+        if not permitted:
+            return JSONResponse({"detail": "Permission denied."}, 403)
         if not allowed:
             return Response(status_code=405, headers={"Allow": "GET, HEAD"})
         if (
@@ -286,7 +347,7 @@ async def local_only(request: Request, call_next: RequestResponseEndpoint) -> Re
     )
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Cache-Control"] = "no-store"
-    if development() and request.url.path.startswith("/v1/"):
+    if user.admin and development() and path.startswith("/v1/"):
         response.headers["X-Codesec-Development"] = "1"
     return response
 
@@ -331,21 +392,56 @@ async def inconsistent(request: Request, error: ValueError) -> JSONResponse:
     )
 
 
-@app.get("/v1/providers")
-async def providers(db: DB) -> Record:
-    entries = [catalog.saved(row) async for row in db.providers.find()]
+@app.get("/v1/session")
+async def session(user: User) -> Record:
     return {
-        "editable": editable(),
+        "development": user == access.DEVELOPER,
+        "subject": user.subject,
+        "role": user.role,
+        "run": user.run,
+    }
+
+
+@app.get("/v1/oidc")
+async def oidc_settings(request: Request) -> Record:
+    mode: access.Access = request.app.state.access
+    if not isinstance(mode, access.Sessions):
+        return {"enabled": False}
+    return {
+        "enabled": True,
+        "issuer": mode.settings.issuer,
+        "clientId": mode.settings.client_id,
+        "clientSecretSet": bool(mode.settings.client_secret),
+        "callback": mode.settings.callback,
+        "scopes": ["openid", "groups"],
+        "flow": "Authorization code with PKCE (S256)",
+        "groups": {**access.GROUPS, "run": access.RUN_GROUP},
+    }
+
+
+@app.get("/v1/providers")
+async def providers(db: DB, user: User) -> Record:
+    entries = [catalog.saved(row) async for row in db.providers.find()]
+    views = [entry.view() for entry in entries if user.admin or not entry.problem]
+    if not user.admin:
+        for view in views:
+            view.pop("tokenEnv")
+    return {
+        "editable": user.admin and editable(),
         "discoveryEnabled": discovery_enabled(),
-        "providers": [entry.view() for entry in entries],
+        "providers": views,
         "cwePreference": (await catalog.cwe_preference(db)).view(entries),
     }
 
 
 @app.post("/v1/providers", status_code=201)
-async def add_provider(body: catalog.Provider, db: DB) -> Record:
+async def add_provider(body: catalog.Provider, db: DB, user: User) -> Record:
     row = catalog.record(body)
-    await db.providers.insert_one(row)
+
+    async def insert(session: AsyncClientSession) -> None:
+        await db.providers.insert_one(row, session=session)
+
+    await audit.commit(db, user, "provider.create", str(row["_id"]), insert)
     return catalog.saved(row).view()
 
 
@@ -360,7 +456,7 @@ Revision = Annotated[str, Depends(revision)]
 
 @app.put("/v1/providers/cwe/selection")
 async def edit_cwe_selection(
-    body: catalog.CweSettings, db: DB, version: Revision
+    body: catalog.CweSettings, db: DB, version: Revision, user: User
 ) -> Record:
     providers = []
     if choice := body.choice:
@@ -372,27 +468,42 @@ async def edit_cwe_selection(
         except ProviderFailure as exc:
             raise HTTPException(503, str(exc)) from None
         providers.append(provider)
-    return (await catalog.save_cwe(db, body, version)).view(providers)
+    return (await catalog.save_cwe(db, body, version, user=user)).view(providers)
 
 
 @app.put("/v1/providers/{provider_id}")
 async def edit_provider(
-    provider_id: Identifier, body: catalog.Provider, db: DB, version: Revision
+    provider_id: Identifier,
+    body: catalog.Provider,
+    db: DB,
+    version: Revision,
+    user: User,
 ) -> Record:
     row = catalog.record(body, provider_id)
-    result = await db.providers.replace_one(
-        {"_id": provider_id, "revision": version}, row
-    )
-    if not result.matched_count:
-        raise catalog.CatalogChanged
+
+    async def replace(session: AsyncClientSession) -> None:
+        result = await db.providers.replace_one(
+            {"_id": provider_id, "revision": version}, row, session=session
+        )
+        if not result.matched_count:
+            raise catalog.CatalogChanged
+
+    await audit.commit(db, user, "provider.edit", provider_id, replace)
     return catalog.saved(row).view()
 
 
 @app.delete("/v1/providers/{provider_id}", status_code=204)
-async def remove_provider(provider_id: Identifier, db: DB, version: Revision) -> None:
-    result = await db.providers.delete_one({"_id": provider_id, "revision": version})
-    if not result.deleted_count:
-        raise catalog.CatalogChanged
+async def remove_provider(
+    provider_id: Identifier, db: DB, version: Revision, user: User
+) -> None:
+    async def remove(session: AsyncClientSession) -> None:
+        result = await db.providers.delete_one(
+            {"_id": provider_id, "revision": version}, session=session
+        )
+        if not result.deleted_count:
+            raise catalog.CatalogChanged
+
+    await audit.commit(db, user, "provider.delete", provider_id, remove)
 
 
 @app.post("/v1/providers/{provider_id}/discover")
@@ -462,13 +573,17 @@ async def resolve_project(
 
 
 @app.post("/v1/project-settings", status_code=201)
-async def add_project(body: project_catalog.Draft, db: DB) -> Record:
+async def add_project(body: project_catalog.Draft, db: DB, user: User) -> Record:
     conflict = "slug: This slug is already in use, including archived projects."
     if await db.projects.find_one({"slug": body.slug}, {"_id": 1}):
         raise HTTPException(409, conflict)
     item = await resolve_project(body)
+
+    async def insert(session: AsyncClientSession) -> None:
+        await db.projects.insert_one(project_catalog.record(item), session=session)
+
     try:
-        await db.projects.insert_one(project_catalog.record(item))
+        await audit.commit(db, user, "project.create", item.slug, insert)
     except DuplicateKeyError:
         raise HTTPException(409, conflict) from None
     return {"slug": item.slug}
@@ -492,24 +607,34 @@ CurrentProject = Annotated[project_catalog.SavedProject, Depends(current_project
 
 
 async def update_project(
-    db: Database, item: project_catalog.SavedProject, changes: Record
+    db: Database,
+    item: project_catalog.SavedProject,
+    changes: Record,
+    user: access.Actor,
+    action: str,
 ) -> None:
-    result = await db.projects.update_one(
-        {"_id": item.id, "revision": item.revision},
-        {"$set": changes, "$inc": {"revision": 1}},
-    )
-    if not result.matched_count:
-        raise HTTPException(412, STALE_PROJECT)
+    async def update(session: AsyncClientSession) -> None:
+        result = await db.projects.update_one(
+            {"_id": item.id, "revision": item.revision},
+            {"$set": changes, "$inc": {"revision": 1}},
+            session=session,
+        )
+        if not result.matched_count:
+            raise HTTPException(412, STALE_PROJECT)
+
+    await audit.commit(db, user, action, item.slug, update)
 
 
 @app.put("/v1/project-settings/{slug}", status_code=204)
 async def edit_project(
-    body: project_catalog.Draft, db: DB, item: CurrentProject
+    body: project_catalog.Draft, db: DB, item: CurrentProject, user: User
 ) -> None:
     if item.slug != body.slug:
         raise HTTPException(422, "slug: A saved project's slug cannot change.")
     project = await resolve_project(body, item)
-    await update_project(db, item, project.model_dump(exclude={"slug"}))
+    await update_project(
+        db, item, project.model_dump(exclude={"slug"}), user, "project.edit"
+    )
 
 
 class Archive(ScanValue):
@@ -517,13 +642,16 @@ class Archive(ScanValue):
 
 
 @app.patch("/v1/project-settings/{slug}", status_code=204)
-async def archive_project(body: Archive, db: DB, item: CurrentProject) -> None:
-    await update_project(db, item, body.model_dump())
+async def archive_project(
+    body: Archive, db: DB, item: CurrentProject, user: User
+) -> None:
+    action = "project.archive" if body.archived else "project.restore"
+    await update_project(db, item, body.model_dump(), user, action)
 
 
 @app.get("/v1/projects")
-async def projects(db: DB) -> list[Project]:
-    enabled = manual_grants()
+async def projects(db: DB, user: User) -> list[Project]:
+    enabled = user.run and manual_grants()
     entries: list[Project] = []
     projection = {"threatModel": {"$ne": [{"$ifNull": ["$threatModel", ""]}, ""]}}
     async for row in await db.projects.aggregate(
@@ -543,7 +671,7 @@ async def projects(db: DB) -> list[Project]:
                         "absent"
                         if not has_threat
                         else "optional"
-                        if sharing_allowed(scope)
+                        if user.admin and sharing_allowed(scope)
                         else "local"
                     ),
                     project_revision=project.revision,
@@ -571,10 +699,13 @@ async def new_run(
     project: Identifier,
     body: FullReview,
     db: DB,
+    user: User,
     response: Response,
     idempotency_key: Annotated[UUID, Header()],
     version: Revision,
 ) -> Scan:
+    if body.threat_destination is not None and not user.admin:
+        raise HTTPException(403, "Only administrators may share private threat models.")
     if not any(grant.partition("@")[0] == project for grant in manual_grants()):
         settings = await project_catalog.find(db, project)
         if not settings or not manual_allowed(
@@ -597,6 +728,7 @@ async def new_run(
             version,
             body.model,
             body.project_revision,
+            user=user,
             confirmed_scope=body.confirmed_scope,
             cwe_version=body.cwe_version,
             cwe_revision=body.cwe_revision,
@@ -914,7 +1046,7 @@ async def mapped_observations(run_id: str, db: Database) -> set[str]:
 
 
 @app.get("/v1/runs/{run_id}/cwe")
-async def run_cwe(run_id: Identifier, db: DB) -> CweCorrections:
+async def run_cwe(run_id: Identifier, db: DB, user: User) -> CweCorrections:
     ids = await mapped_observations(run_id, db)
     keys = {f"{run_id}:{obs}": obs for obs in ids}
     corrections = {
@@ -922,7 +1054,7 @@ async def run_cwe(run_id: Identifier, db: DB) -> CweCorrections:
         async for row in db.cwe_corrections.find({"_id": {"$in": list(keys)}})
     }
     return CweCorrections(
-        editable=cwe_editable() and bool(ids), corrections=corrections
+        editable=user.triage and cwe_editable() and bool(ids), corrections=corrections
     )
 
 
@@ -932,6 +1064,7 @@ async def correct_cwe(
     observation_id: Identifier,
     body: Annotated[ReplaceCwe | ResetCwe, Body(discriminator="action")],
     db: DB,
+    user: User,
 ) -> CweCorrection:
     if observation_id not in await mapped_observations(run_id, db):
         raise HTTPException(404, "Mapped observation not found.")
@@ -952,17 +1085,23 @@ async def correct_cwe(
     key = f"{run_id}:{observation_id}"
     row: Record = {"_id": key, "storageVersion": "1", **correction.model_dump()}
     conflict = "The correction changed. Reload before continuing."
-    if body.revision == 0:
-        try:
-            await db.cwe_corrections.insert_one(row)
-        except DuplicateKeyError:
-            raise HTTPException(409, conflict) from None
-    else:
+
+    async def save(session: AsyncClientSession) -> None:
+        if body.revision == 0:
+            try:
+                await db.cwe_corrections.insert_one(row, session=session)
+            except DuplicateKeyError:
+                raise HTTPException(409, conflict) from None
+            return
         result = await db.cwe_corrections.replace_one(
-            {"_id": key, "storageVersion": "1", "revision": body.revision}, row
+            {"_id": key, "storageVersion": "1", "revision": body.revision},
+            row,
+            session=session,
         )
         if not result.matched_count:
             raise HTTPException(409, conflict)
+
+    await audit.commit(db, user, f"cwe.{body.action}", key, save)
     return correction
 
 
@@ -1012,10 +1151,10 @@ async def raw_call(scan: DebugScan, slot: int, part: Part, db: DB) -> Capture:
     return Capture.model_validate(_payload(record))
 
 
-@app.get("/v1/runs/{run_id}")
+@app.get("/v1/runs/{run_id}", response_model=Review)
 async def review(
-    run_id: Identifier, db: DB, project: Identifier | None = None
-) -> Review:
+    run_id: Identifier, db: DB, user: User, project: Identifier | None = None
+) -> Review | Response:
     ref = ScanRef(run_id=run_id)
     scan = await visible_scan(ref, db, project)
     report = None
@@ -1047,7 +1186,7 @@ async def review(
                 raise ValueError("Project plan differs from the accepted request")
             scope = ProjectScope(name=plan.name, repositories=plan.repositories)
         context = threat_context(plan, details)
-    return Review(
+    result = Review(
         scan=scan,
         project_scope=scope,
         threat_context=context,
@@ -1055,6 +1194,14 @@ async def review(
         report=report,
         execution=details,
         usage=summarize(details) if details else None,
+    )
+    if user.admin or not details:
+        return result
+    # As in the picker, keep worker credential configuration out of reader views.
+    hidden = {"target": {"token_env"}, "cwe_model": {"target": {"token_env"}}}
+    return Response(
+        result.model_dump_json(exclude={"execution": {"job": {"plan": hidden}}}),
+        media_type="application/json",
     )
 
 

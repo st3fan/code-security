@@ -1,7 +1,7 @@
 """Provider configuration. Only the worker resolves credentials."""
 
 from pathlib import Path
-from typing import Literal, Self
+from typing import TYPE_CHECKING, Literal, Self
 from uuid import uuid4
 
 from pydantic import Field, HttpUrl, TypeAdapter, field_validator, model_validator
@@ -9,6 +9,7 @@ from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.collation import Collation
 from pymongo.errors import DuplicateKeyError
 
+from codesec import audit
 from codesec.domain import (
     TRUSTED_TARGETS,
     HostedModel,
@@ -19,6 +20,9 @@ from codesec.domain import (
 )
 from codesec.pricing import rate_label
 from codesec.storage import _VERSION, Database, Record, _payload
+
+if TYPE_CHECKING:
+    from codesec.access import Actor
 
 DEFAULTS = Path(__file__).with_name("models.json")
 
@@ -140,7 +144,9 @@ async def cwe_preference(
     return CwePreference.model_validate(_payload(row))
 
 
-async def save_cwe(db: Database, settings: CweSettings, revision: str) -> CwePreference:
+async def save_cwe(
+    db: Database, settings: CweSettings, revision: str, *, user: Actor | None = None
+) -> CwePreference:
     preference = CwePreference(revision=uuid4().hex, choice=settings.choice)
 
     async def save(session: AsyncClientSession) -> None:
@@ -159,6 +165,10 @@ async def save_cwe(db: Database, settings: CweSettings, revision: str) -> CwePre
             upsert=True,
             session=session,
         )
+        if user:
+            await audit.record(
+                db, session, user, "classifier.edit", preference.revision
+            )
 
     async with db.client.start_session() as session:
         try:

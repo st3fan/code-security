@@ -4,14 +4,14 @@ import os
 import re
 from datetime import UTC, datetime
 from hashlib import sha256
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from uuid import UUID, uuid4
 
 from bson import ObjectId
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.errors import DuplicateKeyError
 
-from codesec import catalog, cwe_catalog, project_catalog
+from codesec import audit, catalog, cwe_catalog, project_catalog
 from codesec.discovery import discover
 from codesec.domain import ModelSelection, Scan, ScanRef, supported_model
 from codesec.project_catalog import ProjectRepository
@@ -20,6 +20,9 @@ from codesec.projects import CATALOG, CweModel, Job, ProjectJob, ProviderFailure
 from codesec.reading import AGENT_ENGINE
 from codesec.stages import FIXED_ENGINE
 from codesec.storage import Database, Record, _scan_record
+
+if TYPE_CHECKING:
+    from codesec.access import Actor
 
 type ManualEngine = Literal["fixed-v4", "conversation-v4"]
 ENGINES = {engine.pin.id: engine.route for engine in (FIXED_ENGINE, AGENT_ENGINE)}
@@ -187,6 +190,7 @@ async def enqueue(
     model: str,
     project_revision: int,
     *,
+    user: Actor | None = None,
     confirmed_scope: str | None = None,
     cwe_version: str | None = None,
     cwe_revision: str | None = None,
@@ -399,6 +403,8 @@ async def enqueue(
             },
             session=session,
         )
+        if user:
+            await audit.record(db, session, user, "review.request", ref.run_id)
         return ref
 
     async with db.client.start_session() as session:
