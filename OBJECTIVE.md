@@ -22,7 +22,9 @@ Judge success by whether the review helps people make well-supported decisions a
 
 ## Scope and non-goals
 
-Start with public GitHub projects, a minimal Review Engine and a local interface that is read-only by default. During development, an operator can opt into local project configuration and separately enable one-off reviews for selected projects. Changing a project must preserve its review history. The MVP excludes accounts, authentication and triage tools.
+Start with public GitHub projects, a minimal Review Engine and a local interface that is read-only by default. Changing a project must preserve its review history.
+
+Let a team share one installation. Readers can inspect every report, maintainers can correct classifications without rewriting evidence, and administrators can manage settings. Grant permission to start reviews and incur costs separately. Require sign-in outside explicit local development. Leave user management to the identity provider.
 
 Reviews assess existing controls without running project code or testing live systems. They do not certify security, accept risk or change the project on a maintainer’s behalf.
 

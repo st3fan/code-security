@@ -18,9 +18,13 @@ Use `object` and narrow unknown values before use. Avoid `Any`, untyped dictiona
 
 Run Code Security from a Git checkout. Store current project settings in MongoDB and keep schedule definitions in Python. Start MongoDB and Temporal with [Docker Compose](docs/guide.md#local-development). Run the Python worker separately from the API so reviews can continue when the UI is offline.
 
-Serve a read-only UI by default with FastAPI, Uvicorn and plain HTML, CSS and JavaScript. Bind to loopback only. Show projects, run history, progress, coverage gaps and observations with their evidence. Open each review at its executive summary. Link the recommendations, supporting chapters and checks even when the review has no findings. The MVP has no accounts, authentication or triage actions.
+Serve a read-only UI by default with FastAPI, Uvicorn and plain HTML, CSS and JavaScript. Bind to loopback only. Show projects, run history, progress, coverage gaps and observations with their evidence. Open each review at its executive summary. Link the recommendations, supporting chapters and checks even when the review has no findings.
 
-Require independent, explicit opt-in for each same-origin development action: editing local project settings, editing the model catalog and requesting one full review of an enabled project. DEBUG grants none of these permissions. Confirm remote processing and charges before submission. Resolve the latest default-branch commit at confirmation, then freeze the plan, including the provider, endpoint, protocol and exact model ID.
+Require OpenID Connect outside explicit local development, starting with Pocket ID. Missing or invalid configuration locks every endpoint with a standalone 503 warning. Use a confidential authorization code client with PKCE and bounded server-side sessions. Keep secrets and tokens out of the browser and logs. Identify users by issuer and subject. Recheck groups before using permissions that are 15 minutes old. Deny access if the check fails.
+
+Enforce installation-wide view, triage and admin roles in FastAPI. Starting a review requires a base role and separate run permission, even for admins. Development grants all permissions without login. Attribute changes to the actor separately from immutable reports.
+
+In both modes require independent, explicit opt-in for each same-origin action: editing local project settings, editing the model catalog, correcting CWE classifications and requesting one full review of an enabled project. DEBUG grants none of these permissions. Confirm remote processing and charges before submission. Resolve the latest default-branch commit at confirmation, then freeze the plan, including the provider, endpoint, protocol and exact model ID.
 
 Seed an empty project catalog from [projects.json](backend/codesec/projects.json). Use a native BSON ObjectId for ownership and a permanent unique slug for links and operator permissions. Keep threat models local by default. Project edits cannot authorize new source, start a run or move earlier reviews.
 
