@@ -219,8 +219,8 @@
   const [provider, model] = document.querySelectorAll('#run-picker select');
   const queue = find('#queue-run');
   check(provider.value === openai.id && model.value === 'gpt-6.2-sol' && !queue.disabled, 'preferred pair');
-  check(find('#run-engine :checked').value === 'fixed-v4' && find('#run-provider').textContent.includes('does not cap API spending'),
-    'fixed engine by default and unknown pricing is not free');
+  check(find('#run-engine :checked').value === 'conversation-v4-v2' && find('#run-provider').textContent.includes('does not cap API spending'),
+    'Conversational V2 by default and unknown pricing is not free');
   const v2 = find('[value="conversation-v4-v2"] + span small').textContent;
   check(['every line', 'nonblank primary text', 'in batches', 'Context is optional', 'doesn’t cap model calls',
     'take longer and cost more'].every(part => v2.includes(part)), 'V2 discloses primary delivery and paid call risk');
@@ -273,9 +273,9 @@
   change(otherModel, 'constructor');
   queue.click();
   await turn();
-  const fixed = writes.at(-1);
-  check(!('threatDestination' in JSON.parse(fixed.body)), 'never carry consent into another run');
-  check(JSON.parse(fixed.body).engine === 'fixed-v4', 'independent engine default');
+  const defaultRun = writes.at(-1);
+  check(!('threatDestination' in JSON.parse(defaultRun.body)), 'never carry consent into another run');
+  check(JSON.parse(defaultRun.body).engine === 'conversation-v4-v2', 'a new run resets the V1 override to V2');
   find('#cancel-run').click();
 
   editable = true;
@@ -286,7 +286,7 @@
   const id = find('form input');
   id.value = 'gpt-6.2-sol';
   find('form').requestSubmit();
-  check(find('form').textContent.includes('already') && writes.at(-1) === fixed, 'duplicate rejected');
+  check(find('form').textContent.includes('already') && writes.at(-1) === defaultRun, 'duplicate rejected');
   id.value = 'New-ID';
   find('form').requestSubmit();
   await turn();
@@ -380,7 +380,7 @@
   await turn();
   const [overrideProvider, overrideModel] = document.querySelectorAll('#run-picker select');
   check(overrideProvider.value === dynamic.id, 'history reopens the saved default');
-  find('[value="conversation-v4-v2"]').click();
+  find('[value="fixed-v4"]').click();
   change(overrideProvider, openai.id);
   change(overrideModel, 'gpt_6.2_sol');
   discover(response({ models: [{ id: exact }] }));
@@ -388,7 +388,7 @@
   queue.click();
   await turn();
   const override = JSON.parse(writes.at(-1).body);
-  check(override.engine === 'conversation-v4-v2' && override.model === 'gpt_6.2_sol' && reviewPreference.choice.model === exact,
+  check(override.engine === 'fixed-v4' && override.model === 'gpt_6.2_sol' && reviewPreference.choice.model === exact,
     'model changes and late discovery preserve the chosen engine and the model default');
   find('#cancel-run').click();
   await turn();

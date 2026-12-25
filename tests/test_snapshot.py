@@ -22,6 +22,7 @@ from codesec.snapshot import (
     public_branch,
     snapshot,
 )
+from codesec.stages import FIXED_ENGINE
 from examples.inventory import regular
 
 pytestmark = pytest.mark.asyncio
@@ -446,7 +447,7 @@ async def test_aggregate_size_exceeds_one_batch(
     assert second.files == (notes, lock) and reads == ["notes", "uv.lock", "uv.lock"]
     assert [f.disposition for f in inventory(second).files] == ["eligible", "eligible"]
     with pytest.raises(ValueError, match="first snapshot batch"):
-        whole_repository_plan(second, "development")
+        whole_repository_plan(second, "development", engine=FIXED_ENGINE.route)
     reads.clear()
     # The classification probe counts against its batch, not retained bytes.
     monkeypatch.setattr(

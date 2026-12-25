@@ -28,7 +28,7 @@
     <fieldset id="run-engine">
       <legend>Review engine</legend>
       <label>
-        <input type="radio" name="engine" value="fixed-v4" checked>
+        <input type="radio" name="engine" value="fixed-v4">
         <span>Fixed V4<small>Reviews the same set of files in all five stages.</small></span>
       </label>
       <label>
@@ -36,7 +36,7 @@
         <span>Conversational V1<small>Chooses what to read in up to 16 turns and passes all excerpts to assessment.</small></span>
       </label>
       <label>
-        <input type="radio" name="engine" value="conversation-v4-v2">
+        <input type="radio" name="engine" value="conversation-v4-v2" checked>
         <span>Conversational V2<small>Sends every line of each eligible, nonblank primary text file in batches. Context is optional. V2 doesn’t cap model calls, so scans may take longer and cost more with paid models.</small></span>
       </label>
     </fieldset>
