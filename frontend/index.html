@@ -33,11 +33,15 @@
       </label>
       <label>
         <input type="radio" name="engine" value="conversation-v4">
-        <span>Conversational<small>Chooses what to search and read before the review. Extra model calls may cost more.</small></span>
+        <span>Conversational V1<small>Chooses what to read in up to 16 turns and passes all excerpts to assessment.</small></span>
+      </label>
+      <label>
+        <input type="radio" name="engine" value="conversation-v4-v2">
+        <span>Conversational V2<small>Samples every readable primary repository, rechecks its notes and can recall evidence during assessment.</small></span>
       </label>
     </fieldset>
     <div id="run-threat" hidden></div>
-    <p id="run-notice" class="notice"><span>This sends repository names, commits, file names and selected source, including context, to <span id="run-provider"></span>. <strong>API charges have no spending cap.</strong></span></p>
+    <p id="run-notice" class="notice"><span>This sends repository names, commits, file names and selected source, including context, to <span id="run-provider"></span></span></p>
     <section id="run-cwe" hidden></section>
     <p id="run-status" role="status" hidden></p>
     <div class="row">

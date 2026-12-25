@@ -38,7 +38,7 @@
     flavour: 'openai', tokenEnv: 'TEST_TOKEN', source: 'static', problem: null, unavailable: {},
     models: [{ id: 'gpt-6.2-sol' }, { id: 'gpt_6.2_sol' }],
   };
-  const dynamic = { ...openai, id: 'two', name: 'Local', source: 'dynamic', models: [] };
+  const dynamic = { ...openai, id: 'two', name: 'Local', source: 'dynamic', models: [], noApiCharge: true };
   const restricted = { ...openai, id: 'three', name: 'Kimi', unavailable: { 'kimi-k3.2-flash': 'Special access' },
     models: [{ id: 'constructor' }, { id: 'kimi-k3.2-flash' }] };
   let providers = [openai, dynamic, restricted, { ...dynamic, id: 'four', name: 'Other', problem: 'Unsupported' }];
@@ -89,14 +89,14 @@
       return response({ ...project, threatModel: '**Local** ![Image](https://example.invalid/test.png)' });
     }
     if (url === '/v1/projects/p/runs' && !options.method) return response(runs);
-    if (url === '/v1/runs/old?project=p') return response({ scan: runs[0], report: null, execution: {
+    if (url === '/v1/runs/old?project=p') return response({ scan: runs[0], engine: runs[0].engine, report: null, execution: {
       job: { plan: { budget: 'development' } }, ...failureDetails,
     } });
     for (const runId of ['saved', 'empty', 'critical', 'zero']) {
       if (url === `/v1/runs/${runId}?project=p`) {
         const scan = structuredClone({ ...runs[0], runId, state: 'complete' });
         if (runId === 'critical' || runId === 'zero') scan.request.config.severityScale = 'five-level';
-        return response({ scan, report: report(runId) });
+        return response({ scan, engine: 'conversation-v4-v2', report: report(runId) });
       }
     }
     if (url === '/v1/providers' && options.method === 'GET') return response({ editable, discoveryEnabled, providers, reviewPreference });
@@ -218,6 +218,8 @@
   const [provider, model] = document.querySelectorAll('#run-picker select');
   const queue = find('#queue-run');
   check(provider.value === openai.id && model.value === 'gpt-6.2-sol' && !queue.disabled, 'preferred pair');
+  check(find('#run-engine :checked').value === 'fixed-v4' && find('#run-provider').textContent.includes('does not cap API spending'),
+    'fixed engine by default and unknown pricing is not free');
   check(model.options[1].text !== model.options[2].text && provider.options[4].disabled, 'collisions and unsupported providers');
   const consent = find('#run-threat input');
   check(!consent.checked && find('#run-threat').textContent.includes(openai.endpoint), 'explicit disclosure, off by default');
@@ -242,7 +244,9 @@
   await turn();
   check(!model.value && queue.disabled && !model.textContent.includes('old') && model.options[2].disabled, 'refresh replaces stale choices');
   change(model, exact);
-  check(find('#run-provider').textContent.includes(exact), 'confirmation');
+  const disclosure = find('#run-notice').textContent;
+  check(disclosure.includes(exact) && disclosure.includes(dynamic.endpoint) && disclosure.includes('No API charge') && !disclosure.includes('spending'),
+    'free discovery still discloses the source destination');
   find('[value="conversation-v4"]').click();
   consent.click();
   queue.click();
@@ -372,14 +376,16 @@
   await turn();
   const [overrideProvider, overrideModel] = document.querySelectorAll('#run-picker select');
   check(overrideProvider.value === dynamic.id, 'history reopens the saved default');
+  find('[value="conversation-v4-v2"]').click();
   change(overrideProvider, openai.id);
   change(overrideModel, 'gpt_6.2_sol');
   discover(response({ models: [{ id: exact }] }));
   await turn();
   queue.click();
   await turn();
-  check(JSON.parse(writes.at(-1).body).model === 'gpt_6.2_sol' && reviewPreference.choice.model === exact,
-    'late discovery cannot replace the override or change the default');
+  const override = JSON.parse(writes.at(-1).body);
+  check(override.engine === 'conversation-v4-v2' && override.model === 'gpt_6.2_sol' && reviewPreference.choice.model === exact,
+    'model changes and late discovery preserve the chosen engine and the model default');
   find('#cancel-run').click();
   await turn();
   providers = [openai, { ...dynamic, revision: 'changed' }];
@@ -398,13 +404,17 @@
   providers = [];
 
   debug = true;
-  runs.push({ runId: 'old', requestedAt: '2026-01-01T00:00:00Z', state: 'running', documents: [], request: { repository: { name: 'a/previous', commit: 'abc' },
+  runs.push({ runId: 'old', engine: 'conversation-v4', requestedAt: '2026-01-01T00:00:00Z', state: 'running', documents: [], request: { repository: { name: 'a/previous', commit: 'abc' },
     config: { scope: 'full', provider: 'removed', model: exact } } });
+  runs.push({ ...runs[0], runId: 'saved', state: 'complete', engine: 'conversation-v4-v2' });
   await navigate('/projects/p/runs');
   check(!find('#debug-mode').hidden && find('#debug-mode svg.debug'), 'debug badge in history');
   check(find('.run').pathname === '/projects/p/runs/old' && find('.run').textContent.includes(`removed · ${exact}`), 'pinned history');
+  check(find('.run').textContent.includes('Conversational V1') && find('.run[href$="/saved"]').textContent.includes('Conversational V2'),
+    'history distinguishes the original and new engines without the catalog');
   find('#active-run').click();
   await turn();
+  check(find('.meta').textContent.includes('Conversational V1'), 'active progress shows the original engine');
   check(path === '/projects/p/runs/old/progress' && find('.meta').textContent.includes(`removed · ${exact}`) &&
     !gear.hidden && !find('nav a[href^="/configuration/"]'), 'unpublished progress');
   check(!find('nav b, nav .severities'), 'no counts before publication');
@@ -446,6 +456,7 @@
   const counts = () => [...document.querySelectorAll('nav b')].map(b => b.textContent).join(',');
   const titles = () => [...document.querySelectorAll('main summary .inline')].map(s => s.textContent).join(',');
   await navigate(base);
+  check(find('.meta').textContent.includes('Conversational V2'), 'reopened report shows the selected version');
   check([...document.querySelectorAll('.action h3 .inline')].map(s => s.textContent).join(',') === 'Item 3,Item 2,Item 1' &&
     find('main a[href$="/observations"]') && find('a[download]').pathname === '/v1/runs/saved', 'summary keeps the first three actions and export');
   await navigate(`${base}/recommendations`);
