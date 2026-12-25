@@ -87,7 +87,16 @@ class _StageModel(OpenAIChatModel):
 class ChatCall(ProviderCall):
     protocol = "chat-strict"
     path = "/chat/completions"
-    read_timeout = 300
+
+    @property
+    def read_timeout(self) -> float:
+        # K3.1-Pro can spend more than five minutes on a non-streamed assessment.
+        if (
+            self.selection.provider == "kimi"
+            and self.selection.model == "kimi-k3.1-pro"
+        ):
+            return 900
+        return 300
 
     def configure[T: ScanValue](
         self, http: httpx2.AsyncClient, key: str, ids: list[str], output: type[T]
