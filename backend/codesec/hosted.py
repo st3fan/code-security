@@ -8,7 +8,8 @@ from functools import partial
 import httpx2
 from pydantic import ValidationError
 
-from codesec import cwe, cwe_catalog, project_catalog
+from codesec import assessment_v2, cwe, cwe_catalog, project_catalog
+from codesec import conversation_v2 as v2
 from codesec.citations import ReadContext
 from codesec.debug import save_captures
 from codesec.domain import ScanRef, ScanValue
@@ -30,6 +31,7 @@ from codesec.projects import (
     ProviderFailure,
     Stage,
     execution,
+    reading_policy,
     whole_repository_plan,
 )
 from codesec.publication import (
@@ -39,7 +41,8 @@ from codesec.publication import (
     save_assessment,
 )
 from codesec.reader import DEFAULT_LIMITS, Limits, ReadLog, Scope, SourceReader
-from codesec.reading import AGENT_ENGINE, ProjectMove, Session, read_turn
+from codesec.reader_v2 import Reader
+from codesec.reading import AGENT_ENGINE, ProjectMove, Session, View, read_turn
 from codesec.report import Register
 from codesec.review import (
     Assessment,
@@ -127,17 +130,21 @@ def _correction(
     # A reservation after a rejection counts even if its worker disappeared.
     prior = [a for a in attempts if a.stage == stage]
     rejected = [a.rejection for a in prior if a.rejection is not None]
-    if stage == "read":
+    if stage == "read" or (stage == "assess" and plan.policy):
         if (
-            len(prior) != len(attempts)
+            (stage == "read" and len(prior) != len(attempts))
             or len(prior) - len(rejected) != turns
             or any(a.usage is None for a in prior)
         ):
-            raise ProviderFailure("Reading attempt has no checkpoint")
+            raise ProviderFailure(
+                "Reading attempt has no checkpoint"
+                if stage == "read"
+                else "Assessment attempt has no checkpoint"
+            )
         if not prior or prior[-1].rejection is None:
             return None
     if not rejected:
-        if prior and budget == "development":
+        if prior and (budget == "development" or plan.policy):
             raise ProviderFailure(f"{stage}: Previous attempt has no checkpoint.")
         return None
     rule = rejected[-1]
@@ -161,7 +168,11 @@ class HostedSteps:
         *,
         github: httpx2.AsyncBaseTransport | None = None,
         provider: httpx2.AsyncBaseTransport | None = None,
-        engines: tuple[ReviewEngine, ...] = (FIXED_ENGINE, AGENT_ENGINE),
+        engines: tuple[ReviewEngine, ...] = (
+            FIXED_ENGINE,
+            AGENT_ENGINE,
+            assessment_v2.ENGINE,
+        ),
     ) -> None:
         if (github is None) != (provider is None):
             raise ValueError("Simulate both GitHub and the provider or neither")
@@ -206,6 +217,8 @@ class HostedSteps:
         engine = self.engines.get(route.pin)
         if engine is None or engine.route != route:
             raise ProviderFailure("Review requires its original engine build and route")
+        if plan.policy != reading_policy(route, plan.selection, plan.budget):
+            raise ProviderFailure("Review requires its original reading policy")
         index = route.stages.index(stage)
         simulated = self.provider is not None
         runs = self.db.hosted_runs
@@ -264,22 +277,60 @@ class HostedSteps:
                 raise TimeoutError
             async with asyncio.timeout(remaining):
                 session = None
-                if saved_session is not None:
+                reader = None
+                if plan.policy:
+                    reader = Reader(
+                        await self._read(ref, job, None), plan.request, plan.policy
+                    )
+                    if saved_session is not None:
+                        await assessment_v2.restore(
+                            reader, v2.Session.model_validate(saved_session)
+                        )
+                    # Replaying the decisions must reproduce the exact acknowledged
+                    # slots. Neither an outstanding reservation nor a rejection is a turn.
+                    saved = reader.session
+                    for name, records in (
+                        ("read", saved.history),
+                        ("assess", saved.assessment),
+                    ):
+                        prior = [a for a in current.attempts if a.stage == name]
+                        accepted = [
+                            i for i, a in enumerate(prior, 1) if not a.rejection
+                        ]
+                        if any(a.usage is None for a in prior) or accepted != [
+                            t.call for t in records
+                        ]:
+                            raise ProviderFailure(
+                                f"{name}: Attempt has no matching V2 checkpoint"
+                            )
+                    assessed = bool(
+                        saved.assessment and saved.assessment[-1].recall is None
+                    )
+                    if saved.finished != (current.completed >= 1) or assessed != (
+                        current.completed >= 2
+                    ):
+                        raise ValueError("V2 phase differs from completed stages")
+                elif saved_session is not None:
                     session = (
                         ProjectSession if isinstance(job, ProjectJob) else Session
                     ).model_validate(saved_session)
                 if (
-                    stage != "read"
+                    reader is None
+                    and stage != "read"
                     and "read" in plan.stages
                     and not (session and session.finished)
                 ):
                     raise ValueError("Missing final reading checkpoint")
                 if current.completed == index:
                     checkpoint, context = await self._advance(
-                        ref, current, stage, checkpoint, engine, session
+                        ref, current, stage, checkpoint, engine, session, reader
                     )
                 else:
-                    context = await self._read(ref, job, session)
+                    context = (
+                        reader.context
+                        if reader
+                        else await self._read(ref, job, session)
+                    )
                 # Repeat an interrupted write from its checkpoint without another call.
                 if stage == "assess":
                     await save_assessment(
@@ -299,7 +350,7 @@ class HostedSteps:
                             proposal.consolidated, plan.cwe_version, mappings
                         ),
                     )
-        except ProviderFailure as exc:
+        except (ProviderFailure, v2.LimitReached) as exc:
             problem = str(exc)
         except TimeoutError:
             problem = (
@@ -366,6 +417,7 @@ class HostedSteps:
         previous: object,
         engine: ReviewEngine,
         session: Session | ProjectSession | None,
+        reader: Reader | None,
     ) -> tuple[ScanValue, ReadContext | ProjectContext]:
         job = current.job
         plan = job.plan
@@ -378,9 +430,16 @@ class HostedSteps:
         while True:
             slot = len(attempts)
             turns = len(session.history) if session else 0
+            if reader:
+                turns = len(
+                    reader.session.history
+                    if stage == "read"
+                    else reader.session.assessment
+                )
             correction = _correction(stage, attempts, plan, turns)
-            read_limit = plan.reading_turns
-            if stage == "read":
+            read_limit = None
+            if stage == "read" and reader is None:
+                read_limit = plan.reading_turns
                 if plan.budget != "development":
                     read_limit -= slot - turns
                 if turns >= read_limit:
@@ -389,9 +448,11 @@ class HostedSteps:
                     )
             elif plan.budget != "development" and slot >= plan.budget.requests:
                 raise ProviderFailure("Request budget exhausted")
-            if context is None or correction:
+            if reader:
+                context = reader.context
+            elif context is None or correction:
                 context = await self._read(ref, job, session)
-            if stage == "read" and session is None:
+            if stage == "read" and session is None and reader is None:
                 if isinstance(context, ProjectContext):
                     if not isinstance(context.session, ProjectSession):
                         raise TypeError("Expected a fresh project checkpoint")
@@ -405,15 +466,17 @@ class HostedSteps:
                 context, stage, previous, attempts, assumptions
             )
             purpose: AttemptStage = "assumptions" if private else stage
+            calls = sum(a.stage == stage for a in attempts)
             model = HostedCall(
                 job,
-                context,
+                reader or context,
                 self.provider,
                 approved=partial(self._approved, ref, job),
                 correction=correction,
                 read_limit=read_limit,
                 session=session,
                 assumptions=assumptions,
+                calls=calls,
             )
             # Claim this exact slot before I/O, including on Activity redelivery.
             reserved = await runs.update_one(
@@ -432,8 +495,21 @@ class HostedSteps:
                         raise ProviderFailure(
                             "The private assessment returned invalid references. No assumptions were saved."
                         ) from None
+                elif reader and stage == "read":
+                    move = await engine.advance("read", model.view, model.infer)
+                    assert isinstance(move, v2.Move)
+                    result = await reader.answer(move, calls)
+                elif reader and model.round:
+                    proposal = await engine.advance("assess", model.round, model.infer)
+                    recall = (
+                        proposal.evidence_id
+                        if isinstance(proposal, v2.Recall)
+                        else None
+                    )
+                    assessment_v2.record_delivery(reader, model.round, calls, recall)
+                    result = proposal
                 elif stage == "read":
-                    assert session is not None and model.view is not None
+                    assert session is not None and isinstance(model.view, View)
                     if isinstance(context, ProjectContext):
                         move = await engine.advance("read", model.view, model.infer)
                         if not isinstance(move, ProjectMove):
@@ -468,13 +544,18 @@ class HostedSteps:
                 changes: dict[str, object] = {f"attempts.{slot}": attempt.model_dump()}
                 if isinstance(result, Assumptions):
                     changes.update(assumptions=result.model_dump())
-                elif isinstance(result, Session | ProjectSession):
+                elif isinstance(result, Session | ProjectSession | v2.Session):
                     changes.update(
                         completed=index + int(result.finished),
                         session=result.model_dump(),
                     )
+                elif isinstance(result, v2.Recall):
+                    assert reader is not None
+                    changes.update(session=reader.session.model_dump())
                 elif result is not None:
                     changes.update(completed=index + 1, checkpoint=result.model_dump())
+                    if reader and isinstance(result, Assessment):
+                        changes.update(session=reader.session.model_dump())
                     if isinstance(result, Consolidated) and assumptions:
                         changes["assumptions"] = assumptions.canonical(
                             result.aliases
@@ -496,6 +577,9 @@ class HostedSteps:
                 if isinstance(result, Session):
                     assert isinstance(context, ReadContext)
                     context = replace(context, log=result.log)
+            elif reader and isinstance(result, v2.Session | v2.Recall):
+                if isinstance(result, v2.Session) and result.finished:
+                    return result, reader.context
             elif result is not None:
                 return result, context
             attempts += (attempt,)

@@ -55,6 +55,8 @@ _KIMI = {
 
 def rate_label(selection: ModelSelection) -> str:
     """Indicative uncached prices, using the same tables as attempt estimates."""
+    if selection.provider == "homelab":
+        return "No API charge"
     if selection == OPENAI_SOL:
         ordinary, output = _SHORT.ordinary, _SHORT.output
         qualifier = " (default short context)"
@@ -266,6 +268,14 @@ def chat_usage(raw: Mapping[str, object], selection: ModelSelection | None) -> U
                 rate_revision="2026-12-23",
                 basis=f"{selection.model}-5m",
             )
+    # The trusted Homelab destination has no API fee for any model. This is
+    # independent of optional token breakdowns, not a claim of zero compute cost.
+    if selection and selection.provider == "homelab":
+        estimate = Estimate(
+            nanodollars=0,
+            rate_revision="2026-12-25",
+            basis="homelab-no-api-charge",
+        )
     return totals.model_copy(
         update={
             "cached_tokens": cached,

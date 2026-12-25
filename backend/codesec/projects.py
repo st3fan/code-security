@@ -5,6 +5,7 @@ from typing import ClassVar, Literal, Self
 
 from pydantic import BaseModel, Field, NonNegativeInt, PositiveInt, model_validator
 
+from codesec.conversation_v2 import ROUTE, Policy, policy_for
 from codesec.domain import (
     CURRENT_SEVERITY_SCALE,
     DEEPSEEK_FLASH,
@@ -110,6 +111,21 @@ class Budget(ScanValue):
 type ReviewBudget = Budget | Literal["development"]
 
 
+def reading_policy(
+    engine: EngineRoute | None, selection: ModelSelection, budget: ReviewBudget
+) -> Policy | None:
+    if engine != ROUTE:
+        return None
+    config = ScanConfig(
+        scope="full", provider=selection.provider, model=selection.model
+    )
+    if budget == "development":
+        return policy_for(config)
+    return policy_for(
+        config, requests=budget.requests, input_tokens=budget.input_tokens
+    )
+
+
 class ProviderFailure(Exception):
     pass
 
@@ -151,6 +167,7 @@ class HostedPlan(ScanValue):
     cwe_model: CweModel | None = Field(default=None, exclude_if=lambda v: v is None)
     # Missing only on the original five-stage wire format.
     engine: EngineRoute | None = Field(default=None, exclude_if=lambda v: v is None)
+    policy: Policy | None = Field(default=None, exclude_if=lambda v: v is None)
     provider: HostedProvider
     model: HostedModel
     # Catalog plans freeze the trusted destination. Older CLI plans use local settings.
@@ -214,7 +231,12 @@ class HostedPlan(ScanValue):
                 raise ValueError("Approved excerpt outside the file rules")
         if "read" in self.stages and self.whole_repository_digest is None:
             raise ValueError("Interactive reading requires a whole-repository approval")
-        if "read" in self.stages and self.reading_turns < 2:
+        if self.engine == ROUTE and self.budget != "development":
+            if self.budget.requests < len(self.stages) + 2:
+                raise ValueError(
+                    "Reserve a read, reconsideration and finish before assessment"
+                )
+        elif "read" in self.stages and self.reading_turns < 2:
             raise ValueError("Reserve at least one read and a finish before assessment")
         if self.target is not None:
             if self.target != TRUSTED_TARGETS[
@@ -271,6 +293,7 @@ def whole_repository_plan(
         cwe_version=cwe_version,
         cwe_model=cwe_model,
         engine=engine,
+        policy=reading_policy(engine, selection, budget),
         provider=selection.provider,
         model=selection.model,
         protocol=selection.protocol,
@@ -300,6 +323,7 @@ class CombinedPlan(ScanValue):
     cwe_model: CweModel | None = Field(default=None, exclude_if=lambda v: v is None)
     request: ProjectRequest
     engine: EngineRoute
+    policy: Policy | None = Field(default=None, exclude_if=lambda v: v is None)
     selection: ModelSelection
     target: ProviderTarget
     budget: ClassVar[Literal["development"]] = "development"
