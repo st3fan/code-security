@@ -67,6 +67,20 @@ from codesec.storage import (
 )
 
 
+def _check_policy(approved: v2.Policy | None, expected: v2.Policy | None) -> None:
+    if approved == expected:
+        return
+    # The first build 2 approvals pinned the batch size as a hard context cap.
+    # Accept those exact plans without upgrading them on replay.
+    if (
+        expected
+        and expected.expand_required
+        and approved == expected.model_copy(update={"expand_required": False})
+    ):
+        return
+    raise ProviderFailure("Review requires its original reading policy")
+
+
 async def read_approved(
     ref: ScanRef,
     plan: HostedPlan,
@@ -85,19 +99,18 @@ async def read_approved(
     scope = Scope(scan=ref, reader="assessment", pin=plan.pin)
     limits = DEFAULT_LIMITS
     if plan.whole_repository_digest is not None:
-        if (
-            whole_repository_plan(
-                tree,
-                plan.budget,
-                engine=plan.engine,
-                selection=plan.selection,
-                target=plan.target,
-                severity_scale=plan.severity_scale,
-                cwe_version=plan.cwe_version,
-                cwe_model=plan.cwe_model,
-            )
-            != plan
-        ):
+        expected = whole_repository_plan(
+            tree,
+            plan.budget,
+            engine=plan.engine,
+            selection=plan.selection,
+            target=plan.target,
+            severity_scale=plan.severity_scale,
+            cwe_version=plan.cwe_version,
+            cwe_model=plan.cwe_model,
+        )
+        _check_policy(plan.policy, expected.policy)
+        if expected.model_copy(update={"policy": plan.policy}) != plan:
             raise ProviderFailure("Whole-repository manifest differs from approval")
         if "read" in plan.stages:
             log = session.log if session else ReadLog(scope=scope, spans=())
@@ -238,8 +251,7 @@ class HostedSteps:
         engine = self.engines.get(route.pin)
         if engine is None or engine.route != route:
             raise ProviderFailure("Review requires its original engine build and route")
-        if plan.policy != reading_policy(route, plan.selection, plan.budget):
-            raise ProviderFailure("Review requires its original reading policy")
+        _check_policy(plan.policy, reading_policy(route, plan.selection, plan.budget))
         index = route.stages.index(stage)
         simulated = self.provider is not None
         runs = self.db.hosted_runs

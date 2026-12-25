@@ -21,10 +21,16 @@ type Brief = Annotated[str, Field(pattern=r"\S", max_length=512)]
 
 
 class Policy(ScanValue):
-    # Limits are for data after allowing for instructions, schema and output.
     profile: Literal["standard-1", "homelab-1", "full-1"]
+    # Target for reading batches and optional context, excluding instructions,
+    # schema and output. Older approvals used it as a hard limit on every stage.
     input_bytes: PositiveInt
     ceiling: PositiveInt | None
+    expand_required: bool = Field(default=False, exclude_if=lambda v: not v)
+
+    @property
+    def full(self) -> bool:
+        return self.profile == "full-1"
 
 
 def policy_for(
@@ -52,6 +58,7 @@ def policy_for(
         profile="full-1" if route == ROUTE else "homelab-1" if local else "standard-1",
         input_bytes=size,
         ceiling=ceiling,
+        expand_required=route == ROUTE and requests is None and input_tokens is None,
     )
 
 

@@ -34,6 +34,7 @@ from codesec.review import (
     ObservationDraft,
     RejectedOutput,
     ReportDraft,
+    assemble_assessment,
     project_scope,
 )
 from codesec.review_contract import Infer, Stage
@@ -256,17 +257,33 @@ async def test_full_pass_can_span_downloads_and_keep_long_lines_intact() -> None
         assert data == pair * 32
 
 
-def test_full_pass_refuses_deferred_files_and_unsplittable_lines() -> None:
+@pytest.mark.asyncio
+async def test_full_pass_refuses_deferred_files_but_keeps_indivisible_lines() -> None:
     tree = mixed_tree()
     policy = v2.policy_for(REQUEST.config)
     deferred = replace(tree.files[0], data=None, deferred="requests")
     with pytest.raises(v2.LimitReached, match="deferred"):
         single(replace(tree, files=(deferred, *tree.files[1:])), policy=policy)
-    long_line = Snapshot(tree.pin, (regular("large.txt", b"x" * policy.input_bytes),))
-    reader = single(long_line, policy=policy)
-    with pytest.raises(v2.LimitReached, match="context limit"):
-        reader.view(0)
-    assert reader.progress().files[0].through == 0
+    line = b"x" * policy.input_bytes
+    large = Snapshot(tree.pin, (regular("large.txt", line + b"\nend\n"),))
+    for bounded in (
+        policy.model_copy(update={"expand_required": False}),
+        v2.policy_for(REQUEST.config, requests=9, input_tokens=262144),
+    ):
+        reader = single(large, policy=bounded)
+        with pytest.raises(v2.LimitReached, match="context limit"):
+            reader.view(0)
+        assert reader.progress().files[0].through == 0
+
+    reader = single(large, policy=policy)
+    (first,) = reader.view(0).evidence
+    assert first.excerpt.encode() == line and reader.progress().files[0].through == 0
+    await reader.answer(BATCH, 0)
+    (last,) = reader.view(1).evidence
+    assert last.excerpt == "end" and reader.progress().files[0].through == 1
+    await reader.answer(BATCH, 1)
+    assert reader.progress().files[0].through == 2
+    assert reader.view(2).allowed == ("reconsider",)
 
 
 @pytest.mark.asyncio
@@ -454,6 +471,51 @@ async def test_recall_evicted_excerpt_restores_exact_range_without_another_recei
     assert resumed.view(3).evidence == (original,)
     assert resumed.session.stalled == 1 and resumed.session.span_ids == saved.span_ids
     assert resumed.project_map() == reader.project_map()
+
+
+@pytest.mark.asyncio
+async def test_full_pass_handoff_can_exceed_one_reading_batch() -> None:
+    # Both excerpts fit individually, but their combined text exceeds 128 KiB.
+    request = REQUEST.model_copy(
+        update={"config": REQUEST.config.model_copy(update={"provider": "homelab"})}
+    )
+    tree = Snapshot(
+        mixed_tree().pin,
+        (
+            regular("a.txt", b"a" * 70000),
+            regular("b.txt", b"b" * 70000),
+            regular("c.txt", b"index only"),
+        ),
+    )
+    policy = v2.policy_for(request.config)
+    reader = single(tree, request, policy)
+    await reader.answer(BATCH.model_copy(update={"edits": (QUESTION,)}), 0)
+    await reader.answer(BATCH, 1)
+    await reader.answer(PASS, 2)
+    finish = v2.Finish(kind="finish", evidence_ids=("E2", "E1"), limitations=())
+    saved = await reader.answer(v2.Move(edits=(), action=finish), 3)
+    initial = assessment.assessment_round(reader, 0)
+    chosen = (reader.archive["E2"], reader.archive["E1"])
+    assert initial.view.evidence == chosen and initial.view.notes == saved.notes
+    assert initial.view.ranges == {7: {"c.txt": {"E3": (1, 1)}}}
+    assessment.record_delivery(reader, initial, 0, "E3")
+    recalled = assessment.assessment_round(reader, 1)
+    assert recalled.view.evidence == (reader.archive["E3"], *chosen)
+    original = assemble_assessment(initial.source, DRAFT)
+    data = outbound(original, initial.source, policy=policy)
+    assert all(e.excerpt in data for e in chosen) and "index only" not in data
+
+    legacy = v2.Policy.model_validate_json(
+        '{"profile":"full-1","inputBytes":131072,"ceiling":null}'
+    )
+    capped = v2.policy_for(request.config, requests=9, input_tokens=262144)
+    for fixed in (legacy, capped):
+        bounded = single(tree, request, fixed)
+        await bounded.restore(saved.model_copy(update={"allowance": fixed.ceiling}))
+        with pytest.raises(v2.LimitReached, match="assess: Required"):
+            assessment.assessment_round(bounded, 0)
+        with pytest.raises(v2.LimitReached, match="observe: Required"):
+            outbound(original, initial.source, policy=fixed)
 
 
 @pytest.mark.asyncio

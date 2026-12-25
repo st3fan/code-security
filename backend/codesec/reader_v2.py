@@ -154,14 +154,13 @@ class Window(ScanValue):
         archive: dict[str, Excerpt],
         required: tuple[str, ...],
         priority: tuple[str, ...],
-        size: int,
+        policy: Policy,
         stage: str,
-        *,
-        compact: bool = False,
     ) -> Self:
         # Account for UTF-8 and JSON escaping. Swap entries for whole excerpts;
         # never split a receipt or replace its text with a model summary.
-        if compact:
+        size = policy.input_bytes
+        if policy.full:
             selected = {key: archive[key] for key in required}
             ranges: dict[int, dict[str, dict[str, tuple[int, int]]]] = {}
             for key, item in archive.items():
@@ -173,6 +172,10 @@ class Window(ScanValue):
             )
             remaining = size - len(window.model_dump_json().encode())
             if remaining < 0:
+                # A batch target is not the model's context window. Send only
+                # the required material and let the provider enforce its limit.
+                if policy.expand_required:
+                    return window
                 raise LimitReached(
                     f"{stage}: Required map, notes, index or evidence exceed the context limit"
                 )
@@ -364,7 +367,7 @@ class Reader:
         self, context: ReadContext | ProjectContext, request: Request, policy: Policy
     ) -> None:
         self.policy = policy
-        self.full = policy.profile == "full-1"
+        self.full = policy.full
         route = ROUTE if self.full else SAMPLED_ROUTE
         self.archive: dict[str, Excerpt] = {}
         self.project: ProjectContext | None = None
@@ -526,7 +529,7 @@ class Reader:
                     if pending and used + cost > budget:
                         batches.append(tuple(pending))
                         pending, used = [], 0
-                    if cost > size:
+                    if cost > size and not self.policy.expand_required:
                         raise LimitReached(
                             "read: An intact line range exceeds the context limit"
                         )
@@ -712,6 +715,8 @@ class Reader:
             )
             remaining = self.policy.input_bytes - len(batch.model_dump_json().encode())
             if remaining < 0:
+                if self.policy.expand_required:
+                    return batch
                 raise LimitReached(
                     "read: Primary batch and map exceed the context limit"
                 )
@@ -751,9 +756,8 @@ class Reader:
             archive,
             required,
             (*questions, *reversed(self.archive)),
-            self.policy.input_bytes,
+            self.policy,
             "read",
-            compact=self.full,
         )
 
     def _supplement(self, action: Read, number: int) -> Excerpt:
@@ -961,14 +965,21 @@ class Reader:
         updated = updated.model_copy(
             update={"history": (*session.history, turn), "allowance": allowance}
         )
-        if len(updated.model_dump_json().encode()) + sum(
-            len(e.excerpt.encode()) for e in archive.values()
-        ) > (_FULL_STORAGE_BYTES if self.full else MAX_BYTES):
+        if not self.fits_checkpoint(updated, archive):
             raise LimitReached(
                 "read: Conversation and evidence exceed the storage limit"
             )
         self.session, self.reads, self.archive = updated, reads, archive
         return updated
+
+    def fits_checkpoint(self, session: Session, archive: dict[str, Excerpt]) -> bool:
+        size = len(session.model_dump_json().encode())
+        # Earlier approvals checked the assessment history separately. New ones
+        # keep the same combined storage budget across reading and assessment.
+        if session.assessment and not self.policy.expand_required:
+            return size <= MAX_BYTES
+        size += sum(len(e.excerpt.encode()) for e in archive.values())
+        return size <= (_FULL_STORAGE_BYTES if self.full else MAX_BYTES)
 
     async def restore(self, saved: Session) -> None:
         if (

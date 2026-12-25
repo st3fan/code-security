@@ -150,7 +150,11 @@ def outbound(
         for rating in data["ratings"]:
             del rating["rationale"]
     encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-    if policy and len(encoded.encode()) > policy.input_bytes:
+    if (
+        policy
+        and not policy.expand_required
+        and len(encoded.encode()) > policy.input_bytes
+    ):
         raise LimitReached(
             f"{stage}: Required records and cited evidence exceed the context limit"
         )

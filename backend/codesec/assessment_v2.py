@@ -20,7 +20,6 @@ from codesec.review import (
     assemble_assessment,
 )
 from codesec.review_contract import AssessmentRound, Infer, Recall, ReviewEngine, step
-from codesec.snapshot import MAX_BYTES
 from codesec.stages import FIXED_ENGINE
 
 
@@ -53,7 +52,13 @@ def assessment_round(reader: Reader, calls: int) -> Round:
     if last and (last.recall is None or calls < last.call):
         raise ValueError("Closed or inconsistent assessment")
     seen = tuple(dict.fromkeys(key for d in previous for key in d.delivered))
-    required = (last.recall,) if last and last.recall else finish.evidence_ids
+    required = finish.evidence_ids
+    if last and last.recall:
+        required = (
+            (last.recall, *required)
+            if reader.policy.expand_required
+            else (last.recall,)
+        )
     # The five V4 calls were set aside before reading. Every correction and
     # recall beyond those calls competes for the same remaining capacity.
     spent = session.history[-1].call + calls
@@ -71,9 +76,8 @@ def assessment_round(reader: Reader, calls: int) -> Round:
         reader.archive,
         required,
         (*finish.evidence_ids, *reversed(seen)),
-        reader.policy.input_bytes,
+        reader.policy,
         "assess",
-        compact=reader.full,
     )
     return Round(source=source, view=view)
 
@@ -91,7 +95,7 @@ def record_delivery(
     )
     session = reader.session
     saved = session.model_copy(update={"assessment": (*session.assessment, delivery)})
-    if len(saved.model_dump_json().encode()) > MAX_BYTES:
+    if not reader.fits_checkpoint(saved, reader.archive):
         raise LimitReached("assess: Delivery history exceeds the storage limit")
     reader.session = saved
     return saved

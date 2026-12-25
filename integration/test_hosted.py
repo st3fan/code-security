@@ -4089,6 +4089,20 @@ async def test_v2_reader_and_assessment_use_the_selected_adapter(
     )
 
 
+async def test_v2_reopens_the_original_full_pass_policy_without_expanding_it(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = v2_job(monkeypatch, provider)
+    assert job.plan.policy and job.plan.policy.expand_required
+    original = job.plan.model_dump(exclude={"policy": {"expand_required"}})
+    plan = HostedPlan.model_validate(original)
+    assert plan.model_dump() == original
+    monkeypatch.setitem(HOSTED, job.project, plan)
+    await provider.steps(db).run(REF, Job(project=job.project, plan=plan))
+    state = await execution(db, REF)
+    assert state and state.completed == 6 and state.job.plan.model_dump() == original
+
+
 @pytest.mark.usefixtures("handbook")
 async def test_v2_continues_at_the_last_unread_range_after_worker_loss(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
