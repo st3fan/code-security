@@ -75,7 +75,7 @@ function projectRow(project) {
 export function renderHome(main, summaries) {
   main.replaceChildren(el('h1', '', 'Projects'));
   if (!summaries.length) {
-    main.append(el('p', 'card', 'No projects configured. Open Global settings → Projects to view the catalog.'));
+    main.append(el('p', 'card', 'No projects configured.'));
     return;
   }
   const projects = summaries.map(summary);

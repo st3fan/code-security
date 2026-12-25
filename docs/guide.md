@@ -71,7 +71,7 @@ To run the reader on the host instead, stop the full stack with `docker compose 
 ```sh
 uv sync --locked
 docker compose up -d --wait mongo
-uv run --locked uvicorn codesec.api:app --host 127.0.0.1 --port 8080
+CODESEC_ACCESS_MODE=development uv run --locked uvicorn codesec.api:app --host 127.0.0.1 --port 8080
 ```
 
 Open [Code Security](http://127.0.0.1:8080/) to compare projects. Search by project or repository name and filter by status or severity. Select a column header to sort, then select it again to reverse the order. On narrow screens use **Sort by**. The Code Security logo returns to the list with your filters and sort order intact.
@@ -94,7 +94,7 @@ The browser omits the project prefix from generated run IDs. The API and JSON ex
 
 Use the **Global settings** gear in the top right to open **Projects** (`/configuration/projects`). Switch to **Models** (`/configuration/models`), **CWE classification** (`/configuration/cwe`) or **OIDC** (`/configuration/oidc`) without selecting a project, even when all projects are archived. Select the Code Security logo to return to the filtered Projects list.
 
-The read-only **OIDC** tab shows a development mode banner instead of configuration values. This local version has no sign-in. Anyone who can reach it has all roles and can start reviews if the server allows them. Keep the service on loopback. Editing and manual reviews remain off by default.
+Compose and the command above explicitly select **development mode**. Anyone who can reach this reader has all roles and run permission without signing in. Keep it on trusted loopback. Editing and manual reviews remain off by default. The read-only **OIDC** tab explains this access. For individual accounts, [configure Pocket ID](#sign-in-with-pocket-id).
 
 The API and hosted worker seed an empty MongoDB `projects` collection from [projects.json](../backend/codesec/projects.json) without contacting GitHub. Restarting preserves edits and archived projects. The project selector shows display names. Links and the API’s `id` use permanent slugs such as `hello-web`. Archived projects remain accessible through existing links. Back up `projects` with the runs: the generated MongoDB IDs tie each review to its project, even when two projects share a repository.
 
@@ -118,7 +118,7 @@ Select an evidence ID in the executive summary or a source reference in a chapte
 
 The reader formats Markdown in report prose. It shows model-provided link labels and image descriptions as text, never loads embedded content and leaves paths literal. The [renderer](../frontend/content.js) uses only the lexer from [Marked 18.4.2](https://www.npmjs.com/package/marked/v/18.4.2). Its `lib/marked.esm.js` and [license](../frontend/vendor/marked-LICENSE.txt) ship in `frontend/vendor/` so reading reports needs no CDN or build step.
 
-The [API](../backend/codesec/api.py) and UI share one origin and read `codesec_example` in MongoDB. Set `CODESEC_DATABASE` to the database containing your reviews if needed. Keep the server on loopback: it has no authentication. The default reader is read-only and needs neither Temporal nor inference.
+The [API](../backend/codesec/api.py) and UI share one origin and read `codesec_example` in MongoDB. Set `CODESEC_DATABASE` to the database containing your reviews if needed. The default reader is read-only and needs neither Temporal nor inference.
 
 For **DEBUG → Raw scan details**, start the reader with `CODESEC_DEBUG=1`. An amber bug badge shows when the reader allows debug access. Select a run and expand its metadata, saved documents, execution details or model calls. Open a prompt and raw response together to compare them. The reader fetches each body only when opened. **Export JSON** never includes these captures.
 
@@ -126,12 +126,46 @@ To capture new calls, also set `CODESEC_DEBUG=1` on the hosted worker or direct 
 
 Prompts can contain source code. Protect the local `debug_captures` collection like the review itself: it persists for the scan’s lifetime, with no independent expiry. Disabling the flag stops capture or access without erasing saved data. When manually removing a scan, remove its captures by `_id.runId` too. Each JSON body is limited to 12 MiB. Headers, HTTP error bodies and bodies containing detected credentials are excluded.
 
+### Sign in with Pocket ID
+
+The API defaults to OpenID Connect (OIDC) when run directly. For Compose, **set `CODESEC_ACCESS_MODE=oidc` explicitly**. Keep the API on loopback. Sign-in protects the reader and its API, not direct access to MongoDB, Temporal, the host or worker commands.
+
+1. Create the groups below in [Pocket ID](https://pocket-id.org/). Use the exact group **names**, not their friendly names. Assign at least one base role to every reader. The highest role applies to all current and future projects.
+2. Register a [confidential client](https://pocket-id.org/docs/guides/clients) with PKCE enabled. Use the exact callback URL, for example `http://127.0.0.1:8080/auth/callback`. Restrict sign-in to members of the three base groups. Allow `openid groups` and refresh tokens. Do not restrict the groups claim to just the three base groups: it must include `codesec-run` when assigned.
+3. Set the following in the API environment. Load `CODESEC_OIDC_CLIENT_SECRET` from a secret manager. Never commit it, pass it to the worker or log callback query strings. Keep `localhost` and `127.0.0.1` distinct. Use HTTPS except for loopback testing. The API and the browser must both be able to reach the same issuer; a container's loopback is not the host's.
+
+```sh
+export CODESEC_ACCESS_MODE=oidc
+export CODESEC_OIDC_ORIGIN=http://127.0.0.1:8080
+export CODESEC_OIDC_ISSUER=https://id.example.org
+export CODESEC_OIDC_CLIENT_ID=replace-with-your-client-id
+# Provide CODESEC_OIDC_CLIENT_SECRET in the environment before starting the API.
+docker compose up --build -d --wait
+```
+
+For a host process with the same environment, use `uv run --locked uvicorn codesec.api:app --host 127.0.0.1 --port 8080 --no-access-log`. Run **one API process**. Restart after configuration changes. Open the configured origin or a saved report link and sign in with a passkey. Admins can verify the issuer, callback, client ID, scopes, flow and groups in **Global settings → OIDC**. The tab shows only whether the secret is configured.
+
+| Pocket ID group | Access |
+| --- | --- |
+| `codesec-view` | Read all projects, history, reports, evidence and corrections. Export the original JSON. |
+| `codesec-triage` | Also correct eligible CWE mappings when editing is enabled. |
+| `codesec-admin` | Also inspect settings, manage enabled catalogs and read enabled DEBUG data. Only admins with project editing enabled can read private threat-model text. |
+| `codesec-run` | With any base role, choose a model and start reviews on approved projects, including local reviews. This group alone grants no access. |
+
+Pocket ID administrator status grants no application role. Even admins need `codesec-run` to submit a review. Operator switches and per-run confirmations still apply. Removing a group does not cancel accepted work or cap spending.
+
+**Sessions.** The reader verifies the ID token and identifies the account by issuer and subject. Open **Account** to see the subject, role and run permission or sign out of Code Security. That ends the local session, not your Pocket ID session. Sessions live in API memory for up to eight hours and end on restart. Before serving a protected request with permissions 15 minutes old, the API refreshes the token and checks current groups through UserInfo. Activity never postpones the check. If verification fails or no base role remains, access stops. Sign in again after correcting the problem.
+
+**Troubleshooting.** Missing, incomplete or invalid local settings, an unknown access mode, or mixing OIDC values with `development` lock every URL, including `/health`, with the same 503 warning. Fix the environment and restart. Neither DEBUG flag bypasses sign-in. With valid local settings `/health` returns 204 without checking the provider. Provider or credential failures block sign-in. Protected API requests need a session (401) and the appropriate permissions (403). Writes also require the configured browser origin.
+
+**Attribution.** MongoDB records accepted edits and review requests in `access_events` with the issuer, subject, action, target and time. Development uses `local` and `Local developer`. Protect this collection and backups as account data. Existing reports, workflow history and exports do not acquire user identities.
+
 ### Configure projects
 
 Open **Global settings → Projects** to see active and archived projects. Expand a project to see its repositories, branches, filters and run history. To enable editing, start the local reader with:
 
 ```sh
-CODESEC_EDIT_PROJECTS=1 uv run --locked uvicorn codesec.api:app --host 127.0.0.1 --port 8080
+CODESEC_ACCESS_MODE=development CODESEC_EDIT_PROJECTS=1 uv run --locked uvicorn codesec.api:app --host 127.0.0.1 --port 8080
 ```
 
 Choose **Add project** and check the suggested slug before saving. Renaming a project keeps its slug and history. **Archive** removes it from the picker without freeing the slug or breaking saved links. **Restore** puts it back.
@@ -148,7 +182,7 @@ For a repository-based policy, use comma-separated `owner/repository` entries or
 
 Open **Global settings → Models**. At startup the API initializes the `providers` collection from [models.json](../backend/codesec/models.json) only if there are no provider records. It does not contact providers. Removing the last model from a provider leaves it empty. Removing the last provider restores the initial catalog on the next startup.
 
-To edit the catalog, start the reader with `CODESEC_EDIT_MODELS=1` on a trusted machine. This grants anyone with access to the UI permission to change the catalog, independently of DEBUG and manual runs. Save a static provider, then add individual model IDs. MongoDB stores a list of objects such as `[{"id":"kimi-k3"}]`. Labels are for display only. Enter only the **name** of a token variable. Set its value in the manual worker’s environment.
+To edit the catalog, start the reader with `CODESEC_EDIT_MODELS=1` on a trusted machine. This enables editing for admins, independently of DEBUG and manual runs. Save a static provider, then add individual model IDs. MongoDB stores a list of objects such as `[{"id":"kimi-k3"}]`. Labels are for display only. Enter only the **name** of a token variable. Set its value in the manual worker’s environment.
 
 | Provider | Worker secret | Initial models |
 | --- | --- | --- |
@@ -206,7 +240,7 @@ The [project planner](../backend/codesec/project_plan.py) stores the project rev
 
 New reviews queued from the reader show the CWE ID and official name under the observation title. Expand the row for the reason, catalog version and a link to the definition on MITRE. The reader uses the saved report. Only following the link contacts MITRE.
 
-To correct a mapping, start the reader with `CODESEC_EDIT_CWE=1` on a trusted machine. **Anyone who can reach that reader can change mappings.** This permission is off by default and independent of project editing, model settings, manual runs and DEBUG.
+To correct a mapping, start the reader with `CODESEC_EDIT_CWE=1` on a trusted machine. This enables corrections for triage and admin users. It is off by default and independent of project editing, model settings, manual runs and DEBUG.
 
 Open an observation and choose **Change CWE**. Search the embedded catalog by ID or keyword, select a result to preview its definition, then choose **Save CWE**. **Clear CWE** removes the current mapping without changing the agent’s assessment. **Restore original** returns to that assessment. Both actions save immediately. If another tab changed the mapping, reload before editing again.
 
@@ -220,7 +254,7 @@ The confirmation sends `manual.cweVersion` as `cweVersion`, the model preference
 
 ### Use a private threat model
 
-**Sharing is off by default.** Leave `CODESEC_SHARE_THREAT_MODELS` unset until you have reviewed the provider’s data handling and the failure behavior below. The app has no authentication. Anyone with access to the enabled reader can approve sending the full text, even without access to the project editor. Keep request tracing and provider SDK debug logging off.
+**Sharing is off by default.** Leave `CODESEC_SHARE_THREAT_MODELS` unset until you have reviewed the provider’s data handling and the failure behavior below. Only admins with run permission can approve sending the full text. In development, everyone who can reach the reader has both permissions. Keep request tracing and provider SDK debug logging off.
 
 To allow the choice, set `CODESEC_SHARE_THREAT_MODELS` on both the API and worker to the subset of `CODESEC_MANUAL_PROJECTS` entries approved for sharing. In **New run**, check the project revision, provider endpoint and exact model ID before selecting **Share the private threat model for this run**. Changing provider or model clears the checkbox. Every new run starts unchecked.
 

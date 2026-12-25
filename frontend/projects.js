@@ -1,12 +1,13 @@
 import { button, el, prose } from './content.js';
 import { historyPath } from './routes.js';
+import { api } from './session.js';
 
 async function request(method, project, data) {
   const url = '/v1/project-settings' + (project ? `/${encodeURIComponent(project.slug)}` : '');
   const headers = {};
   if (data) headers['Content-Type'] = 'application/json';
   if (data && project) headers['If-Match'] = `"${project.revision}"`;
-  const response = await fetch(url, { method, headers, body: JSON.stringify(data), signal: AbortSignal.timeout(30000) });
+  const response = await api(url, { method, headers, body: JSON.stringify(data), signal: AbortSignal.timeout(30000) });
   if (!response.ok) {
     const error = await response.json().catch(() => null);
     throw new Error(typeof error?.detail === 'string' ? error.detail : `Project request failed (${response.status}).`);
@@ -135,7 +136,7 @@ export function repositoryList(repositories) {
       el('div', '', key === 'include' ? 'Include: ' : 'Exclude: ', repo[key].map(p => el('code', '', p)))))));
 }
 
-export async function renderProjects(root, icon, setAction, result) {
+export async function renderProjects(root, icon, setAction, canRun, result) {
   const message = el('p', 'model-status', 'Loading projects…');
   message.setAttribute('role', 'status');
   root.classList.add('project-catalog');
@@ -167,7 +168,7 @@ export async function renderProjects(root, icon, setAction, result) {
         return;
       }
       modal.close();
-      if (root.isConnected) renderProjects(root, icon, setAction,
+      if (root.isConnected) renderProjects(root, icon, setAction, canRun,
         action === 'Save project' ? 'Project saved.' : `Project ${action.toLowerCase()}d.`);
     };
     root.append(modal);
@@ -211,7 +212,7 @@ export async function renderProjects(root, icon, setAction, result) {
     repositoryList(repositories),
     !enabled && !archived ? el('p', 'model-status', 'Manual runs are off. To approve these repositories and filters, add ',
       el('code', 'permission', manualPermission), ' to ', el('code', '', 'CODESEC_MANUAL_PROJECTS'), ' on the server and worker.') : null,
-    el('div', 'row', enabled ? start : null, history));
+    el('div', 'row', enabled && canRun ? start : null, history));
     return el('div', 'project-row', details, editable ? el('div', 'row',
       button('Edit', () => edit(item), `Edit ${name}`), button(action, archive, `${action} ${name}`)) : null);
   }
@@ -229,6 +230,6 @@ export async function renderProjects(root, icon, setAction, result) {
     }
   } catch (error) {
     message.textContent = `Could not load projects. ${error.message}`;
-    root.append(button('Retry', () => renderProjects(root, icon, setAction, result)));
+    root.append(button('Retry', () => renderProjects(root, icon, setAction, canRun, result)));
   }
 }
