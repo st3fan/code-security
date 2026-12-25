@@ -121,12 +121,18 @@ async def test_browser_deep_links_are_read_only_and_scoped_to_ui_paths(
         f"{run}/progress/more",
         f"{run}/review.js",
         f"{run}/debug",
+        f"{run}/debug/temporal",
         f"{run}/debug/documents/00-progress",
         f"{run}/debug/calls/read/0",
     ):
         assert (await client.get(path)).status_code == 404
     monkeypatch.setenv("CODESEC_DEBUG", "1")
-    for suffix in ("debug", "debug/documents/00-progress", "debug/calls/read/0"):
+    for suffix in (
+        "debug",
+        "debug/temporal",
+        "debug/documents/00-progress",
+        "debug/calls/read/0",
+    ):
         assert (await client.get(f"{run}/{suffix}")).content == shell
 
 
@@ -996,6 +1002,25 @@ async def orders(db: Database, client: AsyncClient) -> ObjectId:
         ),
     )
     return (await db.projects.insert_one(project_catalog.record(project))).inserted_id
+
+
+async def test_temporal_requires_a_visible_scan_and_debug(
+    db: Database, client: AsyncClient, orders: ObjectId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await create_scan(db, REF, REQUEST, START, project_id=orders)
+    await create_scan(db, ScanRef(run_id="hidden"), REQUEST, START)
+    read = AsyncMock(side_effect=RuntimeError("private connection details"))
+    monkeypatch.setattr("codesec.api.workflow_history", read)
+    path = "/v1/debug/example/temporal"
+    monkeypatch.setenv("CODESEC_DEBUG", "0")
+    assert (await client.get(path)).status_code == 404
+    monkeypatch.setenv("CODESEC_DEBUG", "1")
+    assert (await client.get("/v1/debug/hidden/temporal")).status_code == 404
+    assert (await client.get("/v1/runs/example")).status_code == 200
+    read.assert_not_awaited()
+    response = await client.get(path)
+    read.assert_awaited_once_with("example")
+    assert response.status_code == 503 and "private" not in response.text
 
 
 async def test_project_history_and_interruption(

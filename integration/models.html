@@ -53,6 +53,7 @@
   ] };
   let projectEditing = false;
   let debug = false;
+  let historyReads = 0;
   const saved = { stage: 'read', usage: { prompt_tokens: 12, completion_tokens: 4 } };
   const failureDetails = { problem: 'Provider returned HTTP 524', attempts: [saved, { stage: 'assess' }] };
   function response(data, status = 200) {
@@ -60,6 +61,13 @@
     return { status, ok: status < 400, headers, json: async () => structuredClone(data) };
   }
   window.fetch = async (url, options = {}) => {
+    if (url === '/v1/debug/old/temporal') {
+      if (++historyReads === 1) return response({ detail: 'Temporal is unavailable.' }, 503);
+      const parent = { workflowId: 'review:old', runId: 'parent', name: 'HostedScan', status: 'completed',
+        startedAt: '2026-01-01T00:00:00Z', closedAt: '2026-01-01T00:01:02Z' };
+      return response({ parent, children: [{ ...parent, name: 'MapCwe', runId: 'child', status: 'failed',
+        workflowId: 'review:old:cwe:OBS-001' }], problems: [], partial: true });
+    }
     if (url === '/v1/project-summaries') {
       const counts = { critical: null, high: 0, medium: 0, low: 0, informational: 0 };
       const review = { runId: 'empty', finishedAt: '2026-12-12T00:00:00Z', counts };
@@ -268,6 +276,15 @@
   await navigate('/projects/p/runs/old/debug/calls/read/1');
   check(find('[data-key="calls/read/0"] summary').textContent.includes('Accepted'), 'earlier turn saved');
   check(find('[data-key="calls/read/1"][open] summary').textContent.includes('Rejected: schema'), 'debug opens rejected attempt');
+  check(!historyReads && find('nav').textContent.includes('DEBUG (RUN)'), 'run debug is lazy');
+  find('nav a[href$="/debug/temporal"]').click();
+  await turn();
+  check(find('.temporal').textContent.includes('Temporal is unavailable.'), 'Temporal offline');
+  find('.temporal button').click();
+  await turn();
+  check(historyReads === 2 && find('.temporal .complete').textContent === 'Completed' &&
+    find('.temporal .failed').textContent === 'Failed' && find('.temporal').textContent.includes('1m 2s') &&
+    find('.temporal').textContent.includes('History is incomplete'), 'refresh preserves independent workflow outcomes');
   failureDetails.attempts.push({ stage: 'read' });
   await navigate('/projects/p/runs/old/progress');
   check(find('main').textContent.includes('avoid sending the same request twice'), 'uncertain delivery');
