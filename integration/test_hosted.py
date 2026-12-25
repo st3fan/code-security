@@ -1160,14 +1160,16 @@ async def handbook(db: Database) -> ObjectId:
 
 
 @pytest.mark.usefixtures("handbook")
-@pytest.mark.parametrize("scenario", ["fixed", "interrupted", "private", "correction"])
+@pytest.mark.parametrize(
+    "scenario", ["fixed", "interrupted", "timeout", "private", "correction"]
+)
 async def test_discovered_selection_is_checked_then_frozen(
     db: Database,
     provider: Double,
     monkeypatch: pytest.MonkeyPatch,
     scenario: str,
 ) -> None:
-    interrupted = scenario == "interrupted"
+    interrupted = scenario in ("interrupted", "timeout")
     share = scenario == "private"
     rejected = {"register": "Rejected Homelab notes", "action": {"kind": "search"}}
     if scenario == "correction":
@@ -1189,7 +1191,7 @@ async def test_discovered_selection_is_checked_then_frozen(
         provider.outputs.insert(2, {"links": []})
     discoveries = 0
     if interrupted:
-        provider.failure = "interrupted"
+        provider.failure = scenario
 
     async def respond(request: httpx2.Request) -> httpx2.Response:
         nonlocal discoveries
@@ -1285,7 +1287,14 @@ async def test_discovered_selection_is_checked_then_frozen(
                 state = await execution(db, scan.ref)
                 assert state and state.completed == 0 and len(provider.requests) == 1
                 (attempt,) = state.attempts
-                assert attempt.usage and attempt.usage.completion_tokens == 123
+                if scenario == "timeout":
+                    assert attempt.usage is None
+                    assert (
+                        state.problem and "transport; no stream events" in state.problem
+                    )
+                    assert SOL_SECRET not in state.problem
+                else:
+                    assert attempt.usage and attempt.usage.completion_tokens == 123
                 assert attempt.rejection is None
                 failed = await load_scan(db, scan.ref)
                 assert failed.state == "failed" and not failed.documents

@@ -247,15 +247,15 @@ def stream(*frames: bytes) -> httpx2.Response:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "selection,seconds",
+    "selection,read,total",
     [
-        (KIMI, 300),
-        (KIMI._replace(model="kimi-k3.1-pro"), 900),
-        (LOCAL._replace(model="kimi-k3.1-pro"), 300),
+        (KIMI, 300, 300),
+        (KIMI._replace(model="kimi-k3.1-pro"), 900, 900),
+        (LOCAL._replace(model="kimi-k3.1-pro"), 300, 900),
     ],
 )
 async def test_chat_deadlines_apply_to_one_dispatch(
-    selection: ModelSelection, seconds: int
+    selection: ModelSelection, read: int, total: int
 ) -> None:
     requests: list[httpx2.Request] = []
     deadlines: list[float] = []
@@ -271,18 +271,24 @@ async def test_chat_deadlines_apply_to_one_dispatch(
         selection=selection,
         target=TRUSTED_TARGETS[selection.provider],
     )
-    with pytest.raises(ProviderFailure, match="timed out"):
+    with pytest.raises(ProviderFailure, match="timed out") as error:
         await adapter.generate(
             agent, "{}", ["E1"], "Assess", AssessmentDraft, selected=selection
         )
     (request,) = requests
-    assert deadlines == [pytest.approx(seconds, abs=2)]
+    assert deadlines == [pytest.approx(total, abs=2)]
     assert request.extensions["timeout"] == {
         "connect": 60,
-        "read": seconds,
+        "read": read,
         "write": 60,
         "pool": 60,
     }
+    if selection.provider == "homelab":
+        assert "transport" in str(error.value) and "no stream events" in str(
+            error.value
+        )
+    else:
+        assert str(error.value) == "Provider request timed out"
     assert adapter.usage is None
 
 
@@ -600,7 +606,7 @@ async def test_stream_checks_assembled_content_and_preserves_literal_tags(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fault", ["disconnect", "cancel", "deadline"])
+@pytest.mark.parametrize("fault", ["disconnect", "cancel", "deadline", "timeout"])
 async def test_interruption_closes_stream_even_after_valid_json(
     fault: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -613,6 +619,8 @@ async def test_interruption_closes_stream_even_after_valid_json(
             reading.set()
             if fault == "disconnect":
                 raise httpx2.ReadError("secret-homelab")
+            if fault == "timeout":
+                raise httpx2.ReadTimeout("secret-homelab")
             while True:
                 await asyncio.sleep(0.01)
                 yield b": keepalive\n\n"
@@ -626,7 +634,7 @@ async def test_interruption_closes_stream_even_after_valid_json(
     )
     model = call(LOCAL, requests, reply)
     if fault == "deadline":
-        monkeypatch.setattr(ChatCall, "read_timeout", 0.25)
+        monkeypatch.setattr("codesec.chat.HOMELAB_REQUEST_TIMEOUT", 0.25)
     async with asyncio.timeout(5):
         task = asyncio.create_task(model.infer(model.source, "Assess", AssessmentDraft))
         await reading.wait()
@@ -635,12 +643,18 @@ async def test_interruption_closes_stream_even_after_valid_json(
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-        else:
-            with pytest.raises(
-                ProviderFailure,
-                match="timed out" if fault == "deadline" else "interrupted",
-            ):
+        elif fault == "disconnect":
+            with pytest.raises(ProviderFailure, match="interrupted"):
                 await task
+        else:
+            kind = "total deadline" if fault == "deadline" else "transport"
+            with pytest.raises(ProviderFailure, match=kind) as error:
+                await task
+            message = str(error.value)
+            assert "first event" in message and "last event" in message
+            assert (
+                "secret-homelab" not in message and "private reasoning" not in message
+            )
     assert (
         closed.is_set()
         and len(requests) == 1
