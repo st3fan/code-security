@@ -302,19 +302,60 @@ function costCard(scan, usage, execution) {
     notes.length ? el('p', 'cost-note', notes.join(' ')) : null);
 }
 
-function scopeCard(projectScope, coverage = [], evidence, cited) {
+function fileList(caption, items) {
+  return items.length ? el('details', '', el('summary', '', `${caption} (${items.length})`),
+    el('ul', '', items.map(item => el('li', '', item)))) : null;
+}
+
+function readingCard(scan, projectScope, reading, evidence, cited) {
+  if (!reading) return null;
+  const { files, excluded, gaps, excerpts, assessmentIds } = reading;
+  const names = new Map(projectScope?.repositories.map(({ source }) => [source.repositoryId, source.repository]));
+  const stopped = !active(scan);
+  const remaining = [];
+  let full = 0, delivered = 0, total = 0;
+  for (const { repositoryId, path, lines, through } of files) {
+    total += lines;
+    delivered += through;
+    if (through === lines) full++;
+    else if (stopped) {
+      const repo = names.get(repositoryId) ?? scan.request.repository?.name ?? `Repository ${repositoryId}`;
+      const start = through + 1;
+      remaining.push(`${repo} · ${path}:${start}${start === lines ? '' : `–${lines}`}`);
+    }
+  }
+  const count = (n, unit) => `${n.toLocaleString('en-US')} ${unit}${n === 1 ? '' : 's'}`;
+  function receipts(ids) {
+    if (!ids.length) return '0 excerpts';
+    return el('details', '', el('summary', '', count(ids.length, 'excerpt')),
+      evidence?.(ids) ?? el('code', '', ids.join(', ')));
+  }
+  return card(title('Evidence delivery'), text('Delivery alone doesn’t show which lines the model understood or assessed.'),
+    el('div', 'scope-repo', fields({
+      'Primary text': files.length ? `${full.toLocaleString('en-US')} of ${count(files.length, 'eligible file')} delivered in full · ` +
+        `${delivered.toLocaleString('en-US')} of ${count(total, 'line')}` : 'No eligible primary text recorded.',
+      'Reader received': `${count(excerpts, 'excerpt')}, including any context`,
+      'Assessment received': receipts(assessmentIds),
+      'Cited in chapters': cited ? receipts([...cited]) : 'Not published',
+      Excluded: excluded ? count(excluded, 'primary path') : null,
+    }), remaining.length || gaps.length ? el('div', 'selection',
+      fileList('Remaining primary line ranges', remaining), fileList('Primary gaps', gaps)) : null));
+}
+
+function scopeCard(projectScope, coverage = [], evidence, cited, reading) {
   const plans = projectScope?.repositories ?? coverage.map(repo => ({ source: repo, pin: repo.pin }));
   if (!plans.length) return null;
+  const assessment = reading && new Set(reading.assessmentIds);
   function selection({ supplied, excluded, gaps }, problem) {
     const count = supplied.filter(id => cited.has(id)).length;
     const missing = gaps.filter(gap => gap !== problem);
-    const files = (caption, items) => items.length ? el('details', '',
-      el('summary', '', `${caption} (${items.length})`), el('ul', '', items.map(item => el('li', '', item)))) : null;
+    const delivery = assessment ? `${supplied.length} to reader · ${supplied.filter(id => assessment.has(id)).length} to assessment`
+      : `${supplied.length} supplied`;
     return el('div', 'selection',
-      supplied.length ? el('details', '', el('summary', '', `Evidence: ${supplied.length} supplied · ${count} cited in chapters`),
+      supplied.length ? el('details', '', el('summary', '', `Evidence: ${delivery} · ${count} cited in chapters`),
         evidence(supplied)) : text('No evidence supplied.'),
-      files('Coverage gaps', missing),
-      files('Excluded files', excluded.map(item => `${item.path}: ${item.disposition}`)));
+      fileList('Coverage gaps', missing),
+      fileList('Excluded files', excluded.map(item => `${item.path}: ${item.disposition}`)));
   }
   return card(title('Project scope'), text('Scan marks the primary repositories. Context provides background only.'),
     plans.map(({ source, branch, pin, problem }) => {
@@ -511,7 +552,9 @@ function renderReport({ report, scan, usage, engine, projectScope, threatContext
         const cited = new Set(chapters.flatMap(key => docs[key].evidenceIds));
         // The scope card already lists inventory gaps. Keep additional assessment gaps here.
         const inventory = new Set(source.coverage ? source.missing : []);
-        return [readingRejections(execution), threatCard(scan, threatContext, assumptions), scopeCard(projectScope, source.coverage, evidence, cited), costCard(scan, usage, execution), card(
+        return [readingCard(scan, projectScope, execution?.reading, evidence, cited), readingRejections(execution),
+          threatCard(scan, threatContext, assumptions), scopeCard(projectScope, source.coverage, evidence, cited, execution?.reading),
+          costCard(scan, usage, execution), card(
           title(`Coverage: ${chapters.length - progress.unassessed.length} of ${chapters.length} chapters assessed`),
           progress.missing.filter(gap => !inventory.has(gap)).map(text),
           fields({ 'Next step': progress.nextStep }), chapters.map(key => el('div', 'check', chapterLink(key),
@@ -901,7 +944,8 @@ function renderReview(review) {
       scan.state === 'queued' && manual ? text('If the run stays queued, check Temporal and the review worker.') : null,
       text(`Run ${scan.runId} · ${scan.documents.length} saved records`),
       active(scan) ? text('Checking for updates every 5 seconds.') : link(historyPath(page.slug), 'Run history', icon('arrow'))),
-      readingRejections(execution), threatCard(scan, threatContext, execution?.assumptions), scopeCard(projectScope), costCard(scan, usage, execution)));
+      readingCard(scan, projectScope, execution?.reading), readingRejections(execution),
+      threatCard(scan, threatContext, execution?.assumptions), scopeCard(projectScope), costCard(scan, usage, execution)));
   }
   if (!report) {
     const progress = reviewLink('progress', icon('progress'), 'Progress');

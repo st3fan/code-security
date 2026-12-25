@@ -367,6 +367,7 @@ class Double:
         engines: tuple[ReviewEngine, ...] = (
             FIXED_ENGINE,
             AGENT_ENGINE,
+            assessment_v2.SAMPLED_ENGINE,
             assessment_v2.ENGINE,
         ),
     ) -> HostedSteps:
@@ -1472,8 +1473,9 @@ def project_read(key: int, path: str = "policy.txt") -> dict[str, object]:
     }
 
 
-def project_v2(*repositories: int) -> list[object]:
+def project_v2(*context: int) -> list[object]:
     return [
+        {"edits": []},  # Both primaries fit in a single batch.
         *(
             {
                 "edits": [],
@@ -1486,7 +1488,7 @@ def project_v2(*repositories: int) -> list[object]:
                     "purpose": "Compare policy and checks across repositories.",
                 },
             }
-            for key in repositories
+            for key in context
         ),
         {"edits": [], "action": {"kind": "reconsider", "gaps": "Deployment unknown."}},
         {
@@ -1722,7 +1724,7 @@ async def test_combined_project_report(
             assert stopped.attempts[-1].reading_issue == ReadingIssue.MULTIPLE
     elif engine == "conversation-v4-v2":
         provider.outputs[:0] = [
-            *project_v2(11, 12, 13),
+            *project_v2(13),
             {"proposal": {"kind": "recall", "evidenceId": "E3"}},
         ]
     for stage in job.plan.stages[:-1]:
@@ -1817,6 +1819,16 @@ async def test_combined_project_report(
         for c in (web, api, context, empty)
     )
     assert empty.gaps == ("no-source",) and unavailable.gaps == ("access-or-identity",)
+    if engine == "conversation-v4-v2":
+        assert state.reading and state.reading.excluded == 3
+        assert [f.repository_id for f in state.reading.files] == [11, 12]
+        assert state.reading.gaps == (
+            "example/empty: no-source",
+            "example/empty: policy.txt: empty or whitespace only",
+            "example/unavailable: access-or-identity",
+        )
+    else:
+        assert state.reading is None
     assert isinstance(progress, Progress) and progress.outcome == "complete"
     assert ("example/docs: unread.txt: unread" in progress.missing) == (
         engine != "fixed-v4"
@@ -2068,7 +2080,7 @@ async def test_pinned_assumptions_survive_worker_replacement(
             },
         ]
     elif engine == "conversation-v4-v2":
-        provider.outputs[:0] = project_v2(11, 12)
+        provider.outputs[:0] = project_v2()
     # The next catalog revision and a project with identical sources are unrelated.
     row = await db.projects.find_one({"slug": job.project})
     assert row
@@ -2735,7 +2747,10 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
             for e in (await handle.fetch_history()).events
         )
         assert marker not in (await http.get(detail)).text
-        assert len(provider.requests) == (5 if engine == FIXED_ENGINE else 10)
+        assert (
+            len(provider.requests)
+            == {FIXED_ENGINE: 5, AGENT_ENGINE: 10, assessment_v2.ENGINE: 9}[engine]
+        )
         assert len(await load_report(db, scan.ref)) == 15
         assert await db.runs.find_one({"_id": scan.run_id, "projectId": handbook})
         for key in (first, second):
@@ -3913,10 +3928,52 @@ def v2_job(
     provider: Double,
     selection: ModelSelection = DEEPSEEK_FLASH,
 ) -> Job:
+    files = (regular("a-policy.txt", b"Exports omit email addresses.\n"), FILES[1])
+    monkeypatch.setitem(globals(), "FILES", files)
+    plan = whole_repository_plan(
+        Snapshot(PIN, files),
+        "development",
+        engine=v2.ROUTE,
+        selection=selection,
+        target=TRUSTED_TARGETS[selection.provider],
+    )
+    monkeypatch.setitem(HOSTED, JOB.project, plan)
+    provider.outputs[:0] = [
+        {
+            "edits": [
+                {
+                    "operation": "add",
+                    "noteId": None,
+                    "kind": "question",
+                    "text": "Private revision: is the default checked?",
+                    "evidenceIds": ["E1"],
+                }
+            ]
+        },
+        {
+            "edits": [],
+            "action": {"kind": "reconsider", "gaps": "Runtime behavior is unknown."},
+        },
+        {
+            "edits": [],
+            "action": {
+                "kind": "finish",
+                "evidenceIds": ["E1"],
+                "limitations": ["No export results available."],
+            },
+        },
+        {"proposal": {"kind": "recall", "evidenceId": "E2"}},
+    ]
+    return Job(project=JOB.project, plan=plan)
+
+
+def sampled_job(
+    monkeypatch: pytest.MonkeyPatch, provider: Double, selection: ModelSelection
+) -> Job:
     plan = whole_repository_plan(
         Snapshot(PIN, FILES),
         "development",
-        engine=v2.ROUTE,
+        engine=v2.SAMPLED_ROUTE,
         selection=selection,
         target=TRUSTED_TARGETS[selection.provider],
     )
@@ -3985,18 +4042,22 @@ async def test_v2_reader_and_assessment_use_the_selected_adapter(
 ) -> None:
     job = v2_job(monkeypatch, provider, selection)
     local = selection.provider == "homelab"
-    assert job.plan.policy and job.plan.policy.ceiling == (None if local else 36)
+    assert job.plan.policy and job.plan.policy.ceiling is None
     await provider.steps(db).run_stage(REF, job, "read")
     await provider.steps(db).run(REF, job)
     state = await execution(db, REF)
     assert state and state.completed == 6 and state.job == job
-    assert summarize(state).totals.total_tokens == 4440
+    assert state.reading and state.reading.assessment_ids == ("E1", "E2")
+    assert [f.through for f in state.reading.files] == [1, 1]
+    assert summarize(state).totals.total_tokens == 3996
     if local:
         for attempt in state.attempts:
             assert attempt.usage and attempt.usage.estimate
             assert attempt.usage.estimate.nanodollars == 0
-    names = ["Explore"] * 3 + [
-        "FinalPass",
+    names = [
+        "Changes",
+        "BeginPass",
+        "Curate",
         "AssessmentReply",
         "AssessmentDraft",
         "ObservationDraft",
@@ -4013,10 +4074,11 @@ async def test_v2_reader_and_assessment_use_the_selected_adapter(
             and b"Private marker" not in request.content
         )
         assert REF.run_id.encode() not in request.content
-    assert (b"callsLeft" not in provider.requests[0].content) == local
-    assert b"column order only" not in provider.requests[4].content
-    assert all(b"column order only" in r.content for r in provider.requests[5:])
-    assert all(b"Private revision" not in r.content for r in provider.requests[6:])
+    assert b"callsLeft" not in provider.requests[0].content
+    assert b"column order only" in provider.requests[0].content
+    assert b"column order only" not in provider.requests[3].content
+    assert all(b"column order only" in r.content for r in provider.requests[4:])
+    assert all(b"Private revision" not in r.content for r in provider.requests[5:])
     docs = await load_report(db, REF)
     assert len(docs) == 15 and (await load_scan(db, REF)).state == "complete"
     assert "No export results available." in docs[1].content.model_dump_json()
@@ -4025,6 +4087,61 @@ async def test_v2_reader_and_assessment_use_the_selected_adapter(
         "E1",
         "E2",
     )
+
+
+@pytest.mark.usefixtures("handbook")
+async def test_v2_continues_at_the_last_unread_range_after_worker_loss(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Two individually citable lines fit separate batches. Expire the Activity's
+    # soft deadline after each call, without changing provider or operator limits.
+    text = b"First check " + b"x" * 52000 + b"\nLast check " + b"y" * 52000
+    monkeypatch.setitem(globals(), "FILES", (FILES[0], regular("checks.txt", text)))
+    monkeypatch.setattr("codesec.hosted_workflow.monotonic", lambda: -600)
+    job = v2_job(monkeypatch, provider)
+    provider.outputs.insert(1, {"edits": []})
+    # E3 was read but not selected. Assessment can still recall it after E2.
+    provider.outputs[5] = {"proposal": DRAFT.model_dump(mode="json")}
+    saved = asyncio.Event()
+
+    class LostWorker(HostedSteps):
+        async def _approved(self, ref: ScanRef, job: Job | ProjectJob) -> bool:
+            if len(provider.requests) == 1:
+                saved.set()
+                activity.raise_complete_async()
+            return await super()._approved(ref, job)
+
+    first = LostWorker(
+        db,
+        github=httpx2.MockTransport(github),
+        provider=httpx2.MockTransport(provider.respond),
+    )
+    ref = ScanRef(run_id=uuid4().hex)
+    client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
+    async with asyncio.timeout(45):
+        async with worker(client, first, db.name):
+            handle = await submit(client, job, db.name, run_id=ref.run_id)
+            await saved.wait()
+            state = await execution(db, ref)
+            assert state and state.reading and state.completed == 0
+            assert [(f.through, f.lines) for f in state.reading.files] == [
+                (1, 1),
+                (1, 2),
+            ]
+            assert state.reading.excerpts == 2 and not state.reading.assessment_ids
+        async with worker(client, provider.steps(db), db.name):
+            assert await handle.result() == ref
+
+    before, after = (r.content for r in provider.requests[:2])
+    assert b"First check" in before and b"Last check" not in before
+    assert b"Last check" in after and b"First check" not in after
+    state = await execution(db, ref)
+    assert state and state.reading and state.completed == 6
+    assert state.reading.files[-1].through == 2 and state.reading.excerpts == 3
+    assert state.reading.assessment_ids == ("E1", "E2")
+    assert len(provider.requests) == len(state.attempts) == 10
+    assert summarize(state).totals.total_tokens == 4440
+    assert len(await load_report(db, ref)) == 15
 
 
 @pytest.mark.parametrize("local", [False, True], ids=["grant", "uncapped"])
@@ -4042,7 +4159,7 @@ async def test_v2_replacements_keep_grants_notes_reconsideration_and_recall(
         if local
         else DEEPSEEK_FLASH
     )
-    job = v2_job(monkeypatch, provider, selection)
+    job = sampled_job(monkeypatch, provider, selection)
     for i in range(1, extra + 1):
         action = {
             "kind": "read",
@@ -4100,6 +4217,23 @@ async def test_v2_replacements_keep_grants_notes_reconsideration_and_recall(
     assert len(await load_report(db, REF)) == 15
 
 
+async def test_v2_corrections_reset_only_after_an_accepted_batch(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = b"x" * 52000 + b"\n" + b"y" * 52000
+    monkeypatch.setitem(globals(), "FILES", (FILES[0], regular("checks.txt", text)))
+    job = v2_job(monkeypatch, provider)
+    # The first batch succeeds on correction two. The next gets its own
+    # initial attempt and three corrections, none of which earn credit.
+    provider.outputs = [{}, {}, {"edits": []}, {}, {}, {}, {}]
+    with pytest.raises(ProviderFailure, match="Reading turn 2.*Three corrections"):
+        await provider.steps(db).run(REF, job)
+    state = await execution(db, REF)
+    assert state and state.reading and len(state.attempts) == 7
+    assert [(f.through, f.lines) for f in state.reading.files] == [(1, 1), (1, 2)]
+    assert not (await load_scan(db, REF)).documents
+
+
 async def test_v2_explicit_operator_limit_reserves_both_closing_calls(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4116,29 +4250,32 @@ async def test_v2_explicit_operator_limit_reserves_both_closing_calls(
     monkeypatch.setitem(HOSTED, JOB.project, plan)
     provider.outputs = [
         {
-            "edits": [],
-            "action": {
-                "kind": "read",
-                "repositoryId": 17,
-                "path": "missing.txt",
-                "start": 1,
-                "end": 1,
-                "purpose": "Check the policy.",
-            },
+            "edits": [
+                {
+                    "operation": "add",
+                    "noteId": None,
+                    "kind": "statement",
+                    "text": "Unknown evidence",
+                    "evidenceIds": ["E99"],
+                }
+            ]
         }
     ]
     with pytest.raises(ProviderFailure, match="mandatory coverage"):
         await provider.steps(db).run(REF, Job(project=JOB.project, plan=plan))
     state = await execution(db, REF)
     assert state and len(state.attempts) == len(provider.requests) == 1
-    assert state.attempts[0].rejection == OutputRule.READING_ACTION
+    assert state.attempts[0].rejection == OutputRule.NOTE_EDIT
+    assert state.reading and not any(f.through for f in state.reading.files)
     assert not (await load_scan(db, REF)).documents
 
 
-async def test_v2_rejects_changed_policy_and_uncertain_assessment_dispatch(
+@pytest.mark.parametrize("stage", ["read", "assess"])
+async def test_v2_rejects_changed_policy_and_uncertain_dispatch(
     db: Database,
     provider: Double,
     monkeypatch: pytest.MonkeyPatch,
+    stage: Stage,
 ) -> None:
     job = v2_job(monkeypatch, provider)
     changed = job.plan.model_copy(update={"policy": None})
@@ -4149,14 +4286,21 @@ async def test_v2_rejects_changed_policy_and_uncertain_assessment_dispatch(
         )
     assert not provider.requests
     monkeypatch.setitem(HOSTED, job.project, job.plan)
-    await provider.steps(db).run_stage(REF, job, "read")
+    if stage == "assess":
+        await provider.steps(db).run_stage(REF, job, "read")
     provider.failure = "transport"
     with pytest.raises(ProviderFailure):
-        await provider.steps(db).run_stage(REF, job, "assess")
+        await provider.steps(db).run_stage(REF, job, stage)
     provider.failure = None
     with pytest.raises(ProviderFailure, match="no matching V2 checkpoint"):
         await provider.steps(db).run(REF, job)
-    assert len(provider.requests) == 5 and not (await load_scan(db, REF)).documents
+    state = await execution(db, REF)
+    assert state and state.reading and not state.reading.assessment_ids
+    assert [f.through for f in state.reading.files] == (
+        [0, 0] if stage == "read" else [1, 1]
+    )
+    assert len(provider.requests) == (1 if stage == "read" else 4)
+    assert not (await load_scan(db, REF)).documents
 
 
 @pytest.mark.usefixtures("handbook")
@@ -4166,7 +4310,7 @@ async def test_reading_worker_resumes_mid_conversation(
 ) -> None:
     monkeypatch.setenv("LLM_PROVIDER", "OPENAI")
     job = (
-        v2_job(monkeypatch, provider, OPENAI_SOL)
+        sampled_job(monkeypatch, provider, OPENAI_SOL)
         if second
         else reading_job(monkeypatch, provider)
     )
@@ -4294,9 +4438,14 @@ class LostAcknowledgement(HostedSteps):
         self.saved = asyncio.Event()
 
     async def run_stage(
-        self, ref: ScanRef, job: Job | ProjectJob, stage: Stage
+        self,
+        ref: ScanRef,
+        job: Job | ProjectJob,
+        stage: Stage,
+        *,
+        pause_at: float | None = None,
     ) -> None:
-        await super().run_stage(ref, job, stage)
+        await super().run_stage(ref, job, stage, pause_at=pause_at)
         self.saved.set()
         activity.raise_complete_async()
 

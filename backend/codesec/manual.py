@@ -18,6 +18,7 @@ from codesec.project_catalog import ProjectRepository
 from codesec.project_plan import ProjectChanged, load_plan, prepare, save_plan
 from codesec.projects import CATALOG, CweModel, Job, ProjectJob, ProviderFailure
 from codesec.reading import AGENT_ENGINE
+from codesec.snapshot import SnapshotLimit
 from codesec.stages import FIXED_ENGINE
 from codesec.storage import Database, Record, _scan_record
 
@@ -298,6 +299,8 @@ async def enqueue(
                 cwe_version=cwe_version,
                 cwe_model=classifier,
             )
+        except SnapshotLimit as exc:
+            raise PreparationError(str(exc)) from None
         except ValueError:
             raise PreparationError from None
         if not any(

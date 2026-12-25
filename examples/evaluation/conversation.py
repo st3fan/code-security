@@ -23,7 +23,13 @@ from codesec.reading import (
     View,
 )
 from codesec.report import Progress, reconcile
-from codesec.review import AssessmentDraft, ReportProposal, Strength
+from codesec.review import (
+    AssessmentDraft,
+    ChapterSupport,
+    ConcernDraft,
+    ReportProposal,
+    Strength,
+)
 from codesec.review_contract import Infer, ReviewEngine, Stage
 from codesec.scripted import scripted
 from codesec.stages import FIXED_ENGINE, scripted_call
@@ -71,45 +77,35 @@ MOVES = (
 )
 
 V2_MOVES = (
-    *(
-        reader_v2.Explore(
-            edits=(),
-            action=v2.Read(
-                kind="read", repository_id=7, path=path, start=1, end=1, purpose=purpose
-            ),
-        )
-        for path, purpose in (
-            ("README.md", "Check the documented default."),
-            ("test_exports.py", "Check what the test establishes."),
-            ("export.example.toml", "Compare the example with the default."),
-        )
-    ),
-    reader_v2.Explore(
+    reader_v2.Changes(
         edits=(
             v2.Edit(
                 operation="add",
                 note_id=None,
                 kind="question",
                 text="Does the example match the documented default?",
-                evidence_ids=("E1", "E3"),
+                evidence_ids=("E1", "E2"),
             ),
         ),
+    ),
+    reader_v2.BeginPass(
+        edits=(),
         action=v2.Reconsider(kind="reconsider", gaps="No production configuration."),
     ),
-    reader_v2.FinalPass(
+    reader_v2.Curate(
         edits=(
             v2.Edit(
                 operation="revise",
                 note_id="N1",
                 kind="statement",
                 text="The example opts in to email despite the documented default.",
-                evidence_ids=("E1", "E3"),
+                evidence_ids=("E1", "E2"),
             ),
         ),
         # Deliberately withhold the contrary example. The note cannot stand in for it.
         action=v2.Finish(
             kind="finish",
-            evidence_ids=("E1", "E2"),
+            evidence_ids=("E1", "E3"),
             limitations=("Deployment and test results remain unknown.",),
         ),
     ),
@@ -158,11 +154,11 @@ async def run(engine: ReviewEngine) -> tuple[Result, ReportProposal]:
                 reply = MOVES[len(inputs.history)]
             elif isinstance(inputs, reader_v2.View):
                 reply = V2_MOVES[inputs.calls_made]
-            elif isinstance(inputs, assessment_v2.AssessmentView) and inputs.index:
-                (omitted,) = inputs.index
-                recalls.append(omitted.id)
+            elif isinstance(inputs, assessment_v2.AssessmentView) and inputs.can_recall:
+                (omitted,) = inputs.ranges[7]["export.example.toml"]
+                recalls.append(omitted)
                 reply = assessment_v2.AssessmentReply(
-                    proposal=v2.Recall(kind="recall", evidence_id=omitted.id)
+                    proposal=v2.Recall(kind="recall", evidence_id=omitted)
                 )
             else:
                 reply = replies[stage]
@@ -199,13 +195,30 @@ async def run(engine: ReviewEngine) -> tuple[Result, ReportProposal]:
         )
         assert isinstance(source.request, ScanRequest)
         source = ReadingInput(context, source.request)
+        # V2 delivers paths in sorted order; V1 asks for the test first.
+        example_id, test_id = (
+            ("E2", "E3") if engine == assessment_v2.ENGINE else ("E3", "E2")
+        )
         example = Strength(
             chapter="06-deployment",
             statement="The example sets `include_email = true`.",
-            evidence_ids=("E3",),
+            evidence_ids=(example_id,),
+        )
+        check = ORDER.model_copy(update={"evidence_ids": (test_id,)})
+        discrepancy = ConcernDraft(
+            support=(
+                ChapterSupport(
+                    chapter=POLICY.chapter, evidence_ids=POLICY.evidence_ids
+                ),
+                ChapterSupport(
+                    chapter=example.chapter, evidence_ids=example.evidence_ids
+                ),
+            ),
+            concern="The README and example disagree on email omission.",
+            limitation="Production settings unknown.",
         )
         replies["assess"] = CONFLICT.assessment.model_copy(
-            update={"strengths": (POLICY, example, ORDER)}
+            update={"strengths": (POLICY, example, check), "concerns": (discrepancy,)}
         )
 
     draft = replies["assess"]

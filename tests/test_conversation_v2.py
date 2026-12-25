@@ -24,7 +24,7 @@ from codesec.project_catalog import ProjectRepository
 from codesec.project_plan import ProjectPlan, RepositoryPlan
 from codesec.project_review import ProjectContext, ProjectSession
 from codesec.reader import ReadLog, Scope
-from codesec.reader_v2 import Explore, FinalPass, Reader
+from codesec.reader_v2 import BeginPass, Changes, Curate, Reader
 from codesec.reading import AGENT_ENGINE, Session
 from codesec.report import Register, reconcile
 from codesec.review import (
@@ -99,7 +99,7 @@ def test_saved_v1_sessions_and_v2_are_not_interchangeable() -> None:
         for route in (
             AGENT_ENGINE.route,
             v2.ROUTE.model_copy(
-                update={"pin": v2.ROUTE.pin.model_copy(update={"build": "2"})}
+                update={"pin": v2.ROUTE.pin.model_copy(update={"build": "unknown"})}
             ),
         ):
             with pytest.raises(ValidationError, match="Incompatible"):
@@ -113,7 +113,7 @@ def single(
     return Reader(
         ReadContext(tree, inventory(tree), scope, ReadLog(scope=scope, spans=())),
         request,
-        policy or v2.policy_for(request.config),
+        policy or v2.policy_for(request.config, route=v2.SAMPLED_ROUTE),
     )
 
 
@@ -135,6 +135,7 @@ QUESTION = v2.Edit(
     text="Does the example follow the policy?",
     evidence_ids=(),
 )
+BATCH = v2.Move(edits=(), action=v2.Batch())
 PASS = v2.Move(
     edits=(), action=v2.Reconsider(kind="reconsider", gaps="Deployment unknown")
 )
@@ -144,6 +145,128 @@ FINISH = v2.Move(
         kind="finish", evidence_ids=("E1",), limitations=("Deployment unknown",)
     ),
 )
+
+
+@pytest.mark.asyncio
+async def test_full_pass_delivers_every_git_line_once_and_resumes_at_last_range() -> (
+    None
+):
+    # Each long UTF-8 line forces a separate request. CR and Unicode line
+    # separators are content. Leading, intervening and closing blanks count.
+    rows = [f'{n} "\u2028" ' + "é" * 2100 + "\r" for n in range(40)]
+    text = "\n" + "\n\n".join(rows) + "\n\nfinal line\n\n"
+    tree = Snapshot(
+        mixed_tree().pin,
+        (
+            regular("end.txt", text.encode()),
+            regular("begin.txt", b"first\nsecond\n"),
+            regular("blank.txt", b"  \n\t"),
+            regular("ignored.txt", b"ignored text"),
+        ),
+        rules=FileRules(exclude=("ignored.txt",)),
+    )
+    policy = v2.policy_for(REQUEST.config, input_tokens=16384 + 8300)
+    reader = single(tree, policy=policy)
+    first = reader.view(0)
+    assert first.allowed == ("batch",) and first.calls_left is None
+    assert (
+        first.evidence[0].path == "begin.txt"
+        and first.evidence[0].excerpt == "first\nsecond"
+    )
+    assert "ignored.txt" not in first.model_dump_json()
+    assert reader.progress().excluded == 1
+    assert reader.progress().gaps == (
+        "demo/orders: blank.txt: empty or whitespace only",
+    )
+    for invalid in (
+        PASS,
+        FINISH,
+        v2.Move(edits=(), action=read(1)),
+        v2.Move(
+            edits=(QUESTION.model_copy(update={"evidence_ids": ("E999",)}),),
+            action=v2.Batch(),
+        ),
+    ):
+        with pytest.raises(RejectedOutput):
+            await reader.answer(invalid, 0)
+        assert not reader.session.span_ids and not any(
+            f.through for f in reader.progress().files
+        )
+    with pytest.raises(v2.LimitReached, match="mandatory coverage"):
+        single(tree, policy=policy.model_copy(update={"ceiling": 36})).view(0)
+    calls = 1  # the rejected call earned no credit
+    received: list[str] = []
+    while reader.view(calls).allowed == ("batch",):
+        view = reader.view(calls)
+        assert len(view.model_dump_json().encode()) <= policy.input_bytes
+        for item in view.evidence:
+            if item.path == "end.txt":
+                assert item.line == len(received) + 1
+                received.extend(item.excerpt.split("\n"))
+                assert item.end == len(received)
+        if "final line" in received:
+            assert calls > 36 and reader.progress().files[-1].through < len(received)
+            restored = single(tree, policy=policy)
+            await restored.restore(
+                v2.Session.model_validate_json(reader.session.model_dump_json())
+            )
+            assert restored.view(calls) == view
+            reader = restored
+        await reader.answer(BATCH, calls)
+        calls += 1
+    assert received == text.removesuffix("\n").split("\n")
+    assert [f.through for f in reader.progress().files] == [2, 83]
+    assert reader.view(calls).allowed == ("reconsider",)
+    with pytest.raises(RejectedOutput):
+        await reader.answer(FINISH, calls)
+    await reader.answer(PASS, calls)
+    saved = await reader.answer(FINISH, calls + 1)
+    recovered = single(tree, policy=policy)
+    await recovered.restore(saved)
+    assert recovered.progress() == reader.progress()
+    assert recovered.source().missing == ("blank.txt: empty or whitespace only",)
+    with pytest.raises(ValueError, match="another run"):
+        await single(tree).restore(saved)
+
+
+@pytest.mark.asyncio
+async def test_full_pass_can_span_downloads_and_keep_long_lines_intact() -> None:
+    # Each file fits one download. Together they exceed 4 MiB. The short line
+    # must not drag the following line into a range too large for the model.
+    pair = b"a" * 3000 + b"\n" + b"b" * 63000 + b"\n"
+    tree = Snapshot(
+        mixed_tree().pin,
+        (regular("a.txt", pair * 32), regular("b.txt", pair * 32)),
+        resumed=True,
+    )
+    reader = single(tree, policy=v2.policy_for(REQUEST.config))
+    calls = 0
+    while (view := reader.view(calls)).allowed == ("batch",):
+        assert len(view.model_dump_json().encode()) <= reader.policy.input_bytes
+        await reader.answer(BATCH, calls)
+        calls += 1
+    await reader.answer(PASS, calls)
+    await reader.answer(FINISH, calls + 1)
+    source = reader.source()
+    assert not source.missing
+    for path in ("a.txt", "b.txt"):
+        data = b"".join(
+            e.excerpt.encode() + b"\n" for e in source.evidence if e.path == path
+        )
+        assert data == pair * 32
+
+
+def test_full_pass_refuses_deferred_files_and_unsplittable_lines() -> None:
+    tree = mixed_tree()
+    policy = v2.policy_for(REQUEST.config)
+    deferred = replace(tree.files[0], data=None, deferred="requests")
+    with pytest.raises(v2.LimitReached, match="deferred"):
+        single(replace(tree, files=(deferred, *tree.files[1:])), policy=policy)
+    long_line = Snapshot(tree.pin, (regular("large.txt", b"x" * policy.input_bytes),))
+    reader = single(long_line, policy=policy)
+    with pytest.raises(v2.LimitReached, match="context limit"):
+        reader.view(0)
+    assert reader.progress().files[0].through == 0
 
 
 @pytest.mark.asyncio
@@ -261,43 +384,43 @@ async def test_reserve_each_readable_primary_and_keep_context_optional() -> None
         context.reads[key] = ReadContext(
             tree, inventory(tree), scope, ReadLog(scope=scope, spans=())
         )
-    with pytest.raises(v2.LimitReached, match="reserve"):
-        Reader(context, request, v2.policy_for(request.config, requests=8))
-    reader = Reader(context, request, v2.policy_for(request.config, requests=9))
+    reader = Reader(context, request, v2.policy_for(request.config, requests=8))
     view = reader.view(0)
     assert (
         view.missing_primaries == (1, 4)
         and view.repositories[2].problem == "unavailable"
     )
     assert (
-        view.allowed == ("read",) and view.repositories[0].files[0].first_nonblank == 2
+        view.allowed == ("batch",) and view.repositories[0].files[0].first_nonblank == 2
     )
+    assert [(e.repository_id, e.excerpt) for e in view.evidence] == [
+        (1, "\nexport"),
+        (4, "\nexport"),
+    ]
+    assert reader.progress().gaps == ("demo/repo3: unavailable",)
     for action in (read(2, repo=2), read(1, repo=4)):
         with pytest.raises(RejectedOutput):
             await reader.answer(v2.Move(edits=(), action=action), 0)
-    await reader.answer(v2.Move(edits=(), action=read(2, repo=4)), 0)
-    with pytest.raises(RejectedOutput):
-        await reader.answer(PASS, 1)
     with pytest.raises(v2.LimitReached):
-        reader.view(2)  # A correction consumed the remaining slack.
-    await reader.answer(v2.Move(edits=(), action=read(2, repo=1)), 1)
-    assert reader.view(2).allowed == ("reconsider",)
-    await reader.answer(PASS, 2)
-    assert reader.view(3).allowed == ("finish",)
+        reader.view(1)  # A correction would leave too little capacity.
+    await reader.answer(BATCH, 0)
+    assert reader.view(1).allowed == ("reconsider",)
+    await reader.answer(PASS, 1)
+    assert reader.view(2).allowed == ("finish",)
     with pytest.raises(RejectedOutput):
-        await reader.answer(FINISH, 3)
+        await reader.answer(FINISH, 2)
     await reader.answer(
         v2.Move(
             edits=(),
             action=v2.Finish(kind="finish", evidence_ids=("E1", "E2"), limitations=()),
         ),
-        3,
+        2,
     )
     assert [repo.supplied for repo in reader.source().coverage] == [
-        ("E2",),
-        (),
-        (),
         ("E1",),
+        (),
+        (),
+        ("E2",),
     ]
 
 
@@ -308,7 +431,9 @@ async def test_recall_evicted_excerpt_restores_exact_range_without_another_recei
     tree = Snapshot(
         mixed_tree().pin, (regular("src/orders.py", b"a" * 2200 + b"\n" + b"b" * 2200),)
     )
-    policy = v2.policy_for(REQUEST.config).model_copy(update={"input_bytes": 4000})
+    policy = v2.policy_for(REQUEST.config, route=v2.SAMPLED_ROUTE).model_copy(
+        update={"input_bytes": 4000}
+    )
     reader = single(tree, policy=policy)
     await reader.answer(v2.Move(action=read(1), edits=()), 0)
     original = reader.view(1).evidence[0]
@@ -483,7 +608,9 @@ async def test_assessor_must_recall_before_citing_and_recover_delivery() -> None
     assert register.source.evidence[2].excerpt == "Example enables email"
     assert "Deployment unknown" in original.sections[1].limitations
     # The one remaining extra call can bring back the contrary example too.
-    alternate = single(tree, policy=v2.policy_for(REQUEST.config, requests=13))
+    alternate = single(
+        tree, policy=v2.policy_for(REQUEST.config, route=v2.SAMPLED_ROUTE, requests=13)
+    )
     await assessment.restore(alternate, saved.model_copy(update={"allowance": 8}))
     assessment.record_delivery(
         alternate, assessment.assessment_round(alternate, 2), 2, "E3"
@@ -501,17 +628,20 @@ async def test_assessor_must_recall_before_citing_and_recover_delivery() -> None
 async def test_standalone_zero_observations_preserves_limits_and_hides_notebook() -> (
     None
 ):
-    reader = single(mixed_tree())
+    reader = single(
+        Snapshot(mixed_tree().pin, (regular("policy.txt", b"Omit email"),)),
+        policy=v2.policy_for(REQUEST.config),
+    )
     context = reader.context
     assert isinstance(context, ReadContext)
     actions = iter(
         (
-            Explore(edits=(), action=read(2)),
-            Explore(
+            Changes(edits=()),
+            BeginPass(
                 edits=(QUESTION,),
                 action=v2.Reconsider(kind="reconsider", gaps="No deployment data"),
             ),
-            FinalPass(
+            Curate(
                 edits=(),
                 action=v2.Finish(
                     kind="finish",

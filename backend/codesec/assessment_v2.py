@@ -1,7 +1,14 @@
 """One project assessment, with recall limited to the verified reading archive."""
 
 from codesec.assessment import ASSESS_TASK
-from codesec.conversation_v2 import ROUTE, Delivery, Finish, LimitReached, Session
+from codesec.conversation_v2 import (
+    ROUTE,
+    SAMPLED_ROUTE,
+    Delivery,
+    Finish,
+    LimitReached,
+    Session,
+)
 from codesec.domain import ScanValue
 from codesec.reader_v2 import Reader, View, Window, choose
 from codesec.review import (
@@ -66,6 +73,7 @@ def assessment_round(reader: Reader, calls: int) -> Round:
         (*finish.evidence_ids, *reversed(seen)),
         reader.policy.input_bytes,
         "assess",
+        compact=reader.full,
     )
     return Round(source=source, view=view)
 
@@ -108,6 +116,8 @@ async def assess(request: Round, infer: Infer) -> Assessment | Recall:
         "Preserve open questions and limitations."
     )
     if view.can_recall:
+        if view.ranges:
+            task += " The ranges index lists omitted E IDs by repository, path and inclusive line range."
         task += " Submit the complete draft or recall one previously undelivered indexed E ID needed to assess a claim."
         proposal = (await infer(view, task, AssessmentReply)).proposal
         if isinstance(proposal, Recall):
@@ -138,3 +148,4 @@ ENGINE = ReviewEngine(
         *FIXED_ENGINE.steps[1:],
     ),
 )
+SAMPLED_ENGINE = ReviewEngine(SAMPLED_ROUTE.pin, ENGINE.steps)

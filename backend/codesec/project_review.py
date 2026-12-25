@@ -7,6 +7,7 @@ import httpx2
 from pydantic import Field
 
 from codesec.citations import ReadContext, resolve_reads
+from codesec.conversation_v2 import ROUTE
 from codesec.conversation_v2 import Session as V2Session
 from codesec.domain import ProjectRequest, ScanRef, ScanValue
 from codesec.inventory import Inventory
@@ -182,6 +183,8 @@ async def read_project(
     session = ProjectSession(version=2, scan=ref, request=request)
     context = ProjectContext(ref, plan, {}, {}, session)
     fixed = "read" not in job.plan.stages
+    complete = plan.engine == ROUTE
+    retained = 0
     ids: list[str] = []
     for repo in plan.repositories:
         if not repo.pin:
@@ -191,7 +194,9 @@ async def read_project(
         context.inventories[key] = files
         if repo.problem:
             continue
-        tree = await repo.reopen(github)
+        tree = await repo.reopen(github, complete=complete)
+        if complete:
+            retained = tree.require_complete(retained)
         scope = project_scope(ref, request, repo.pin, repo.source.mode)
         log = ReadLog(scope=scope, spans=())
         if fixed:
