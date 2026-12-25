@@ -27,10 +27,12 @@ from codesec.domain import (
     DEEPSEEK_PRO,
     OPENAI_SOL,
     TRUSTED_TARGETS,
+    ModelSelection,
     Repository,
     Scan,
     ScanRef,
     ScanRequest,
+    supported_model,
 )
 from codesec.file_rules import FileRules
 from codesec.hosted import HostedSteps
@@ -55,10 +57,10 @@ from codesec.projects import (
 )
 from codesec.publication import load_report
 from codesec.reading import AGENT_ENGINE, MAX_TURNS, ReadingIssue, Session
-from codesec.report import Backlog, Index, Progress, Register, Summary
+from codesec.report import Backlog, Groups, Index, Progress, Register, Summary
 from codesec.review import Observations, OutputRule, ReviewInput
 from codesec.review_contract import ReviewEngine
-from codesec.scripted import CHECK, DRAFT, MODELS, RATING
+from codesec.scripted import ACTION, CHECK, DRAFT, MODELS, RATING
 from codesec.snapshot import Pin, Snapshot
 from codesec.sol import SolCall
 from codesec.stages import FIXED_ENGINE
@@ -77,6 +79,28 @@ pytestmark = pytest.mark.asyncio
 SECRET = "fake-credential-for-local-tests"
 SOL_SECRET = "fake-openai-credential"
 GITHUB_SECRET = "fake-github-token-for-tests"
+CONVERSATIONAL_MODELS = [
+    selection
+    for config in catalog.load_defaults()
+    for model in (
+        config.models
+        if config.source == "static"
+        else (catalog.Model(id="Local/Model-3.1-Q4"),)
+    )
+    if (selection := supported_model(config.name.lower(), model.id))
+]
+EMPTY_CONSOLIDATION = {
+    "equivalents": [],
+    "groupGoals": [],
+    "assignments": {},
+    "relationships": [],
+}
+DUPLICATES = {
+    "equivalents": [{"members": ["OBS-002", "OBS-001"], "rationale": "Same check."}],
+    "groupGoals": [],
+    "assignments": {"OBS-001": None, "OBS-002": None},
+    "relationships": [],
+}
 REF = ScanRef(run_id="private-run-id")
 PIN = Pin(
     repository=Repository(name="example/handbook", commit="d" * 40),
@@ -197,6 +221,8 @@ class Double:
         if request.url.host == "api.openai.com":
             return self.responses_api(text)
         payload = json.loads(request.content)
+        if "response_format" in payload:
+            return self.chat_api(payload["model"], text, stream=payload["stream"])
         name = payload["tools"][0]["function"]["name"]
         count = {"missing": 0, "multiple": 2}.get(self.failure or "", 1)
         outputs = (
@@ -236,7 +262,9 @@ class Double:
                 "model": "other" if self.failure == "model" else payload["model"],
                 "created": 1797966000,
                 "choices": [choice, choice] if self.failure == "choices" else [choice],
-                "usage": {
+                "usage": None
+                if self.failure == "usage"
+                else {
                     "prompt_tokens": 321,
                     "prompt_cache_hit_tokens": 21,
                     "prompt_cache_miss_tokens": 300,
@@ -244,6 +272,40 @@ class Double:
                     "total_tokens": 444,
                 },
             },
+        )
+
+    def chat_api(self, model: str, text: str, *, stream: bool) -> httpx2.Response:
+        body = {
+            "id": "chatcmpl_test",
+            "object": "chat.completion.chunk" if stream else "chat.completion",
+            "model": model,
+            "created": 1797966000,
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "delta" if stream else "message": {
+                        "role": "assistant",
+                        "content": text,
+                        "refusal": "No" if self.failure == "refuse" else None,
+                    },
+                }
+            ],
+            "usage": None
+            if self.failure == "usage"
+            else {
+                "prompt_tokens": 321,
+                "completion_tokens": 123,
+                "total_tokens": 444,
+            },
+        }
+        if not stream:
+            return httpx2.Response(200, json=body)
+        end = "" if self.failure == "interrupted" else "data: [DONE]\n\n"
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=f"data: {json.dumps(body)}\n\n{end}",
         )
 
     def responses_api(self, text: str) -> httpx2.Response:
@@ -322,6 +384,8 @@ def provider(monkeypatch: pytest.MonkeyPatch) -> Double:
     monkeypatch.setenv("LLM_BASE_URL_OPENAI", "https://api.openai.com/v1")
     monkeypatch.setenv("LLM_MODEL_OPENAI", "gpt-6.2-sol")
     monkeypatch.setenv("LLM_API_KEY_OPENAI", SOL_SECRET)
+    monkeypatch.setenv("LLM_API_KEY_KIMI", "fake-kimi-credential")
+    monkeypatch.setenv("LLM_API_KEY_HOMELAB", "fake-homelab-credential")
     monkeypatch.setenv("LLM_API_KEY", "unused-legacy-key")
     monkeypatch.setenv("OPENAI_API_KEY", "unused-sdk-key")
     return Double()
@@ -1124,11 +1188,11 @@ async def test_discovered_selection_is_checked_then_frozen(
         await db.projects.update_one({}, {"$set": {"threatModel": marker}})
         provider.outputs.insert(2, {"links": []})
     discoveries = 0
-    calls = 0
-    answers = iter(provider.outputs)
+    if interrupted:
+        provider.failure = "interrupted"
 
-    def respond(request: httpx2.Request) -> httpx2.Response:
-        nonlocal discoveries, calls
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        nonlocal discoveries
         assert request.headers["authorization"] == "Bearer local-simulated-key"
         if request.method == "GET":
             discoveries += 1
@@ -1141,6 +1205,7 @@ async def test_discovered_selection_is_checked_then_frozen(
                 json={"data": [{"id": item, "object": "model"} for item in available]},
             )
         assert str(request.url) == "https://omlx.sateh.cloud/v1/chat/completions"
+        calls = len(provider.requests)
         body = json.loads(request.content)
         assert (marker.encode() in request.content) == (share and calls == 2)
         assert b"Rejected Homelab notes" not in request.content
@@ -1152,30 +1217,7 @@ async def test_discovered_selection_is_checked_then_frozen(
             schema = body["response_format"]["json_schema"]["schema"]
             rating = {**RATING.model_dump(), "severity": "critical"}
             Draft202012Validator(schema).validate({"ratings": {"OBS-001": rating}})
-        calls += 1
-        chunk = {
-            "id": "chatcmpl_1",
-            "created": 1,
-            "object": "chat.completion.chunk",
-            "model": model,
-            "choices": [
-                {
-                    "index": 0,
-                    "finish_reason": "stop",
-                    "delta": {
-                        "role": "assistant",
-                        "content": json.dumps(next(answers)),
-                    },
-                }
-            ],
-            "usage": {"prompt_tokens": 42, "completion_tokens": 5, "total_tokens": 47},
-        }
-        end = "" if interrupted else "data: [DONE]\n\n"
-        return httpx2.Response(
-            200,
-            headers={"content-type": "text/event-stream"},
-            content=f"data: {json.dumps(chunk)}\n\n{end}",
-        )
+        return await provider.respond(request)
 
     def latest(request: httpx2.Request) -> httpx2.Response:
         if request.url.path.endswith("/commits/heads/stable"):
@@ -1241,9 +1283,9 @@ async def test_discovered_selection_is_checked_then_frozen(
                 with pytest.raises(WorkflowFailureError):
                     await handle.result()
                 state = await execution(db, scan.ref)
-                assert state and state.completed == 0 and calls == 1
+                assert state and state.completed == 0 and len(provider.requests) == 1
                 (attempt,) = state.attempts
-                assert attempt.usage and attempt.usage.completion_tokens == 5
+                assert attempt.usage and attempt.usage.completion_tokens == 123
                 assert attempt.rejection is None
                 failed = await load_scan(db, scan.ref)
                 assert failed.state == "failed" and not failed.documents
@@ -1251,9 +1293,11 @@ async def test_discovered_selection_is_checked_then_frozen(
                 return
             await handle.result()
         detail = (await http.get(accepted.headers["Location"])).json()
-        assert len(detail["report"]) == 15 and calls == len(provider.outputs)
+        assert len(detail["report"]) == 15 and len(provider.requests) == len(
+            provider.outputs
+        )
         if scenario == "correction":
-            assert calls == 19
+            assert len(provider.requests) == 19
             attempt = detail["execution"]["attempts"][12]
             assert (
                 attempt["rejection"] == "schema"
@@ -1334,13 +1378,25 @@ async def queued_project(
     engine: ManualEngine,
     *,
     share: bool = False,
-    deepseek: bool = False,
+    selection: ModelSelection = OPENAI_SOL,
+    names: tuple[str, ...] = ("web", "api", "docs", "empty", "unavailable"),
     cwe_revision: str | None = None,
 ) -> tuple[ScanRef, ProjectJob]:
     await catalog.initialize(db)
-    row = await db.providers.find_one({"name": "DeepSeek" if deepseek else "OpenAI"})
+    row = await db.providers.find_one(
+        {"endpoint": TRUSTED_TARGETS[selection.provider].endpoint}
+    )
     assert row
     selected = catalog.saved(row)
+    if selected.source == "dynamic":
+
+        async def discover(
+            db: Database, provider: catalog.SavedProvider
+        ) -> tuple[catalog.Model, ...]:
+            assert provider == selected
+            return (catalog.Model(id=selection.model),)
+
+        monkeypatch.setattr("codesec.manual.discover", discover)
     scope = tuple(
         project_catalog.ProjectRepository(
             repository=f"example/{name}",
@@ -1348,7 +1404,7 @@ async def queued_project(
             mode="context" if name == "docs" else "scan",
             exclude=("private.txt",),
         )
-        for key, name in enumerate(("web", "api", "docs", "empty", "unavailable"), 11)
+        for key, name in enumerate(names, 11)
     )
     project = project_catalog.Project(
         slug="exports",
@@ -1373,14 +1429,14 @@ async def queued_project(
         engine,
         selected.id,
         selected.revision,
-        DEEPSEEK_FLASH.model if deepseek else OPENAI_SOL.model,
+        selection.model,
         1,
         confirmed_scope=grant,
         threat_destination=selected.endpoint if share else None,
         cwe_version=cwe_catalog.VERSION if cwe_revision else None,
         cwe_revision=cwe_revision,
         cwe_destination=TRUSTED_TARGETS["deepseek"].endpoint
-        if cwe_revision and not deepseek
+        if cwe_revision and selection.provider != "deepseek"
         else None,
     )
     return ref, (await load_plan(db, ref)).combined_job()
@@ -1402,18 +1458,149 @@ def project_read(key: int, path: str = "policy.txt") -> dict[str, object]:
     }
 
 
+def check_wire_output(
+    selection: ModelSelection, request: httpx2.Request, name: str, output: object
+) -> None:
+    body = json.loads(request.content)
+    assert body["model"] == selection.model
+    if selection.protocol == "beta-strict":
+        (tool,) = body["tools"]
+        spec = tool["function"]
+        schema = spec["parameters"]
+    else:
+        spec = (
+            body["text"]["format"]
+            if selection.protocol == "responses-strict"
+            else body["response_format"]["json_schema"]
+        )
+        schema = spec["schema"]
+    assert spec["name"] == name and spec["strict"] is True
+    Draft202012Validator.check_schema(schema)
+    Draft202012Validator(schema).validate(output)
+    if name == "ConsolidationDraft":
+        slots = schema["properties"]["assignments"]
+        assert not slots["additionalProperties"]
+        assert slots["required"] == schema["$defs"]["Identifier"]["enum"]
+
+
+@pytest.mark.parametrize("selection", CONVERSATIONAL_MODELS, ids=lambda s: s.model)
+@pytest.mark.parametrize("correction", [False, True], ids=["first-pass", "correction"])
+async def test_conversational_grouping(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    selection: ModelSelection,
+    correction: bool,
+) -> None:
+    ref, job = await queued_project(
+        db, monkeypatch, "conversation-v4", selection=selection, names=("web", "api")
+    )
+    ids = ["OBS-001", "OBS-002", "OBS-003"]
+    decision = CHECK.model_dump(mode="json")
+    grouping = {
+        "equivalents": [],
+        "groupGoals": ["Verify export policy"],
+        "assignments": {"OBS-003": 1, "OBS-002": None, "OBS-001": 1},
+        "relationships": [],
+    }
+    provider.outputs = [
+        project_read(11),
+        project_read(12),
+        {
+            "register": "Compared policy and checks.",
+            "repositoryId": None,
+            "action": {"kind": "finish"},
+        },
+        DRAFT.model_dump(mode="json"),
+        {
+            "decisions": [
+                decision,
+                {**decision, "title": "Document policy ownership"},
+                {**decision, "title": "Automate the omission check"},
+            ],
+            "exclusions": [],
+        },
+        {"ratings": dict.fromkeys(ids, RATING.model_dump())},
+        grouping,
+        {
+            "summary": "The policy and checklist differ.",
+            "recommendations": {
+                key: {**ACTION.model_dump(), "priority": i}
+                for i, key in enumerate(ids, 1)
+            },
+        },
+    ]
+    if correction:
+        # A singleton passes the wire schema but must not reach the report.
+        provider.outputs.insert(
+            -2, {**grouping, "assignments": dict.fromkeys(ids) | {"OBS-001": 1}}
+        )
+
+    await project_steps(db, provider).run_stage(ref, job, "read")
+    row = await db.hosted_runs.find_one({"_id": ref.run_id})
+    assert row and row["completed"] == 1
+    session = ProjectSession.model_validate(row["session"])
+    assert session.finished and [
+        turn.move.repository_id for turn in session.history
+    ] == [11, 12, None]
+    assert await project_steps(db, provider).run(ref, job) == ref
+    state = await execution(db, ref)
+    assert state and state.completed == 6 and state.job == job
+    assert [(a.stage, a.rejection) for a in state.attempts if a.rejection] == (
+        [("consolidate", OutputRule.GROUP)] if correction else []
+    )
+    assert summarize(state).totals.total_tokens == 444 * (9 if correction else 8)
+    names = [
+        *["ProjectMove"] * 3,
+        "AssessmentDraft",
+        "ObservationDraft",
+        "FiveLevelClassificationDraft",
+        *["ConsolidationDraft"] * (2 if correction else 1),
+        "ReportDraft",
+    ]
+    for request, name, reply in zip(
+        provider.requests, names, provider.outputs, strict=True
+    ):
+        check_wire_output(selection, request, name, reply)
+    assert [
+        i
+        for i, r in enumerate(provider.requests)
+        if b"Previous proposal rejected" in r.content
+    ] == ([7] if correction else [])
+    docs = await load_report(db, ref)
+    assert len(docs) == 15 and (await load_scan(db, ref)).state == "complete"
+    register, groups = docs[7].content, docs[10].content
+    assert isinstance(register, Register)
+    assert [
+        e.origin.pin.repository_id for e in register.source.evidence if e.origin
+    ] == [11, 12]
+    assert isinstance(groups, Groups) and groups.ungrouped == ("OBS-002",)
+    (group,) = groups.groups
+    assert group.goal == "Verify export policy" and group.members == (
+        "OBS-001",
+        "OBS-003",
+    )
+
+
 @pytest.mark.parametrize(
-    "engine,deepseek",
-    [("fixed-v4", False), ("conversation-v4", False), ("conversation-v4", True)],
+    "engine,selection",
+    [
+        ("fixed-v4", OPENAI_SOL),
+        *(
+            pytest.param("conversation-v4", model, id=model.model)
+            for model in CONVERSATIONAL_MODELS
+        ),
+    ],
 )
 async def test_combined_project_report(
     db: Database,
     provider: Double,
     monkeypatch: pytest.MonkeyPatch,
     engine: ManualEngine,
-    deepseek: bool,
+    selection: ModelSelection,
 ) -> None:
-    ref, job = await queued_project(db, monkeypatch, engine, deepseek=deepseek)
+    ref, job = await queued_project(db, monkeypatch, engine, selection=selection)
+    deepseek = selection.provider == "deepseek"
     with monkeypatch.context() as disabled:
         for grants in (
             job.project,
@@ -1441,13 +1628,7 @@ async def test_combined_project_report(
             "exclusions": [],
         },
         {"ratings": {"OBS-001": rating, "OBS-002": rating}},
-        {
-            "equivalents": [
-                {"members": ["OBS-002", "OBS-001"], "rationale": "Same export check."}
-            ],
-            "relationships": [],
-            "groups": [],
-        },
+        DUPLICATES,
     ]
     if engine == "conversation-v4":
         provider.outputs[:0] = [
@@ -1525,6 +1706,9 @@ async def test_combined_project_report(
     assert len(provider.requests) == len(provider.outputs)
     state = await execution(db, ref)
     assert state and state.job == job and state.completed == len(job.plan.stages)
+    assert [i for i, a in enumerate(state.attempts) if a.rejection] == (
+        [2] if engine == "conversation-v4" else []
+    )
     assert summarize(state).totals.total_tokens == 444 * len(provider.requests)
     assert (
         await db.project_reviews.count_documents({})
@@ -1641,7 +1825,7 @@ async def test_context_alone_never_completes_a_project_assessment(
         draft,
         {"decisions": [], "exclusions": []},
         {"ratings": {}},
-        provider.outputs[3],
+        EMPTY_CONSOLIDATION,
         {"summary": "Only documentation was assessed.", "recommendations": {}},
     ]
     await project_steps(db, provider).run(ref, job)
@@ -1791,12 +1975,11 @@ async def test_merged_assumptions_point_to_the_published_observation(
     ref, job = await queued_project(db, monkeypatch, "fixed-v4", share=True)
     link = {"observationId": "OBS-001", "section": 1, "effect": "higher-impact"}
     other = {**link, "observationId": "OBS-002", "effect": "lower-impact"}
-    equivalent = {"members": ["OBS-002", "OBS-001"], "rationale": "Same check."}
     provider.outputs[1:4] = [
         {"decisions": [CHECK.model_dump(), CHECK.model_dump()], "exclusions": []},
         {"links": [link, other]},
         {"ratings": {"OBS-001": RATING.model_dump(), "OBS-002": RATING.model_dump()}},
-        {"equivalents": [equivalent], "relationships": [], "groups": []},
+        DUPLICATES,
     ]
     await project_steps(db, provider).run(ref, job)
     state = await execution(db, ref)
@@ -2786,7 +2969,6 @@ async def test_offline_provider_and_api(
             payload = json.loads(data["messages"][-1]["content"])
             instructions = " ".join(m["content"] for m in data["messages"][:-1])
             assert ("remaining register IDs" in instructions) == (stage == "observe")
-            assert ("non-overlapping" in instructions) == (stage == "consolidate")
             (tool,) = data["tools"]
             assert tool["type"] == "function" and tool["function"]["strict"] is True
             assert tool["function"]["name"] == name
@@ -2809,6 +2991,14 @@ async def test_offline_provider_and_api(
                 "type": "string",
                 "enum": ids,
             }
+        if stage == "consolidate":
+            properties = schema["properties"]
+            assert properties["assignments"]["required"] == ids
+            assert properties["assignments"]["properties"] == {
+                "OBS-001": {"type": "null"}
+            }
+            for field in ("equivalents", "groupGoals", "relationships"):
+                assert properties[field]["maxItems"] == 0
         if stage in ("classify", "consolidate", "report"):
             decisions = payload["observations"] if stage == "consolidate" else payload
             assessment = decisions["assessment"]
@@ -2937,7 +3127,7 @@ async def test_empty_review_constrains_lists_and_keeps_summary(
         {**DRAFT.model_dump(mode="json"), "concerns": []},
         {"decisions": [], "exclusions": []},
         {"ratings": {}},
-        {"equivalents": [], "groups": [], "relationships": []},
+        EMPTY_CONSOLIDATION,
         {"summary": "No actions proposed.", "recommendations": {}},
     ]
     await provider.steps(db).run(REF, job)
@@ -2952,7 +3142,7 @@ async def test_empty_review_constrains_lists_and_keeps_summary(
         )
         assert "enum" not in schema["$defs"].get("Identifier", {})
         for name, field in schema["properties"].items():
-            if name in ("ratings", "recommendations"):
+            if name in ("ratings", "assignments", "recommendations"):
                 assert field["properties"] == {} and not field["additionalProperties"]
             elif name == "summary":
                 assert "maxItems" not in field
@@ -2960,17 +3150,37 @@ async def test_empty_review_constrains_lists_and_keeps_summary(
                 assert field["maxItems"] == 0
 
 
-@pytest.mark.parametrize("job", [JOB, SOL], ids=["deepseek", "sol"])
-async def test_duplicate_rating_keys_are_not_overwritten(
-    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, job: Job
+@pytest.mark.parametrize("selection", CONVERSATIONAL_MODELS, ids=lambda s: s.model)
+@pytest.mark.parametrize("stage", ["classify", "consolidate"])
+async def test_duplicate_observation_keys_are_not_overwritten(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    selection: ModelSelection,
+    stage: Stage,
 ) -> None:
+    job = Job(
+        project=JOB.project,
+        plan=HostedPlan.model_validate(
+            {
+                **PLAN.model_dump(),
+                **selection._asdict(),
+                "target": TRUSTED_TARGETS[selection.provider],
+            }
+        ),
+    )
     monkeypatch.setitem(HOSTED, job.project, job.plan)
-    monkeypatch.setenv("LLM_PROVIDER", job.plan.provider.upper())
-    pair = '"OBS-001":' + RATING.model_dump_json()
-    provider.outputs[2] = '{"ratings":{' + pair + "," + pair + "}}"
-    with pytest.raises(ProviderFailure, match=r"classify \[repeated_id\].*No spare"):
+    if stage == "classify":
+        pair = '"OBS-001":' + RATING.model_dump_json()
+        provider.outputs[2] = '{"ratings":{' + pair + "," + pair + "}}"
+    else:
+        provider.outputs[3] = (
+            '{"equivalents":[],"relationships":[],"groupGoals":[],'
+            '"assignments":{"OBS-001":1,"OBS-001":null}}'
+        )
+    with pytest.raises(ProviderFailure, match=rf"{stage} \[repeated_id\].*No spare"):
         await provider.steps(db).run(REF, job)
-    assert len(provider.requests) == 3
+    assert len(provider.requests) == STAGES.index(stage) + 1
 
 
 async def test_self_link_needs_correction_and_reporting_omits_duplicate_ids(
@@ -2979,7 +3189,6 @@ async def test_self_link_needs_correction_and_reporting_omits_duplicate_ids(
     job = with_spares(monkeypatch)
     decision = CHECK.model_dump(mode="json")
     rating = RATING.model_dump(mode="json")
-    equivalent = {"members": ["OBS-002", "OBS-001"], "rationale": "Same check."}
     link = {
         "kind": "related",
         "source": "OBS-002",
@@ -2989,8 +3198,8 @@ async def test_self_link_needs_correction_and_reporting_omits_duplicate_ids(
     provider.outputs[1:4] = [
         {"decisions": [decision, decision], "exclusions": []},
         {"ratings": {"OBS-002": rating, "OBS-001": rating}},
-        {"equivalents": [equivalent], "relationships": [link], "groups": []},
-        {"equivalents": [equivalent], "relationships": [], "groups": []},
+        {**DUPLICATES, "relationships": [link]},
+        DUPLICATES,
     ]
     await provider.steps(db).run(REF, job)
     state = await execution(db, REF)
@@ -3009,15 +3218,16 @@ async def test_self_link_needs_correction_and_reporting_omits_duplicate_ids(
     assert "observationId" not in schema["$defs"]["RatingDraft"]["properties"]
     assert state.attempts[3].rejection is OutputRule.TARGET
     for request in provider.requests[3:5]:
-        defs = json.loads(request.content)["tools"][0]["function"]["parameters"][
-            "$defs"
-        ]
+        schema = json.loads(request.content)["tools"][0]["function"]["parameters"]
+        defs = schema["$defs"]
         assert defs["Identifier"]["enum"] == ["OBS-001", "OBS-002"]
         ref = {"$ref": "#/$defs/Identifier"}
         for field in ("source", "target"):
             assert defs["Link"]["properties"][field] == ref
         assert defs["Equivalence"]["properties"]["members"]["items"] == ref
-        assert defs["GroupProposal"]["properties"]["members"]["items"] == ref
+        slots = schema["properties"]["assignments"]
+        assert slots["required"] == ["OBS-001", "OBS-002"]
+        assert not slots["additionalProperties"]
     report = json.loads(provider.requests[-1].content)
     schema = report["tools"][0]["function"]["parameters"]
     slots = schema["properties"]["recommendations"]
@@ -3026,20 +3236,18 @@ async def test_self_link_needs_correction_and_reporting_omits_duplicate_ids(
     assert "priority" in schema["$defs"]["ActionDraft"]["required"]
 
 
-async def test_overlapping_groups_cannot_publish(
+async def test_conflicting_goals_for_equivalent_observations_cannot_publish(
     db: Database, provider: Double
 ) -> None:
-    ids = ["OBS-001", "OBS-002", "OBS-003"]
+    ids = ["OBS-001", "OBS-002", "OBS-003", "OBS-004", "OBS-005"]
     provider.outputs[1:4] = [
-        {"decisions": [CHECK.model_dump(mode="json")] * 3, "exclusions": []},
+        {"decisions": [CHECK.model_dump(mode="json")] * len(ids), "exclusions": []},
         {"ratings": {key: RATING.model_dump(mode="json") for key in ids}},
         {
-            "equivalents": [],
+            "equivalents": [{"members": [ids[0], ids[-1]], "rationale": "Same check."}],
             "relationships": [],
-            "groups": [
-                {"goal": "First", "members": ids[:2]},
-                {"goal": "Second", "members": ids[1:]},
-            ],
+            "groupGoals": ["First", "Second"],
+            "assignments": {**dict.fromkeys(ids[:2], 1), **dict.fromkeys(ids[2:], 2)},
         },
     ]
     with pytest.raises(ProviderFailure, match=r"consolidate \[group\]"):
@@ -3323,9 +3531,17 @@ async def test_bad_replacement_stops_even_with_extra_budget(
     assert scan.state == "failed" and len(scan.documents) == 8
 
 
-def reading_job(monkeypatch: pytest.MonkeyPatch, provider: Double) -> Job:
+def reading_job(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: Double,
+    selection: ModelSelection | None = None,
+) -> Job:
     plan = whole_repository_plan(
-        Snapshot(PIN, FILES), "development", engine=AGENT_ENGINE.route
+        Snapshot(PIN, FILES),
+        "development",
+        engine=AGENT_ENGINE.route,
+        selection=selection,
+        target=TRUSTED_TARGETS[selection.provider] if selection else None,
     )
     monkeypatch.setitem(HOSTED, JOB.project, plan)
     provider.outputs[:0] = [
@@ -3386,10 +3602,14 @@ async def test_reader_corrects_only_the_rejected_turn(
     assert b"Previous proposal rejected" not in provider.requests[5].content
 
 
+@pytest.mark.parametrize("selection", CONVERSATIONAL_MODELS, ids=lambda s: s.model)
 async def test_reader_corrects_finishing_without_source_evidence(
-    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    selection: ModelSelection,
 ) -> None:
-    job = reading_job(monkeypatch, provider)
+    job = reading_job(monkeypatch, provider, selection)
     provider.outputs.insert(
         1, {"register": "private premature conclusion", "action": {"kind": "finish"}}
     )
@@ -3399,13 +3619,49 @@ async def test_reader_corrects_finishing_without_source_evidence(
     assert state.attempts[1].rejection == OutputRule.SCHEMA
     assert state.attempts[1].reading_issue == ReadingIssue.EVIDENCE
     assert len(provider.requests) == 11
-    retry = json.loads(provider.requests[2].content)["messages"]
-    view = json.loads(retry[-1]["content"])
+    for request, reply in zip(provider.requests[:6], provider.outputs[:6], strict=True):
+        check_wire_output(selection, request, "Move", reply)
+    retry = json.loads(provider.requests[2].content)
+    messages = retry[
+        "input" if selection.protocol == "responses-strict" else "messages"
+    ]
+    view = json.loads(messages[-1]["content"])
     assert len(view["history"]) == 1 and view["evidence"] == []
-    assert "Read source lines" in str(retry[:-1])
+    assert ReadingIssue.EVIDENCE in str(retry)
     assert "private premature conclusion" not in str(retry)
     assert (await load_scan(db, REF)).state == "complete"
     assert len(await load_report(db, REF)) == 15
+
+
+@pytest.mark.parametrize("selection", CONVERSATIONAL_MODELS, ids=lambda s: s.model)
+@pytest.mark.parametrize(
+    "failure,reason",
+    [("refuse", "refused"), ("usage", "did not complete"), ("timeout", "timed out")],
+)
+async def test_reader_provider_failure_never_corrects_or_resends(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    selection: ModelSelection,
+    failure: str,
+    reason: str,
+) -> None:
+    job = reading_job(monkeypatch, provider, selection)
+    provider.failure = failure
+    with pytest.raises(ProviderFailure, match=reason):
+        await provider.steps(db).run_stage(REF, job, "read")
+    provider.failure = None
+    with pytest.raises(ProviderFailure, match="Reading attempt has no checkpoint"):
+        await provider.steps(db).run(REF, job)
+    assert len(provider.requests) == 1
+    state = await execution(db, REF)
+    assert state and not state.completed and state.interrupted
+    (attempt,) = state.attempts
+    assert attempt.rejection is None and (attempt.usage is not None) == (
+        failure == "refuse"
+    )
+    assert (await load_scan(db, REF)).state == "failed"
+    assert not await db.project_reviews.find_one({})
 
 
 async def test_reader_stops_after_three_corrections_across_turns(
@@ -4283,7 +4539,7 @@ async def test_dedicated_cwe_isolated_and_pinned_on_resume(
         monkeypatch,
         "fixed-v4",
         share=True,
-        deepseek=same,
+        selection=DEEPSEEK_FLASH if same else OPENAI_SOL,
         cwe_revision=preference.revision,
     )
     assert job.plan.cwe_model and job.plan.cwe_model.selection == DEEPSEEK_PRO
@@ -4393,13 +4649,7 @@ async def test_cwe_child_refines_once_and_survives_lost_ack(
         "ratings": dict.fromkeys(["OBS-001", "OBS-002"], RATING.model_dump())
     }
     provider.outputs[3:4] = [
-        {
-            "equivalents": [
-                {"members": ["OBS-001", "OBS-002"], "rationale": "Same check."}
-            ],
-            "relationships": [],
-            "groups": [],
-        },
+        DUPLICATES,
         {
             "status": "search",
             "query": "CWE-862 CWE-863",

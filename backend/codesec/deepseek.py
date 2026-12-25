@@ -16,7 +16,7 @@ from codesec.pricing import deepseek_usage
 from codesec.projects import ProviderFailure
 from codesec.provider import ProviderCall, stage_schema
 from codesec.reading import Move, ProjectMove, ReadingIssue
-from codesec.review import ConsolidationDraft, ObservationDraft, check_json_keys
+from codesec.review import ObservationDraft, check_json_keys
 
 _ONE_ACTION = (
     "Make exactly one output tool call per turn. Choose one action even when several "
@@ -35,8 +35,7 @@ class _StageModel(DeepSeekChatModel):
     def customize_request_parameters(
         self, model_request_parameters: ModelRequestParameters
     ) -> ModelRequestParameters:
-        # Strict mode replaces the rating map's value schema with false.
-        # Bind the approved IDs while the original $ref is still available.
+        # Bind approved IDs before strict mode discards dynamic map value schemas.
         params = model_request_parameters
         if (
             len(params.output_tools) != 1
@@ -68,14 +67,6 @@ class DeepSeekCall(ProviderCall):
         ObservationDraft: (
             "Write the decisions first. Put only the remaining register IDs in exclusions, "
             "once each. If every register ID appears in a decision, return exclusions: []."
-        ),
-        ConsolidationDraft: (
-            "Use equivalents only for exact duplicates, in disjoint sets. Treat each "
-            "set as a single ID for links and groups. Use relationships for secondary "
-            "connections. Groups are optional and strictly non-overlapping. Form a few "
-            "broad groups. Each observation ID may appear ONCE across the entire groups "
-            "array. When adding a group, omit all IDs used by earlier groups. Skip the "
-            "group if fewer than two unused IDs remain."
         ),
         Decision: "Keep the CWE rationale brief: one sentence of at most 500 characters.",
     }

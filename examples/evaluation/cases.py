@@ -19,7 +19,7 @@ from codesec.scripted import ACTION, CHECK, DRAFT, RATING
 from codesec.snapshot import Snapshot
 from examples.assessment import example_source, example_tree
 
-REVISION = "exports-v1"
+REVISION = "exports-v2"
 
 
 @dataclass(frozen=True)
@@ -36,8 +36,14 @@ class Case:
             ratings={"OBS-001": RATING} if self.observation.decisions else {}
         )
 
-
-GROUPING = ConsolidationDraft(equivalents=(), relationships=(), groups=())
+    @property
+    def grouping(self) -> ConsolidationDraft:
+        return ConsolidationDraft(
+            equivalents=(),
+            group_goals=(),
+            assignments=dict.fromkeys(self.classification.ratings),
+            relationships=(),
+        )
 
 
 def tree_for(case: Case) -> Snapshot:

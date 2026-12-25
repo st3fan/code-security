@@ -20,7 +20,7 @@ from examples.evaluation.replay import recordings, replay
 from examples.evaluation.scoring import Scores, grade
 from examples.evaluation.staged import Note, components, fixed_notes, staged
 
-REVISION = "readers-v1"
+REVISION = "readers-v2"
 A, B, C = FIXED_V4.id, "staged-v1", "interactive-v1"
 
 
