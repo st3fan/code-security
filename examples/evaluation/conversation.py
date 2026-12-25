@@ -195,30 +195,30 @@ async def run(engine: ReviewEngine) -> tuple[Result, ReportProposal]:
         )
         assert isinstance(source.request, ScanRequest)
         source = ReadingInput(context, source.request)
-        # V2 delivers paths in sorted order; V1 asks for the test first.
-        example_id, test_id = (
-            ("E2", "E3") if engine == assessment_v2.ENGINE else ("E3", "E2")
-        )
         example = Strength(
             chapter="06-deployment",
             statement="The example sets `include_email = true`.",
-            evidence_ids=(example_id,),
+            evidence_ids=("E3",),
         )
-        check = ORDER.model_copy(update={"evidence_ids": (test_id,)})
-        discrepancy = ConcernDraft(
-            support=(
-                ChapterSupport(
-                    chapter=POLICY.chapter, evidence_ids=POLICY.evidence_ids
+        check = ORDER
+        concerns = CONFLICT.assessment.concerns
+        if engine == assessment_v2.ENGINE:
+            # V2 delivers the example before the test. Cite the recalled example
+            # in the register without changing the original V1 scripted reply.
+            example = example.model_copy(update={"evidence_ids": ("E2",)})
+            check = ORDER.model_copy(update={"evidence_ids": ("E3",)})
+            concerns = (
+                ConcernDraft(
+                    support=tuple(
+                        ChapterSupport(chapter=s.chapter, evidence_ids=s.evidence_ids)
+                        for s in (POLICY, example)
+                    ),
+                    concern="The README and example disagree on email omission.",
+                    limitation="Production settings unknown.",
                 ),
-                ChapterSupport(
-                    chapter=example.chapter, evidence_ids=example.evidence_ids
-                ),
-            ),
-            concern="The README and example disagree on email omission.",
-            limitation="Production settings unknown.",
-        )
+            )
         replies["assess"] = CONFLICT.assessment.model_copy(
-            update={"strengths": (POLICY, example, check), "concerns": (discrepancy,)}
+            update={"strengths": (POLICY, example, check), "concerns": concerns}
         )
 
     draft = replies["assess"]
