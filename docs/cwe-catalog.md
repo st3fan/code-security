@@ -11,7 +11,12 @@ model request, third-party search service, or external database dependency.
 Search returns at most **six** eligible definitions. It ranks official names,
 alternate terms (including XSS, SQL injection and IDOR), and concise official
 descriptions using weighted, inverse-document-frequency keyword matches.
-An exact normalized name or alternate term gets a boost. Equal text scores
+Search strips common English endings from both the query and catalog so that
+“recurses” and “recursive” match “recursion.” It divides the name and alternate
+term weights by the square root of the number of distinct terms in each field.
+This favors a match on a short name over an incidental word in a long one.
+Exact name and alternate term matches still get a separate boost based on the
+original words, ignoring case and punctuation. Equal text scores
 prefer Base/Variant over Class/Compound, then numeric ID for stable ordering.
 This is lexical candidate retrieval, not semantic classification or evidence
 validation. Empty, punctuation-only, stopword-only and unmatched queries return

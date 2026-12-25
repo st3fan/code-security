@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 
+import anyio
 import httpx2
 import pytest
 from jsonschema import Draft202012Validator
@@ -242,6 +243,47 @@ def stream(*frames: bytes) -> httpx2.Response:
         headers={"content-type": "text/event-stream; charset=utf-8"},
         content=fragmented(),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "selection,seconds",
+    [
+        (KIMI, 300),
+        (KIMI._replace(model="kimi-k3.1-pro"), 900),
+        (LOCAL._replace(model="kimi-k3.1-pro"), 300),
+    ],
+)
+async def test_chat_deadlines_apply_to_one_dispatch(
+    selection: ModelSelection, seconds: int
+) -> None:
+    requests: list[httpx2.Request] = []
+    deadlines: list[float] = []
+
+    def stall(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        deadlines.append(anyio.current_effective_deadline() - anyio.current_time())
+        raise httpx2.ReadTimeout("no response")
+
+    adapter = ChatCall(
+        "development",
+        httpx2.MockTransport(stall),
+        selection=selection,
+        target=TRUSTED_TARGETS[selection.provider],
+    )
+    with pytest.raises(ProviderFailure, match="timed out"):
+        await adapter.generate(
+            agent, "{}", ["E1"], "Assess", AssessmentDraft, selected=selection
+        )
+    (request,) = requests
+    assert deadlines == [pytest.approx(seconds, abs=2)]
+    assert request.extensions["timeout"] == {
+        "connect": 60,
+        "read": seconds,
+        "write": 60,
+        "pool": 60,
+    }
+    assert adapter.usage is None
 
 
 @pytest.mark.asyncio
@@ -559,7 +601,9 @@ async def test_stream_checks_assembled_content_and_preserves_literal_tags(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fault", ["disconnect", "cancel", "deadline"])
-async def test_interruption_closes_stream_even_after_valid_json(fault: str) -> None:
+async def test_interruption_closes_stream_even_after_valid_json(
+    fault: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     reading = asyncio.Event()
     closed = asyncio.Event()
 
@@ -582,7 +626,7 @@ async def test_interruption_closes_stream_even_after_valid_json(fault: str) -> N
     )
     model = call(LOCAL, requests, reply)
     if fault == "deadline":
-        model.adapter.read_timeout = 0.25
+        monkeypatch.setattr(ChatCall, "read_timeout", 0.25)
     async with asyncio.timeout(5):
         task = asyncio.create_task(model.infer(model.source, "Assess", AssessmentDraft))
         await reading.wait()

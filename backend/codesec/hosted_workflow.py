@@ -102,7 +102,7 @@ class HostedScan:
             raise ApplicationError("Expected review:<runId>", non_retryable=True)
         ref = ScanRef(run_id=workflow_id.removeprefix("review:"))
         budget = job.plan.budget
-        # Allow time for multiple five-minute responses on the slower adapters.
+        # Source checks, model requests and corrections share the stage deadline.
         stage_timeout = timedelta(
             minutes=3 if job.plan.selection.provider == "deepseek" else 30
         )
