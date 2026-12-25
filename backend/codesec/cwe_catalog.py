@@ -61,6 +61,13 @@ _STOP = frozenset(
     ]
 )
 _ID = re.compile(r"\bcwe[-\s]*(\d+)\b", re.IGNORECASE)
+# Keep short terms such as HTTP and HTTPS distinct. Allow four-letter roots
+# for verbs like "freeing", "freed" and "frees".
+_SUFFIX = re.compile(
+    r"(?<=[a-z]{5})(?:e[ds]?|ion|ive|ment|(?<!s)s)$"
+    r"|(?<=[a-z]{4})ing$"
+    r"|(?<=[a-z]{3}e)[ds]$"
+)
 
 
 class Weakness(ScanValue):
@@ -89,7 +96,8 @@ class _Snapshot(ScanValue):
 
 
 def _tokens(value: str) -> frozenset[str]:
-    return frozenset(re.findall(r"[a-z0-9]+", value.casefold())) - _STOP
+    words = re.findall(r"[a-z0-9]+", value.casefold())
+    return frozenset(_SUFFIX.sub("", word) for word in words if word not in _STOP)
 
 
 @lru_cache(maxsize=1)
@@ -153,16 +161,24 @@ def search(query: str) -> tuple[Weakness, ...]:
     if not ids and not terms:
         return ()
     rows, weights = _index()
+    keywords = sorted(terms & weights.keys())
     related = {
         other for item, *_ in rows if item.id in ids for other in item.related_ids
     }
     phrase = " ".join(re.findall(r"[a-z0-9]+", query.casefold()))
     ranked: list[tuple[int, float, int, int, Weakness]] = []
     for item, name, aliases, body in rows:
+        # A single shared word says less about a long name or list of aliases.
+        name_weight = 5 / math.sqrt(len(name)) if name else 0
+        alias_weight = 4 / math.sqrt(len(aliases)) if aliases else 0
         score = sum(
-            weights.get(term, 0)
-            * (5 * (term in name) + 4 * (term in aliases) + (term in body))
-            for term in sorted(terms)
+            weights[term]
+            * (
+                name_weight * (term in name)
+                + alias_weight * (term in aliases)
+                + (term in body)
+            )
+            for term in keywords
         )
         if phrase and any(
             phrase == " ".join(re.findall(r"[a-z0-9]+", label.casefold()))

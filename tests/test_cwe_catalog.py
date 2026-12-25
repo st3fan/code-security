@@ -127,6 +127,31 @@ def test_best_match_uses_official_name(query: str, identifier: int, name: str) -
     assert catalog.search(query) == results
 
 
+@pytest.mark.parametrize(
+    ("query", "candidates"),
+    [
+        (
+            "The endpoint accepts any signed-in caller without checking authorization.",
+            {862, 863},
+        ),
+        ("Casting the record length truncates the high bits before writing.", {197}),
+        ("The parser recurses through arbitrarily nested inputs.", {674}),
+        ("Recursive directory scanning does not stop on cycles.", {674}),
+        ("Exception handling frees the buffer twice.", {415}),
+        ("Both cleanup paths run and the same pointer is freed in each.", {415}),
+        ("A cached pointer still reads a freed object.", {416}),
+        (
+            "The branch performs an assignment where a comparison was intended.",
+            {481, 482},
+        ),
+    ],
+)
+def test_search_keeps_plausible_causes_for_observation_text(
+    query: str, candidates: set[int]
+) -> None:
+    assert candidates <= {item.id for item in catalog.search(query)}
+
+
 def test_weakness_is_immutable_scan_value_with_model_visible_guidance() -> None:
     weakness = catalog.search("CWE-862")[0]
     assert isinstance(weakness, ScanValue)
