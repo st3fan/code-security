@@ -166,7 +166,9 @@ function renderSettings() {
   if (page.configuration === 'models') renderCatalog(catalog, icon, setAction);
   if (page.configuration === 'oidc') {
     setAction(null);
-    catalog.append(card(title('OpenID Connect is off'), text('This version runs locally without sign-in or group permissions.')));
+    catalog.append(el('div', 'notice', icon('gap'), el('div', '',
+      el('strong', '', 'OpenID Connect is off in development mode'),
+      el('div', '', 'Anyone who can reach this instance gets all roles (view, triage and admin) and permission to start reviews without signing in. Server settings still limit which actions are available.'))));
   }
 }
 

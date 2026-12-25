@@ -154,8 +154,12 @@
     find('.project-row') && !find('.breadcrumbs'), 'gear opens the project catalog without a trail');
   find('.settings-tabs a[href="/configuration/oidc"]').click();
   await turn();
-  check(path === '/configuration/oidc' && find('.settings-tabs [aria-current=page]').textContent === 'OIDC' &&
-    find('main').textContent.includes('OpenID Connect is off') && !find('main button, main input'), 'local sign-in status is read-only');
+  check(path === '/configuration/oidc' && find('.settings-tabs [aria-current=page]').textContent === 'OIDC', 'open OIDC');
+  const notice = find('main .notice')?.textContent;
+  check(notice?.includes('OpenID Connect is off in development mode') && notice.includes('all roles') &&
+    notice.includes('start reviews') && notice.includes('without signing in'), 'explain development access');
+  check(find('main .read-only') && !find('main button, main input, main dl, main table') &&
+    !/issuer|client ID|secret|callback/i.test(find('main').textContent), 'no OIDC configuration or editor in development');
   check(reads.join(',') === '/v1/project-summaries,/v1/project-settings', 'global pages need no selected project or run');
   await navigate('/projects/p');
   check(find('.breadcrumbs [aria-current]').textContent === 'Project P', 'history identifies the project');

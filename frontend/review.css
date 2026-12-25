@@ -215,6 +215,7 @@ main > * { max-width: 1220px; margin-inline: auto; }
 .settings-tabs a { gap: 8px; padding: 12px 6px; color: var(--muted); }
 .settings-tabs a:hover, .settings-tabs a[aria-current] { color: var(--link); text-decoration: none; }
 .settings-tabs a[aria-current] { font-weight: 650; box-shadow: 0 3px var(--purple); }
+.catalog > .notice { margin-top: 0; }
 .catalog > .button { justify-self: start; }
 .provider > .spread, .model-entry { flex-wrap: wrap; }
 .provider .row { gap: 8px; }
