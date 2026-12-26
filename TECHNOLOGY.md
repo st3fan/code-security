@@ -40,6 +40,8 @@ Review a pinned commit of each configured public GitHub repository using read-on
 
 Conversational V3 acquires the pinned source with anonymous Git over HTTPS instead of per-file downloads. Filter before requesting blobs. Do not check out or execute repository files. Keep local Git data separate from the agent's private, writable scratch directory. Workspace retention is an explicit worker debugging option. Reports and recovery must not depend on retained directories.
 
+Use Pydantic AI's Agent loop and typed tools for V3. Harness CodeMode runs optional analysis scripts in Monty with resource limits and no filesystem mounts, external modules or network. Expose only bounded source text and scratch operations to scripts. Only direct line reads issue evidence. Checkpoint verified receipts and the structured handoff, never the agent transcript or working files.
+
 Cite paths and lines at that commit. The optional local knowledge base explains recommended practices; only project evidence establishes what the project does. Treat both as untrusted data. Never execute project code, install its dependencies or perform active testing.
 
 Use Pydantic AI with a provider and model selected for each run. Local inference and hosted services are both supported choices. Require explicit configuration for remote processing. Never fall back to a hosted provider when a local run fails. Keep provider credentials out of review inputs, reports and logs.

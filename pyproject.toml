@@ -7,6 +7,7 @@ dependencies = [
     "httpx2>=2.18.1",
     "puremagic>=2.3.0",
     "pydantic>=2.14.4",
+    "pydantic-ai-harness[code-mode]==0.83.0",
     "pydantic-ai-slim[openai]>=2.83.0",
     "pymongo>=4.20.3",
     "temporalio>=1.38.0",
