@@ -202,6 +202,7 @@ function resolvePreference(providers, preference = { revision: 'initial', choice
 }
 
 export function rate(provider, model) {
+  if (provider.noApiCharge) return 'No API charge';
   return Object.hasOwn(provider.rates ?? {}, model) ? provider.rates[model] : 'Price unknown';
 }
 

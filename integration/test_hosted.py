@@ -1472,6 +1472,34 @@ def project_read(key: int, path: str = "policy.txt") -> dict[str, object]:
     }
 
 
+def project_v2(*repositories: int) -> list[object]:
+    return [
+        *(
+            {
+                "edits": [],
+                "action": {
+                    "kind": "read",
+                    "repositoryId": key,
+                    "path": "policy.txt",
+                    "start": 1,
+                    "end": 1,
+                    "purpose": "Compare policy and checks across repositories.",
+                },
+            }
+            for key in repositories
+        ),
+        {"edits": [], "action": {"kind": "reconsider", "gaps": "Deployment unknown."}},
+        {
+            "edits": [],
+            "action": {
+                "kind": "finish",
+                "evidenceIds": ["E1", "E2"],
+                "limitations": [],
+            },
+        },
+    ]
+
+
 def check_wire_output(
     selection: ModelSelection, request: httpx2.Request, name: str, output: object
 ) -> None:
@@ -1602,6 +1630,8 @@ async def test_conversational_grouping(
     "engine,selection",
     [
         ("fixed-v4", OPENAI_SOL),
+        ("conversation-v4-v2", OPENAI_SOL),
+        ("conversation-v4-v2", DEEPSEEK_FLASH),
         *(
             pytest.param("conversation-v4", model, id=model.model)
             for model in CONVERSATIONAL_MODELS
@@ -1690,6 +1720,11 @@ async def test_combined_project_report(
         assert stopped and stopped.attempts[-1].rejection == OutputRule.SCHEMA
         if deepseek:
             assert stopped.attempts[-1].reading_issue == ReadingIssue.MULTIPLE
+    elif engine == "conversation-v4-v2":
+        provider.outputs[:0] = [
+            *project_v2(11, 12, 13),
+            {"proposal": {"kind": "recall", "evidenceId": "E3"}},
+        ]
     for stage in job.plan.stages[:-1]:
         await project_steps(db, provider).run_stage(ref, job, stage)
     if engine == "conversation-v4":
@@ -1784,9 +1819,9 @@ async def test_combined_project_report(
     assert empty.gaps == ("no-source",) and unavailable.gaps == ("access-or-identity",)
     assert isinstance(progress, Progress) and progress.outcome == "complete"
     assert ("example/docs: unread.txt: unread" in progress.missing) == (
-        engine == "conversation-v4"
+        engine != "fixed-v4"
     )
-    for request in provider.requests:
+    for i, request in enumerate(provider.requests):
         for local in (
             ref.run_id,
             job.plan.request.project_id,
@@ -1794,10 +1829,14 @@ async def test_combined_project_report(
             "private.txt",
             "Excluded marker",
             "Private threat text",
-            "example/unavailable",
-            "example/empty",
         ):
             assert local.encode() not in request.content
+        # Only the V2 reader and assessor get a map of approved but missing sources.
+        for name in (b"example/unavailable", b"example/empty"):
+            assert (name in request.content) == (
+                engine == "conversation-v4-v2"
+                and state.attempts[i].stage in ("read", "assess")
+            )
     for request in provider.requests[-5:]:
         assert all(
             f"example/{name}".encode() in request.content
@@ -2006,7 +2045,9 @@ async def test_merged_assumptions_point_to_the_published_observation(
     assert b"OBS-002" not in provider.requests[-1].content
 
 
-@pytest.mark.parametrize("engine", ["fixed-v4", "conversation-v4"])
+@pytest.mark.parametrize(
+    "engine", ["fixed-v4", "conversation-v4", "conversation-v4-v2"]
+)
 async def test_pinned_assumptions_survive_worker_replacement(
     db: Database,
     provider: Double,
@@ -2026,6 +2067,8 @@ async def test_pinned_assumptions_survive_worker_replacement(
                 "action": {"kind": "finish"},
             },
         ]
+    elif engine == "conversation-v4-v2":
+        provider.outputs[:0] = project_v2(11, 12)
     # The next catalog revision and a project with identical sources are unrelated.
     row = await db.projects.find_one({"slug": job.project})
     assert row
@@ -2508,7 +2551,11 @@ async def test_manual_confirmation_rechecks_after_github(
         assert not await collection.find_one({})
 
 
-@pytest.mark.parametrize("engine", [FIXED_ENGINE, AGENT_ENGINE], ids=["fixed", "agent"])
+@pytest.mark.parametrize(
+    "engine",
+    [FIXED_ENGINE, AGENT_ENGINE, assessment_v2.ENGINE],
+    ids=["fixed", "v1", "v2"],
+)
 async def test_manual_run_freezes_latest_and_recovers_dispatch(
     db: Database,
     handbook: ObjectId,
@@ -2518,6 +2565,8 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
 ) -> None:
     if engine == AGENT_ENGINE:
         reading_job(monkeypatch, provider)
+    elif engine == assessment_v2.ENGINE:
+        v2_job(monkeypatch, provider)
     monkeypatch.delitem(HOSTED, JOB.project)
     old = Repository(name=PIN.repository.name, commit="a" * 40)
     monkeypatch.setitem(
@@ -2604,9 +2653,10 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
         head = "e" * 40
         before = lookups
         assert (await start(str(uuid4()))).json()["runId"] == scan.run_id
-        other = FIXED_ENGINE if engine == AGENT_ENGINE else AGENT_ENGINE
-        assert (await start(str(uuid4()), other)).status_code == 409
-        assert (await start(first, other)).status_code == 409
+        for other in (FIXED_ENGINE, AGENT_ENGINE, assessment_v2.ENGINE):
+            if other != engine:
+                assert (await start(str(uuid4()), other)).status_code == 409
+                assert (await start(first, other)).status_code == 409
         assert (await start(first, model="deepseek-v4-pro")).status_code == 409
         assert (await start(str(uuid4()), model="deepseek-v4-pro")).status_code == 409
         item = await db.manual_queue.find_one({"_id": handbook})
@@ -2615,6 +2665,7 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
         assert job.plan.engine == engine.route
         frozen = await load_plan(db, scan.ref)
         assert frozen.matches(job) and frozen.project_id == handbook
+        assert (frozen.policy is not None) == (engine == assessment_v2.ENGINE)
         assert (
             scan.request.config.severity_scale == frozen.severity_scale == "five-level"
         )
@@ -2667,6 +2718,9 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
         async with asyncio.timeout(45):
             async with worker(client, initial, db.name):
                 await initial.saved.wait()
+                active = (await http.get(detail)).json()
+                assert active["scan"]["state"] == "running"
+                assert active["engine"] == engine.pin.id
             await db.projects.update_one(
                 {"_id": handbook}, {"$set": {"revision": 2, "threatModel": None}}
             )
@@ -2681,7 +2735,7 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
             for e in (await handle.fetch_history()).events
         )
         assert marker not in (await http.get(detail)).text
-        assert len(provider.requests) == (10 if engine == AGENT_ENGINE else 5)
+        assert len(provider.requests) == (5 if engine == FIXED_ENGINE else 10)
         assert len(await load_report(db, scan.ref)) == 15
         assert await db.runs.find_one({"_id": scan.run_id, "projectId": handbook})
         for key in (first, second):
@@ -4225,7 +4279,11 @@ class LostAcknowledgement(HostedSteps):
         self,
         db: Database,
         provider: Double,
-        engines: tuple[ReviewEngine, ...] = (FIXED_ENGINE, AGENT_ENGINE),
+        engines: tuple[ReviewEngine, ...] = (
+            FIXED_ENGINE,
+            AGENT_ENGINE,
+            assessment_v2.ENGINE,
+        ),
     ) -> None:
         super().__init__(
             db,

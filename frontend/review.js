@@ -186,7 +186,8 @@ function fields(values) {
 
 function engineName(id) {
   if (id === 'fixed-v4') return 'Fixed V4';
-  if (id === 'conversation-v4') return 'Conversational';
+  if (id === 'conversation-v4') return 'Conversational V1';
+  if (id === 'conversation-v4-v2') return 'Conversational V2';
   return id;
 }
 
@@ -607,8 +608,11 @@ function confirmRun() {
     } else {
       threat.replaceChildren(el('p', 'model-status', threatModel === 'absent' ? 'No threat model configured.' : 'The threat model stays local.'));
     }
-    document.querySelector('#run-provider').replaceChildren(el('strong', '', provider.name),
-      ` (${provider.endpoint}) using ${modelLabel(model)} (`, el('code', '', model), `). ${rate(provider, model)}`);
+    const disclosure = document.querySelector('#run-provider');
+    disclosure.replaceChildren(el('strong', '', provider.name),
+      ` (${provider.endpoint}) using ${modelLabel(model)} (`, el('code', '', model), `). ${rate(provider, model)}.`);
+    if (!provider.noApiCharge) disclosure.append(' Conversational reviews add model calls. ',
+      el('strong', '', 'This app does not cap API spending.'));
     if (!cweVersion) return;
     const cwe = classifier(catalog);
     mapping.append(el('h3', '', 'CWE classification'));
@@ -633,6 +637,7 @@ function confirmRun() {
       share.onchange = () => { queueRun.disabled = !share.checked; };
       mapping.append(el('label', '', share, el('span', '',
         `Send each observation and its cited evidence to ${destination} for CWE classification using `, el('code', '', id),
+        target.noApiCharge ? null : el('small', '', 'CWE calls may incur separate API charges. This app does not cap spending.'),
         el('small', '', 'Required for this run. To keep both stages together, choose Use review model in Models.'))));
     } else {
       mapping.append(el('p', 'model-status', `Same destination as the review: ${destination}.`));

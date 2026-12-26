@@ -69,6 +69,8 @@
       source: 'static', models: [{ id: 'gpt-6.2-sol' }, { id: 'mini' }], unavailable: {}, rates: { mini: '$2 per million tokens' } },
     { id: 'lab', revision: 'rev-2', name: 'Research Lab', endpoint: 'https://lab.example.invalid/v1',
       source: 'static', models: [{ id: 'lab-classifier' }], unavailable: {}, rates: { 'lab-classifier': '$1 per million tokens' } },
+    { id: 'home', revision: 'rev-3', name: 'Homelab', endpoint: 'https://home.example.invalid/v1',
+      source: 'static', models: [{ id: 'local' }], unavailable: {}, noApiCharge: true },
   ];
   const choice = { providerId: 'lab', providerRevision: 'rev-2', model: 'lab-classifier' };
   let cwePreference, execution;
@@ -278,6 +280,13 @@
     await navigate('/projects/billing/runs/new');
     check(!queue.disabled && !find('#run-cwe input') && find('#run-cwe').textContent.includes('$2') &&
       find('#run-provider').textContent.includes('Price unknown'), 'same destination, independent rates');
+    change(find('#run-picker select'), 'home');
+    change(find('#run-picker label:last-child select'), 'local');
+    check(queue.disabled && !find('#run-cwe input').checked && find('#run-notice').textContent.includes('No API charge') &&
+      find('#run-cwe').textContent.includes('$2') && find('#run-cwe').textContent.includes('separate API charges'),
+      'a free review does not waive a paid classifier or second consent');
+    change(find('#run-picker select'), 'offline');
+    change(find('#run-picker label:last-child select'), 'gpt-6.2-sol');
     queue.click();
     await turn();
     check(writes[2].cweRevision === 'same' && !('cweDestination' in writes[2]), 'same provider has no second consent');

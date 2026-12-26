@@ -11,7 +11,7 @@ from bson import ObjectId
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.errors import DuplicateKeyError
 
-from codesec import catalog, cwe_catalog, project_catalog
+from codesec import assessment_v2, catalog, cwe_catalog, project_catalog
 from codesec.discovery import discover
 from codesec.domain import ModelSelection, Scan, ScanRef, supported_model
 from codesec.project_catalog import ProjectRepository
@@ -21,8 +21,11 @@ from codesec.reading import AGENT_ENGINE
 from codesec.stages import FIXED_ENGINE
 from codesec.storage import Database, Record, _scan_record
 
-type ManualEngine = Literal["fixed-v4", "conversation-v4"]
-ENGINES = {engine.pin.id: engine.route for engine in (FIXED_ENGINE, AGENT_ENGINE)}
+type ManualEngine = Literal["fixed-v4", "conversation-v4", "conversation-v4-v2"]
+ENGINES = {
+    engine.pin.id: engine.route
+    for engine in (FIXED_ENGINE, AGENT_ENGINE, assessment_v2.ENGINE)
+}
 
 
 class PreparationError(Exception):
