@@ -9,6 +9,8 @@ x-app: &app
   environment: &environment
     CODESEC_MONGO_URI: mongodb://mongo:27017/?replicaSet=rs0&directConnection=true
     CODESEC_TEMPORAL_ADDRESS: temporal:7233
+    CODESEC_ACCESS_MODE: ${CODESEC_ACCESS_MODE-development}
+    CODESEC_MANUAL_PROJECTS: ${CODESEC_MANUAL_PROJECTS:-}
     CODESEC_DEBUG: ${CODESEC_DEBUG:-0}
     CODESEC_SHARE_THREAT_MODELS: ${CODESEC_SHARE_THREAT_MODELS:-}
 
@@ -16,11 +18,20 @@ services:
   api:
     <<: *app
     build: .
-    command: uvicorn codesec.api:app --host 0.0.0.0 --port 8080
+    environment:
+      <<: *environment
+      CODESEC_OIDC_ISSUER: ${CODESEC_OIDC_ISSUER:-}
+      CODESEC_OIDC_CLIENT_ID: ${CODESEC_OIDC_CLIENT_ID:-}
+      CODESEC_OIDC_CLIENT_SECRET: ${CODESEC_OIDC_CLIENT_SECRET:-}
+      CODESEC_OIDC_ORIGIN: ${CODESEC_OIDC_ORIGIN:-}
+      CODESEC_EDIT_PROJECTS: ${CODESEC_EDIT_PROJECTS:-0}
+      CODESEC_EDIT_CWE: ${CODESEC_EDIT_CWE:-0}
+      CODESEC_EDIT_MODELS: ${CODESEC_EDIT_MODELS:-0}
+    command: uvicorn codesec.api:app --host 0.0.0.0 --port 8080 --no-access-log
     ports:
       - "127.0.0.1:8080:8080"
     healthcheck:
-      test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/')"]
+      test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/health')"]
       interval: 5s
       timeout: 3s
       retries: 12

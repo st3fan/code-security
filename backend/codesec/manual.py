@@ -1,16 +1,17 @@
 """Accept a development run once and leave dispatch to the local worker."""
 
 import os
+import re
 from datetime import UTC, datetime
 from hashlib import sha256
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from uuid import UUID, uuid4
 
 from bson import ObjectId
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.errors import DuplicateKeyError
 
-from codesec import assessment_v2, catalog, cwe_catalog, project_catalog
+from codesec import assessment_v2, audit, catalog, cwe_catalog, project_catalog
 from codesec.discovery import discover
 from codesec.domain import ModelSelection, Scan, ScanRef, supported_model
 from codesec.project_catalog import ProjectRepository
@@ -20,6 +21,9 @@ from codesec.reading import AGENT_ENGINE
 from codesec.snapshot import SnapshotLimit
 from codesec.stages import FIXED_ENGINE
 from codesec.storage import Database, Record, _scan_record
+
+if TYPE_CHECKING:
+    from codesec.access import Actor
 
 type ManualEngine = Literal["fixed-v4", "conversation-v4", "conversation-v4-v2"]
 DEFAULT_ENGINE: ManualEngine = "conversation-v4-v2"
@@ -61,6 +65,39 @@ def permission(
     for repo in sorted(sources, key=lambda r: r.repository_id):
         digest.update(repo.model_dump_json().encode())
     return f"{slug}@{digest.hexdigest()}"
+
+
+def manual_grants() -> set[str]:
+    grants: set[str] = set()
+    for entry in os.getenv("CODESEC_MANUAL_PROJECTS", "").split(","):
+        value = entry.strip()
+        if value in CATALOG or re.fullmatch(
+            r"[a-z0-9]+(-[a-z0-9]+)*@[0-9a-f]{64}", value
+        ):
+            grants.add(value)
+        elif re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9-]*/(?:\*|\.*[A-Za-z0-9_-][A-Za-z0-9_.-]*)",
+            value,
+        ):
+            grants.add(value.lower())
+    return grants
+
+
+def manual_allowed(
+    scope: str, sources: tuple[ProjectRepository, ...], *, local: bool
+) -> bool:
+    if local:
+        return True
+    grants = manual_grants()
+    return (
+        scope in grants
+        or bool(sources)
+        and all(
+            source.repository.lower() in grants
+            or f"{source.repository.partition('/')[0].lower()}/*" in grants
+            for source in sources
+        )
+    )
 
 
 def sharing_allowed(scope: str) -> bool:
@@ -114,8 +151,17 @@ async def approved(db: Database, ref: ScanRef, job: Job | ProjectJob) -> bool:
         or type(job).model_validate(record["job"]) != job
     ):
         return False
+    # A development worker must still enforce grants for queued OIDC requests.
+    local = (
+        os.getenv("CODESEC_ACCESS_MODE") == "development"
+        and record.get("development", True) is True
+    )
     if "projectRevision" not in record:
-        return isinstance(job, Job) and job.plan.cwe_version is None
+        return (
+            isinstance(job, Job)
+            and job.plan.cwe_version is None
+            and manual_allowed(job.project, original_scope(job.project), local=local)
+        )
     try:
         frozen = await load_plan(db, ref)
     except LookupError, ValueError:
@@ -140,6 +186,7 @@ async def approved(db: Database, ref: ScanRef, job: Job | ProjectJob) -> bool:
         and record.get("threatDestination")
         == (frozen.target.endpoint if frozen.approved_threat_digest else None)
         and record.get("confirmedScope", job.project) == scope
+        and manual_allowed(scope, sources, local=local)
         and (
             frozen.matches(job)
             if isinstance(job, Job)
@@ -158,6 +205,7 @@ async def enqueue(
     model: str,
     project_revision: int,
     *,
+    user: Actor | None = None,
     engine_defaulted: bool = False,
     confirmed_scope: str | None = None,
     cwe_version: str | None = None,
@@ -179,7 +227,8 @@ async def enqueue(
     }
 
     settings = await project_catalog.find(db, project)
-    if not settings:
+    local = user.local if user else os.getenv("CODESEC_ACCESS_MODE") == "development"
+    if not settings or not manual_allowed(scope, settings.repositories, local=local):
         raise ProjectChanged
 
     def matching_run(record: Record, *, retry: bool = False) -> ScanRef:
@@ -296,6 +345,9 @@ async def enqueue(
             raise PreparationError
 
     async def accept(session: AsyncClientSession) -> ScanRef:
+        # Recheck repository grants after GitHub I/O, including racing retries.
+        if not manual_allowed(scope, settings.repositories, local=local):
+            raise ProjectChanged
         saved = await db.manual_requests.find_one(receipt, {"_id": 0}, session=session)
         if saved:
             return matching_run(saved, retry=True)
@@ -362,6 +414,7 @@ async def enqueue(
                     **choice,
                     "projectRevision": project_revision,
                     "confirmedScope": scope,
+                    "development": local,
                     "job": job.model_dump(),
                     "dispatched": False,
                 },
@@ -380,6 +433,8 @@ async def enqueue(
             },
             session=session,
         )
+        if user:
+            await audit.record(db, session, user, "review.request", ref.run_id)
         return ref
 
     async with db.client.start_session() as session:

@@ -16,6 +16,7 @@ from pydantic import TypeAdapter
 from pymongo.errors import DuplicateKeyError
 
 from codesec import (
+    access,
     catalog,
     cwe_catalog,
     manual,
@@ -23,7 +24,7 @@ from codesec import (
     project_plan,
     snapshot,
 )
-from codesec.api import Review, app, database
+from codesec.api import Review, app, database, lifespan
 from codesec.cwe_result import CweResult
 from codesec.domain import Repository, Scan, ScanConfig, ScanRef, ScanRequest
 from codesec.fixtures import REQUEST
@@ -65,6 +66,13 @@ async def client(
 
 
 async def test_read_only_origin_and_static_files(client: AsyncClient) -> None:
+    assert (await client.get("/v1/session")).json() == {
+        "development": True,
+        "subject": "Local developer",
+        "role": "admin",
+        "run": True,
+    }
+    assert (await client.get("/v1/oidc")).json() == {"enabled": False}
     home = await client.get("/")
     assert home.status_code == 200 and "/review.js" in home.text
     assert "default-src 'self'" in home.headers["content-security-policy"]
@@ -83,9 +91,274 @@ async def test_read_only_origin_and_static_files(client: AsyncClient) -> None:
     for headers in ({"Host": "other.test:8080"}, {"Origin": "https://other.test"}):
         assert (await client.get(path, headers=headers)).status_code == 403
     assert all(p["manual"]["enabled"] for p in projects)
-    assert (await client.post(path)).status_code == 403
-    for method in ("PATCH", "DELETE"):
+    for method in ("POST", "PATCH", "DELETE"):
         assert (await client.request(method, path)).status_code == 405
+
+
+@pytest.mark.parametrize(
+    "issuer", ["", "https://id.example", "http://untrusted.example"]
+)
+async def test_locked_startup(issuer: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CODESEC_ACCESS_MODE", raising=False)
+    monkeypatch.setenv("CODESEC_OIDC_ISSUER", issuer)
+    monkeypatch.setenv("CODESEC_OIDC_ORIGIN", ORIGIN["Origin"])
+    monkeypatch.setenv("CODESEC_OIDC_CLIENT_ID", "example")
+    monkeypatch.setenv(
+        "CODESEC_OIDC_CLIENT_SECRET",
+        "" if issuer.startswith("https") else "hidden-value",
+    )
+    monkeypatch.setenv("CODESEC_DEBUG", "1")
+    monkeypatch.setenv("CODESEC_DEVELOPMENT", "1")
+    monkeypatch.setattr("codesec.api.AsyncMongoClient", None)
+    async with (
+        lifespan(app),
+        AsyncClient(
+            transport=ASGITransport(app=app), base_url=ORIGIN["Origin"]
+        ) as http,
+    ):
+        warning = await http.get("/")
+        assert (
+            warning.status_code == 503 and "Sign-in is not configured" in warning.text
+        )
+        assert "hidden-value" not in warning.text and "<script" not in warning.text
+        for path in (
+            "/health",
+            "/configuration/oidc",
+            "/projects/p/runs/one",
+            "/review.js",
+            "/auth/login",
+            "/auth/callback",
+            "/missing",
+            "/v1/openapi.json",
+            "/v1/debug/r/temporal",
+            "/v1/projects",
+            "/v1/oidc",
+        ):
+            for method in ("GET", "POST", "HEAD", "OPTIONS", "PUT", "DELETE", "PATCH"):
+                response = await http.request(
+                    method,
+                    path,
+                    headers={
+                        "Accept": "application/json",
+                        "Cookie": "codesec-session=old",
+                    },
+                    content="{",
+                )
+                assert response.status_code == 503
+                assert response.content == (
+                    b"" if method == "HEAD" else warning.content
+                )
+                assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("role", ["view", "triage", "admin"])
+@pytest.mark.parametrize("run", [True, False])
+async def test_oidc_permissions(
+    db: Database,
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    role: access.Role,
+    run: bool,
+) -> None:
+    await catalog.initialize(db)
+    for name in ("EDIT_MODELS", "EDIT_PROJECTS", "EDIT_CWE", "DEBUG"):
+        monkeypatch.setenv(f"CODESEC_{name}", "1")
+    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "hello-web")
+    monkeypatch.setenv("CODESEC_SHARE_THREAT_MODELS", "hello-web")
+    settings = access.Settings.model_validate(
+        {
+            "origin": ORIGIN["Origin"],
+            "issuer": "https://id.example",
+            "client_id": "reader",
+            "client_secret": "never-return-this",
+        }
+    )
+    sessions = access.Sessions(settings)
+    app.state.access = sessions
+    monkeypatch.setenv("CODESEC_ACCESS_MODE", "oidc")
+    assert (await client.get("/v1/projects")).status_code == 401
+    assert (await client.get("/v1/openapi.json")).status_code == 401
+    assert (
+        await client.post("/v1/providers", json={}, headers=ORIGIN)
+    ).status_code == 401
+    sessions.active["handle"] = access.Session(
+        access.Actor(settings.issuer, "demo", role, run),
+        access.monotonic(),
+        "refresh-secret",
+    )
+    client.cookies.set("codesec-session", "handle")
+    admin = role == "admin"
+    for url in (
+        "/configuration/projects",
+        "/configuration/providers",
+        "/configuration/oidc",
+        "/v1/oidc",
+        SETTINGS,
+        f"{SETTINGS}/hello-web",
+        "/v1/openapi.json",
+        "/projects/hello-web/runs/x/debug",
+    ):
+        result = await client.get(url)
+        assert result.status_code == (200 if admin else 403)
+        assert (
+            "never-return-this" not in result.text
+            and "refresh-secret" not in result.text
+        )
+    if admin:
+        info = (await client.get("/v1/oidc")).json()
+        assert info["clientSecretSet"] and info["groups"]["run"] == "codesec-run"
+        assert info["callback"] == ORIGIN["Origin"] + "/auth/callback"
+    assert (await client.get("/v1/debug/unknown/temporal")).status_code == (
+        404 if admin else 403
+    )
+    assert (await client.get("/v1/cwe?q=79")).status_code == (
+        403 if role == "view" else 200
+    )
+    assert (
+        await client.put("/v1/runs/one/cwe/two", json={}, headers=ORIGIN)
+    ).status_code == (403 if role == "view" else 422)
+    assert (
+        await client.post("/v1/providers", json={}, headers=ORIGIN)
+    ).status_code == (422 if admin else 403)
+    providers = await client.get("/v1/providers")
+    assert providers.status_code == (200 if admin or run else 403)
+    if not admin:
+        assert "tokenEnv" not in providers.text
+    project = await project_catalog.find(db, "hello-web")
+    assert project
+    await db.projects.insert_one(
+        project_catalog.record(
+            Project(slug="extra", name="Extra", repositories=project.repositories)
+        )
+    )
+    await db.projects.update_one(
+        {"slug": "hello-web"}, {"$set": {"threatModel": "private text"}}
+    )
+    listed = await client.get("/v1/projects")
+    assert "private text" not in listed.text
+    assert ("X-Codesec-Development" in listed.headers) == admin
+    assert any(row["id"] == "extra" for row in listed.json())
+    assert (await client.get("/v1/projects/extra/runs")).status_code == 200
+    assert ("manual" in listed.json()[0]) == run
+    if run:
+        assert listed.json()[0]["manual"]["threatModel"] == (
+            "optional" if admin else "local"
+        )
+    url = "/v1/projects/hello-web/runs"
+    assert (await client.post(url, json={}, headers=ORIGIN)).status_code == (
+        422 if run else 403
+    )
+    headers = match_revision(1) | {"Idempotency-Key": str(uuid4())}
+    body = {"scope": "full", "providerId": "one", "model": "gpt-6.2-sol"}
+    assert (
+        await client.post("/v1/projects/extra/runs", headers=headers, json=body)
+    ).status_code == 403
+    if not admin:
+        assert (
+            await client.post(
+                url,
+                headers=headers,
+                json=body | {"threatDestination": "https://example.org"},
+            )
+        ).status_code == 403
+    assert not await db.manual_requests.find_one({})
+    assert not await db.access_events.find_one({})
+    with monkeypatch.context() as switches:
+        for name in ("EDIT_MODELS", "EDIT_PROJECTS", "EDIT_CWE", "DEBUG"):
+            switches.setenv(f"CODESEC_{name}", "0")
+        switches.delenv("CODESEC_MANUAL_PROJECTS")
+        assert all("manual" not in p for p in (await client.get("/v1/projects")).json())
+        assert (await client.post(url, headers=headers, json=body)).status_code == (
+            405 if run else 403
+        )
+        if admin:
+            assert not (await client.get(SETTINGS)).json()["editable"]
+            assert (await client.get(f"{SETTINGS}/hello-web")).status_code == 403
+            assert (
+                await client.get("/projects/hello-web/runs/x/debug")
+            ).status_code == 404
+        assert (
+            await client.post("/v1/providers/selections", headers=ORIGIN, json={})
+        ).status_code == (405 if admin else 403)
+        assert (
+            await client.put("/v1/providers/review/selection", headers=headers, json={})
+        ).status_code == (405 if admin else 403)
+    change = await client.patch(
+        f"{SETTINGS}/extra", headers=match_revision(1), json={"archived": True}
+    )
+    assert change.status_code == (204 if admin else 403)
+    event = await db.access_events.find_one({})
+    if admin:
+        assert (
+            event
+            and event["action"] == "project.archive"
+            and event["target"] == "extra"
+        )
+        assert event["subject"] == "demo" and event["issuer"] == settings.issuer
+        assert set(event) == {
+            "_id",
+            "storageVersion",
+            "issuer",
+            "subject",
+            "action",
+            "target",
+            "at",
+        }
+    else:
+        assert event is None
+
+    if run:
+        reviewer = next(
+            p for p in providers.json()["providers"] if p["name"] == "OpenAI"
+        )
+        headers["If-Match"] = f'"{reviewer["revision"]}"'
+        body["providerId"] = reviewer["id"]
+        tree = snapshot.Snapshot(
+            HELLO_WEB, (regular("readme.txt", b"synthetic"),), branch="main"
+        )
+        monkeypatch.setattr(project_plan, "snapshot", AsyncMock(return_value=tree))
+        accepted = await client.post(url, headers=headers, json=body)
+        assert accepted.status_code == 202, accepted.text
+        queued = await db.manual_queue.find_one({"_id": project.id})
+        assert queued
+        ref = ScanRef(run_id=accepted.json()["runId"])
+        job = Job.model_validate(queued["job"])
+        assert job.plan.engine and job.plan.engine.pin.id == "conversation-v4-v2"
+        assert await manual.approved(db, ref, job)
+        with monkeypatch.context() as policy:
+            policy.setenv("CODESEC_MANUAL_PROJECTS", "other/*")
+            assert not await manual.approved(db, ref, job)
+            assert (
+                await client.post(url, headers=headers, json=body)
+            ).status_code == 403
+            policy.setenv("CODESEC_ACCESS_MODE", "development")
+            assert not await manual.approved(db, ref, job)
+        await db.hosted_runs.insert_one(
+            {
+                "_id": accepted.json()["runId"],
+                "storageVersion": "1",
+                "job": queued["job"],
+                "simulated": True,
+            }
+        )
+        detail = await client.get(accepted.headers["Location"])
+        assert detail.status_code == 200 and "gpt-6.2-sol" in detail.text
+        assert ("tokenEnv" in detail.text) == admin
+        assert await db.access_events.find_one(
+            {
+                "subject": "demo",
+                "action": "review.request",
+                "target": accepted.json()["runId"],
+            }
+        )
+        # The first request at the deadline must use fresh permissions, even a retry.
+        session = sessions.active["handle"]
+        session.checked -= access.CHECK_SECONDS
+        refreshed = access.Identity("demo", (f"codesec-{role}",), "rotated")
+        monkeypatch.setattr(access.Client, "refresh", AsyncMock(return_value=refreshed))
+        assert (await client.post(url, headers=headers, json=body)).status_code == 403
+        assert (await client.get("/v1/session")).json()["run"] is False
+        assert await db.access_events.count_documents({"action": "review.request"}) == 1
 
 
 async def test_browser_deep_links_are_read_only_and_scoped_to_ui_paths(
@@ -603,6 +876,11 @@ async def test_inline_model_edits_commit_together(
     reset = {"revision": saved["review"]["revision"], "choice": None}
     conflict = {"review": reset, "cwe": changes["cwe"]}
     assert (await client.post(path, headers=ORIGIN, json=conflict)).status_code == 412
+    events = await db.access_events.find({"issuer": "local"}).to_list()
+    assert sorted((e["action"], e["target"]) for e in events) == [
+        ("cwe.edit", saved["cwe"]["revision"]),
+        ("review.edit", saved["review"]["revision"]),
+    ]
     current = (await client.get("/v1/providers")).json()
     assert current["reviewPreference"] == saved["review"]
     assert current["cwePreference"] == saved["cwe"]
@@ -961,9 +1239,27 @@ async def test_anonymous_repositories_at_api_and_worker(
 
     assert option["threatModel"] == "local"
     ref = ScanRef(run_id=response.json()["runId"])
+    retry = await client.post(path, headers=headers, json=body)
+    assert retry.status_code == 202 and retry.json()["runId"] == ref.run_id
+    events = await db.access_events.find({}, {"_id": 0, "at": 0}).to_list()
+    assert events == [
+        {
+            "storageVersion": "1",
+            "issuer": "local",
+            "subject": "Local developer",
+            "action": "review.request",
+            "target": ref.run_id,
+        }
+    ]
     plan = await project_plan.load_plan(db, ref)
     job = plan.combined_job()
     assert await manual.approved(db, ref, job)
+    with monkeypatch.context() as worker:
+        worker.delenv("CODESEC_ACCESS_MODE")
+        worker.setenv("CODESEC_MANUAL_PROJECTS", "digininja/*")
+        assert not await manual.approved(db, ref, job)
+        worker.setenv("CODESEC_MANUAL_PROJECTS", "digininja/*,outside/docs")
+        assert await manual.approved(db, ref, job)
     assert (await load_scan(db, ref)).state == "queued"
     stale = await client.post(
         path, headers=headers, json=body | {"confirmedScope": "new-project@" + "0" * 64}

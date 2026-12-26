@@ -1,7 +1,7 @@
 """Provider configuration. Only the worker resolves credentials."""
 
 from pathlib import Path
-from typing import Literal, Self
+from typing import TYPE_CHECKING, Literal, Self
 from uuid import uuid4
 
 from pydantic import Field, HttpUrl, TypeAdapter, field_validator, model_validator
@@ -9,6 +9,7 @@ from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.collation import Collation
 from pymongo.errors import DuplicateKeyError
 
+from codesec import audit
 from codesec.domain import (
     TRUSTED_TARGETS,
     HostedModel,
@@ -19,6 +20,9 @@ from codesec.domain import (
 )
 from codesec.pricing import rate_label
 from codesec.storage import _VERSION, Database, Record, _payload
+
+if TYPE_CHECKING:
+    from codesec.access import Actor
 
 DEFAULTS = Path(__file__).with_name("models.json")
 
@@ -149,7 +153,10 @@ async def model_preference(
 
 
 async def save_preferences(
-    db: Database, changes: dict[PreferenceKey, ModelPreference]
+    db: Database,
+    changes: dict[PreferenceKey, ModelPreference],
+    *,
+    user: Actor | None = None,
 ) -> dict[PreferenceKey, ModelPreference]:
     updated = {
         key: ModelPreference(revision=uuid4().hex, choice=value.choice)
@@ -173,6 +180,10 @@ async def save_preferences(
                 upsert=True,
                 session=session,
             )
+            if user:
+                await audit.record(
+                    db, session, user, f"{key}.edit", updated[key].revision
+                )
 
     async with db.client.start_session() as session:
         try:
