@@ -41,8 +41,6 @@ from codesec.manual import (
     PreparationError,
     checked_model,
     enqueue,
-    manual_allowed,
-    manual_grants,
     permission,
     sharing_allowed,
 )
@@ -251,7 +249,7 @@ async def local_only(request: Request, call_next: RequestResponseEndpoint) -> Re
         elif re.fullmatch(r"/v1/runs/[^/]+/cwe/[^/]+", path):
             allowed = request.method == "PUT"
         else:
-            allowed = request.method == "POST" and bool(manual_grants())
+            allowed = request.method == "POST"
         if not allowed:
             return Response(status_code=405, headers={"Allow": "GET, HEAD"})
         if (
@@ -409,26 +407,18 @@ async def discover_models(provider_id: Identifier, db: DB, version: Revision) ->
     return {"models": models, "unavailable": provider.unavailable(models)}
 
 
-SCOPE_PROBLEM = (
-    "This repository selection needs operator approval. See Configuration → Projects."
-)
-
-
 @app.get("/v1/project-settings")
 async def project_settings(db: DB) -> Record:
     entries = []
     async for row in db.projects.find({}, {"threatModel": 0}).sort("_id"):
         item = project_catalog.saved(row)
         scope = permission(item.slug, item.id, item.repositories)
-        allowed = manual_allowed(scope, item.repositories)
         entries.append(
             {
                 **item.model_dump(exclude={"id", "threat_model"}),
                 "manualPermission": scope,
-                "enabled": not item.archived and allowed,
-                "problem": None
-                if item.archived or allowed or scope == item.slug
-                else SCOPE_PROBLEM,
+                "enabled": not item.archived,
+                "problem": None,
             }
         )
     return {"editable": True, "projects": entries}
@@ -525,7 +515,6 @@ async def archive_project(body: Archive, db: DB, item: CurrentProject) -> None:
 
 @app.get("/v1/projects")
 async def projects(db: DB) -> list[Project]:
-    enabled = manual_grants()
     entries: list[Project] = []
     projection = {"threatModel": {"$ne": [{"$ifNull": ["$threatModel", ""]}, ""]}}
     async for row in await db.projects.aggregate(
@@ -535,27 +524,22 @@ async def projects(db: DB) -> list[Project]:
         project = project_catalog.saved(row)
         repository = project.primary.repository
         manual = None
-        if enabled and not project.archived:
+        if not project.archived:
             scope = permission(project.slug, project.id, project.repositories)
-            if manual_allowed(scope, project.repositories):
-                manual = ManualRun(
-                    enabled=True,
-                    cwe_version=cwe_catalog.VERSION,
-                    threat_model=(
-                        "absent"
-                        if not has_threat
-                        else "optional"
-                        if sharing_allowed(scope)
-                        else "local"
-                    ),
-                    project_revision=project.revision,
-                    repositories=project.repositories,
-                    confirmed_scope=scope,
-                )
-            elif scope != project.slug:
-                manual = ManualRun(enabled=False, problem=SCOPE_PROBLEM)
-            else:
-                manual = ManualRun(enabled=False)
+            manual = ManualRun(
+                enabled=True,
+                cwe_version=cwe_catalog.VERSION,
+                threat_model=(
+                    "absent"
+                    if not has_threat
+                    else "optional"
+                    if sharing_allowed(scope)
+                    else "local"
+                ),
+                project_revision=project.revision,
+                repositories=project.repositories,
+                confirmed_scope=scope,
+            )
         entries.append(
             Project(
                 id=project.slug,
@@ -577,13 +561,6 @@ async def new_run(
     idempotency_key: Annotated[UUID, Header()],
     version: Revision,
 ) -> Scan:
-    if not any(grant.partition("@")[0] == project for grant in manual_grants()):
-        settings = await project_catalog.find(db, project)
-        if not settings or not manual_allowed(
-            permission(project, settings.id, settings.repositories),
-            settings.repositories,
-        ):
-            raise HTTPException(403, "Manual runs are not enabled for this project.")
     if (
         body.confirmed_scope is not None
         and "project_revision" not in body.model_fields_set

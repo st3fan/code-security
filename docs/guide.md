@@ -142,15 +142,15 @@ Add up to 32 public GitHub repositories as `owner/name`. Choose **Scan** for at 
 
 Saving checks repository and branch metadata with GitHub, without downloading source or starting a review. If another editor saved first, copy your draft before reloading. The anonymous developer can retrieve the current Markdown threat model through the project editor; project lists and ordinary review responses omit it. When you queue a run, MongoDB keeps a private copy in `project_contexts`. Editing or clearing the project does not erase previous copies. Protect this collection and its backups. Saving the text does not authorize [sharing it with a provider](#use-a-private-threat-model).
 
-Editing settings does not enable manual runs. Expand a project to check its sources. When runs are off, the row shows the exact entry to add to `CODESEC_MANUAL_PROJECTS` on the API and worker. A bare slug still approves only the corresponding original project with its original public repository, default branch and no filters. Other configurations use `slug@fingerprint`. The fingerprint binds the MongoDB project identity, repository names and IDs, branches, roles and filters. It is a configuration value, not a secret. Changing any of those inputs requires a new approval. Reordering repositories or renaming the project does not.
+The anonymous developer can add and review any public GitHub repository, including Scan and Context repositories from different owners. `CODESEC_MANUAL_PROJECTS` is no longer used: leaving it unset, empty or set to an old restrictive list does not block reviews. Expand a project to check its sources, then choose **New run**. Saving or opening a project never starts a review.
 
-For a repository-based policy, use comma-separated `owner/repository` entries or `owner/*` patterns instead. For example, `CODESEC_MANUAL_PROJECTS='st3fan/*,WebGoat/WebGoat,juice-shop/juice-shop'` approves projects only when **every Scan and Context repository** matches at least one entry. GitHub names match case-insensitively; `owner/*` matches that complete owner only. Other wildcard forms are ignored. Apply the same policy to the API and worker. Repository grants cover future projects, branches and file filters within those repositories, but every run still confirms the exact current project configuration and verifies public access and repository identity. They do not enable private-threat sharing or start a review. Use fingerprints instead when approval must bind a specific branch, filter set or repository identity.
+Every run confirms the current project revision and exact source scope and verifies public access and repository identity. A `slug@fingerprint` scope binds the MongoDB project identity, repository names and IDs, branches, roles and filters. It is a confirmation value, not an allow-list or secret. Changing those inputs requires fresh confirmation. Reordering repositories or renaming the project does not change the fingerprint. Private-threat sharing remains [separately approved](#use-a-private-threat-model).
 
 ### Configure providers and models
 
 Open **Global settings → Providers**. At startup the API initializes the `providers` collection from [models.json](../backend/codesec/models.json) only if there are no provider records. It does not contact providers. Removing the last model from a provider leaves it empty. Removing the last provider restores the initial catalog on the next startup.
 
-The anonymous developer can edit the catalog without enabling DEBUG capture or manual runs. The old `CODESEC_EDIT_PROJECTS`, `CODESEC_EDIT_MODELS` and `CODESEC_EDIT_CWE` switches are no longer used, including when set to `0`; they cannot make the anonymous development service read-only. Save a static provider, then add individual model IDs. MongoDB stores a list of objects such as `[{"id":"kimi-k3"}]`. Labels are for display only. Enter only the **name** of a token variable. Set its value in the manual worker’s environment.
+The anonymous developer can edit the catalog without enabling DEBUG capture or starting manual runs. The old `CODESEC_EDIT_PROJECTS`, `CODESEC_EDIT_MODELS` and `CODESEC_EDIT_CWE` switches are no longer used, including when set to `0`; they cannot make the anonymous development service read-only. Save a static provider, then add individual model IDs. MongoDB stores a list of objects such as `[{"id":"kimi-k3"}]`. Labels are for display only. Enter only the **name** of a token variable. Set its value in the manual worker’s environment.
 
 | Provider | Worker secret | Initial models |
 | --- | --- | --- |
@@ -193,17 +193,17 @@ If a provider changed, reselect the classifier or reset the preference before qu
 
 ### Queue a one-off review during development
 
-**Only enable this on a trusted machine.** Anyone who can reach the enabled UI can send the selected projects’ source to the configured provider and incur API charges without an application spending cap. Leave `CODESEC_MANUAL_PROJECTS` unset to disable reviews; application settings remain editable. DEBUG does not enable runs.
+**Run this only on a trusted machine.** Anyone who can reach the anonymous UI can request a review of any public GitHub repository, send its source to the configured provider and incur API charges without an application spending cap. Each run requires confirmation. No repository allow-list or DEBUG switch enables or disables anonymous reviews. Stop the API to prevent new submissions; stopping the worker only pauses execution of accepted work.
 
-**With Compose**, load the [selected provider’s API key](#configure-providers-and-models) into your shell environment from a secret manager. For example, use `LLM_API_KEY_OPENAI` for OpenAI. Run this from the checkout to enable just `hello-web`:
+**With Compose**, load the [selected provider’s API key](#configure-providers-and-models) into your shell environment from a secret manager. For example, use `LLM_API_KEY_OPENAI` for OpenAI. Run this from the checkout:
 
 ```sh
-CODESEC_MANUAL_PROJECTS=hello-web docker compose up --build -d --wait
+docker compose up --build -d --wait
 ```
 
-Compose sets the same project list on the API and worker and passes provider keys only to the worker. Keep keys out of the checkout and avoid sharing `docker compose config` output. After the review finishes, remove the key from your shell and rerun the [default command](../README.md#give-it-a-try) with `CODESEC_MANUAL_PROJECTS` unset to disable new reviews.
+Compose passes provider keys only to the worker. Keep keys out of the checkout and avoid sharing `docker compose config` output. Remove keys from your shell when finished. Stop the stack with `docker compose down` when you do not want it available; Docker keeps saved data in volumes.
 
-**With host processes**, start [only the backing services](#local-development). In both terminals set `CODESEC_MANUAL_PROJECTS` to a comma-separated list of [approved entries](#configure-projects), for example `hello-web,eero-mcp` for two unchanged initial projects. Use the same `CODESEC_DATABASE` in both. The optional public-read `CODESEC_GITHUB_TOKEN` can be used in both processes. Only the worker needs the provider API keys. Start the reader as above and run `uv run --locked python -m examples.hosted manual-worker` in the second terminal.
+**With host processes**, start [only the backing services](#local-development). Use the same `CODESEC_DATABASE` in the API and worker. The optional public-read `CODESEC_GITHUB_TOKEN` can be used in both processes. Only the worker needs the provider API keys. Start the reader as above and run `uv run --locked python -m examples.hosted manual-worker` in the second terminal.
 
 New UI runs ignore `LLM_PROVIDER`, `LLM_MODEL_*` and `LLM_BASE_URL_*`.
 
@@ -236,7 +236,7 @@ The confirmation sends `manual.cweVersion` as `cweVersion`, the model preference
 
 **Sharing is off by default.** Leave `CODESEC_SHARE_THREAT_MODELS` unset until you have reviewed the provider’s data handling and the failure behavior below. The app has no authentication. Anyone with access to the enabled reader can approve sending the full text, even without access to the project editor. Keep request tracing and provider SDK debug logging off.
 
-To allow the choice, set `CODESEC_SHARE_THREAT_MODELS` on both the API and worker to the subset of `CODESEC_MANUAL_PROJECTS` entries approved for sharing. In **New run**, check the project revision, provider endpoint and exact model ID before selecting **Share the private threat model for this run**. Changing provider or model clears the checkbox. Every new run starts unchecked.
+To allow the choice, set `CODESEC_SHARE_THREAT_MODELS` on both the API and worker to comma-separated confirmed scopes approved for sharing. Use the `manualPermission` value from `/v1/project-settings`: an unchanged initial project uses its slug; other source configurations use `slug@fingerprint`. Repository names and `owner/*` patterns do not grant sharing. In **New run**, check the project revision, provider endpoint and exact model ID before selecting **Share the private threat model for this run**. Changing provider or model clears the checkbox. Every new run starts unchecked.
 
 All three engines first collect observations from repository evidence alone. If there are observations and you opted in, one additional request sends those observations and the frozen Markdown to the selected model. The text cannot change which repositories the worker reads. Only existing observation IDs, section numbers and impact labels can pass to later stages. Sections count from 1 at each `#` through `######` heading line, counting a nonempty introduction separately. A document without headings is section 1.
 

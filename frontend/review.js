@@ -624,7 +624,7 @@ function confirmRun() {
       repositoryList(repositories), el('p', 'model-status', 'Use the latest commit on each branch. Context provides background only.'));
   } else {
     details.replaceChildren(text(manual.enabled ? 'Restart the API and worker with the project update before confirming this run.' :
-      manual.problem ?? `Manual runs are off for ${name}. Enable this project on the development server and worker to start a review.`));
+      manual.problem ?? `This project is unavailable. Reload and check its current settings before starting a review.`));
   }
   cancelRun.textContent = enabled ? 'Cancel' : 'Close';
   cancelRun.disabled = false;

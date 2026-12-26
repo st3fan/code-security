@@ -1341,7 +1341,10 @@ async def test_discovered_selection_is_checked_then_frozen(
 
 def project_github(request: httpx2.Request) -> httpx2.Response:
     path = request.url.path.removeprefix("/repos/").lstrip("/")
-    _, name, *rest = path.split("/")
+    owner, name, *rest = path.split("/")
+    repository = f"{owner}/{name}"
+    if repository == "digininja/DVWA":
+        name = "web"
     if name == "unavailable":
         return httpx2.Response(404)
     key = {"web": 11, "api": 12, "docs": 13, "empty": 14}[name]
@@ -1364,7 +1367,7 @@ def project_github(request: httpx2.Request) -> httpx2.Response:
             200,
             json={
                 "id": key,
-                "full_name": f"example/{name}",
+                "full_name": repository,
                 "visibility": "public",
                 "private": False,
                 "default_branch": "main",
@@ -1652,18 +1655,6 @@ async def test_combined_project_report(
 ) -> None:
     ref, job = await queued_project(db, monkeypatch, engine, selection=selection)
     deepseek = selection.provider == "deepseek"
-    with monkeypatch.context() as disabled:
-        for grants in (
-            job.project,
-            "example/web,example/api,example/empty,example/unavailable",
-        ):
-            disabled.setenv("CODESEC_MANUAL_PROJECTS", grants)
-            with pytest.raises(ValueError, match="approval"):
-                await project_steps(db, provider).run_stage(
-                    ref, job, job.plan.stages[0]
-                )
-    assert (await load_scan(db, ref)).state == "queued" and not provider.requests
-    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "example/*")
     draft = DRAFT.model_dump(mode="json")
     first = draft["concerns"][0]
     first["support"][0]["evidenceIds"] = ["E1", "E3"]
@@ -1859,11 +1850,11 @@ async def test_combined_project_report(
         )
 
 
-async def test_project_permission_revoked_between_dispatch_and_first_activity(
+async def test_project_receipt_changed_between_dispatch_and_first_activity(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ref, job = await queued_project(db, monkeypatch, "fixed-v4")
-    monkeypatch.delenv("CODESEC_MANUAL_PROJECTS")
+    await db.manual_queue.update_one({}, {"$set": {"confirmedScope": "stale"}})
     with pytest.raises(ValueError, match="approval"):
         await project_steps(db, provider).run(ref, job)
     assert not provider.requests and (await load_scan(db, ref)).state == "skipped"
@@ -2136,7 +2127,8 @@ async def test_pinned_assumptions_survive_worker_replacement(
 
 
 @pytest.mark.parametrize(
-    "share,dedicated", [(False, False), (True, False), (True, True)]
+    "share,dedicated,policy",
+    [(False, False, None), (True, False, ""), (True, True, "st3fan/*")],
 )
 async def test_project_confirmation_through_temporal(
     db: Database,
@@ -2144,7 +2136,12 @@ async def test_project_confirmation_through_temporal(
     monkeypatch: pytest.MonkeyPatch,
     share: bool,
     dedicated: bool,
+    policy: str | None,
 ) -> None:
+    if policy is None:
+        monkeypatch.delenv("CODESEC_MANUAL_PROJECTS", raising=False)
+    else:
+        monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", policy)
     await catalog.initialize(db)
     selected = await db.providers.find_one({"name": "OpenAI"})
     assert selected
@@ -2153,7 +2150,7 @@ async def test_project_confirmation_through_temporal(
         "codesec.manual.prepare",
         partial(prepare, transport=httpx2.MockTransport(project_github)),
     )
-    names = ["example/web", "example/api", "example/docs", "example/unavailable"]
+    names = ["digininja/DVWA", "example/api", "outside/docs", "example/unavailable"]
 
     async def metadata(name: str, branch: str | None) -> tuple[str, int]:
         return name, (11, 12, 13, 15)[names.index(name)]
@@ -2184,8 +2181,7 @@ async def test_project_confirmation_through_temporal(
         assert (await http.post(settings, json=draft)).status_code == 201
         info = (await http.get(settings)).json()["projects"][0]
         grant = info["manualPermission"]
-        assert grant.startswith("exports@") and not info["enabled"]
-        monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", grant)
+        assert grant.startswith("exports@") and info["enabled"]
         manual = (await http.get("/v1/projects")).json()[0]["manual"]
         assert manual["enabled"] and manual["confirmedScope"] == grant
         assert manual["cweVersion"] == cwe_catalog.VERSION
@@ -2295,7 +2291,7 @@ async def test_project_confirmation_through_temporal(
                 | {"name": "Changed", "repositories": [{"repository": names[0]}]},
             )
         ).status_code == 204
-        assert not (await http.get("/v1/projects")).json()[0]["manual"]["enabled"]
+        assert (await http.get("/v1/projects")).json()[0]["manual"]["enabled"]
         assert (
             await http.patch(
                 settings + "/exports",
@@ -2304,10 +2300,6 @@ async def test_project_confirmation_through_temporal(
             )
         ).status_code == 204
         client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
-        with monkeypatch.context() as disabled:
-            disabled.setenv("CODESEC_MANUAL_PROJECTS", "exports@" + "0" * 64)
-            await dispatch(client, db, db.name)
-            assert await db.manual_queue.find_one({"dispatched": False})
         async with (
             asyncio.timeout(45),
             worker(client, project_steps(db, provider), db.name),
@@ -2510,7 +2502,7 @@ async def test_manual_project_plans_share_sources_but_not_slots(
 
 
 @pytest.mark.usefixtures("provider")
-@pytest.mark.parametrize("change", ["edit", "archive", "permission", "provider"])
+@pytest.mark.parametrize("change", ["edit", "archive", "provider"])
 async def test_manual_confirmation_rechecks_after_github(
     db: Database, handbook: ObjectId, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
@@ -2524,9 +2516,7 @@ async def test_manual_confirmation_rechecks_after_github(
     async def changed(request: httpx2.Request) -> httpx2.Response:
         if not request.url.path.endswith("/commits/heads/stable"):
             return github(request)
-        if change == "permission":
-            monkeypatch.delenv("CODESEC_MANUAL_PROJECTS")
-        elif change == "provider":
+        if change == "provider":
             await db.providers.delete_one({"_id": selected.id})
         else:
             await db.projects.update_one(
@@ -2715,11 +2705,6 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
             await steps.run_stage(scan.ref, DEV, "assess")
 
         client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
-        with monkeypatch.context() as disabled:
-            disabled.delenv("CODESEC_MANUAL_PROJECTS")
-            await dispatch(client, db, db.name)
-            with pytest.raises(ValueError, match="approval"):
-                await steps.run_stage(scan.ref, job, "assess")
         with monkeypatch.context() as offline:
 
             async def unavailable(*args: object, **kwargs: object) -> None:
@@ -3115,7 +3100,9 @@ async def test_offline_provider_and_api(
     async with httpx2.AsyncClient(
         transport=httpx2.ASGITransport(app=app), base_url="http://127.0.0.1:8080"
     ) as client:
-        assert (await client.get("/v1/projects")).json()[-1] == {
+        project = (await client.get("/v1/projects")).json()[-1]
+        assert project.pop("manual")["enabled"]
+        assert project == {
             "id": JOB.project,
             "repository": PIN.repository.name,
         }
@@ -5202,10 +5189,6 @@ async def test_dedicated_cwe_isolated_and_pinned_on_resume(
         db, {"cwe": catalog.ModelPreference(choice=None, revision=preference.revision)}
     )
     if success:
-        with monkeypatch.context() as revoked:
-            revoked.delenv("CODESEC_MANUAL_PROJECTS")
-            assert not await steps.cwe_turn(ref, "OBS-001", True)
-            assert len(provider.requests) == 6
         provider.outputs.insert(
             -1,
             {
