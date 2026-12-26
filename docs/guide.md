@@ -73,7 +73,7 @@ To run the reader on the host instead, stop the full stack with `docker compose 
 ```sh
 uv sync --locked
 docker compose up -d --wait mongo
-uv run --locked uvicorn codesec.api:app --host 127.0.0.1 --port 8080
+CODESEC_ACCESS_MODE=development uv run --locked uvicorn codesec.api:app --host 127.0.0.1 --port 8080
 ```
 
 Open [Code Security](http://127.0.0.1:8080/) to compare projects. Search by project or repository name and filter by status or severity. Select a column header to sort, then select it again to reverse the order. On narrow screens use **Sort by**. The Code Security logo returns to the list with your filters and sort order intact.
@@ -96,7 +96,7 @@ The browser omits the project prefix from generated run IDs. The API and JSON ex
 
 Use the **Global settings** gear in the top right to open **Projects** (`/configuration/projects`). Switch to **Providers** (`/configuration/providers`), **Models** (`/configuration/models`) or **OIDC** (`/configuration/oidc`) without selecting a project, even when all projects are archived. Existing `/configuration/cwe` links open the CWE section of **Models**. Select the Code Security logo to return to the filtered Projects list.
 
-The read-only **OIDC** tab shows a development mode banner instead of configuration values. This local version has no sign-in. Anyone who can reach it has all application permissions, including editing Projects, Providers, Models and eligible observations' CWE mappings, and reading saved DEBUG data. Keep the service on trusted loopback only. Repository approvals, credential-destination checks and per-run cost/sharing confirmation still apply. OIDC configuration and secrets remain server-managed.
+Compose and the command above explicitly select **development mode**. Anyone who can reach the reader has all application permissions without signing in, including editing settings and eligible CWE mappings, reading saved DEBUG data and starting reviews. Keep the service on trusted loopback. The read-only **OIDC** tab explains this access. For individual accounts, [configure Pocket ID](#sign-in-with-pocket-id).
 
 The API and hosted worker seed an empty MongoDB `projects` collection from [projects.json](../backend/codesec/projects.json) without contacting GitHub. Restarting preserves edits and archived projects. The project selector shows display names. Links and the API’s `id` use permanent slugs such as `hello-web`. Archived projects remain accessible through existing links. Back up `projects` with the runs: the generated MongoDB IDs tie each review to its project, even when two projects share a repository.
 
@@ -120,21 +120,51 @@ Select an evidence ID in the executive summary or a source reference in a chapte
 
 The reader formats Markdown in report prose. It shows model-provided link labels and image descriptions as text, never loads embedded content and leaves paths literal. The [renderer](../frontend/content.js) uses only the lexer from [Marked 18.4.2](https://www.npmjs.com/package/marked/v/18.4.2). Its `lib/marked.esm.js` and [license](../frontend/vendor/marked-LICENSE.txt) ship in `frontend/vendor/` so reading reports needs no CDN or build step.
 
-The [API](../backend/codesec/api.py) and UI share one origin and read `codesec_example` in MongoDB. Set `CODESEC_DATABASE` to the database containing your reviews if needed. Keep the server on loopback: it has no authentication and its anonymous user can administer application settings. Reading reports and editing static settings need neither Temporal nor inference. Model discovery needs the worker, but sends no source and starts no review.
+The [API](../backend/codesec/api.py) and UI share one origin and read `codesec_example` in MongoDB. Set `CODESEC_DATABASE` to the database containing your reviews if needed. Reading reports and editing static settings need neither Temporal nor inference. Model discovery needs the worker, but sends no source and starts no review.
 
 The anonymous developer can always open **DEBUG → Raw scan details**. An amber bug badge identifies development access. Select a run and expand its metadata, saved documents, execution details or model calls. Open a prompt and raw response together to compare them. The reader fetches each body only when opened. **Export JSON** never includes these captures.
 
-To capture new calls, set `CODESEC_DEBUG=1` on the hosted worker or direct runner before scanning. Compose passes this flag to both the reader and worker, but it only controls capture, not reader permissions. Processes started directly still honor `CODESEC_DEVELOPMENT=1` when `CODESEC_DEBUG` is unset. Only the exact value `1` enables capture. A development request budget alone does not enable capture. Older runs cannot recover missing calls.
+To capture new calls, set `CODESEC_DEBUG=1` on the hosted worker or direct runner before scanning. On the API this flag lets OIDC admins read saved DEBUG data. The local developer can read it regardless. Compose passes this flag to both processes. Processes started directly still honor `CODESEC_DEVELOPMENT=1` when `CODESEC_DEBUG` is unset. Only the exact value `1` enables capture. Older runs cannot recover missing calls.
 
 Prompts can contain source code. Protect the local `debug_captures` collection like the review itself: it persists for the scan’s lifetime, with no independent expiry. Disabling the flag stops new capture without erasing saved data or restricting the anonymous developer's access. When manually removing a scan, remove its captures by `_id.runId` too. Each JSON body is limited to 12 MiB. Headers, HTTP error bodies and bodies containing detected credentials are excluded.
 
-### Configure projects
+### Sign in with Pocket ID
 
-Open **Global settings → Projects** to see and edit active and archived projects. Expand a project to see its repositories, branches, filters and run history. Start the local reader with:
+The API defaults to OpenID Connect (OIDC) when run directly. For Compose, **set `CODESEC_ACCESS_MODE=oidc` explicitly**. Keep the API on loopback. Sign-in protects the reader and its API, not direct access to MongoDB, Temporal, the host or worker commands.
+
+1. Create the groups below in [Pocket ID](https://pocket-id.org/). Use the exact group **names**, not their friendly names. Assign at least one base role to every reader. The highest role applies to all current and future projects.
+2. Register a [confidential client](https://pocket-id.org/docs/guides/clients) with PKCE enabled. Use the exact callback URL, for example `http://127.0.0.1:8080/auth/callback`. Restrict sign-in to members of the three base groups. Allow `openid groups` and refresh tokens. Do not restrict the groups claim to just the three base groups: it must include `codesec-run` when assigned.
+3. Set the following in the API environment. Load `CODESEC_OIDC_CLIENT_SECRET` from a secret manager. Never commit it, pass it to the worker or log callback query strings. Keep `localhost` and `127.0.0.1` distinct. Use HTTPS except for loopback testing. The API and the browser must both be able to reach the same issuer; a container's loopback is not the host's.
 
 ```sh
-uv run --locked uvicorn codesec.api:app --host 127.0.0.1 --port 8080
+export CODESEC_ACCESS_MODE=oidc
+export CODESEC_OIDC_ORIGIN=http://127.0.0.1:8080
+export CODESEC_OIDC_ISSUER=https://id.example.org
+export CODESEC_OIDC_CLIENT_ID=replace-with-your-client-id
+# Provide CODESEC_OIDC_CLIENT_SECRET in the environment before starting the API.
+docker compose up --build -d --wait
 ```
+
+For a host process with the same environment, use `uv run --locked uvicorn codesec.api:app --host 127.0.0.1 --port 8080 --no-access-log`. Run **one API process**. Restart after configuration changes. Open the configured origin or a saved report link and sign in with a passkey. Admins can verify the issuer, callback, client ID, scopes, flow and groups in **Global settings → OIDC**. The tab shows only whether the secret is configured.
+
+| Pocket ID group | Access |
+| --- | --- |
+| `codesec-view` | Read all projects, history, reports, evidence and corrections. Export the original JSON. |
+| `codesec-triage` | Also correct eligible CWE mappings when editing is enabled. |
+| `codesec-admin` | Also inspect settings, manage enabled catalogs and read enabled DEBUG data. Only admins with project editing enabled can read private threat-model text. |
+| `codesec-run` | With any base role, choose a model and start reviews on approved projects, including local reviews. This group alone grants no access. |
+
+Pocket ID administrator status grants no application role. Even admins need `codesec-run` to submit a review. Operator switches and per-run confirmations still apply. Removing a group does not cancel accepted work or cap spending.
+
+**Sessions.** The reader verifies the ID token and identifies the account by issuer and subject. Open **Account** to see the subject, role and run permission or sign out of Code Security. That ends the local session, not your Pocket ID session. Sessions live in API memory for up to eight hours and end on restart. Before serving a protected request with permissions 15 minutes old, the API refreshes the token and checks current groups through UserInfo. Activity never postpones the check. If verification fails or no base role remains, access stops. Sign in again after correcting the problem.
+
+**Troubleshooting.** Missing, incomplete or invalid local settings, an unknown access mode, or mixing OIDC values with `development` lock every URL, including `/health`, with the same 503 warning. Fix the environment and restart. Neither DEBUG flag bypasses sign-in. With valid local settings `/health` returns 204 without checking the provider. Provider or credential failures block sign-in. Protected API requests need a session (401) and the appropriate permissions (403). Writes also require the configured browser origin.
+
+**Attribution.** MongoDB records accepted edits and review requests in `access_events` with the issuer, subject, action, target and time. Development uses `local` and `Local developer`. Protect this collection and backups as account data. Existing reports, workflow history and exports do not acquire user identities.
+
+### Configure projects
+
+Open **Global settings → Projects** to see active and archived projects. Expand a project to see its repositories, branches, filters and run history. In OIDC mode the API requires `CODESEC_EDIT_PROJECTS=1` for admin edits and access to private threat-model text.
 
 Choose **Add project** and check the suggested slug before saving. Renaming a project keeps its slug and history. **Archive** removes it from the picker without freeing the slug or breaking saved links. **Restore** puts it back.
 
@@ -142,7 +172,9 @@ Add up to 32 public GitHub repositories as `owner/name`. Choose **Scan** for at 
 
 Saving checks repository and branch metadata with GitHub, without downloading source or starting a review. If another editor saved first, copy your draft before reloading. The anonymous developer can retrieve the current Markdown threat model through the project editor; project lists and ordinary review responses omit it. When you queue a run, MongoDB keeps a private copy in `project_contexts`. Editing or clearing the project does not erase previous copies. Protect this collection and its backups. Saving the text does not authorize [sharing it with a provider](#use-a-private-threat-model).
 
-The anonymous developer can add and review any public GitHub repository, including Scan and Context repositories from different owners. `CODESEC_MANUAL_PROJECTS` is no longer used: leaving it unset, empty or set to an old restrictive list does not block reviews. Expand a project to check its sources, then choose **New run**. Saving or opening a project never starts a review.
+In development, the anonymous developer can review any public GitHub repository, including Scan and Context repositories from different owners. `CODESEC_MANUAL_PROJECTS` does not restrict development reviews. Saving or opening a project never starts a review.
+
+In OIDC mode, set `CODESEC_MANUAL_PROJECTS` on both API and worker. An empty list disables manual runs. Use a comma-separated list of original project slugs, exact `slug@fingerprint` values shown in Projects, or repository names and owner patterns such as `st3fan/*,WebGoat/WebGoat`. A bare slug approves only its original repository and scope. A fingerprint binds the project ID, repositories, branches, roles and filters. Repository patterns allow future projects and branches, but every Scan and Context repository must match. The worker checks grants again before execution. No grant authorizes private threat-model sharing.
 
 Every run confirms the current project revision and exact source scope and verifies public access and repository identity. A `slug@fingerprint` scope binds the MongoDB project identity, repository names and IDs, branches, roles and filters. It is a confirmation value, not an allow-list or secret. Changing those inputs requires fresh confirmation. Reordering repositories or renaming the project does not change the fingerprint. Private-threat sharing remains [separately approved](#use-a-private-threat-model).
 
@@ -150,7 +182,7 @@ Every run confirms the current project revision and exact source scope and verif
 
 Open **Global settings → Providers**. At startup the API initializes the `providers` collection from [models.json](../backend/codesec/models.json) only if there are no provider records. It does not contact providers. Removing the last model from a provider leaves it empty. Removing the last provider restores the initial catalog on the next startup.
 
-The anonymous developer can edit the catalog without enabling DEBUG capture or starting manual runs. The old `CODESEC_EDIT_PROJECTS`, `CODESEC_EDIT_MODELS` and `CODESEC_EDIT_CWE` switches are no longer used, including when set to `0`; they cannot make the anonymous development service read-only. Save a static provider, then add individual model IDs. MongoDB stores a list of objects such as `[{"id":"kimi-k3"}]`. Labels are for display only. Enter only the **name** of a token variable. Set its value in the manual worker’s environment.
+The anonymous developer can edit the catalog without enabling DEBUG capture or starting manual runs. In OIDC mode set `CODESEC_EDIT_MODELS=1` on the API for admin edits to providers, model lists and both model preferences. Save a static provider, then add individual model IDs. MongoDB stores a list of objects such as `[{"id":"kimi-k3"}]`. Labels are for display only. Enter only the **name** of a token variable. Set its value in the manual worker’s environment.
 
 | Provider | Worker secret | Initial models |
 | --- | --- | --- |
@@ -203,7 +235,7 @@ docker compose up --build -d --wait
 
 Compose passes provider keys only to the worker. Keep keys out of the checkout and avoid sharing `docker compose config` output. Remove keys from your shell when finished. Stop the stack with `docker compose down` when you do not want it available; Docker keeps saved data in volumes.
 
-**With host processes**, start [only the backing services](#local-development). Use the same `CODESEC_DATABASE` in the API and worker. The optional public-read `CODESEC_GITHUB_TOKEN` can be used in both processes. Only the worker needs the provider API keys. Start the reader as above and run `uv run --locked python -m examples.hosted manual-worker` in the second terminal.
+**With host processes**, start [only the backing services](#local-development). Use the same `CODESEC_DATABASE` and `CODESEC_ACCESS_MODE` in the API and worker. The optional public-read `CODESEC_GITHUB_TOKEN` can be used in both processes. Only the worker needs the provider API keys. For local development run `CODESEC_ACCESS_MODE=development uv run --locked python -m examples.hosted manual-worker` in the second terminal. For OIDC use `CODESEC_ACCESS_MODE=oidc` and the same repository grants as the API. Keep OIDC credentials off the worker.
 
 New UI runs ignore `LLM_PROVIDER`, `LLM_MODEL_*` and `LLM_BASE_URL_*`.
 
@@ -220,7 +252,7 @@ The [project planner](../backend/codesec/project_plan.py) stores the project rev
 
 New reviews queued from the reader show the CWE ID and official name under the observation title. Expand the row for the reason, catalog version and a link to the definition on MITRE. The reader uses the saved report. Only following the link contacts MITRE.
 
-The anonymous developer can correct mappings without an edit switch. **Anyone who can reach this development reader can change mappings.** Keep the reader on a trusted machine.
+The anonymous developer can correct mappings without an edit switch. In OIDC mode set `CODESEC_EDIT_CWE=1` on the API to allow triage and admin users to correct eligible mappings.
 
 Open an observation and choose **Change CWE**. Search the embedded catalog by ID or keyword, select a result to preview its definition, then choose **Save CWE**. **Clear CWE** removes the current mapping without changing the agent’s assessment. **Restore original** returns to that assessment. Both actions save immediately. If another tab changed the mapping, reload before editing again.
 
@@ -234,7 +266,7 @@ The confirmation sends `manual.cweVersion` as `cweVersion`, the model preference
 
 ### Use a private threat model
 
-**Sharing is off by default.** Leave `CODESEC_SHARE_THREAT_MODELS` unset until you have reviewed the provider’s data handling and the failure behavior below. The app has no authentication. Anyone with access to the enabled reader can approve sending the full text, even without access to the project editor. Keep request tracing and provider SDK debug logging off.
+**Sharing is off by default.** Leave `CODESEC_SHARE_THREAT_MODELS` unset until you have reviewed the provider’s data handling and the failure behavior below. Only admins with run permission can approve sending the full text. In development, everyone who can reach the reader has both permissions. Keep request tracing and provider SDK debug logging off.
 
 To allow the choice, set `CODESEC_SHARE_THREAT_MODELS` on both the API and worker to comma-separated confirmed scopes approved for sharing. Use the `manualPermission` value from `/v1/project-settings`: an unchanged initial project uses its slug; other source configurations use `slug@fingerprint`. Repository names and `owner/*` patterns do not grant sharing. In **New run**, check the project revision, provider endpoint and exact model ID before selecting **Share the private threat model for this run**. Changing provider or model clears the checkbox. Every new run starts unchecked.
 

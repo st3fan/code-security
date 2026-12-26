@@ -1,4 +1,5 @@
 import { button, cweLabel, cweMapping, el } from './content.js';
+import { api } from './session.js';
 
 export function effectiveCwe(original, correction) {
   if (!original || !correction || correction.action === 'restore') return original;
@@ -56,7 +57,7 @@ export function editableMapping(cwe, runId, observationId, local, refresh) {
       const token = request;
       status.textContent = 'Searching…';
       try {
-        const response = await fetch(`/v1/cwe?q=${encodeURIComponent(query)}`);
+        const response = await api(`/v1/cwe?q=${encodeURIComponent(query)}`);
         if (!response.ok) throw new Error();
         const matches = await response.json();
         if (token !== request) return;
@@ -86,7 +87,7 @@ export function editableMapping(cwe, runId, observationId, local, refresh) {
       dialog.oncancel = event => event.preventDefault();
       status.textContent = 'Saving…';
       try {
-        const response = await fetch(`/v1/runs/${encodeURIComponent(runId)}/cwe/${encodeURIComponent(observationId)}`, {
+        const response = await api(`/v1/runs/${encodeURIComponent(runId)}/cwe/${encodeURIComponent(observationId)}`, {
           method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ revision, action, id }),
         });
         if (response.status === 409) {

@@ -108,6 +108,7 @@
   }
   window.fetch = async (url, options = {}) => {
     requests.push(url);
+    if (url === '/v1/session') return response({ development: true, role: 'admin', run: true });
     if (url === '/v1/project-summaries') return response([]);
     if (url === '/v1/projects') return response([{ id: 'billing', name: 'Billing example', repository: 'example/billing', manual }]);
     if (url === '/v1/projects/billing/runs' && !options.method) return response([scan]);

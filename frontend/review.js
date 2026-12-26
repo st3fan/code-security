@@ -4,11 +4,14 @@ import { classifier, modelLabel, modelPicker, rate, renderCatalog } from './mode
 import { editableMapping, effectiveCwe } from './cwe.js';
 import { renderProjects, repositoryList } from './projects.js';
 import { historyPath, parsePath, projectPath, runPath } from './routes.js';
+import { api, checkSession } from './session.js';
 
 const main = document.querySelector('main');
 const nav = document.querySelector('nav');
 const menu = document.querySelector('#menu');
 const settings = document.querySelector('#settings');
+const account = document.querySelector('#account');
+const logout = document.querySelector('#logout');
 const projects = document.querySelector('#projects');
 const fixture = document.querySelector('#fixture');
 const debugMode = document.querySelector('#debug-mode');
@@ -32,6 +35,7 @@ function link(href, ...children) {
 }
 
 const paths = {
+  account: 'M16 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21v-2a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v2Z',
   debug: 'M8 8V7a4 4 0 0 1 8 0v1M9 4 7 2m8 2 2-2M6 11a3 3 0 0 1 3-3h6a3 3 0 0 1 3 3v4a6 6 0 0 1-12 0zM12 13v8M6 10 3 7m3 7H2m5 4-4 3m15-11 3-3m-3 7h4m-5 4 4 3',
   menu: 'M3 5h18M3 12h18M3 19h18',
   settings: 'M10 2h4l.7 2.3 2 .9 2.2-1.1 2.8 3-1.2 2.2.7 1.7 1.8.6v2.8l-2.3.8-.9 1.8 1 2-2.8 2.8-2.2-1.1-1.6.6L13.6 23h-3.2l-.6-1.7-1.6-.6L6 21.8 3.2 19l1-2-.9-1.8-2.3-.8v-2.8l1.8-.6.7-1.7-1.2-2.2 2.8-3 2.2 1.1 2-.9zM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0',
@@ -83,6 +87,18 @@ fixture.prepend(icon('flask'));
 debugMode.prepend(icon('debug'));
 menu.append(icon('menu'));
 settings.append(icon('settings'));
+
+logout.onclick = async () => {
+  logout.disabled = true;
+  try {
+    const response = await fetch('/auth/logout', { method: 'POST' });
+    if (!response.ok) throw new Error();
+    location.replace('/');
+  } catch {
+    document.querySelector('#identity [role=alert]').textContent = 'Could not sign out. Try again.';
+    logout.disabled = false;
+  }
+};
 
 function toggleMenu(open) {
   menu.setAttribute('aria-expanded', String(open));
@@ -141,7 +157,7 @@ function historyNav() {
   if (current) nav.append(link(runPath(selected, current.scan.runId), icon('summary'), 'Selected review'));
 }
 
-function renderSettings() {
+async function renderSettings(user) {
   const tabs = el('div', 'settings-tabs');
   tabs.setAttribute('role', 'navigation');
   tabs.setAttribute('aria-label', 'Global settings');
@@ -166,10 +182,22 @@ function renderSettings() {
       action.append(add);
     }
   }
-  if (tab === 'projects') renderProjects(catalog, icon, setAction);
+  if (tab === 'projects') renderProjects(catalog, icon, setAction, user.run);
   if (tab === 'providers' || tab === 'models') renderCatalog(catalog, icon, setAction, page.configuration);
   if (tab === 'oidc') {
     setAction(null);
+    const info = await get('oidc');
+    if (info.enabled) {
+      const { issuer, clientId, clientSecretSet, callback, scopes, flow, groups } = info;
+      catalog.append(el('div', 'oidc', card(title('OpenID Connect'), fields({
+        Issuer: issuer, 'Client ID': clientId, 'Client secret': clientSecretSet ? 'Configured' : 'Not set',
+        'Callback URL': callback, Scopes: scopes.join(' '), Flow: flow,
+      })), card(title('Installation roles'), text('The highest matching role applies to all projects.'),
+        fields({ View: groups.view, Triage: groups.triage, Admin: groups.admin }),
+        el('h3', '', 'Start reviews and incur model costs'),
+        el('p', '', 'Requires ', el('code', '', groups.run), ' in addition to a role, even for admins.'))));
+      return;
+    }
     catalog.append(el('div', 'notice', icon('gap'), el('div', '',
       el('strong', '', 'OpenID Connect is off in development mode'),
       el('div', '', 'Anyone who can reach this instance gets all roles (view, triage and admin) and permission to start reviews without signing in. Server settings still limit which actions are available.'))));
@@ -585,7 +613,7 @@ let manual;
 let pendingRun;
 function runControls(pending) {
   pendingRun = pending?.runId;
-  newRun.hidden = !manual || !!pending;
+  newRun.hidden = !manual?.enabled || !!pending;
   activeRun.hidden = !manual || !pending;
   if (pending) activeRun.href = `${runPath(projects.value, pending.runId)}/progress`;
 }
@@ -661,7 +689,8 @@ function confirmRun() {
     mapping.append(el('h3', '', 'CWE classification'));
     if (cwe.problem) {
       queueRun.disabled = true;
-      mapping.append(el('p', 'notice', `${cwe.problem} Update or reset the CWE classification model in Global settings → Models.`));
+      const advice = settings.hidden ? 'Ask an administrator to check the classifier.' : 'Update or reset the CWE classification model in Global settings → Models.';
+      mapping.append(el('p', 'notice', `${cwe.problem} ${advice}`));
       return;
     }
     selection.cweRevision = cwe.revision;
@@ -681,7 +710,7 @@ function confirmRun() {
       mapping.append(el('label', '', share, el('span', '',
         `Send each observation and its cited evidence to ${destination} for CWE classification using `, el('code', '', id),
         target.noApiCharge ? null : el('small', '', 'CWE calls may incur separate API charges. This app does not cap spending.'),
-        el('small', '', 'Required for this run. To keep both stages together, choose Use review model in Models.'))));
+        el('small', '', 'Required for this run. Only an administrator can change the classifier.'))));
     } else {
       mapping.append(el('p', 'model-status', `Same destination as the review: ${destination}.`));
     }
@@ -697,7 +726,7 @@ function confirmRun() {
     runStatus.hidden = false;
     runStatus.textContent = 'Preparing the selected repositories from GitHub…';
     try {
-      const response = await fetch(`/v1/projects/${slug}/runs`, {
+      const response = await api(`/v1/projects/${slug}/runs`, {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key, 'If-Match': `"${revision}"` },
         body: JSON.stringify({ scope: 'full', engine, providerId, model, projectRevision, confirmedScope, threatDestination,
           ...(cweVersion && { cweVersion, cweRevision, cweDestination }) }),
@@ -969,7 +998,7 @@ function renderReview(review) {
 }
 
 async function get(path) {
-  const response = await fetch(`/v1/${path}`);
+  const response = await api(`/v1/${path}`);
   development = response.headers.get('X-Codesec-Development') === '1';
   debugMode.hidden = !development;
   if (!response.ok) {
@@ -986,7 +1015,7 @@ let current;
 let selected;
 let generation = 0;
 
-async function load() {
+async function load(switchingTabs = false) {
   const request = ++generation;
   clearTimeout(timer);
   main.classList.toggle('home', !!page.home);
@@ -994,6 +1023,16 @@ async function load() {
   if (page.configuration) settings.setAttribute('aria-current', 'true');
   else settings.removeAttribute('aria-current');
   try {
+    const user = await checkSession();
+    if (request !== generation) return;
+    settings.hidden = user.role !== 'admin';
+    if (!user.development && account.hidden) {
+      account.hidden = false;
+      account.append(icon('account'), el('span', '', label(user.role)));
+      document.querySelector('#subject').textContent = user.subject;
+      document.querySelector('#permissions').replaceChildren(el('span', 'chip', label(user.role)),
+        user.run ? ' Can start reviews' : ' Cannot start reviews');
+    }
     const { slug } = page;
     if (!slug || slug !== selected || projects.value !== selected) {
       // A slow project switch must not leave the previous report or actions under the new URL.
@@ -1003,7 +1042,12 @@ async function load() {
       nav.replaceChildren();
       projects.replaceChildren();
       if (page.configuration) {
-        renderSettings();
+        if (settings.hidden) {
+          main.replaceChildren(card(title('Access denied'), text('Only administrators can open Global settings.')));
+          return;
+        }
+        await renderSettings(user);
+        if (switchingTabs && request === generation) main.querySelector('.settings-tabs [aria-current]')?.focus({ preventScroll: true });
         return;
       }
       main.replaceChildren(text('Loading…'));
@@ -1025,7 +1069,7 @@ async function load() {
       historyLink.hidden = !selected;
       historyLink.href = historyPath(selected);
       newRun.href = `${historyPath(selected)}/new`;
-      manual = options[projects.selectedIndex]?.manual;
+      manual = user.run && options[projects.selectedIndex]?.manual;
       runControls();
     }
     if (!selected) throw new Error('Project not found.');
@@ -1103,9 +1147,8 @@ function showPath(path) {
   toggleMenu(false);
   window.scrollTo(0, 0);
   polling = false;
-  load();
-  const target = switchingTabs && main.querySelector('.settings-tabs [aria-current]');
-  (target || main).focus({ preventScroll: true });
+  load(!!switchingTabs);
+  if (!switchingTabs) main.focus({ preventScroll: true });
 }
 
 function navigate(path, replace = false) {
@@ -1127,5 +1170,7 @@ document.addEventListener('click', event => {
 document.onvisibilitychange = () => {
   clearTimeout(timer);
   if (polling && !document.hidden) load();
+  else if (!document.hidden && !account.hidden) checkSession().catch(() => location.reload());
 };
+window.onpageshow = event => { if (event.persisted) location.reload(); };
 load();

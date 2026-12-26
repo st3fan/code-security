@@ -19,7 +19,15 @@
     <a hidden id="history" class="button" aria-label="Run history"><span>Run history</span></a>
     <a hidden id="new-run" class="button primary" aria-haspopup="dialog">New run</a>
     <a hidden id="active-run" class="button">Progress</a>
-    <a id="settings" class="button" href="/configuration/projects" aria-label="Global settings" title="Global settings"></a>
+    <a hidden id="settings" class="button" href="/configuration/projects" aria-label="Global settings" title="Global settings"></a>
+    <button hidden id="account" class="button" popovertarget="identity" aria-label="Account" title="Account"></button>
+    <div id="identity" popover>
+      <strong>Signed in as</strong>
+      <p id="subject"></p>
+      <p id="permissions"></p>
+      <button id="logout" class="button">Sign out</button>
+      <p role="alert"></p>
+    </div>
   </header>
   <dialog id="confirm-run" aria-labelledby="run-title">
     <h2 id="run-title">Start a full review?</h2>

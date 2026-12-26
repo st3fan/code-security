@@ -1,4 +1,5 @@
 import { button, el } from './content.js';
+import { api } from './session.js';
 
 export function modelLabel(id) {
   return id.split(/[-_]+/).filter(Boolean).map(word => {
@@ -23,7 +24,7 @@ async function request(method, provider, data, path = '') {
   const headers = {};
   if (provider) headers['If-Match'] = `"${provider.revision}"`;
   if (data) headers['Content-Type'] = 'application/json';
-  const response = await fetch(url, {
+  const response = await api(url, {
     method, headers, body: JSON.stringify(data), signal: AbortSignal.timeout(30000),
   });
   if (!response.ok) {
@@ -128,7 +129,7 @@ export async function modelPicker(root, select) {
 function populatePicker(root, catalog, select, initial) {
   const { providers, discoveryEnabled } = catalog;
   if (!providers.length) {
-    root.replaceChildren(status('No providers configured. See Global settings → Providers.'));
+    root.replaceChildren(status('No providers configured. Ask an administrator to add a model.'));
     return;
   }
   const provider = el('select', '', new Option('Choose a provider', ''),

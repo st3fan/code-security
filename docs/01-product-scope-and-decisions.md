@@ -76,6 +76,6 @@ The [frontend](03-architecture-and-standalone-review.md#the-frontend-uses-only-h
 
 The [decision register](11-decisions-and-delivery-plan.md#v1-decisions-and-release-checks) records all 16 choices and the checks each one needs. The [final consistency review](11-decisions-and-delivery-plan.md#g16-the-v1-api-contract) separates the contract checks already performed from live tests still required. Estimates remain planning assumptions.
 
-**Installation boundary** · Anyone who can reach the API can change every project. Keep the service on loopback. Public source does not make threat models, findings or notes public.
+**Installation boundary** · [Roles](guide.md#sign-in-with-pocket-id) apply across all projects. Explicit local development grants every role without sign-in. Keep the service on loopback. Public source does not make threat models, findings or notes public.
 
 [Design index](README.md) / [Next 02](02-projects-evidence-and-findings.md)
