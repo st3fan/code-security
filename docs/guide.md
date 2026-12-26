@@ -258,7 +258,7 @@ The project request and reading checkpoint use version 2. The request identifies
 
 Each decision must link to a register entry citing a `scan` repository. Evidence from a `context` repository can supplement that decision. The register records supplied IDs, exclusions and gaps separately for each repository. Progress also flags repositories that supplied evidence but received no chapter citation. A report with no primary citation fails. A completed assessment can still have coverage gaps.
 
-One attempt ledger covers reading, the five review stages and any corrections. Retries rebuild the original reads and verify receipts before resuming. A saved final proposal can publish without repeating inference. The same transaction seals the 15 records and finishes the run. Existing single-repository requests, checkpoints and manifest hashes retain their original format. Combined reports must still fit the model context and MongoDB document limits. The worker does not split oversized inputs into independent reports.
+One attempt ledger covers reading, the five review stages and any corrections. Retries verify the original reads and receipts before resuming. A saved final proposal can publish without repeating inference. The same transaction seals the 15 records and finishes the run. Each model request must fit the model context and each stored document must fit MongoDB’s size limit. A combined V2 review can span many [evidence files](#save-the-review-directly-or-through-temporal) while producing one report.
 
 ## Run a scan step offline
 
@@ -345,7 +345,9 @@ For new uncapped V2 scans, the batch size guides packing and limits optional con
 
 **Progress → Evidence delivery** separates primary files and lines delivered, reader excerpts (including context), assessment excerpts and chapter citations. A download, listing, search or recall never adds primary coverage. If reading stops, expand the remaining line ranges and gaps. Delivery does not establish that the model understood or assessed every line.
 
-**New V2 runs have no engine call ceiling on any provider.** Explicit operator budgets, cancellation, request timeouts and storage and context limits still apply. A capped plan must fit the remaining batches, reconsideration, finish and five V4 calls. After three optional actions without progress, the reader must close. The worker reserves 12 MiB for conversation and evidence, leaving space for receipts and other records in MongoDB. It stops with an explanation if required material cannot fit. Previously accepted build 1 plans retain their sampling, grants and provider-specific limits.
+**New V2 runs have no engine call ceiling on any provider.** Explicit operator budgets, cancellation, request timeouts and storage and context limits still apply. A capped plan must fit the remaining batches, reconsideration, finish and five V4 calls. After three optional actions without progress, the reader must close. Previously accepted build 1 plans retain their sampling, grants and provider-specific limits.
+
+New approvals pin `full-2`. The worker stores evidence by file, so the source no longer shares a 12 MiB allowance with the notebook. It measures the whole worker record as BSON before reserving a call and again before accepting its result. If a reply would overflow the record, the worker records usage and the reason for stopping without advancing coverage or the stage. Older `full-1` approvals keep their inline source, 12 MiB allowance and original context policy.
 
 **Progress** identifies rejected responses. V2 allows up to three corrections per reading or assessment turn in development, or one on a capped plan. Each acknowledged move saves its result, progress and usage together. Long reading and assessment stages can continue in another Temporal Activity between calls. The worker resumes from MongoDB and refuses to resend a call whose outcome it cannot verify. Treat `hosted_runs.session` and opt-in debug captures as private review data. The conversation and notebook stay out of Temporal history and the normal report API.
 
@@ -553,6 +555,10 @@ The [publication functions](../backend/codesec/publication.py) first save seven 
 **Back up `review_inputs` and `review_input_files` with their runs.** A register can embed its original source or link to an immutable input with `content.inputRef`. The link identifies the run, storage version and SHA-256 of the original `ReviewInput` JSON. The assessment transaction saves the input header, files, sections, register and scan links together. Readers restore the full input from MongoDB, verify the receipts and hash all 15 expanded documents as before. Missing or altered evidence fails validation. There is no GitHub fallback or migration of older reports.
 
 Each file document belongs to one run, repository ID and path. It contains only the delivered excerpts, including uncited and overlapping ranges. A file larger than one BSON document uses numbered parts split between complete excerpts. To locate one receipt, query `review_input_files` by `_id.runId` and `excerpts.id` with the projection `{"excerpts.$": 1}`. The unique index locates the file and MongoDB returns only its key and the matching excerpt. File count alone says nothing about coverage.
+
+From assessment onward, a `full-2` worker checkpoint carries the same `inputRef` as the register. If the worker stops after recording the assessment reply but before saving its documents, the replacement replays the accepted turns against the public pins and checks the input digest before retrying just the save. Once the register is linked, subsequent stages and CWE classification require the stored evidence. Opening a published report needs only MongoDB.
+
+Upgrade workers and readers before accepting `full-2` runs. To roll back, stop new approvals and keep compatible workers for accepted runs and compatible readers for stored reports. Fixed V4, Conversational V1 and earlier V2 runs need no conversion.
 
 To run the same stages durably, start the [local services](#local-development) and the scripted worker in one terminal:
 
