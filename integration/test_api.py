@@ -71,7 +71,8 @@ async def test_read_only_origin_and_static_files(client: AsyncClient) -> None:
     assert (await client.get("/review.js")).status_code == 200
     assert (await client.get("/backend/codesec/api.py")).status_code == 404
     path = "/v1/projects"
-    assert (await client.get(path)).json() == [
+    projects = (await client.get(path)).json()
+    assert [{k: v for k, v in p.items() if k != "manual"} for p in projects] == [
         {"id": "hello-web", "repository": "st3fan/hello-web"},
         {"id": "omlx-gateway", "repository": "st3fan/omlx-gateway"},
         {"id": "eero-mcp", "repository": "st3fan/eero-mcp"},
@@ -81,7 +82,9 @@ async def test_read_only_origin_and_static_files(client: AsyncClient) -> None:
     ]
     for headers in ({"Host": "other.test:8080"}, {"Origin": "https://other.test"}):
         assert (await client.get(path, headers=headers)).status_code == 403
-    for method in ("POST", "PATCH", "DELETE"):
+    assert all(p["manual"]["enabled"] for p in projects)
+    assert (await client.post(path)).status_code == 403
+    for method in ("PATCH", "DELETE"):
         assert (await client.request(method, path)).status_code == 405
 
 
@@ -199,7 +202,7 @@ async def test_anonymous_settings_permissions(
         ).status_code == 415
     assert (
         await client.post("/v1/projects/hello-web/runs", headers=ORIGIN, json={})
-    ).status_code == 405
+    ).status_code == 422
     assert (await client.delete(url, headers=ORIGIN)).status_code == 405
     assert not await db.runs.find_one({})
     assert not await db.manual_queue.find_one({})
@@ -776,7 +779,6 @@ async def test_manual_run_boundary(
     full = {"scope": "full", "providerId": sol["id"], "model": "gpt-6.2-sol"}
     monkeypatch.setenv("CODESEC_DEVELOPMENT", "1")
     monkeypatch.delenv("CODESEC_MANUAL_PROJECTS", raising=False)
-    assert (await client.post(path, headers=headers, json=full)).status_code == 405
     monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "hello-web")
     monkeypatch.setenv("LLM_PROVIDER", "OPENAI")
     monkeypatch.setenv("LLM_MODEL_OPENAI", "gpt-6.2-sol")
@@ -789,7 +791,7 @@ async def test_manual_run_boundary(
         options[0]["manual"]["repositories"][0]["repository"]
         == HELLO_WEB.repository.name
     )
-    assert not options[1]["manual"]["enabled"]
+    assert options[1]["manual"]["enabled"]
     assert (await client.post(path, json=full)).status_code == 403
     assert (
         await client.post(path, headers=headers, json=full | {"projectRevision": 2})
@@ -802,10 +804,9 @@ async def test_manual_run_boundary(
         assert (
             await client.post(path, headers=headers | invalid, json=full)
         ).status_code == 403
-    for other in ("eero-mcp", "unknown"):
-        assert (
-            await client.post(f"/v1/projects/{other}/runs", headers=headers, json=full)
-        ).status_code == 403
+    assert (
+        await client.post("/v1/projects/unknown/runs", headers=headers, json=full)
+    ).status_code == 412
     assert (
         await client.post("/v1/projects", headers=headers, json=full)
     ).status_code == 405
@@ -854,12 +855,8 @@ async def test_manual_run_boundary(
     assert updated.status_code == 204
     settings = (await client.get(SETTINGS)).json()["projects"][0]
     option = (await client.get("/v1/projects")).json()[0]["manual"]
-    assert not settings["enabled"] and settings["manualPermission"].startswith(
-        "hello-web@"
-    )
-    assert not option["enabled"] and option["problem"]
-    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", settings["manualPermission"])
-    assert (await client.get("/v1/projects")).json()[0]["manual"]["enabled"]
+    assert settings["enabled"] and settings["manualPermission"].startswith("hello-web@")
+    assert option["enabled"]
     assert (await client.post(path, headers=headers, json=full)).status_code == 412
     repo = original.primary.model_dump()
     other = {"repository": "example/docs", "repositoryId": 42, "mode": "context"}
@@ -874,7 +871,7 @@ async def test_manual_run_boundary(
             {"_id": original.id}, {"$set": {"repositories": repos}}
         )
         option = (await client.get("/v1/projects")).json()[0]["manual"]
-        assert not option["enabled"] and option["problem"]
+        assert option["enabled"]
         assert (await client.post(path, headers=headers, json=full)).status_code == 412
     await db.projects.update_one(
         {"_id": original.id}, {"$set": {"repositories": [repo], "archived": True}}
@@ -884,51 +881,37 @@ async def test_manual_run_boundary(
 
 
 @pytest.mark.parametrize(
-    ("policy", "primary", "context", "allowed"),
+    "policy",
     [
-        (
-            "st3fan/*,WebGoat/WebGoat,juice-shop/juice-shop",
-            "st3fan/new",
-            "WebGoat/WebGoat",
-            True,
-        ),
-        (
-            " ST3FAN/* , JUICE-SHOP/JUICE-SHOP ",
-            "st3fan/new",
-            "juice-shop/juice-shop",
-            True,
-        ),
-        ("st3fan/new,st3fan/docs", "st3fan/new", "st3fan/docs", True),
-        ("st3fan/*", "st3fan/new", "outside/docs", False),
-        ("st3fan/*", "st3fan-other/new", "st3fan/docs", False),
-        ("st3fan/*,WebGoat/WebGoat", "WebGoat/WebGoat-extra", "st3fan/docs", False),
-        ("st3fan/*,WebGoat/WebGoat", "WebGoat/Other", "st3fan/docs", False),
-        ("st3fan/new,st3fan/docs", "st3fan/new-extra", "st3fan/docs", False),
-        ("st3fan/ne*,st3fan/docs", "st3fan/new", "st3fan/docs", False),
-        ("st3fan/*/extra,outside/repo", "st3fan/new", "st3fan/docs", False),
-        ("*,outside/repo", "st3fan/new", "st3fan/docs", False),
+        None,
+        "",
+        "st3fan/*,WebGoat/WebGoat,juice-shop/juice-shop",
     ],
 )
-async def test_repository_policy_checks_all_sources_at_api_and_worker(
+async def test_anonymous_repositories_at_api_and_worker(
     db: Database,
     client: AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
-    policy: str,
-    primary: str,
-    context: str,
-    allowed: bool,
+    policy: str | None,
 ) -> None:
     project = Project(
         slug="new-project",
         name="New project",
         repositories=(
-            ProjectRepository(repository=primary, repository_id=19, branch="release"),
-            ProjectRepository(repository=context, repository_id=42, mode="context"),
+            ProjectRepository(
+                repository="digininja/DVWA", repository_id=19, branch="release"
+            ),
+            ProjectRepository(
+                repository="outside/docs", repository_id=42, mode="context"
+            ),
         ),
         threat_model="Private context stays local",
     )
     await db.projects.insert_one(project_catalog.record(project))
-    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", policy)
+    if policy is None:
+        monkeypatch.delenv("CODESEC_MANUAL_PROJECTS", raising=False)
+    else:
+        monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", policy)
     monkeypatch.delenv("CODESEC_SHARE_THREAT_MODELS", raising=False)
     await catalog.initialize(db)
     provider = next(
@@ -938,6 +921,8 @@ async def test_repository_policy_checks_all_sources_at_api_and_worker(
     )
 
     async def read(name: str, revision: object, **kwargs: object) -> snapshot.Snapshot:
+        # A legacy policy change during GitHub I/O cannot revoke anonymous access.
+        monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "unrelated/repository")
         source = next(r for r in project.repositories if r.repository == name)
         pin = snapshot.Pin(
             repository=Repository(name=name, commit="a" * 40),
@@ -954,11 +939,11 @@ async def test_repository_policy_checks_all_sources_at_api_and_worker(
         for p in (await client.get(SETTINGS)).json()["projects"]
         if p["slug"] == project.slug
     )
-    assert settings["enabled"] is allowed
+    assert settings["enabled"] and settings["problem"] is None
     option = next(
         p for p in (await client.get("/v1/projects")).json() if p["id"] == project.slug
     )["manual"]
-    assert option["enabled"] is allowed
+    assert option["enabled"]
     headers = ORIGIN | {
         "Idempotency-Key": str(uuid4()),
         "If-Match": f'"{provider["revision"]}"',
@@ -972,10 +957,7 @@ async def test_repository_policy_checks_all_sources_at_api_and_worker(
     }
     path = f"/v1/projects/{project.slug}/runs"
     response = await client.post(path, headers=headers, json=body)
-    assert response.status_code == (202 if allowed else 403), response.text
-    if not allowed:
-        assert await db.runs.count_documents({}) == 0
-        return
+    assert response.status_code == 202, response.text
 
     assert option["threatModel"] == "local"
     ref = ScanRef(run_id=response.json()["runId"])
@@ -993,11 +975,15 @@ async def test_repository_policy_checks_all_sources_at_api_and_worker(
         json=body | {"threatDestination": provider["endpoint"]},
     )
     assert sharing.status_code == 412
-    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", primary)
-    assert not await manual.approved(db, ref, job)  # Context is no longer approved.
-    assert not next(
+    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "unrelated/repository")
+    assert await manual.approved(db, ref, job)
+    assert next(
         p for p in (await client.get("/v1/projects")).json() if p["id"] == project.slug
     )["manual"]["enabled"]
+    retry = await client.post(path, headers=headers, json=body)
+    assert retry.status_code == 202 and retry.json()["runId"] == ref.run_id
+    await db.manual_queue.update_one({}, {"$set": {"confirmedScope": "stale"}})
+    assert not await manual.approved(db, ref, job)
 
 
 async def test_catalog_isolates_histories_and_hides_saved_fixtures(

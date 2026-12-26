@@ -82,7 +82,6 @@ dialog fieldset { border: 0; min-width: 0; padding: 0; margin: 20px 0 0; }
 .model-link:hover { text-decoration: underline; }
 #run-details .repo-summary { margin: 10px 0; }
 #run-details .chip { font-size: 12px; letter-spacing: normal; }
-.permission { user-select: all; overflow-wrap: anywhere; }
 .project-row details .row { gap: 18px; }
 .picker-fields, .editor-fields { display: grid; gap: 14px; }
 .picker-fields { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
