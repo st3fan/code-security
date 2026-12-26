@@ -39,6 +39,10 @@
         <input type="radio" name="engine" value="conversation-v4-v2" checked>
         <span>Conversational V2<small>Sends every line of each eligible, nonblank primary text file in batches. Context is optional. V2 doesn’t cap model calls, so scans may take longer and cost more with paid models.</small></span>
       </label>
+      <label>
+        <input type="radio" name="engine" value="conversation-v4-v3">
+        <span>Conversational V3<small>Chooses lines from local clones and can analyze text with sandboxed Python. Reports unread lines. Allows up to 100 model calls before assessment.</small></span>
+      </label>
     </fieldset>
     <div id="run-threat" hidden></div>
     <p id="run-notice" class="notice"><span>This sends repository names, commits, file names and selected source, including context, to <span id="run-provider"></span></span></p>
