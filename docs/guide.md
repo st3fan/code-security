@@ -550,6 +550,10 @@ uv run --locked python -m examples.mongo_scan --review --read RUN_ID
 
 The [publication functions](../backend/codesec/publication.py) first save seven sections and the register. They compare the saved assessment with the later proposals, then commit the remaining records, scan links, `project_reviews` manifest and terminal state together. The reader checks each record against the manifest. A cancelled scan can retain its assessment without a published report.
 
+**Back up `review_inputs` and `review_input_files` with their runs.** A register can embed its original source or link to an immutable input with `content.inputRef`. The link identifies the run, storage version and SHA-256 of the original `ReviewInput` JSON. The assessment transaction saves the input header, files, sections, register and scan links together. Readers restore the full input from MongoDB, verify the receipts and hash all 15 expanded documents as before. Missing or altered evidence fails validation. There is no GitHub fallback or migration of older reports.
+
+Each file document belongs to one run, repository ID and path. It contains only the delivered excerpts, including uncited and overlapping ranges. A file larger than one BSON document uses numbered parts split between complete excerpts. To locate one receipt, query `review_input_files` by `_id.runId` and `excerpts.id` with the projection `{"excerpts.$": 1}`. The unique index locates the file and MongoDB returns only its key and the matching excerpt. File count alone says nothing about coverage.
+
 To run the same stages durably, start the [local services](#local-development) and the scripted worker in one terminal:
 
 ```sh
