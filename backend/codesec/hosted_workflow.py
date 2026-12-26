@@ -3,12 +3,14 @@
 import asyncio
 from collections.abc import Awaitable
 from datetime import timedelta
+from time import monotonic
 
 from temporalio import activity, workflow
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ActivityError, ApplicationError, ChildWorkflowError
 
 with workflow.unsafe.imports_passed_through():
+    from codesec.conversation_v2 import ROUTE
     from codesec.domain import ScanRef
     from codesec.hosted import HostedSteps
     from codesec.projects import Job, ProjectJob, Stage
@@ -34,8 +36,16 @@ class HostedActivities:
     @activity.defn
     async def hosted_stage(
         self, ref: ScanRef, job: Job | ProjectJob, stage: Stage
-    ) -> None:
-        await self._heartbeat(self.steps.run_stage(ref, job, stage))
+    ) -> bool | None:
+        pause_at = None
+        if job.plan.engine == ROUTE and stage in ("read", "assess"):
+            # Yield between acknowledged calls, leaving room for one slow request
+            # (up to 15 minutes on Homelab). Only the continuation flag leaves here.
+            seconds = 60 if job.plan.selection.provider == "deepseek" else 600
+            pause_at = monotonic() + seconds
+        return await self._heartbeat(
+            self.steps.run_stage(ref, job, stage, pause_at=pause_at)
+        )
 
     @activity.defn
     async def cwe_ids(self, ref: ScanRef) -> list[str]:
@@ -108,7 +118,7 @@ class HostedScan:
         )
         try:
             for stage in job.plan.stages:
-                await workflow.execute_activity_method(
+                while await workflow.execute_activity_method(
                     HostedActivities.hosted_stage,
                     args=[ref, job, stage],
                     start_to_close_timeout=stage_timeout,
@@ -127,7 +137,8 @@ class HostedScan:
                             "ValidationError",
                         ],
                     ),
-                )
+                ):
+                    continue
                 if stage == "consolidate" and job.plan.cwe_version:
                     await _map_observations(ref)
         except ActivityError, asyncio.CancelledError:

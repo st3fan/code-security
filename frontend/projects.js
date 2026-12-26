@@ -193,7 +193,7 @@ export async function renderProjects(root, icon, setAction, result) {
   }
 
   function projectRow(item, editable) {
-    const { slug, name, repositories, archived, enabled, manualPermission } = item;
+    const { slug, name, repositories, archived, enabled } = item;
     const action = archived ? 'Restore' : 'Archive';
     function archive() {
       const question = archived ? `Show ${name} in the project picker again?` :
@@ -209,8 +209,6 @@ export async function renderProjects(root, icon, setAction, result) {
       el('span', 'project-name', el('strong', '', name), el('code', '', slug)),
       el('span', 'repo-count', icon('repo'), `${count} ${count === 1 ? 'repository' : 'repositories'}`)),
     repositoryList(repositories),
-    !enabled && !archived ? el('p', 'model-status', 'Manual runs are off. To approve these repositories and filters, add ',
-      el('code', 'permission', manualPermission), ' to ', el('code', '', 'CODESEC_MANUAL_PROJECTS'), ' on the server and worker.') : null,
     el('div', 'row', enabled ? start : null, history));
     return el('div', 'project-row', details, editable ? el('div', 'row',
       button('Edit', () => edit(item), `Edit ${name}`), button(action, archive, `${action} ${name}`)) : null);

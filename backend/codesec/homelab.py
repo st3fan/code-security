@@ -1,6 +1,7 @@
 """Check Homelab events before the SDK normalizes finish reasons and drops [DONE]."""
 
 from collections.abc import AsyncIterator
+from time import monotonic
 
 import httpx2
 from openai import AsyncOpenAI
@@ -37,6 +38,18 @@ class HomelabStream(SSEDecoder):
         self._content = False
         self._finished = False
         self._event_bytes = 0
+        self._started = monotonic()
+        self._first_event: float | None = None
+        self._last_event = 0.0
+
+    def timeout_problem(self, *, deadline: bool) -> str:
+        kind = "total deadline" if deadline else "transport"
+        timing = (
+            "no stream events"
+            if self._first_event is None
+            else f"first event at {self._first_event:.1f}s, last event at {self._last_event:.1f}s"
+        )
+        return f"Homelab request timed out after {monotonic() - self._started:.1f}s ({kind}; {timing})"
 
     def decode(self, line: str) -> ServerSentEvent | None:
         # Limit multi-line events before the SDK joins their data fields.
@@ -58,6 +71,9 @@ class HomelabStream(SSEDecoder):
 
         done = None
         async for event in super().aiter_bytes(bounded()):
+            self._last_event = monotonic() - self._started
+            if self._first_event is None:
+                self._first_event = self._last_event
             if done or event.event not in (None, "message"):
                 raise ProviderFailure()
             if event.data == "[DONE]":

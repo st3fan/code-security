@@ -5,6 +5,13 @@ from typing import ClassVar, Literal, Self
 
 from pydantic import BaseModel, Field, NonNegativeInt, PositiveInt, model_validator
 
+from codesec.conversation_v2 import (
+    ROUTE,
+    SAMPLED_ROUTE,
+    Policy,
+    ReadingProgress,
+    policy_for,
+)
 from codesec.domain import (
     CURRENT_SEVERITY_SCALE,
     DEEPSEEK_FLASH,
@@ -32,8 +39,7 @@ from codesec.reader import DEFAULT_LIMITS, lines, source_files
 from codesec.reading import MAX_TURNS, ReadingIssue
 from codesec.review import OutputRule
 from codesec.review_contract import EngineRoute, Stage
-from codesec.snapshot import MAX_READS, Pin, Snapshot
-from codesec.stages import FIXED_ENGINE
+from codesec.snapshot import MAX_READS, MAX_TREE_ENTRIES, Pin, Snapshot
 from codesec.storage import Database, _payload
 
 HELLO_WEB = Pin(
@@ -110,6 +116,21 @@ class Budget(ScanValue):
 type ReviewBudget = Budget | Literal["development"]
 
 
+def reading_policy(
+    engine: EngineRoute | None, selection: ModelSelection, budget: ReviewBudget
+) -> Policy | None:
+    if engine is None or engine not in (ROUTE, SAMPLED_ROUTE):
+        return None
+    config = ScanConfig(
+        scope="full", provider=selection.provider, model=selection.model
+    )
+    if budget == "development":
+        return policy_for(config, route=engine)
+    return policy_for(
+        config, route=engine, requests=budget.requests, input_tokens=budget.input_tokens
+    )
+
+
 class ProviderFailure(Exception):
     pass
 
@@ -151,6 +172,7 @@ class HostedPlan(ScanValue):
     cwe_model: CweModel | None = Field(default=None, exclude_if=lambda v: v is None)
     # Missing only on the original five-stage wire format.
     engine: EngineRoute | None = Field(default=None, exclude_if=lambda v: v is None)
+    policy: Policy | None = Field(default=None, exclude_if=lambda v: v is None)
     provider: HostedProvider
     model: HostedModel
     # Catalog plans freeze the trusted destination. Older CLI plans use local settings.
@@ -159,7 +181,7 @@ class HostedPlan(ScanValue):
     protocol: HostedProtocol = Field(
         default="responses", exclude_if=lambda value: value == "responses"
     )
-    excerpts: tuple[Excerpt, ...] = Field(min_length=1, max_length=MAX_READS)
+    excerpts: tuple[Excerpt, ...] = Field(min_length=1, max_length=MAX_TREE_ENTRIES)
     whole_repository_digest: str | None = Field(
         default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None
     )
@@ -214,7 +236,14 @@ class HostedPlan(ScanValue):
                 raise ValueError("Approved excerpt outside the file rules")
         if "read" in self.stages and self.whole_repository_digest is None:
             raise ValueError("Interactive reading requires a whole-repository approval")
-        if "read" in self.stages and self.reading_turns < 2:
+        if self.engine != ROUTE and len(self.excerpts) > MAX_READS:
+            raise ValueError("Too many excerpts for a first-batch approval")
+        if self.engine in (ROUTE, SAMPLED_ROUTE) and self.budget != "development":
+            if self.budget.requests < len(self.stages) + 2:
+                raise ValueError(
+                    "Reserve a read, reconsideration and finish before assessment"
+                )
+        elif "read" in self.stages and self.reading_turns < 2:
             raise ValueError("Reserve at least one read and a finish before assessment")
         if self.target is not None:
             if self.target != TRUSTED_TARGETS[
@@ -253,7 +282,7 @@ def whole_repository_plan(
     source: Snapshot,
     budget: ReviewBudget,
     *,
-    engine: EngineRoute | None = FIXED_ENGINE.route,
+    engine: EngineRoute | None = ROUTE,
     selection: ModelSelection | None = None,
     target: ProviderTarget | None = None,
     severity_scale: SeverityScale = CURRENT_SEVERITY_SCALE,
@@ -261,7 +290,9 @@ def whole_repository_plan(
     cwe_model: CweModel | None = None,
 ) -> HostedPlan:
     """Freeze exact ranges and the entire inventory, including gaps, for approval."""
-    if source.resumed:
+    if engine == ROUTE:
+        source.require_complete()
+    elif source.resumed:
         raise ValueError("Hosted workers can only reproduce the first snapshot batch")
     selection = selection or development_model()
     files = inventory(source)
@@ -271,6 +302,7 @@ def whole_repository_plan(
         cwe_version=cwe_version,
         cwe_model=cwe_model,
         engine=engine,
+        policy=reading_policy(engine, selection, budget),
         provider=selection.provider,
         model=selection.model,
         protocol=selection.protocol,
@@ -300,6 +332,7 @@ class CombinedPlan(ScanValue):
     cwe_model: CweModel | None = Field(default=None, exclude_if=lambda v: v is None)
     request: ProjectRequest
     engine: EngineRoute
+    policy: Policy | None = Field(default=None, exclude_if=lambda v: v is None)
     selection: ModelSelection
     target: ProviderTarget
     budget: ClassVar[Literal["development"]] = "development"
@@ -391,6 +424,9 @@ class AttemptLog(ScanValue):
 
 class Execution(AttemptLog):
     job: Job | ProjectJob
+    reading: ReadingProgress | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     assumptions: Assumptions | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
