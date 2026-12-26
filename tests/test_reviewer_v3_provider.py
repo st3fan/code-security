@@ -159,7 +159,15 @@ async def test_agent_tools_correction_and_per_request_usage(
     def respond(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
         if len(requests) == 1:
-            return reply(selection)
+            body = reply(selection).json()
+            second = reply(selection, 4, arguments='{"path":"other.md"}').json()
+            if selection == OPENAI_SOL:
+                body["output"].append(second["output"][-1])
+            else:
+                body["choices"][0]["message"]["tool_calls"].extend(
+                    second["choices"][0]["message"]["tool_calls"]
+                )
+            return httpx2.Response(200, json=body)
         return reply(
             selection,
             len(requests),
@@ -182,7 +190,21 @@ async def test_agent_tools_correction_and_per_request_usage(
     assert len(requests) == 3
     assert [attempt.completion_tokens for attempt in attempts] == [1, 2, 3]
     assert attempts[0].estimate and attempts[0].estimate.nanodollars == price
-    assert b"E1: README.md" in requests[1].content
+    followup = json.loads(requests[1].content)
+    if selection == OPENAI_SOL:
+        results = [
+            (p["call_id"], p["output"])
+            for p in followup["input"]
+            if p.get("type") == "function_call_output"
+        ]
+    else:
+        results = [
+            (p["tool_call_id"], p["content"])
+            for p in followup["messages"]
+            if p["role"] == "tool"
+        ]
+    assert [key for key, _ in results] == ["call_1", "call_4"]
+    assert "E1: README.md" in results[0][1] and "E1: other.md" in results[1][1]
     for request in requests:
         assert str(request.url) == TRUSTED_TARGETS[selection.provider].endpoint + path
         assert request.headers["authorization"] == f"Bearer secret-{selection.provider}"
@@ -190,7 +212,7 @@ async def test_agent_tools_correction_and_per_request_usage(
         assert b"secret-" not in request.content
         body = json.loads(request.content)
         assert body["model"] == selection.model
-        assert body["parallel_tool_calls"] is False
+        assert body["parallel_tool_calls"] is True
         assert not body.get("stream")
         if selection == OPENAI_SOL:
             assert body["store"] is False and "previous_response_id" not in body
@@ -311,7 +333,20 @@ async def test_later_failure_does_not_retry_leak_or_reuse_usage(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("selection", [OPENAI_SOL, DEEPSEEK_FLASH, LOCAL])
 @pytest.mark.parametrize(
-    "fault", ["incomplete", "mixed", "multiple", "id", "name", "json", "keys", "secret"]
+    "fault",
+    [
+        "incomplete",
+        "mixed",
+        "duplicate",
+        "id",
+        "name",
+        "json",
+        "keys",
+        "secret",
+        "handoff",
+        "oversize",
+        "too_many",
+    ],
 )
 async def test_invalid_tool_call_stops_before_execution(
     selection: ModelSelection, fault: str
@@ -342,8 +377,20 @@ async def test_invalid_tool_call_stops_before_execution(
             choice["message"]["content"] = "additional answer"
         if fault == "id":
             del calls[0]["id"]
-    if fault == "multiple":
+    if fault == "duplicate":
         calls.append(calls[-1])
+    if fault in ("handoff", "oversize", "too_many", "json", "name", "secret"):
+        # A valid first call must not execute if a later one fails validation.
+        for i in range(5 if fault == "too_many" else 1):
+            other = reply(selection, i + 2).json()
+            if selection == OPENAI_SOL:
+                calls.insert(1, other["output"][-1])
+            else:
+                calls.insert(0, other["choices"][0]["message"]["tool_calls"][0])
+    if fault == "handoff":
+        function.update(name="final_result", arguments='{"evidence":"E1"}')
+    if fault == "oversize":
+        function["arguments"] = json.dumps({"path": "x" * (128 * 1024 - 16)})
     if fault == "name":
         function["name"] = "unavailable"
     if fault == "json":
@@ -368,7 +415,10 @@ async def test_invalid_tool_call_stops_before_execution(
         expected = {
             "incomplete": "finish_reason=length",
             "mixed": "assistant text",
-            "multiple": "2 tool calls",
+            "duplicate": "duplicate tool call ID",
+            "handoff": "handoff",
+            "oversize": "128 KiB",
+            "too_many": "6 tool calls",
             "id": "malformed function call",
             "name": "unknown tool",
             "json": "arguments",
