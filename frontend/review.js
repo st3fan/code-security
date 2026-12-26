@@ -188,6 +188,7 @@ function engineName(id) {
   if (id === 'fixed-v4') return 'Fixed V4';
   if (id === 'conversation-v4') return 'Conversational V1';
   if (id === 'conversation-v4-v2') return 'Conversational V2';
+  if (id === 'conversation-v4-v3') return 'Conversational V3';
   return id;
 }
 

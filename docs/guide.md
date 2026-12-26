@@ -208,7 +208,7 @@ Compose passes provider keys only to the worker. Keep keys out of the checkout a
 New UI runs ignore `LLM_PROVIDER`, `LLM_MODEL_*` and `LLM_BASE_URL_*`.
 
 1. Open [Code Security](http://127.0.0.1:8080/) and select an enabled project.
-2. Select **New run** in the project row or beside **Run history**. Each new run starts with **Conversational V2**. It sends every line of every eligible, nonblank primary text file in batches. V2 has no engine call ceiling, so a [full reading pass](#how-the-optional-reading-phase-works) can take longer and cost more on paid models. To switch for this scan, choose **Conversational V1** to let the model decide what to read or **Fixed V4** to use the same evidence in all five stages. Changing the [review model](#choose-a-default-review-model) keeps your engine choice.
+2. Select **New run** in the project row or beside **Run history**. Each new run starts with **Conversational V2**. It sends every line of every eligible, nonblank primary text file in batches. V2 has no engine call ceiling, so a [full reading pass](#how-the-optional-reading-phase-works) can take longer and cost more on paid models. Choose [Conversational V3](#conversational-v3) for agent-directed reading of local clones with optional Python analysis. **Conversational V1** offers up to 16 reading turns. **Fixed V4** uses the same evidence in all five stages. Changing the [review model](#choose-a-default-review-model) keeps your engine choice.
 3. Check the project revision, repository roles, branches, filters, destination, exact model ID and cost warning. **Queue run** selects the latest commit on each named or default branch. The server verifies each repository identity and applies the snapshot limits separately. Unavailable repositories appear as gaps. It never substitutes an older commit and refuses to queue without readable primary source.
 4. Follow **Progress**. The API saves the queued scan, exact plan and request receipt together in MongoDB. **Retry** reuses the same request after a lost response. A second tab with the same project revision, provider revision, model, engine and sharing choice opens the outstanding run. A different choice cannot replace it or start a second run. Reload if settings changed before confirmation. Later edits do not change accepted runs.
 
@@ -328,6 +328,36 @@ Run `uv run --locked --offline python -m examples.evaluation.conversation`. All 
 | Conversational V2 | 3 | 9 | 3 of 3 | The reader receives all three files in one batch. Assessment recalls the omitted example (`E2`) without another read. |
 
 All three publish 15 records, retain the deployment gap and recommend checking the example setting. **Scripted results test the scorer and evidence handoff. They do not rank the engines.** The last two fields compare two wordings of the same saved proposal. Durations measure local scripted calls. The example estimates tokens at four UTF-8 bytes per token and uses uncached default Sol rates, excluding provider framing and schemas. It needs no model service, MongoDB, Temporal or OpenCode.
+
+### Conversational V3
+
+V3 is a manual project engine, including for a single repository. Install Git on both the API and worker hosts, or rebuild the Compose image. The API at confirmation and the worker on each stage reopen the approved public commits. They use GitHub REST for metadata and anonymous Git protocol v2 for shallow, bare clones. They request trees first and then the blobs selected by the file rules, with no per-file downloads or unfiltered fallback. The worker verifies the inventory before using a clone. The combined source limit is 32 MiB.
+
+The [Pydantic AI agent](../backend/codesec/reviewer_v3/agent.py) gets the repository IDs, roles, commits, eligible file counts and availability. It picks paths and lines, follows up across repositories, recalls reads and reconsiders gaps. It must supply evidence from every readable primary. Context cannot justify a decision on its own. The agent can stop without reading everything. The report lists unread line ranges. Only direct reads issue evidence IDs. Assessment gets all verified excerpts along with the agent’s summary, chosen IDs and limitations.
+
+Reading allows up to 100 model requests, including corrections. Each request expects one complete function call. Use a model that supports tools. A failed request never switches providers or engines. The five V4 stages, corrections, optional private interpretation and CWE mapping can add charges. The worker records usage alongside each accepted checkpoint and refuses to repeat an uncertain request.
+
+The agent can ask Monty to compute over approved text. The sandbox has no mounts, shell, network, project execution or private threat model. It can call only the analysis and scratch tools. A script gets up to 32 tool calls, 5 seconds, 32 MiB of memory and 32 KiB of result text. Script output and search results are leads, not evidence. Direct reads allow up to 500 lines or 32 KiB per excerpt and 128 KiB in total.
+
+#### Inspect a V3 workspace
+
+The worker normally removes its private workspace on completion, cancellation or failure. On the next allocation it reclaims inactive temporary directories older than a day. A new Activity starts with empty scratch, even on the same worker. It restores receipts, gaps and usage from MongoDB, never from a retained directory. The reading transcript, temporary scripts and scratch files stay out of MongoDB, DEBUG captures and Temporal history. Tool results can still be sent to the approved review model. Never put secrets in the workspace.
+
+Set `CODESEC_KEEP_WORKSPACES=1` on the worker **before starting the run** to retain each reading Activity’s `review-<runId>-…` directory, including failures. This is independent of `CODESEC_DEBUG`. On the host, set `CODESEC_WORKSPACE_ROOT` to a private directory owned by the worker (mode `0700`), or look under `$TMPDIR/codesec-<uid>` (normally `/tmp/codesec-<uid>`). In Compose, recreate the worker with `CODESEC_KEEP_WORKSPACES=1 docker compose up -d worker`. Run `docker compose exec worker ls -la /workspaces` to inspect the `review-workspaces` volume. Approval previews are always temporary.
+
+Numeric subdirectories are bare clones. Use `git --git-dir=<directory> show HEAD:<path>` for a selected file. `scratch/` holds up to 128 files with simple names, 64 KiB each and an aggregate 8 MiB read/write allowance per Activity. Treat the contents as untrusted. After the run ends, remove only its retained directories as the worker user (inside `docker compose exec worker sh` for Compose). Unset the flag and restart or recreate the worker to stop retaining new runs. Retained directories have no automatic expiry.
+
+#### What the offline comparison measured
+
+Three scripted runs used the same three [fixture repositories](../integration/test_hosted.py), pins, model double and question: does the export checklist cover the documented omission of email? All three produced one recommendation to add the missing check. All read `policy.txt:1` in `example/web` (E1, policy), `example/api` (E2, column order) and `example/docs` (E3, supporting example). They covered both primary lines and one of three context lines. V3 listed context lines 2–3 as unread. None established deployment behavior or test results. Monty counted two mentions of email before the direct reads, without issuing receipts.
+
+| Reading strategy | Model calls / simulated tokens | Session writes / BSON bytes | All worker updates / BSON bytes | Source transfer | Elapsed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| V2 with context recall | 10 / 4,440 | 6 / 9,171 | 22 / 26,534 | 973 B | 0.73 s |
+| V3 direct tools | 10 / 4,440 | 5 / 5,116 | 21 / 20,751 | 12,844 B | 1.11 s |
+| V3 with Monty | 11 / 4,884 | 6 / 5,542 | 23 / 21,543 | 12,829 B | 1.11 s |
+
+One local run per strategy, from confirmation through publication. A PyMongo command listener counted the BSON of each `hosted_runs` update document and, separately, each `session` value in those updates. This excludes other collections, including final evidence storage. Source bytes count raw or Git response bodies across all stages, excluding 10,255 metadata bytes common to each run. Repeated Git acquisition costs more on these tiny files. The double reports 444 tokens per call regardless of input size. These numbers describe checkpoint traffic for this case only. They do not measure production database load, inference cost or review quality.
 
 ### How the optional reading phase works
 
@@ -611,7 +641,7 @@ uv run --locked pytest integration/test_hosted.py -k 'conversational_grouping or
 
 These tests use every supported static model in the default catalog and one simulated Homelab model. They check single-repository and repository-qualified turns, evidence from two repositories, restart, grouping and publication. A first-pass reply and a reply that needs correction must produce the same groups with different request counts. Refusals, missing usage and timeouts must stop without resending the request. This checks how the worker handles replies, not how often a live model will produce a valid one.
 
-New manual API requests that omit `engine` use **Conversational V2** (`conversation-v4-v2`). Send `conversation-v4` for V1 or `fixed-v4` for Fixed V4. A retry with the same `Idempotency-Key` uses the default that applied when the server accepted the request. A saved plan without an engine still means the original five-stage Fixed V4 sequence.
+New manual API requests that omit `engine` use **Conversational V2** (`conversation-v4-v2`). Send `conversation-v4-v3` for V3, `conversation-v4` for V1 or `fixed-v4` for Fixed V4. A retry with the same `Idempotency-Key` uses the default that applied when the server accepted the request. A saved plan without an engine still means the original five-stage Fixed V4 sequence.
 
 `whole_repository_plan` freezes the selected engine's ID, build, contract revision and ordered steps independently of the model. The server supplies the full route and the V2 reading policy. Workers check both against installed code before inference. The two-step fixture is installed only by the tests.
 
