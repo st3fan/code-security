@@ -28,16 +28,20 @@
     <fieldset id="run-engine">
       <legend>Review engine</legend>
       <label>
-        <input type="radio" name="engine" value="fixed-v4" checked>
+        <input type="radio" name="engine" value="fixed-v4">
         <span>Fixed V4<small>Reviews the same set of files in all five stages.</small></span>
       </label>
       <label>
         <input type="radio" name="engine" value="conversation-v4">
-        <span>Conversational<small>Chooses what to search and read before the review. Extra model calls may cost more.</small></span>
+        <span>Conversational V1<small>Chooses what to read in up to 16 turns and passes all excerpts to assessment.</small></span>
+      </label>
+      <label>
+        <input type="radio" name="engine" value="conversation-v4-v2" checked>
+        <span>Conversational V2<small>Sends every line of each eligible, nonblank primary text file in batches. Context is optional. V2 doesn’t cap model calls, so scans may take longer and cost more with paid models.</small></span>
       </label>
     </fieldset>
     <div id="run-threat" hidden></div>
-    <p id="run-notice" class="notice"><span>This sends repository names, commits, file names and selected source, including context, to <span id="run-provider"></span>. <strong>API charges have no spending cap.</strong></span></p>
+    <p id="run-notice" class="notice"><span>This sends repository names, commits, file names and selected source, including context, to <span id="run-provider"></span></span></p>
     <section id="run-cwe" hidden></section>
     <p id="run-status" role="status" hidden></p>
     <div class="row">

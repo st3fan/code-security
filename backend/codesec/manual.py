@@ -1,7 +1,6 @@
 """Accept a development run once and leave dispatch to the local worker."""
 
 import os
-import re
 from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Literal
@@ -11,18 +10,23 @@ from bson import ObjectId
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.errors import DuplicateKeyError
 
-from codesec import catalog, cwe_catalog, project_catalog
+from codesec import assessment_v2, catalog, cwe_catalog, project_catalog
 from codesec.discovery import discover
 from codesec.domain import ModelSelection, Scan, ScanRef, supported_model
 from codesec.project_catalog import ProjectRepository
 from codesec.project_plan import ProjectChanged, load_plan, prepare, save_plan
 from codesec.projects import CATALOG, CweModel, Job, ProjectJob, ProviderFailure
 from codesec.reading import AGENT_ENGINE
+from codesec.snapshot import SnapshotLimit
 from codesec.stages import FIXED_ENGINE
 from codesec.storage import Database, Record, _scan_record
 
-type ManualEngine = Literal["fixed-v4", "conversation-v4"]
-ENGINES = {engine.pin.id: engine.route for engine in (FIXED_ENGINE, AGENT_ENGINE)}
+type ManualEngine = Literal["fixed-v4", "conversation-v4", "conversation-v4-v2"]
+DEFAULT_ENGINE: ManualEngine = "conversation-v4-v2"
+ENGINES = {
+    engine.pin.id: engine.route
+    for engine in (FIXED_ENGINE, AGENT_ENGINE, assessment_v2.ENGINE)
+}
 
 
 class PreparationError(Exception):
@@ -52,40 +56,11 @@ def permission(
 ) -> str:
     if sources == original_scope(slug):
         return slug
-    # A display name change or reordering does not change source permissions.
+    # A display name change or reordering does not change confirmed source scope.
     digest = sha256(owner.binary)
     for repo in sorted(sources, key=lambda r: r.repository_id):
         digest.update(repo.model_dump_json().encode())
     return f"{slug}@{digest.hexdigest()}"
-
-
-def manual_grants() -> set[str]:
-    grants: set[str] = set()
-    for entry in os.getenv("CODESEC_MANUAL_PROJECTS", "").split(","):
-        value = entry.strip()
-        if value in CATALOG or re.fullmatch(
-            r"[a-z0-9]+(-[a-z0-9]+)*@[0-9a-f]{64}", value
-        ):
-            grants.add(value)
-        elif re.fullmatch(
-            r"[A-Za-z0-9][A-Za-z0-9-]*/(?:\*|\.*[A-Za-z0-9_-][A-Za-z0-9_.-]*)",
-            value,
-        ):
-            grants.add(value.lower())
-    return grants
-
-
-def manual_allowed(scope: str, sources: tuple[ProjectRepository, ...]) -> bool:
-    grants = manual_grants()
-    return (
-        scope in grants
-        or bool(sources)
-        and all(
-            source.repository.lower() in grants
-            or f"{source.repository.partition('/')[0].lower()}/*" in grants
-            for source in sources
-        )
-    )
 
 
 def sharing_allowed(scope: str) -> bool:
@@ -117,14 +92,11 @@ def separate_destination(provider_id: str, classifier: CweModel | None) -> str |
 
 
 async def approved(db: Database, ref: ScanRef, job: Job | ProjectJob) -> bool:
-    if not manual_grants():
-        return False
     if isinstance(job, Job):
         original = CATALOG.get(job.project)
         plan = job.plan
         if (
             not original
-            or not manual_allowed(job.project, original_scope(job.project))
             or plan.pin.repository.name != original.repository.name
             or plan.pin.repository_id != original.repository_id
             or plan.budget != "development"
@@ -168,7 +140,6 @@ async def approved(db: Database, ref: ScanRef, job: Job | ProjectJob) -> bool:
         and record.get("threatDestination")
         == (frozen.target.endpoint if frozen.approved_threat_digest else None)
         and record.get("confirmedScope", job.project) == scope
-        and manual_allowed(scope, sources)
         and (
             frozen.matches(job)
             if isinstance(job, Job)
@@ -187,6 +158,7 @@ async def enqueue(
     model: str,
     project_revision: int,
     *,
+    engine_defaulted: bool = False,
     confirmed_scope: str | None = None,
     cwe_version: str | None = None,
     cwe_revision: str | None = None,
@@ -207,10 +179,10 @@ async def enqueue(
     }
 
     settings = await project_catalog.find(db, project)
-    if not settings or not manual_allowed(scope, settings.repositories):
+    if not settings:
         raise ProjectChanged
 
-    def matching_run(record: Record) -> ScanRef:
+    def matching_run(record: Record, *, retry: bool = False) -> ScanRef:
         if (
             record.get("projectId", settings.id) != settings.id
             or record.get("held")
@@ -218,14 +190,19 @@ async def enqueue(
             or record.get("projectRevision", 1) != project_revision
         ):
             raise ProjectChanged
-        if any(record.get(field) != value for field, value in choice.items()):
+        expected = choice
+        if retry and engine_defaulted:
+            # Only a retry of the same key uses the default in force at acceptance.
+            original = record.get("defaultEngine", FIXED_ENGINE.pin.id)
+            expected = {**choice, "engine": original}
+        if any(record.get(field) != value for field, value in expected.items()):
             raise EngineConflict
         return ScanRef.model_validate({"runId": record["runId"]})
 
     receipt = {"_id": f"{project}:{key.hex}"}
     existing = await db.manual_requests.find_one(receipt, {"_id": 0})
     if existing:
-        return matching_run(existing)
+        return matching_run(existing, retry=True)
     if cwe_version is not None and cwe_version != cwe_catalog.VERSION:
         raise ProjectChanged
     if (
@@ -247,7 +224,7 @@ async def enqueue(
     classifier = None
     preference = None
     if cwe_version is not None:
-        preference = await catalog.cwe_preference(db)
+        preference = await catalog.model_preference(db, "cwe")
         # Readers predating model settings only confirmed the initial inherited model.
         if preference.revision != (cwe_revision or "initial"):
             raise catalog.CatalogChanged
@@ -295,6 +272,8 @@ async def enqueue(
                 cwe_version=cwe_version,
                 cwe_model=classifier,
             )
+        except SnapshotLimit as exc:
+            raise PreparationError(str(exc)) from None
         except ValueError:
             raise PreparationError from None
         if not any(
@@ -319,11 +298,9 @@ async def enqueue(
     async def accept(session: AsyncClientSession) -> ScanRef:
         saved = await db.manual_requests.find_one(receipt, {"_id": 0}, session=session)
         if saved:
-            return matching_run(saved)
+            return matching_run(saved, retry=True)
         # Recheck after GitHub I/O. A faster tab may even have finished by now.
-        if not manual_allowed(
-            scope, settings.repositories
-        ) or not await db.projects.find_one(
+        if not await db.projects.find_one(
             {
                 "_id": settings.id,
                 "slug": project,
@@ -338,7 +315,10 @@ async def enqueue(
             {"_id": provider_id, "revision": revision}, {"_id": 1}, session=session
         ):
             raise catalog.CatalogChanged
-        if preference and await catalog.cwe_preference(db, session) != preference:
+        if (
+            preference
+            and await catalog.model_preference(db, "cwe", session) != preference
+        ):
             raise catalog.CatalogChanged
         if classifier and not await db.providers.find_one(
             {"_id": classifier.provider_id, "revision": classifier.provider_revision},
@@ -394,6 +374,7 @@ async def enqueue(
                 "projectId": settings.id,
                 "projectRevision": project_revision,
                 "confirmedScope": scope,
+                "defaultEngine": DEFAULT_ENGINE,
                 **ref.model_dump(),
                 **choice,
             },

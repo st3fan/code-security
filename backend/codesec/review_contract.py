@@ -7,7 +7,7 @@ from typing import Literal, Protocol
 from pydantic import PositiveInt
 
 from codesec.domain import Identifier, ScanValue
-from codesec.review import Assessment, ReportProposal
+from codesec.review import Assessment, ReportProposal, ReviewInput
 
 type Stage = Literal["read", "assess", "observe", "classify", "consolidate", "report"]
 
@@ -31,6 +31,17 @@ class EngineRoute(ScanValue):
             or len(set(names)) != len(names)
         ):
             raise ValueError("Invalid engine route")
+
+
+class AssessmentRound(ScanValue):
+    """An interactive assessment still binds its result to the complete source."""
+
+    source: ReviewInput
+
+
+class Recall(ScanValue):
+    kind: Literal["recall"]
+    evidence_id: str
 
 
 class Infer(Protocol):
@@ -72,6 +83,10 @@ class ReviewEngine:
     async def advance(self, stage: Stage, previous: object, infer: Infer) -> ScanValue:
         result = await self.steps[self.stages.index(stage)].run(previous, infer)
         if stage == "assess":
+            if isinstance(previous, AssessmentRound):
+                if isinstance(result, Recall):
+                    return result
+                previous = previous.source
             if not isinstance(result, Assessment) or result.source != previous:
                 raise ValueError("Assessment differs from the supplied source")
         elif stage == "report" and not isinstance(result, ReportProposal):

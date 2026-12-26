@@ -1,14 +1,23 @@
 """Project planning is independent of MongoDB, Temporal and model calls."""
 
+from unittest.mock import AsyncMock
+
 import httpx2
 import pytest
 
 from codesec import catalog, project_catalog
-from codesec.domain import OPENAI_SOL
+from codesec.conversation_v2 import ROUTE, SAMPLED_ROUTE
+from codesec.domain import OPENAI_SOL, ScanRef
+from codesec.hosted import read_approved
+from codesec.inventory import inventory
 from codesec.project_catalog import Project, ProjectRepository
 from codesec.project_plan import ProjectChanged, prepare
-from codesec.snapshot import RepositoryUnavailable
+from codesec.project_review import read_project
+from codesec.reading import AGENT_ENGINE
+from codesec.review_contract import EngineRoute
+from codesec.snapshot import RepositoryUnavailable, SnapshotLimit
 from codesec.stages import FIXED_ENGINE
+from codesec.storage import _VERSION
 from examples.inventory import regular
 
 pytestmark = pytest.mark.asyncio
@@ -46,8 +55,12 @@ async def test_scope_is_checked_in_full_before_reading() -> None:
             )
 
 
-async def test_pin_order_filters_and_reopen(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("engine", [FIXED_ENGINE.route, SAMPLED_ROUTE, ROUTE])
+async def test_pin_order_filters_and_reopen(
+    monkeypatch: pytest.MonkeyPatch, engine: EngineRoute
+) -> None:
     monkeypatch.delenv("CODESEC_GITHUB_TOKEN", raising=False)
+    monkeypatch.setattr("codesec.snapshot.MAX_READS", 1)
     requests: list[str] = []
     moved = False
     private = False
@@ -60,6 +73,7 @@ async def test_pin_order_filters_and_reopen(monkeypatch: pytest.MonkeyPatch) -> 
         base = f"/repos/{source.repository}"
         commit = "a" * 40 if source == DOCS else "c" * 40
         tree = "b" * 40 if source == DOCS else "d" * 40
+        pinned = moved or requests.count(base) > 1
         if path == base:
             return httpx2.Response(
                 200,
@@ -68,11 +82,11 @@ async def test_pin_order_filters_and_reopen(monkeypatch: pytest.MonkeyPatch) -> 
                     "id": source.repository_id,
                     "visibility": "public",
                     "private": private,
-                    "default_branch": "new" if moved else "trunk",
+                    "default_branch": "new" if pinned else "trunk",
                 },
             )
         if path.startswith(f"{base}/commits/"):
-            revision = commit if moved else f"heads/{source.branch or 'trunk'}"
+            revision = commit if pinned else f"heads/{source.branch or 'trunk'}"
             assert path == f"{base}/commits/{revision}"
             return httpx2.Response(
                 200, json={"sha": commit, "commit": {"tree": {"sha": tree}}}
@@ -80,6 +94,7 @@ async def test_pin_order_filters_and_reopen(monkeypatch: pytest.MonkeyPatch) -> 
         files = (
             regular("z.txt", b"more"),
             regular("a.txt", source.repository.encode()),
+            regular("zz.txt", b"later batch of source"),
         )
         if path == f"{base}/git/trees/{tree}":
             entries = [f.entry.model_dump() for f in files]
@@ -102,7 +117,7 @@ async def test_pin_order_filters_and_reopen(monkeypatch: pytest.MonkeyPatch) -> 
     prepared = await prepare(
         PROJECT,
         (DOCS, WEB),
-        FIXED_ENGINE.route,
+        engine,
         SOL,
         OPENAI_SOL.model,
         transport=transport,
@@ -114,30 +129,139 @@ async def test_pin_order_filters_and_reopen(monkeypatch: pytest.MonkeyPatch) -> 
     assert docs.pin and docs.pin.repository.commit == "a" * 40
     assert web.pin and web.pin.repository.commit == "c" * 40
     left, right = prepared.inventories
+    later = "eligible" if engine == ROUTE else "unavailable"
     assert [(p.path, p.disposition) for p in right.files] == [
         ("a.txt", "eligible"),
         ("z.txt", "filtered"),
+        ("zz.txt", later),
     ]
     assert left.files[0].path == "a.txt" and left.files[0].blob != right.files[0].blob
-    assert left.files[1].disposition == "eligible"
+    assert [p.disposition for p in left.files] == [later, "eligible", later]
     with pytest.raises(ValueError, match="inventory differs"):
         docs.check_inventory(right)
 
     moved = True
-    for repo in (docs, web):
-        assert (await repo.reopen(transport)).pin == repo.pin
+    ref = ScanRef(run_id="reopen")
+    db = AsyncMock()
+    db.project_plans.find_one.return_value = {
+        "_id": ref.run_id,
+        "storageVersion": _VERSION,
+        **prepared.plan.model_dump(),
+    }
+    db.project_inventories.find_one.side_effect = [
+        {
+            "_id": files.pin.repository_id,
+            "storageVersion": _VERSION,
+            **files.model_dump(),
+        }
+        for files in prepared.inventories
+    ]
+    context = await read_project(db, ref, prepared.plan.combined_job(), transport, None)
+    for files in prepared.inventories:
+        reopened = context.reads[files.pin.repository_id].snapshot
+        assert inventory(reopened) == files
+        assert bool(reopened.deferred) == (engine != ROUTE)
     changed = True
     with pytest.raises(ValueError, match="inventory differs"):
-        await web.reopen(transport)
+        await web.reopen(transport, complete=engine == ROUTE)
     private = True
     requests.clear()
     with pytest.raises(RepositoryUnavailable):
-        await docs.reopen(transport)
+        await docs.reopen(transport, complete=engine == ROUTE)
     assert requests == ["/repos/example/docs"]
 
 
+@pytest.fixture
+def many_files(monkeypatch: pytest.MonkeyPatch) -> httpx2.MockTransport:
+    monkeypatch.setenv("CODESEC_GITHUB_TOKEN", "test-public-read-token")
+    # 127 text files and one binary in the first 128; 65 text and six binaries left.
+    files = {
+        f"{i:03}.txt": regular(f"{i:03}.txt", b"x" if 1 <= i <= 192 else b"\0")
+        for i in range(199)
+    }
+    commit, tree = "a" * 40, "b" * 40
+
+    def github(request: httpx2.Request) -> httpx2.Response:
+        assert request.headers.get("authorization") == (
+            "Bearer test-public-read-token"
+            if request.url.host == "api.github.com"
+            else None
+        )
+        path = request.url.path
+        source = DOCS if "/example/docs" in path else WEB
+        base = f"/repos/{source.repository}"
+        if path == base:
+            return httpx2.Response(
+                200,
+                json={
+                    "id": source.repository_id,
+                    "full_name": source.repository,
+                    "visibility": "public",
+                    "private": False,
+                    "default_branch": "main",
+                },
+            )
+        if path.startswith(f"{base}/commits/"):
+            return httpx2.Response(
+                200, json={"sha": commit, "commit": {"tree": {"sha": tree}}}
+            )
+        if path == f"{base}/git/trees/{tree}":
+            entries = [file.entry.model_dump() for file in files.values()]
+            return httpx2.Response(
+                200, json={"sha": tree, "truncated": False, "tree": entries}
+            )
+        assert request.url.host == "raw.githubusercontent.com"
+        file = files[path.removeprefix(f"/{source.repository}/{commit}/")]
+        return httpx2.Response(200, content=file.data)
+
+    return httpx2.MockTransport(github)
+
+
+@pytest.mark.parametrize(
+    "engine", [FIXED_ENGINE.route, AGENT_ENGINE.route, SAMPLED_ROUTE, ROUTE]
+)
+async def test_only_full_v2_approves_all_ranges_across_the_request_boundary(
+    many_files: httpx2.MockTransport, engine: EngineRoute
+) -> None:
+    source = ProjectRepository(
+        repository=WEB.repository, repository_id=WEB.repository_id
+    )
+    project = PROJECT.model_copy(update={"repositories": (source,)})
+    prepared = await prepare(
+        project, (source,), engine, SOL, OPENAI_SOL.model, transport=many_files
+    )
+    assert prepared.job and prepared.plan.matches(prepared.job)
+    (files,) = prepared.inventories
+    complete = engine == ROUTE
+    assert len(files.files) == 199
+    assert len(prepared.job.plan.excerpts) == (192 if complete else 127)
+    assert prepared.job.plan.excerpts[-1].path == ("192.txt" if complete else "127.txt")
+    reopened = await read_approved(
+        ScanRef(run_id="reopen"), prepared.job.plan, many_files
+    )
+    assert reopened.snapshot.deferred == (0 if complete else 71)
+    assert reopened.inventory == files
+
+
+@pytest.mark.parametrize("limit", [198, 397], ids=["one-snapshot", "combined"])
+async def test_snapshot_memory_limit_stops_the_project_instead_of_recording_a_gap(
+    monkeypatch: pytest.MonkeyPatch, many_files: httpx2.MockTransport, limit: int
+) -> None:
+    monkeypatch.setattr("codesec.snapshot.MAX_SNAPSHOT_BYTES", limit)
+    with pytest.raises(SnapshotLimit, match="memory limit"):
+        await prepare(
+            PROJECT,
+            PROJECT.repositories,
+            ROUTE,
+            SOL,
+            OPENAI_SOL.model,
+            transport=many_files,
+        )
+
+
+@pytest.mark.parametrize("engine", [FIXED_ENGINE.route, ROUTE])
 async def test_failed_and_empty_sources_keep_their_place(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, engine: EngineRoute
 ) -> None:
     monkeypatch.delenv("CODESEC_GITHUB_TOKEN", raising=False)
     blank = regular("a.txt", "\u2003".encode())
@@ -180,7 +304,7 @@ async def test_failed_and_empty_sources_keep_their_place(
     result = await prepare(
         project,
         project.repositories,
-        FIXED_ENGINE.route,
+        engine,
         SOL,
         OPENAI_SOL.model,
         transport=transport,

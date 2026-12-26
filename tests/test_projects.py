@@ -1,5 +1,7 @@
 import pytest
 
+from codesec.conversation_v2 import ROUTE, SAMPLED_ROUTE
+from codesec.domain import OPENAI_SOL
 from codesec.file_rules import FileRules
 from codesec.projects import (
     HELLO_WEB,
@@ -7,9 +9,12 @@ from codesec.projects import (
     Excerpt,
     HostedPlan,
     ProviderFailure,
+    reading_policy,
     whole_repository_plan,
 )
-from codesec.snapshot import Snapshot
+from codesec.reading import AGENT_ENGINE
+from codesec.snapshot import File, Snapshot
+from codesec.stages import FIXED_ENGINE
 from examples.hosted import hosted_queue
 from examples.inventory import regular
 
@@ -69,7 +74,7 @@ def test_development_requires_an_explicit_choice() -> None:
 
 
 def test_whole_repository_is_sorted_and_preserves_git_line_boundaries() -> None:
-    budget = Budget(requests=6, input_tokens=262144, output_tokens=8192, seconds=600)
+    budget = Budget(requests=8, input_tokens=262144, output_tokens=8192, seconds=600)
     files = (
         regular("tests/checks.txt", "å\r\n\nβ\u2028γ".encode()),
         regular("empty", b""),
@@ -77,6 +82,7 @@ def test_whole_repository_is_sorted_and_preserves_git_line_boundaries() -> None:
         regular("Cargo.lock", b"first\nlast\n"),
     )
     plan = whole_repository_plan(Snapshot(HELLO_WEB, files), budget)
+    assert plan.engine == ROUTE and plan.policy and plan.policy.ceiling == 3
     assert plan == whole_repository_plan(Snapshot(HELLO_WEB, files[::-1]), budget)
     assert plan.excerpts == (
         Excerpt(path="Cargo.lock", start=1, end=2),
@@ -112,10 +118,54 @@ def test_approval_freezes_rules_even_when_selected_paths_match() -> None:
 def test_more_than_32_files_requires_a_whole_repository_plan() -> None:
     files = tuple(regular(f"{i}.txt", b"content") for i in range(33))
     budget = Budget(requests=5, input_tokens=32000, output_tokens=4096, seconds=90)
-    plan = whole_repository_plan(Snapshot(HELLO_WEB, files), budget)
+    plan = whole_repository_plan(
+        Snapshot(HELLO_WEB, files), budget, engine=FIXED_ENGINE.route
+    )
     assert len(plan.excerpts) == 33
     manual = plan.model_dump(exclude={"whole_repository_digest"})
     with pytest.raises(ValueError, match="manual excerpts"):
         HostedPlan.model_validate(manual)
     manual["excerpts"] = manual["excerpts"][:32]
     assert HostedPlan.model_validate(manual).model_dump() == manual
+
+
+def test_only_complete_v2_can_approve_resumed_ranges() -> None:
+    files = tuple(regular(f"{i:03}.txt", b"one\ntwo\n") for i in range(129))
+    pending = File(files[-1].entry, None, deferred="requests")
+    first = Snapshot(HELLO_WEB, (*files[:-1], pending))
+    resumed = Snapshot(HELLO_WEB, files, resumed=True)
+    with pytest.raises(ValueError, match="deferred"):
+        whole_repository_plan(first, "development", selection=OPENAI_SOL)
+    full = whole_repository_plan(resumed, "development", selection=OPENAI_SOL)
+    assert full.engine == ROUTE and full.policy and full.policy.full
+    assert len(full.excerpts) == 129
+    assert full.excerpts[-1] == Excerpt(path="128.txt", start=1, end=2)
+    assert HostedPlan.model_validate_json(full.model_dump_json()) == full
+    with pytest.raises(ValueError, match="whole-repository approval"):
+        HostedPlan.model_validate(full.model_dump(exclude={"whole_repository_digest"}))
+    for route in (None, FIXED_ENGINE.route, AGENT_ENGINE.route, SAMPLED_ROUTE):
+        old = whole_repository_plan(
+            first, "development", engine=route, selection=OPENAI_SOL
+        )
+        assert old.excerpts == full.excerpts[:128]
+        assert old.whole_repository_digest != full.whole_repository_digest
+        with pytest.raises(ValueError, match="first snapshot batch"):
+            whole_repository_plan(
+                resumed, "development", engine=route, selection=OPENAI_SOL
+            )
+        with pytest.raises(ValueError, match="Too many excerpts"):
+            HostedPlan.model_validate({**old.model_dump(), "excerpts": full.excerpts})
+
+
+def test_v2_reading_policy_preserves_build_one_and_capped_plans() -> None:
+    sampled = reading_policy(SAMPLED_ROUTE, OPENAI_SOL, "development")
+    assert sampled and sampled.model_dump_json() == (
+        '{"profile":"standard-1","inputBytes":196608,"ceiling":36}'
+    )
+    full = reading_policy(ROUTE, OPENAI_SOL, "development")
+    assert full and full.profile == "full-2" and full.ceiling is None
+    budget = Budget(requests=8, input_tokens=32000, output_tokens=4096, seconds=90)
+    for route, policy in ((SAMPLED_ROUTE, sampled), (ROUTE, full)):
+        capped = reading_policy(route, OPENAI_SOL, budget)
+        assert capped and capped.profile == policy.profile
+        assert capped.ceiling == 3 and capped.input_bytes == 32000 - 16384
