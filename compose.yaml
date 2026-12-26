@@ -32,10 +32,14 @@ services:
     environment:
       <<: *environment
       CODESEC_WORKER_READY_FILE: /tmp/ready
+      CODESEC_KEEP_WORKSPACES: ${CODESEC_KEEP_WORKSPACES:-0}
+      CODESEC_WORKSPACE_ROOT: /workspaces
       LLM_API_KEY_OPENAI: ${LLM_API_KEY_OPENAI:-}
       LLM_API_KEY_DEEPSEEK: ${LLM_API_KEY_DEEPSEEK:-}
       LLM_API_KEY_KIMI: ${LLM_API_KEY_KIMI:-}
       LLM_API_KEY_HOMELAB: ${LLM_API_KEY_HOMELAB:-}
+    volumes:
+      - review-workspaces:/workspaces
     tmpfs: /tmp
     healthcheck:
       test: [CMD, python, -c, "import os, time, sys; sys.exit(time.time() - os.stat('/tmp/ready').st_mtime > 30)"]
@@ -87,3 +91,4 @@ services:
 volumes:
   mongo-data:
   temporal-data:
+  review-workspaces:
