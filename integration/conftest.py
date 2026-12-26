@@ -14,6 +14,7 @@ from codesec.storage import MONGO_URI, Database, Record
 def local_reader(monkeypatch: pytest.MonkeyPatch) -> None:
     # ASGITransport does not run Uvicorn's startup lifespan.
     monkeypatch.setattr(app, "state", State({"access": "development"}))
+    monkeypatch.setenv("CODESEC_ACCESS_MODE", "development")
 
 
 @pytest_asyncio.fixture

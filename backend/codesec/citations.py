@@ -7,6 +7,7 @@ from codesec.inventory import Inventory
 from codesec.reader import (
     ReadLog,
     Scope,
+    Span,
     lines,
     source_files,
     span_for,
@@ -35,17 +36,25 @@ def resolve_reads(
     if context.log.scope != scope or context.snapshot.pin != scope.pin:
         raise ValueError("Read scope does not match the run, reader or repository pin")
     files = source_files(context.snapshot, context.inventory)
-    excerpts: dict[str, str] = {}
+    # Verify even interleaved reads using one line split per file. Keep the
+    # original delivery ordinal: it is part of each receipt's identity.
+    by_path: dict[str, list[tuple[int, Span]]] = {}
     for ordinal, span in enumerate(context.log.spans, 1):
         if span.path not in files:
             raise ValueError("Read outside the eligible inventory")
-        content = lines(files[span.path])
-        if not 1 <= span.start <= span.end <= len(content):
-            raise ValueError("Invalid supplied line range")
-        data = b"\n".join(content[span.start - 1 : span.end])
-        if span != span_for(scope, ordinal, span.path, span.start, span.end, data):
-            raise ValueError("Supplied span differs from the pinned read")
-        excerpts[span.id] = data.decode()
+        by_path.setdefault(span.path, []).append((ordinal, span))
+    excerpts: dict[str, str] = {}
+    lengths: dict[str, int] = {}
+    for path, reads in by_path.items():
+        content = lines(files[path])
+        lengths[path] = len(content)
+        for ordinal, span in reads:
+            if not 1 <= span.start <= span.end <= len(content):
+                raise ValueError("Invalid supplied line range")
+            data = b"\n".join(content[span.start - 1 : span.end])
+            if span != span_for(scope, ordinal, path, span.start, span.end, data):
+                raise ValueError("Supplied span differs from the pinned read")
+            excerpts[span.id] = data.decode()
 
     spans = {span.id: span for span in context.log.spans}
     if len({c.span_id for c in citations}) != len(citations):
@@ -56,7 +65,7 @@ def resolve_reads(
         if match is None:
             raise ValueError("Citation was not supplied to this reader")
         if citation.extent == "file" and (
-            match.start != 1 or match.end != len(lines(files[match.path]))
+            match.start != 1 or match.end != lengths[match.path]
         ):
             raise ValueError("A file citation needs a complete file span")
         evidence.append(
@@ -80,7 +89,7 @@ def resolve_reads(
                 gaps.append(f"{item.path}: empty or whitespace only")
             elif not seen:
                 gaps.append(f"{item.path}: unread")
-            elif seen != ((1, len(lines(files[item.path]))),):
+            elif seen != ((1, lengths[item.path]),):
                 gaps.append(f"{item.path}: partially read")
     if not evidence:
         gaps.append("No source evidence cited.")

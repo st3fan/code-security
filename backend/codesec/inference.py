@@ -6,8 +6,10 @@ from collections.abc import Awaitable, Callable
 
 import httpx2
 
+from codesec.assessment_v2 import Round, assessment_round
 from codesec.chat import ChatCall
 from codesec.citations import ReadContext, verify_citations
+from codesec.conversation_v2 import ROUTE, SAMPLED_ROUTE, LimitReached, Policy
 from codesec.deepseek import DeepSeekCall
 from codesec.domain import ProjectRequest, ScanValue
 from codesec.project_review import ProjectContext, ProjectSession
@@ -21,6 +23,7 @@ from codesec.projects import (
     development_model,
 )
 from codesec.provider import ProviderCall
+from codesec.reader_v2 import Reader, Window
 from codesec.reading import Finish, Move, ReadingIssue, RepositoryView, Session, View
 from codesec.review import (
     Assessment,
@@ -79,6 +82,7 @@ def outbound(
     *,
     register: str | None = None,
     assumptions: Assumptions | None = None,
+    policy: Policy | None = None,
 ) -> str:
     # The five stage inputs wrap the same source at different depths. Keep the
     # inventory, unapproved filenames, run identifiers and read log local.
@@ -89,11 +93,31 @@ def outbound(
             record = record[field]
     if record != source.model_dump(mode="json"):
         raise ValueError("Stage input differs from approved evidence")
+    evidence = source.evidence
+    if policy:
+        # Keep the sealed input intact. Only the transport projection is scoped.
+        if isinstance(inputs, (Observations, Classified)):
+            decisions = (
+                inputs.observations if isinstance(inputs, Classified) else inputs
+            )
+            stage = "consolidate" if isinstance(inputs, Classified) else "classify"
+            cited = {
+                key
+                for entry in decisions.assessment.register_entries
+                for key in entry.evidence_ids
+            }
+        elif isinstance(inputs, (Assessment, CanonicalSet)):
+            original = inputs.assessment if isinstance(inputs, CanonicalSet) else inputs
+            stage = "report" if isinstance(inputs, CanonicalSet) else "observe"
+            cited = {
+                key for section in original.sections for key in section.evidence_ids
+            }
+        else:
+            raise ValueError("V2 assessment requires a curated view")
+        evidence = tuple(item for item in evidence if item.id in cited)
     record.clear()
     record.update(
-        evidence=[
-            e.model_dump(exclude={"origin": {"span_id"}}) for e in source.evidence
-        ],
+        evidence=[e.model_dump(exclude={"origin": {"span_id"}}) for e in evidence],
         coverageGaps=len(source.missing),
         knowledgeBase=source.knowledge_base,
     )
@@ -125,14 +149,23 @@ def outbound(
     if isinstance(inputs, (Classified, CanonicalSet)):
         for rating in data["ratings"]:
             del rating["rationale"]
-    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    if (
+        policy
+        and not policy.expand_required
+        and len(encoded.encode()) > policy.input_bytes
+    ):
+        raise LimitReached(
+            f"{stage}: Required records and cited evidence exceed the context limit"
+        )
+    return encoded
 
 
 class HostedCall:
     def __init__(
         self,
         job: Job | ProjectJob,
-        context: ReadContext | ProjectContext,
+        context: ReadContext | ProjectContext | Reader,
         transport: httpx2.AsyncBaseTransport | None = None,
         *,
         approved: Callable[[], Awaitable[bool]],
@@ -140,14 +173,47 @@ class HostedCall:
         read_limit: int | None = None,
         session: Session | ProjectSession | None = None,
         assumptions: Assumptions | None = None,
+        calls: int = 0,
     ) -> None:
         plan = job.plan
         self.assumptions = assumptions
-        self.view: View | None = None
+        self.policy = plan.policy
+        self.view: View | Window | None = None
+        self.round: Round | None = None
         self.register: str | None = None
         self._source: ReviewInput | None = None
-        if isinstance(context, ProjectContext):
-            if context.plan.combined_job() != job:
+        if isinstance(context, Reader):
+            if (
+                plan.engine != context.session.route
+                or context.policy != plan.policy
+                or context.session.request != plan.request
+                or session is not None
+            ):
+                raise ValueError("Mismatched V2 reader")
+            source = context.context
+            if isinstance(source, ProjectContext):
+                if source.plan.combined_job() != job:
+                    raise ValueError("Project differs from the V2 approval")
+            elif (
+                not isinstance(plan, HostedPlan)
+                or source.expected.pin != plan.pin
+                or source.inventory.digest != plan.whole_repository_digest
+            ):
+                raise ValueError("Inventory differs from the V2 approval")
+            assessment = context.session.assessment
+            if not context.session.finished:
+                self.view = context.view(calls)
+            elif not assessment or assessment[-1].recall:
+                self.round = assessment_round(context, calls)
+                self.view = self.round.view
+            else:
+                self._source = context.source()
+        elif plan.engine in (ROUTE, SAMPLED_ROUTE) or self.policy is not None:
+            raise ValueError("Expected a V2 reader")
+        elif isinstance(context, ProjectContext):
+            if context.plan.combined_job() != job or not isinstance(
+                context.session, ProjectSession
+            ):
                 raise ValueError("Combined reports require a matching project job")
             if "read" in plan.stages and not context.session.finished:
                 self.view = context.view()
@@ -274,13 +340,18 @@ class HostedCall:
             data = self.view.model_dump_json(
                 exclude={"evidence": {"__all__": {"origin": {"span_id"}}}}
             )
-            ids = [e.id for e in self.view.evidence]
+            ids = (
+                sorted(self.round.view.supplied)
+                if self.round
+                else [e.id for e in self.view.evidence]
+            )
         else:
             data = outbound(
                 inputs,
                 self.source,
                 register=self.register,
                 assumptions=self.assumptions,
+                policy=self.policy,
             )
             ids = stage_ids(inputs)
             if self.assumptions and isinstance(inputs, (Observations, CanonicalSet)):
@@ -307,7 +378,7 @@ class HostedCall:
             agent, data, ids, task, output, selected=selected
         )
         if (
-            self.view is not None
+            isinstance(self.view, View)
             and isinstance(result, Move)
             and isinstance(result.action, Finish)
             and not any(

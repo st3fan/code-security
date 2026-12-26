@@ -25,6 +25,9 @@ from codesec.file_rules import FileRules
 
 MAX_BYTES = 4 * 1024 * 1024
 MAX_READS = 128
+MAX_TREE_ENTRIES = 10_000
+# Retained blobs across batches and readable repositories, not a larger batch.
+MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024
 
 
 class Pin(ScanValue):
@@ -40,6 +43,10 @@ class BranchHead(ScanValue):
 
 class RepositoryUnavailable(ValueError):
     """Public access or the expected repository identity could not be confirmed."""
+
+
+class SnapshotLimit(ValueError):
+    """Acquisition must stop, not fall back to a partial approval."""
 
 
 class _Metadata(BaseModel):
@@ -81,7 +88,7 @@ class Entry(_Object, frozen=True):
 
 class _Tree(_Object):
     truncated: Literal[False]
-    tree: tuple[Entry, ...] = Field(max_length=10000)
+    tree: tuple[Entry, ...] = Field(max_length=MAX_TREE_ENTRIES)
 
 
 @dataclass(frozen=True)
@@ -110,6 +117,24 @@ class Snapshot:
     resumed: bool = False
     rules: FileRules = field(default_factory=FileRules)
     branch: str | None = None
+
+    @property
+    def deferred(self) -> int:
+        return sum(f.deferred is not None for f in self.files)
+
+    def _check_size(self, retained: int = 0) -> int:
+        total = retained + sum(len(f.data) for f in self.files if f.data)
+        if total > MAX_SNAPSHOT_BYTES:
+            raise SnapshotLimit("Source exceeds the snapshot memory limit")
+        return total
+
+    def require_complete(self, retained: int = 0) -> int:
+        """Check the approval and account for the blobs the worker must hold."""
+        if self.deferred:
+            raise SnapshotLimit(
+                "Cannot approve a complete snapshot with deferred files"
+            )
+        return self._check_size(retained)
 
 
 def _client(transport: httpx2.AsyncBaseTransport | None) -> httpx2.AsyncClient:
@@ -314,8 +339,9 @@ async def snapshot(
     rules: FileRules | None = None,
     resume: Snapshot | None = None,
     transport: httpx2.AsyncBaseTransport | None = None,
+    complete: bool = False,
 ) -> Snapshot:
-    """Read one bounded batch. Only an explicit resume advances beyond the first."""
+    """Read one bounded batch, or continue at its pin until no files are deferred."""
     if resume and revision != resume.pin:
         raise ValueError("Continuation requires the original pin")
     if rules is None:
@@ -323,8 +349,29 @@ async def snapshot(
     elif resume and rules != resume.rules:
         raise ValueError("Continuation requires the original file rules")
     name = TypeAdapter(RepositoryName).validate_python(name)
+    async with _client(transport) as client:
+        while True:
+            result = await _batch(client, name, revision, rules, resume)
+            if not complete:
+                return result
+            result._check_size()
+            pending = result.deferred
+            if not pending:
+                return result
+            if resume and pending >= resume.deferred:
+                raise SnapshotLimit("Snapshot limits prevent further progress")
+            revision, resume = result.pin, result
+
+
+async def _batch(
+    client: httpx2.AsyncClient,
+    name: str,
+    revision: str | Pin | BranchHead,
+    rules: FileRules,
+    resume: Snapshot | None,
+) -> Snapshot:
     base = f"https://api.github.com/repos/{name}"
-    async with asyncio.timeout(60), _client(transport) as client:
+    async with asyncio.timeout(60):
         try:
             meta = await _metadata(client, base, name)
         except httpx2.HTTPStatusError as exc:
@@ -369,5 +416,9 @@ async def snapshot(
         )
         files = await _files(client, pin, tree, rules, resume)
         return Snapshot(
-            pin, files, resumed=resume is not None, rules=rules, branch=branch
+            pin,
+            files,
+            resumed=resume is not None,
+            rules=rules,
+            branch=resume.branch if resume else branch,
         )

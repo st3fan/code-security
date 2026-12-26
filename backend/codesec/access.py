@@ -71,6 +71,10 @@ class Actor:
     run: bool
 
     @property
+    def local(self) -> bool:
+        return self is DEVELOPER
+
+    @property
     def admin(self) -> bool:
         return self.role == "admin"
 

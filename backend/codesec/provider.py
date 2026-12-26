@@ -90,15 +90,17 @@ def stage_schema(schema: ObjectJsonSchema, ids: list[str]) -> ObjectJsonSchema:
         )
         properties[field] = {
             "type": "object",
-            "properties": {key: item for key in ids},
+            # SDK schema transforms consume nested keys such as anyOf in place.
+            "properties": {key: deepcopy(item) for key in ids},
             "required": ids,
             "additionalProperties": False,
         }
     if "Identifier" in schema.get("$defs", {}) and ids:
         schema["$defs"]["Identifier"] = {"type": "string", "enum": ids}
     if not ids or no_pairs:
-        for prop in properties.values():
-            if prop.get("type") == "array":
+        for name, prop in properties.items():
+            # The reader can open a question before it has any evidence.
+            if name != "edits" and prop.get("type") == "array":
                 prop["maxItems"] = 0
     return schema
 
@@ -333,8 +335,13 @@ class ProviderCall(ABC):
             if issubclass(output, Move) and exc.rule == OutputRule.SCHEMA:
                 self.reading_issue = ReadingIssue.JSON
             raise
-        except ModelRequestTimeout, ModelTimeoutError:
-            raise ProviderFailure("Provider request timed out") from None
+        except (ModelRequestTimeout, ModelTimeoutError) as exc:
+            problem = "Provider request timed out"
+            if self.stream:
+                problem = self.stream.timeout_problem(
+                    deadline=isinstance(exc, ModelRequestTimeout)
+                )
+            raise ProviderFailure(problem) from None
         except OutputRetriesExceeded as exc:
             if (
                 self.usage is not None

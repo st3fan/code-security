@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 import pytest
 
 from codesec.domain import DEEPSEEK_FLASH, DEEPSEEK_PRO, ModelSelection
-from codesec.pricing import chat_usage, deepseek_usage, sol_usage
+from codesec.pricing import chat_usage, deepseek_usage, rate_label, sol_usage
 from codesec.projects import Attempt, AttemptLog, Usage
 from codesec.usage import summarize
 
@@ -130,7 +130,8 @@ def test_kimi_prices_disjoint_cache_reads_writes_and_ordinary_input(
         1,
     )
     local = chat_usage(raw, ModelSelection("homelab", model, "chat-strict"))
-    assert local.estimate is None and local.cached_tokens == 2
+    assert local.estimate and local.estimate.nanodollars == 0
+    assert local.cached_tokens == 2
     assert chat_usage(raw, None).estimate is None
 
 
@@ -144,9 +145,11 @@ def test_kimi_documented_no_hit_usage_omits_only_cached_tokens(writes: int) -> N
     usage = chat_usage(raw, ModelSelection("kimi", "kimi-k3", "chat-strict"))
     assert usage.cached_tokens == 0 and usage.cache_write_tokens == writes
     assert usage.estimate and usage.estimate.nanodollars == 60_000
-    for selection in (None, ModelSelection("homelab", "local", "chat-strict")):
-        unknown = chat_usage(raw, selection)
-        assert unknown.cached_tokens is None and unknown.estimate is None
+    unknown = chat_usage(raw, None)
+    assert unknown.cached_tokens is None and unknown.estimate is None
+    local = chat_usage(raw, ModelSelection("homelab", "local", "chat-strict"))
+    assert local.cached_tokens is None and local.cache_write_tokens == writes
+    assert local.estimate and local.estimate.nanodollars == 0
 
 
 @pytest.mark.parametrize(
@@ -167,6 +170,96 @@ def test_incomplete_kimi_cache_breakdown_keeps_usage_unpriced(details: object) -
     )
     assert (usage.prompt_tokens, usage.completion_tokens) == (10, 2)
     assert usage.estimate is None
+
+
+@pytest.mark.parametrize("model", ["MacStudio/Qwen3.5-Q4_K_M", "kimi-k3.1-pro"])
+@pytest.mark.parametrize(
+    "details,cached,writes",
+    [
+        (None, None, None),
+        ({}, None, None),
+        ({"cached_tokens": 2}, 2, None),
+        ({"cache_write_tokens": 5}, None, 5),
+        ({"cached_tokens": 2, "cache_write_tokens": 5}, 2, 5),
+        ({"cached_tokens": True, "cache_write_tokens": 0}, None, 0),
+        ({"cached_tokens": 7, "cache_write_tokens": 4}, None, None),
+    ],
+)
+def test_homelab_has_no_api_charge_without_inventing_token_details(
+    model: str, details: object, cached: int | None, writes: int | None
+) -> None:
+    selection = ModelSelection("homelab", model, "chat-strict")
+    usage = chat_usage(
+        {
+            "prompt_tokens": 10,
+            "completion_tokens": 2,
+            "prompt_tokens_details": details,
+            "completion_tokens_details": {"reasoning_tokens": 1},
+        },
+        selection,
+    )
+    assert (usage.prompt_tokens, usage.completion_tokens) == (10, 2)
+    assert (usage.cached_tokens, usage.cache_write_tokens) == (cached, writes)
+    assert usage.reasoning_tokens == 1
+    assert usage.estimate and usage.estimate.nanodollars == 0
+    assert usage.estimate.rate_revision == "2026-12-25"
+    assert usage.estimate.basis == "homelab-no-api-charge"
+    assert rate_label(selection) == "No API charge"
+    assert Usage.model_validate_json(usage.model_dump_json()) == usage
+
+
+def test_unknown_model_price_does_not_inherit_homelab_pricing() -> None:
+    selection = ModelSelection("kimi", "unknown-model", "chat-strict")
+    raw = {
+        "prompt_tokens": 10,
+        "completion_tokens": 2,
+        "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+    }
+    assert chat_usage(raw, selection).estimate is None
+    assert chat_usage(raw, None).estimate is None
+    assert rate_label(selection) == "Price unavailable"
+
+
+def test_new_free_calls_do_not_reprice_history_or_a_separate_cwe_destination() -> None:
+    raw = {
+        "prompt_tokens": 10,
+        "completion_tokens": 2,
+        "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+    }
+    historic = Usage(prompt_tokens=10, completion_tokens=2)
+    log = AttemptLog(
+        simulated=False,
+        attempts=(
+            Attempt(
+                stage="assess",
+                usage=chat_usage(
+                    raw, ModelSelection("homelab", "local", "chat-strict")
+                ),
+            ),
+            Attempt(stage="assess", usage=historic),
+            Attempt(stage="assess"),
+            Attempt(
+                stage="cwe",
+                usage=chat_usage(raw, ModelSelection("kimi", "kimi-k3", "chat-strict")),
+            ),
+        ),
+    )
+    restored = AttemptLog.model_validate_json(log.model_dump_json())
+    assert restored == log and restored.attempts[1].usage == historic
+    summary = summarize(restored)
+    assert summary.totals.cost.attempts == 4
+    assert summary.totals.reported_attempts == 3
+    assert summary.totals.cost.priced_attempts == 2
+    assert summary.totals.cost.estimated_nanodollars == 60_000
+    assert summary.totals.total_tokens == 36
+    assert summary.stages["assess"].cost.estimated_nanodollars == 0
+    assert summary.stages["assess"].cached_tokens is None
+    assert summary.stages["cwe"].cost.estimated_nanodollars == 60_000
+    historic_only = AttemptLog(
+        simulated=False, attempts=(Attempt(stage="assess", usage=historic),)
+    )
+    assert summarize(historic_only).totals.cost.estimated_nanodollars is None
+    assert historic.estimate is None
 
 
 def test_missing_prices_and_usage_are_not_zero() -> None:

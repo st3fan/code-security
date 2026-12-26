@@ -191,8 +191,8 @@ function permissionMatrix(user, { you, roles, runGroup }) {
   ]);
   group('Running reviews', [
     ['Discover available models', 'discover', 'Without Run, admins can use the model catalog.'],
-    ['Choose a model for a new review', 'start'],
-    ['Start or retry a review', 'start', 'Requires an enabled project and confirmation of processing and costs.'],
+    ['Choose a model and engine for a new review', 'start'],
+    ['Start or retry a review', 'start', 'Requires an enabled project, operator approval in OIDC mode and confirmation of processing and costs.'],
     ['Share a private threat model', 'share', 'Requires operator approval and confirmation for each run.'],
   ]);
   group('Account and settings', [
@@ -202,6 +202,7 @@ function permissionMatrix(user, { you, roles, runGroup }) {
     ['Add, edit, archive or restore projects', 'manage'],
     ['Read or edit private threat models', 'manage', 'Requires project editing.'],
     ['Manage providers and model catalogs', 'manage'],
+    ['Select or reset the default review model', 'manage'],
     ['Select or reset the CWE classifier', 'manage'],
     ['Inspect OIDC settings', 'manage'],
     ['Read saved DEBUG data and workflow history', 'manage'],
@@ -221,14 +222,15 @@ async function renderSettings(user) {
   const tabs = el('div', 'settings-tabs');
   tabs.setAttribute('role', 'navigation');
   tabs.setAttribute('aria-label', 'Global settings');
+  const tab = page.configuration === 'cwe' ? 'models' : page.configuration;
   for (const [key, image, caption] of [
-    ['projects', 'repo', 'Projects'], ['models', 'models', 'Models'],
-    ['cwe', 'groups', 'CWE classification'], ['oidc', 'key', 'OIDC'],
+    ['projects', 'repo', 'Projects'], ['providers', 'groups', 'Providers'],
+    ['models', 'models', 'Models'], ['oidc', 'key', 'OIDC'],
     ['permissions', 'validation', 'Permission Matrix'],
   ]) {
     if (user.role !== 'admin' && key !== 'permissions') continue;
     const item = link(`/configuration/${key}`, icon(image), caption);
-    if (page.configuration === key) item.setAttribute('aria-current', 'page');
+    if (tab === key) item.setAttribute('aria-current', 'page');
     tabs.append(item);
   }
   const action = el('div', '');
@@ -243,13 +245,13 @@ async function renderSettings(user) {
       action.append(add);
     }
   }
-  if (page.configuration === 'permissions') {
+  if (tab === 'permissions') {
     setAction(null);
     catalog.append(permissionMatrix(user, await get('permissions')));
   }
-  if (page.configuration === 'projects') renderProjects(catalog, icon, setAction, user.run);
-  if (page.configuration === 'models' || page.configuration === 'cwe') renderCatalog(catalog, icon, setAction, page.configuration);
-  if (page.configuration === 'oidc') {
+  if (tab === 'projects') renderProjects(catalog, icon, setAction, user.run);
+  if (tab === 'providers' || tab === 'models') renderCatalog(catalog, icon, setAction, page.configuration);
+  if (tab === 'oidc') {
     setAction(null);
     const info = await get('oidc');
     if (info.enabled) {
@@ -279,7 +281,8 @@ function fields(values) {
 
 function engineName(id) {
   if (id === 'fixed-v4') return 'Fixed V4';
-  if (id === 'conversation-v4') return 'Conversational';
+  if (id === 'conversation-v4') return 'Conversational V1';
+  if (id === 'conversation-v4-v2') return 'Conversational V2';
   return id;
 }
 
@@ -394,19 +397,60 @@ function costCard(scan, usage, execution) {
     notes.length ? el('p', 'cost-note', notes.join(' ')) : null);
 }
 
-function scopeCard(projectScope, coverage = [], evidence, cited) {
+function fileList(caption, items) {
+  return items.length ? el('details', '', el('summary', '', `${caption} (${items.length})`),
+    el('ul', '', items.map(item => el('li', '', item)))) : null;
+}
+
+function readingCard(scan, projectScope, reading, evidence, cited) {
+  if (!reading) return null;
+  const { files, excluded, gaps, excerpts, assessmentIds } = reading;
+  const names = new Map(projectScope?.repositories.map(({ source }) => [source.repositoryId, source.repository]));
+  const stopped = !active(scan);
+  const remaining = [];
+  let full = 0, delivered = 0, total = 0;
+  for (const { repositoryId, path, lines, through } of files) {
+    total += lines;
+    delivered += through;
+    if (through === lines) full++;
+    else if (stopped) {
+      const repo = names.get(repositoryId) ?? scan.request.repository?.name ?? `Repository ${repositoryId}`;
+      const start = through + 1;
+      remaining.push(`${repo} · ${path}:${start}${start === lines ? '' : `–${lines}`}`);
+    }
+  }
+  const count = (n, unit) => `${n.toLocaleString('en-US')} ${unit}${n === 1 ? '' : 's'}`;
+  function receipts(ids) {
+    if (!ids.length) return '0 excerpts';
+    return el('details', '', el('summary', '', count(ids.length, 'excerpt')),
+      evidence?.(ids) ?? el('code', '', ids.join(', ')));
+  }
+  return card(title('Evidence delivery'), text('Delivery alone doesn’t show which lines the model understood or assessed.'),
+    el('div', 'scope-repo', fields({
+      'Primary text': files.length ? `${full.toLocaleString('en-US')} of ${count(files.length, 'eligible file')} delivered in full · ` +
+        `${delivered.toLocaleString('en-US')} of ${count(total, 'line')}` : 'No eligible primary text recorded.',
+      'Reader received': `${count(excerpts, 'excerpt')}, including any context`,
+      'Assessment received': receipts(assessmentIds),
+      'Cited in chapters': cited ? receipts([...cited]) : 'Not published',
+      Excluded: excluded ? count(excluded, 'primary path') : null,
+    }), remaining.length || gaps.length ? el('div', 'selection',
+      fileList('Remaining primary line ranges', remaining), fileList('Primary gaps', gaps)) : null));
+}
+
+function scopeCard(projectScope, coverage = [], evidence, cited, reading) {
   const plans = projectScope?.repositories ?? coverage.map(repo => ({ source: repo, pin: repo.pin }));
   if (!plans.length) return null;
+  const assessment = reading && new Set(reading.assessmentIds);
   function selection({ supplied, excluded, gaps }, problem) {
     const count = supplied.filter(id => cited.has(id)).length;
     const missing = gaps.filter(gap => gap !== problem);
-    const files = (caption, items) => items.length ? el('details', '',
-      el('summary', '', `${caption} (${items.length})`), el('ul', '', items.map(item => el('li', '', item)))) : null;
+    const delivery = assessment ? `${supplied.length} to reader · ${supplied.filter(id => assessment.has(id)).length} to assessment`
+      : `${supplied.length} supplied`;
     return el('div', 'selection',
-      supplied.length ? el('details', '', el('summary', '', `Evidence: ${supplied.length} supplied · ${count} cited in chapters`),
+      supplied.length ? el('details', '', el('summary', '', `Evidence: ${delivery} · ${count} cited in chapters`),
         evidence(supplied)) : text('No evidence supplied.'),
-      files('Coverage gaps', missing),
-      files('Excluded files', excluded.map(item => `${item.path}: ${item.disposition}`)));
+      fileList('Coverage gaps', missing),
+      fileList('Excluded files', excluded.map(item => `${item.path}: ${item.disposition}`)));
   }
   return card(title('Project scope'), text('Scan marks the primary repositories. Context provides background only.'),
     plans.map(({ source, branch, pin, problem }) => {
@@ -603,7 +647,9 @@ function renderReport({ report, scan, usage, engine, projectScope, threatContext
         const cited = new Set(chapters.flatMap(key => docs[key].evidenceIds));
         // The scope card already lists inventory gaps. Keep additional assessment gaps here.
         const inventory = new Set(source.coverage ? source.missing : []);
-        return [readingRejections(execution), threatCard(scan, threatContext, assumptions), scopeCard(projectScope, source.coverage, evidence, cited), costCard(scan, usage, execution), card(
+        return [readingCard(scan, projectScope, execution?.reading, evidence, cited), readingRejections(execution),
+          threatCard(scan, threatContext, assumptions), scopeCard(projectScope, source.coverage, evidence, cited, execution?.reading),
+          costCard(scan, usage, execution), card(
           title(`Coverage: ${chapters.length - progress.unassessed.length} of ${chapters.length} chapters assessed`),
           progress.missing.filter(gap => !inventory.has(gap)).map(text),
           fields({ 'Next step': progress.nextStep }), chapters.map(key => el('div', 'check', chapterLink(key),
@@ -673,7 +719,7 @@ function confirmRun(admin) {
       repositoryList(repositories), el('p', 'model-status', 'Use the latest commit on each branch. Context provides background only.'));
   } else {
     details.replaceChildren(text(manual.enabled ? 'Restart the API and worker with the project update before confirming this run.' :
-      manual.problem ?? `Manual runs are off for ${name}. Enable this project on the development server and worker to start a review.`));
+      manual.problem ?? `This project is unavailable. Reload and check its current settings before starting a review.`));
   }
   cancelRun.textContent = enabled ? 'Cancel' : 'Close';
   cancelRun.disabled = false;
@@ -700,14 +746,17 @@ function confirmRun(admin) {
     } else {
       threat.replaceChildren(el('p', 'model-status', threatModel === 'absent' ? 'No threat model configured.' : 'The threat model stays local.'));
     }
-    document.querySelector('#run-provider').replaceChildren(el('strong', '', provider.name),
-      ` (${provider.endpoint}) using ${modelLabel(model)} (`, el('code', '', model), `). ${rate(provider, model)}`);
+    const disclosure = document.querySelector('#run-provider');
+    disclosure.replaceChildren(el('strong', '', provider.name),
+      ` (${provider.endpoint}) using ${modelLabel(model)} (`, el('code', '', model), `). ${rate(provider, model)}.`);
+    if (!provider.noApiCharge) disclosure.append(' Conversational reviews add model calls. ',
+      el('strong', '', 'This app does not cap API spending.'));
     if (!cweVersion) return;
     const cwe = classifier(catalog);
     mapping.append(el('h3', '', 'CWE classification'));
     if (cwe.problem) {
       queueRun.disabled = true;
-      const advice = admin ? 'Update or reset the choice in Global settings → CWE classification.' : 'Ask an administrator to check the classifier.';
+      const advice = admin ? 'Update or reset the CWE classification model in Global settings → Models.' : 'Ask an administrator to check the classifier.';
       mapping.append(el('p', 'notice', `${cwe.problem} ${advice}`));
       return;
     }
@@ -727,6 +776,7 @@ function confirmRun(admin) {
       share.onchange = () => { queueRun.disabled = !share.checked; };
       mapping.append(el('label', '', share, el('span', '',
         `Send each observation and its cited evidence to ${destination} for CWE classification using `, el('code', '', id),
+        target.noApiCharge ? null : el('small', '', 'CWE calls may incur separate API charges. This app does not cap spending.'),
         el('small', '', 'Required for this run. Only an administrator can change the classifier.'))));
     } else {
       mapping.append(el('p', 'model-status', `Same destination as the review: ${destination}.`));
@@ -990,7 +1040,8 @@ function renderReview(review) {
       scan.state === 'queued' && manual ? text('If the run stays queued, check Temporal and the review worker.') : null,
       text(`Run ${scan.runId} · ${scan.documents.length} saved records`),
       active(scan) ? text('Checking for updates every 5 seconds.') : link(historyPath(page.slug), 'Run history', icon('arrow'))),
-      readingRejections(execution), threatCard(scan, threatContext, execution?.assumptions), scopeCard(projectScope), costCard(scan, usage, execution)));
+      readingCard(scan, projectScope, execution?.reading), readingRejections(execution),
+      threatCard(scan, threatContext, execution?.assumptions), scopeCard(projectScope), costCard(scan, usage, execution)));
   }
   if (!report) {
     const progress = reviewLink('progress', icon('progress'), 'Progress');
