@@ -216,6 +216,41 @@ async def test_zero_selected_files_never_requests_blobs(
     )
 
 
+@pytest.mark.parametrize("substitute", [False, True])
+async def test_missing_blob_is_a_gap_but_unsolicited_objects_fail_closed(
+    remote: Remote, tmp_path: Path, substitute: bool
+) -> None:
+    def partial(request: httpx2.Request) -> httpx2.Response:
+        if not remote.fetches:
+            return remote.serve(request)
+        # Omit one want or deliver a different blob instead. Neither case may
+        # trigger another request to fill the gap.
+        omitted = f"0032want {remote.entries['binary']['sha']}\n".encode()
+        hidden = f"0032want {remote.entries['private/hidden']['sha']}\n".encode()
+        data = request.content.replace(omitted, hidden if substitute else b"")
+        return httpx2.Response(
+            200,
+            content=git(
+                remote.source, "upload-pack", "--stateless-rpc", ".", data=data
+            ),
+        )
+
+    operation = snapshot(
+        NAME,
+        HEAD,
+        rules=RULES,
+        clone_dir=tmp_path / "clone",
+        transport=httpx2.MockTransport(partial),
+    )
+    if substitute:
+        with pytest.raises(ValueError, match="Unexpected objects"):
+            await operation
+    else:
+        paths = inventory(await operation).files
+        assert paths[0].path == "binary" and paths[0].disposition == "unavailable"
+        assert paths[-1].disposition == "eligible"
+
+
 @pytest.mark.parametrize("change", ["sha", "size", "memory", "wire"])
 async def test_reject_inconsistent_or_over_budget_pack(
     remote: Remote, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str

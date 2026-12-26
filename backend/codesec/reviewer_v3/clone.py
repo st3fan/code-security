@@ -160,11 +160,12 @@ async def _check_tree(directory: Path, pin: Pin, entries: tuple[Entry, ...]) -> 
     if root.strip() != pin.tree.encode():
         raise ValueError("Local commit does not match the pinned tree")
     listing = await _git(directory, "ls-tree", "-rtz", commit)
-    expected = set()
+    expected: set[bytes] = set()
     for entry in entries:
         kind = {"040000": "tree", "160000": "commit"}.get(entry.mode, "blob")
         expected.add(f"{entry.mode} {kind} {entry.sha}\t{entry.path}".encode())
-    if set(listing.removesuffix(b"\0").split(b"\0")) - {b""} != expected:
+    records = listing.split(b"\0")[:-1]
+    if len(records) != len(entries) or set(records) != expected:
         raise ValueError("Local tree does not match the pinned inventory")
 
 
@@ -240,6 +241,13 @@ async def clone_files(
             client, base, directory, wants, trees=False, max_objects=len(wants)
         )
         blobs = await _read_blobs(directory, wants)
+    # A missing requested object is an inventory gap. An unsolicited object
+    # (even in place of a missing one) means we cannot trust the filtered clone.
+    objects = await _git(
+        directory, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)"
+    )
+    if set(objects.decode().splitlines()) != {commit, *trees, *blobs}:
+        raise ValueError("Unexpected objects in filtered Git clone")
     return tuple(
         File(e, blobs.get(e.sha) if e.path in selected else None) for e in files
     )
