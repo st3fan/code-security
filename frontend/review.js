@@ -55,6 +55,7 @@ const paths = {
   reconciliation: 'M3 7h17l-4-4M21 17H4l4 4',
   validation: 'm12 2 8 3v7q0 6-8 10-8-4-8-10V5zM8.5 12l2.5 2.5 5-5',
   tick: 'm5 12 5 5 9-10',
+  cross: 'M6 6l12 12M6 18 18 6',
   dash: 'M6 12h12',
   clock: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 7v5l3 2',
   commit: 'M2 12h5m10 0h5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0',
@@ -157,6 +158,66 @@ function historyNav() {
   if (current) nav.append(link(runPath(selected, current.scan.runId), icon('summary'), 'Selected review'));
 }
 
+function permissionMatrix(user, { you, roles, runGroup }) {
+  const columns = Object.keys(roles);
+  const table = el('table', '', el('thead', '', el('tr', '',
+    ['Action', 'You', ...columns.map(label)].map(name => el('th', '', name)))));
+  table.setAttribute('aria-label', 'Permission Matrix');
+  function cell(value) {
+    if (value === 'run') return el('td', 'requires-run', '+ Run');
+    const mark = el('span', '', icon(value ? 'tick' : 'cross'));
+    mark.setAttribute('role', 'img');
+    mark.setAttribute('aria-label', value ? 'Allowed' : 'Not allowed');
+    return el('td', '', mark);
+  }
+  function group(name, actions) {
+    const heading = el('th', '', name);
+    heading.scope = 'rowgroup';
+    heading.colSpan = columns.length + 2;
+    const body = el('tbody', '', el('tr', '', heading));
+    for (const [action, grant, note] of actions) {
+      const row = el('th', '', action, note ? el('small', '', note) : null);
+      row.scope = 'row';
+      body.append(el('tr', '', row, cell(you[grant]), columns.map(role => cell(roles[role].grants[grant]))));
+    }
+    table.append(body);
+  }
+  group('Projects and reviews', [
+    ['Browse projects, run history and progress', 'read'],
+    ['Read reports, evidence and CWE corrections', 'read'],
+    ['Download report JSON', 'read'],
+    ['Search the CWE catalog', 'correct'],
+    ['Replace, clear or restore a CWE mapping', 'correct', 'Only eligible observations can be corrected.'],
+  ]);
+  group('Running reviews', [
+    ['Discover available models', 'discover', 'Without Run, admins can use the model catalog.'],
+    ['Choose a model and engine for a new review', 'start'],
+    ['Start or retry a review', 'start', 'Requires an enabled project, operator approval in OIDC mode and confirmation of processing and costs.'],
+    ['Share a private threat model', 'share', 'Requires operator approval and confirmation for each run.'],
+  ]);
+  group('Account and settings', [
+    ['View your account and sign out', 'read', 'Only when signed in with OIDC.'],
+    ['View the Permission Matrix', 'read'],
+    ['View project settings', 'manage'],
+    ['Add, edit, archive or restore projects', 'manage'],
+    ['Read or edit private threat models', 'manage', 'Requires project editing.'],
+    ['Manage providers and model catalogs', 'manage'],
+    ['Select or reset the default review model', 'manage'],
+    ['Select or reset the CWE classifier', 'manage'],
+    ['Inspect OIDC settings', 'manage'],
+    ['Read saved DEBUG data and workflow history', 'manage'],
+  ]);
+  const summary = user.development
+    ? el('strong', '', 'Development mode: OIDC is off. You have all application permissions.')
+    : el('p', '', 'Your role: ', el('strong', '', label(user.role)), ' · Run permission: ',
+      el('strong', '', you.start ? 'Granted' : 'Not granted'));
+  return el('section', 'permission-matrix',
+    el('div', '', summary, text('The “You” column shows your permissions. Server settings and project restrictions still apply.')),
+    table, el('div', '', el('p', '', el('strong', '', '+ Run'), ' requires ', el('code', '', runGroup),
+      ' in addition to a base role. The highest matching role applies.'),
+    text(columns.map(role => `${label(role)}: ${roles[role].group}`).join(' · '))));
+}
+
 async function renderSettings(user) {
   const tabs = el('div', 'settings-tabs');
   tabs.setAttribute('role', 'navigation');
@@ -165,7 +226,9 @@ async function renderSettings(user) {
   for (const [key, image, caption] of [
     ['projects', 'repo', 'Projects'], ['providers', 'groups', 'Providers'],
     ['models', 'models', 'Models'], ['oidc', 'key', 'OIDC'],
+    ['permissions', 'validation', 'Permission Matrix'],
   ]) {
+    if (user.role !== 'admin' && key !== 'permissions') continue;
     const item = link(`/configuration/${key}`, icon(image), caption);
     if (tab === key) item.setAttribute('aria-current', 'page');
     tabs.append(item);
@@ -181,6 +244,10 @@ async function renderSettings(user) {
       add.classList.add('primary');
       action.append(add);
     }
+  }
+  if (tab === 'permissions') {
+    setAction(null);
+    catalog.append(permissionMatrix(user, await get('permissions')));
   }
   if (tab === 'projects') renderProjects(catalog, icon, setAction, user.run);
   if (tab === 'providers' || tab === 'models') renderCatalog(catalog, icon, setAction, page.configuration);
@@ -627,7 +694,7 @@ dialog.onclose = () => {
   if (history.state?.project) history.back();
   else navigate(historyPath(page.slug), true);
 };
-function confirmRun() {
+function confirmRun(admin) {
   toggleMenu(false);
   const confirmation = page;
   const slug = confirmation.slug;
@@ -689,7 +756,7 @@ function confirmRun() {
     mapping.append(el('h3', '', 'CWE classification'));
     if (cwe.problem) {
       queueRun.disabled = true;
-      const advice = settings.hidden ? 'Ask an administrator to check the classifier.' : 'Update or reset the CWE classification model in Global settings → Models.';
+      const advice = admin ? 'Update or reset the CWE classification model in Global settings → Models.' : 'Ask an administrator to check the classifier.';
       mapping.append(el('p', 'notice', `${cwe.problem} ${advice}`));
       return;
     }
@@ -1025,7 +1092,9 @@ async function load(switchingTabs = false) {
   try {
     const user = await checkSession();
     if (request !== generation) return;
-    settings.hidden = user.role !== 'admin';
+    const admin = user.role === 'admin';
+    settings.href = admin ? '/configuration/projects' : '/configuration/permissions';
+    settings.hidden = false;
     if (!user.development && account.hidden) {
       account.hidden = false;
       account.append(icon('account'), el('span', '', label(user.role)));
@@ -1042,8 +1111,8 @@ async function load(switchingTabs = false) {
       nav.replaceChildren();
       projects.replaceChildren();
       if (page.configuration) {
-        if (settings.hidden) {
-          main.replaceChildren(card(title('Access denied'), text('Only administrators can open Global settings.')));
+        if (!admin && page.configuration !== 'permissions') {
+          main.replaceChildren(card(title('Access denied'), text('Only administrators can open this settings page.')));
           return;
         }
         await renderSettings(user);
@@ -1096,7 +1165,7 @@ async function load(switchingTabs = false) {
         breadcrumbs(projects.selectedOptions[0].text);
         if (page.confirm) {
           if (pendingRun) navigate(`${runPath(selected, pendingRun)}/progress`, true);
-          else if (manual) confirmRun();
+          else if (manual) confirmRun(admin);
           else replacePath(historyPath(selected));
         }
         return;

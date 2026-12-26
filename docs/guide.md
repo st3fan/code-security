@@ -94,7 +94,9 @@ Bookmark `/projects/hello-web` to see the latest run each time. Once the review 
 
 The browser omits the project prefix from generated run IDs. The API and JSON exports keep the full IDs. Replace old query-string and hash bookmarks with links from **Run history**.
 
-Use the **Global settings** gear in the top right to open **Projects** (`/configuration/projects`). Switch to **Providers** (`/configuration/providers`), **Models** (`/configuration/models`) or **OIDC** (`/configuration/oidc`) without selecting a project, even when all projects are archived. Existing `/configuration/cwe` links open the CWE section of **Models**. Select the Code Security logo to return to the filtered Projects list.
+Open **Global settings → Permission Matrix** (`/configuration/permissions`) to compare your permissions with each OIDC role. The **You** column includes your separate run permission. A checkmark means allowed, a cross means denied, and **+ Run** means the role also needs `codesec-run`. Server settings, project approvals and confirmations still apply. The matrix is read-only.
+
+For View and Triage, the settings gear opens the matrix directly and shows no other tabs. Admins and local developers start on **Projects** (`/configuration/projects`) and can also open **Providers** (`/configuration/providers`), **Models** (`/configuration/models`), **OIDC** (`/configuration/oidc`) and **Permission Matrix** without selecting a project. Existing `/configuration/cwe` links open the CWE section of **Models**. Select the Code Security logo to return to the filtered Projects list.
 
 Compose and the command above explicitly select **development mode**. Anyone who can reach the reader has all application permissions without signing in, including editing settings and eligible CWE mappings, reading saved DEBUG data and starting reviews. Keep the service on trusted loopback. The read-only **OIDC** tab explains this access. For individual accounts, [configure Pocket ID](#sign-in-with-pocket-id).
 
