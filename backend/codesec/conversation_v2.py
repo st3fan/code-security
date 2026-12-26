@@ -6,7 +6,7 @@ from pydantic import Field, NonNegativeInt, PositiveInt
 
 from codesec.domain import Request, ScanConfig, ScanRef, ScanValue
 from codesec.reader import Matches
-from codesec.review_contract import EnginePin, EngineRoute
+from codesec.review_contract import EnginePin, EngineRoute, Recall
 
 ROUTE = EngineRoute(
     pin=EnginePin(id="conversation-v4-v2", build="1", contract=2),
@@ -88,11 +88,6 @@ class Read(ScanValue):
     purpose: Brief = Field(description="The question and what this range could settle")
 
 
-class Recall(ScanValue):
-    kind: Literal["recall"]
-    evidence_id: str
-
-
 class Reconsider(ScanValue):
     kind: Literal["reconsider"]
     gaps: Brief = Field(description="Explain any areas left unread or uncertain")
@@ -128,11 +123,18 @@ class Turn(ScanValue):
     grant: str | None = None
 
 
+class Delivery(ScanValue):
+    call: PositiveInt
+    delivered: tuple[str, ...]
+    recall: str | None
+
+
 class Session(ScanValue):
     route: EngineRoute
     scan: ScanRef
     request: Request
     history: tuple[Turn, ...] = ()
+    assessment: tuple[Delivery, ...] = ()
     revisions: tuple[Note, ...] = ()
     span_ids: tuple[str, ...] = ()
     phase: Literal["read", "reconsider", "finished"] = "read"

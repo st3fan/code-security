@@ -8,6 +8,7 @@ import httpx2
 
 from codesec.chat import ChatCall
 from codesec.citations import ReadContext, verify_citations
+from codesec.conversation_v2 import LimitReached, Policy
 from codesec.deepseek import DeepSeekCall
 from codesec.domain import ProjectRequest, ScanValue
 from codesec.project_review import ProjectContext, ProjectSession
@@ -79,6 +80,7 @@ def outbound(
     *,
     register: str | None = None,
     assumptions: Assumptions | None = None,
+    policy: Policy | None = None,
 ) -> str:
     # The five stage inputs wrap the same source at different depths. Keep the
     # inventory, unapproved filenames, run identifiers and read log local.
@@ -89,11 +91,31 @@ def outbound(
             record = record[field]
     if record != source.model_dump(mode="json"):
         raise ValueError("Stage input differs from approved evidence")
+    evidence = source.evidence
+    if policy:
+        # Keep the sealed input intact. Only the transport projection is scoped.
+        if isinstance(inputs, (Observations, Classified)):
+            decisions = (
+                inputs.observations if isinstance(inputs, Classified) else inputs
+            )
+            stage = "consolidate" if isinstance(inputs, Classified) else "classify"
+            cited = {
+                key
+                for entry in decisions.assessment.register_entries
+                for key in entry.evidence_ids
+            }
+        elif isinstance(inputs, (Assessment, CanonicalSet)):
+            original = inputs.assessment if isinstance(inputs, CanonicalSet) else inputs
+            stage = "report" if isinstance(inputs, CanonicalSet) else "observe"
+            cited = {
+                key for section in original.sections for key in section.evidence_ids
+            }
+        else:
+            raise ValueError("V2 assessment requires a curated view")
+        evidence = tuple(item for item in evidence if item.id in cited)
     record.clear()
     record.update(
-        evidence=[
-            e.model_dump(exclude={"origin": {"span_id"}}) for e in source.evidence
-        ],
+        evidence=[e.model_dump(exclude={"origin": {"span_id"}}) for e in evidence],
         coverageGaps=len(source.missing),
         knowledgeBase=source.knowledge_base,
     )
@@ -125,7 +147,12 @@ def outbound(
     if isinstance(inputs, (Classified, CanonicalSet)):
         for rating in data["ratings"]:
             del rating["rationale"]
-    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    if policy and len(encoded.encode()) > policy.input_bytes:
+        raise LimitReached(
+            f"{stage}: Required records and cited evidence exceed the context limit"
+        )
+    return encoded
 
 
 class HostedCall:

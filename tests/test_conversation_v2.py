@@ -4,6 +4,7 @@ import pytest
 from bson import ObjectId
 from pydantic import ValidationError
 
+from codesec import assessment_v2 as assessment
 from codesec import conversation_v2 as v2
 from codesec.citations import ReadContext
 from codesec.domain import (
@@ -13,19 +14,33 @@ from codesec.domain import (
     Repository,
     ScanRef,
     ScanRequest,
+    ScanValue,
 )
 from codesec.file_rules import FileRules
 from codesec.fixtures import REQUEST
+from codesec.inference import outbound
 from codesec.inventory import inventory
 from codesec.project_catalog import ProjectRepository
 from codesec.project_plan import ProjectPlan, RepositoryPlan
 from codesec.project_review import ProjectContext, ProjectSession
 from codesec.reader import ReadLog, Scope
-from codesec.reader_v2 import Reader
+from codesec.reader_v2 import Explore, FinalPass, Reader
 from codesec.reading import AGENT_ENGINE, Session
-from codesec.review import RejectedOutput, project_scope
+from codesec.report import Register, reconcile
+from codesec.review import (
+    Assessment,
+    ClassificationDraft,
+    ConsolidationDraft,
+    ObservationDraft,
+    RejectedOutput,
+    ReportDraft,
+    project_scope,
+)
+from codesec.review_contract import Infer, Stage
+from codesec.scripted import DRAFT, scripted
 from codesec.snapshot import Snapshot
-from codesec.stages import FIXED_ENGINE
+from codesec.stages import FIXED_ENGINE, scripted_inference
+from codesec.standalone import ReadingInput, proposals
 from examples.inventory import mixed_tree, regular
 
 REF = ScanRef(run_id="reader")
@@ -391,3 +406,143 @@ async def test_homelab_restarts_after_72_calls_but_cannot_loop() -> None:
         )
     with pytest.raises(v2.LimitReached, match="Stalled"):
         await stalled.answer(v2.Move(edits=(), action=read(81)), 3)
+
+
+@pytest.mark.asyncio
+async def test_assessor_must_recall_before_citing_and_recover_delivery() -> None:
+    tree = Snapshot(
+        mixed_tree().pin,
+        (
+            regular(
+                "src/orders.py",
+                b"Omit email\nTest: column order only\nExample enables email",
+            ),
+        ),
+    )
+    reader = single(tree)
+    for i in range(3):
+        await reader.answer(v2.Move(edits=(), action=read(i + 1)), i)
+    await reader.answer(
+        PASS.model_copy(
+            update={
+                "edits": (QUESTION.model_copy(update={"evidence_ids": ("E2", "E3")}),)
+            }
+        ),
+        3,
+    )
+    await reader.answer(FINISH, 4)
+    initial = assessment.assessment_round(reader, 0)
+    assert initial.view.supplied == {"E1"} and initial.view.notes[0].evidence_ids == (
+        "E2",
+        "E3",
+    )
+    assert "column order only" not in initial.view.model_dump_json()
+    assert [e.id for e in initial.view.index] == ["E2", "E3"]
+    draft = scripted_inference(
+        "assess", model=scripted(assessment.AssessmentReply(proposal=DRAFT))
+    )
+    with pytest.raises(RejectedOutput, match="supplied evidence"):
+        await assessment.ENGINE.advance("assess", initial, draft)
+    for key in ("E1", "N1", "E99"):
+        with pytest.raises(RejectedOutput):
+            assessment.record_delivery(reader, initial, 0, key)
+    recall = v2.Recall(kind="recall", evidence_id="E2")
+    ask = scripted_inference(
+        "assess", model=scripted(assessment.AssessmentReply(proposal=recall))
+    )
+    assert await assessment.ENGINE.advance("assess", initial, ask) == recall
+    saved = assessment.record_delivery(reader, initial, 1, "E2")
+    restored = single(tree)
+    await assessment.restore(
+        restored, v2.Session.model_validate_json(saved.model_dump_json())
+    )
+    next_round = assessment.assessment_round(restored, 2)
+    assert next_round.view.evidence[0] == reader.archive["E2"]
+    with pytest.raises(RejectedOutput):
+        assessment.record_delivery(restored, next_round, 2, "E2")
+    original = await assessment.ENGINE.advance("assess", next_round, draft)
+    assert isinstance(original, Assessment) and original.source == initial.source
+    assert original.register_entries[0].evidence_ids == ("E1", "E2")
+    assessment.record_delivery(restored, next_round, 2, None)
+    proposal = await assessment.ENGINE.finish(original, scripted_inference)
+    stages = proposal.consolidated.classified
+    for stage in (original, stages.observations, stages):
+        data = outbound(stage, original.source, policy=reader.policy)
+        assert "column order only" in data and "Example enables email" not in data
+        with pytest.raises(v2.LimitReached, match="cited evidence"):
+            outbound(
+                stage,
+                original.source,
+                policy=reader.policy.model_copy(
+                    update={"input_bytes": len(data.encode()) - 1}
+                ),
+            )
+    docs = reconcile(original, proposal)
+    register = docs[7].content
+    assert len(docs) == 15 and isinstance(register, Register)
+    assert register.source.evidence[2].excerpt == "Example enables email"
+    assert "Deployment unknown" in original.sections[1].limitations
+    # The one remaining extra call can bring back the contrary example too.
+    alternate = single(tree, policy=v2.policy_for(REQUEST.config, requests=13))
+    await assessment.restore(alternate, saved.model_copy(update={"allowance": 8}))
+    assessment.record_delivery(
+        alternate, assessment.assessment_round(alternate, 2), 2, "E3"
+    )
+    final = assessment.assessment_round(alternate, 3)
+    assert (
+        not final.view.can_recall
+        and final.view.evidence[0].excerpt == "Example enables email"
+    )
+    with pytest.raises(v2.LimitReached, match="final assessment"):
+        assessment.assessment_round(alternate, 4)
+
+
+@pytest.mark.asyncio
+async def test_standalone_zero_observations_preserves_limits_and_hides_notebook() -> (
+    None
+):
+    reader = single(mixed_tree())
+    context = reader.context
+    assert isinstance(context, ReadContext)
+    actions = iter(
+        (
+            Explore(edits=(), action=read(2)),
+            Explore(
+                edits=(QUESTION,),
+                action=v2.Reconsider(kind="reconsider", gaps="No deployment data"),
+            ),
+            FinalPass(
+                edits=(),
+                action=v2.Finish(
+                    kind="finish",
+                    evidence_ids=("E1",),
+                    limitations=("Unknown deployment",),
+                ),
+            ),
+        )
+    )
+    replies: dict[Stage, ScanValue] = {
+        "assess": DRAFT.model_copy(
+            update={"strengths": DRAFT.strengths[:1], "concerns": ()}
+        ),
+        "observe": ObservationDraft(decisions=(), exclusions=()),
+        "classify": ClassificationDraft(ratings={}),
+        "consolidate": ConsolidationDraft(
+            equivalents=(), group_goals=(), assignments={}, relationships=()
+        ),
+        "report": ReportDraft(
+            summary="No decisions. Deployment is unknown.", recommendations={}
+        ),
+    }
+
+    def inference(stage: Stage) -> Infer:
+        response = next(actions) if stage == "read" else replies[stage]
+        return scripted_inference(stage, model=scripted(response))
+
+    original, proposal = await proposals(
+        assessment.ENGINE, ReadingInput(context, REQUEST), inference
+    )
+    docs = reconcile(original, proposal)
+    assert not proposal.recommendations and len(docs) == 15
+    assert "Unknown deployment" in original.sections[1].limitations
+    assert all(QUESTION.text not in doc.model_dump_json() for doc in docs)
