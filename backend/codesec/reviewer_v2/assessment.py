@@ -1,16 +1,7 @@
 """One project assessment, with recall limited to the verified reading archive."""
 
 from codesec.assessment import ASSESS_TASK
-from codesec.conversation_v2 import (
-    ROUTE,
-    SAMPLED_ROUTE,
-    Delivery,
-    Finish,
-    LimitReached,
-    Session,
-)
 from codesec.domain import ScanValue
-from codesec.reader_v2 import Reader, View, Window, choose
 from codesec.review import (
     Assessment,
     AssessmentDraft,
@@ -20,6 +11,15 @@ from codesec.review import (
     assemble_assessment,
 )
 from codesec.review_contract import AssessmentRound, Infer, Recall, ReviewEngine, step
+from codesec.reviewer_v2.conversation import (
+    ROUTE,
+    SAMPLED_ROUTE,
+    Delivery,
+    Finish,
+    LimitReached,
+    Session,
+)
+from codesec.reviewer_v2.reader import Reader, View, Window, choose
 from codesec.stages import FIXED_ENGINE
 
 

@@ -6,15 +6,15 @@ import httpx2
 import pytest
 
 from codesec import catalog, project_catalog
-from codesec.conversation_v2 import ROUTE, SAMPLED_ROUTE
 from codesec.domain import OPENAI_SOL, ScanRef
 from codesec.hosted import read_approved
 from codesec.inventory import inventory
 from codesec.project_catalog import Project, ProjectRepository
 from codesec.project_plan import ProjectChanged, prepare
 from codesec.project_review import read_project
-from codesec.reading import AGENT_ENGINE
 from codesec.review_contract import EngineRoute
+from codesec.reviewer_v1.reading import AGENT_ENGINE
+from codesec.reviewer_v2.conversation import ROUTE, SAMPLED_ROUTE
 from codesec.snapshot import RepositoryUnavailable, SnapshotLimit
 from codesec.stages import FIXED_ENGINE
 from codesec.storage import _VERSION

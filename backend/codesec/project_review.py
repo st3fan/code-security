@@ -1,29 +1,15 @@
 """One host-verified evidence set for a frozen project, independent of publication."""
 
-from dataclasses import dataclass, replace
-from typing import Literal
+from dataclasses import dataclass
 
 import httpx2
-from pydantic import Field
 
 from codesec.citations import ReadContext, resolve_reads
-from codesec.conversation_v2 import ROUTE
-from codesec.conversation_v2 import Session as V2Session
-from codesec.domain import ProjectRequest, ScanRef, ScanValue
+from codesec.domain import ScanRef
 from codesec.inventory import Inventory
 from codesec.project_plan import ProjectPlan, load_inventory, load_plan
 from codesec.projects import ProjectJob, whole_excerpts
 from codesec.reader import Limits, ReadLog, SourceReader
-from codesec.reading import (
-    MAX_TURNS,
-    Finish,
-    Move,
-    ProjectMove,
-    ProjectTurn,
-    RepositoryView,
-    Session,
-    View,
-)
 from codesec.review import (
     Citation,
     Evidence,
@@ -31,20 +17,11 @@ from codesec.review import (
     ReviewInput,
     project_scope,
 )
+from codesec.reviewer_v1.project import ProjectSession, answer
+from codesec.reviewer_v2.conversation import ROUTE
+from codesec.reviewer_v2.conversation import Session as V2Session
 from codesec.snapshot import MAX_BYTES
 from codesec.storage import Database
-
-
-class ProjectSession(ScanValue):
-    version: Literal[2]
-    scan: ScanRef
-    request: ProjectRequest
-    history: tuple[ProjectTurn, ...] = Field(default=(), max_length=MAX_TURNS)
-    span_ids: tuple[str, ...] = ()
-
-    @property
-    def finished(self) -> bool:
-        return bool(self.history and isinstance(self.history[-1].move.action, Finish))
 
 
 @dataclass
@@ -117,55 +94,6 @@ class ProjectContext:
             prompt_revision="498377af4798a6e926aa5fb108fd5bed5c2db2e1",
         )
 
-    def view(self) -> View:
-        if not isinstance(self.session, ProjectSession):
-            raise TypeError("Expected a V1 project session")
-        return View(
-            turns_left=MAX_TURNS - len(self.session.history),
-            history=self.session.history,
-            evidence=self.evidence()[0],
-            repositories=tuple(
-                RepositoryView(pin=r.pin, mode=r.source.mode)
-                for r in self.plan.repositories
-                if r.pin and not r.problem
-            ),
-        )
-
-    async def answer(self, move: ProjectMove) -> ProjectSession:
-        if not isinstance(self.session, ProjectSession):
-            raise TypeError("Expected a V1 project session")
-        if self.session.finished:
-            raise ValueError("Project reading is complete")
-        key = move.repository_id
-        ids = self.session.span_ids
-        if isinstance(move.action, Finish):
-            if key is not None or not any(
-                c.mode == "scan" and c.supplied for c in self.evidence()[1]
-            ):
-                raise ValueError("Finish requires primary evidence and no repository")
-            result = "finished"
-        else:
-            if key is None or key not in self.reads:
-                raise ValueError("Repository outside the readable project scope")
-            context = self.reads[key]
-            before = len(context.log.spans)
-            local = await Session(log=context.log).answer(
-                context,
-                Move(register=move.notes, action=move.action),
-                offset=len(ids) - before,
-            )
-            result = local.history[-1].result
-            self.reads[key] = replace(context, log=local.log)
-            ids += tuple(span.id for span in local.log.spans[before:])
-        self.session = ProjectSession(
-            version=2,
-            scan=self.ref,
-            request=self.session.request,
-            span_ids=ids,
-            history=(*self.session.history, ProjectTurn(move=move, result=result)),
-        )
-        return self.session
-
 
 async def read_project(
     db: Database,
@@ -220,7 +148,7 @@ async def read_project(
         # Recreate only host reads, never inference. A changed pin, action result
         # or evidence order must fail before the next provider reservation.
         for turn in saved.history:
-            await context.answer(turn.move)
+            await answer(context, turn.move)
         if context.session != saved:
             raise ValueError(
                 "Project reading checkpoint does not match the pinned reads"

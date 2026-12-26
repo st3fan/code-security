@@ -11,7 +11,22 @@ from typing import Self
 from pydantic import Field
 
 from codesec.citations import ReadContext, verify_citations
-from codesec.conversation_v2 import (
+from codesec.domain import Request, ScanRequest, ScanValue
+from codesec.project_review import ProjectContext
+from codesec.reader import (
+    Limits,
+    LineRanges,
+    Location,
+    Matches,
+    SourceReader,
+    lines,
+    source_files,
+    span_for,
+    supplied_ranges,
+)
+from codesec.review import Citation, OutputRule, RejectedOutput, ReviewInput, Role
+from codesec.review_contract import Infer
+from codesec.reviewer_v2.conversation import (
     ROUTE,
     SAMPLED_ROUTE,
     Batch,
@@ -32,21 +47,6 @@ from codesec.conversation_v2 import (
     Session,
     Turn,
 )
-from codesec.domain import Request, ScanRequest, ScanValue
-from codesec.project_review import ProjectContext
-from codesec.reader import (
-    Limits,
-    LineRanges,
-    Location,
-    Matches,
-    SourceReader,
-    lines,
-    source_files,
-    span_for,
-    supplied_ranges,
-)
-from codesec.review import Citation, OutputRule, RejectedOutput, ReviewInput, Role
-from codesec.review_contract import Infer
 from codesec.snapshot import MAX_BYTES, Pin
 
 # Legacy full-1 approvals embed the source and reserve 4 MiB for other fields.

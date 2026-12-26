@@ -39,8 +39,8 @@ from codesec.domain import (
     supported_model,
 )
 from codesec.projects import ProviderFailure, ReviewBudget, Usage
-from codesec.reading import Move, ReadingIssue, reading_issue
 from codesec.review import OutputRule, RejectedOutput
+from codesec.reviewer_v1.reading import Move, ReadingIssue, reading_issue
 
 if TYPE_CHECKING:
     from codesec.homelab import HomelabStream

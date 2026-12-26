@@ -1,6 +1,5 @@
 import pytest
 
-from codesec.conversation_v2 import ROUTE, SAMPLED_ROUTE
 from codesec.domain import OPENAI_SOL
 from codesec.file_rules import FileRules
 from codesec.projects import (
@@ -12,7 +11,8 @@ from codesec.projects import (
     reading_policy,
     whole_repository_plan,
 )
-from codesec.reading import AGENT_ENGINE
+from codesec.reviewer_v1.reading import AGENT_ENGINE
+from codesec.reviewer_v2.conversation import ROUTE, SAMPLED_ROUTE
 from codesec.snapshot import File, Snapshot
 from codesec.stages import FIXED_ENGINE
 from examples.hosted import hosted_queue

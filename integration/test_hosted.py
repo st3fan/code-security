@@ -19,8 +19,7 @@ from temporalio import activity
 from temporalio.client import Client, WorkflowFailureError
 from temporalio.worker import Replayer
 
-from codesec import assessment_v2, catalog, cwe_catalog, project_catalog
-from codesec import conversation_v2 as v2
+from codesec import catalog, cwe_catalog, project_catalog
 from codesec.api import Review, app, database
 from codesec.discovery import manual_queue
 from codesec.domain import (
@@ -40,7 +39,7 @@ from codesec.hosted import HostedSteps
 from codesec.hosted_workflow import HostedScan, MapCwe
 from codesec.manual import ManualEngine, approved, enqueue, permission
 from codesec.project_plan import ProjectChanged, load_inventory, load_plan, prepare
-from codesec.project_review import ProjectSession, read_project
+from codesec.project_review import read_project
 from codesec.projects import (
     CATALOG,
     HOSTED,
@@ -57,10 +56,13 @@ from codesec.projects import (
     whole_repository_plan,
 )
 from codesec.publication import load_report
-from codesec.reading import AGENT_ENGINE, MAX_TURNS, ReadingIssue, Session
 from codesec.report import Backlog, Groups, Index, Progress, Register, Summary
 from codesec.review import Observations, OutputRule, ReviewInput
 from codesec.review_contract import ReviewEngine
+from codesec.reviewer_v1.project import ProjectSession
+from codesec.reviewer_v1.reading import AGENT_ENGINE, MAX_TURNS, ReadingIssue, Session
+from codesec.reviewer_v2 import assessment as assessment_v2
+from codesec.reviewer_v2 import conversation as v2
 from codesec.scripted import ACTION, CHECK, DRAFT, MODELS, RATING
 from codesec.snapshot import Pin, Snapshot
 from codesec.sol import SolCall

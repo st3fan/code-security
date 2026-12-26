@@ -15,9 +15,15 @@ from codesec.domain import DEEPSEEK_FLASH, TRUSTED_TARGETS, ScanValue
 from codesec.pricing import deepseek_usage
 from codesec.projects import ProviderFailure
 from codesec.provider import ProviderCall, stage_schema
-from codesec.reader_v2 import Changes, Explore, Extendable, FinalPass, RequiredRead
-from codesec.reading import Move, ProjectMove, ReadingIssue
 from codesec.review import ObservationDraft, check_json_keys
+from codesec.reviewer_v1.reading import Move, ProjectMove, ReadingIssue
+from codesec.reviewer_v2.reader import (
+    Changes,
+    Explore,
+    Extendable,
+    FinalPass,
+    RequiredRead,
+)
 
 _ONE_ACTION = (
     "Make exactly one output tool call per turn. Choose one action even when several "

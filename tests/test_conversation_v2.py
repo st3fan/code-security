@@ -4,8 +4,6 @@ import pytest
 from bson import ObjectId
 from pydantic import ValidationError
 
-from codesec import assessment_v2 as assessment
-from codesec import conversation_v2 as v2
 from codesec.citations import ReadContext
 from codesec.domain import (
     OPENAI_SOL,
@@ -22,10 +20,8 @@ from codesec.inference import outbound
 from codesec.inventory import inventory
 from codesec.project_catalog import ProjectRepository
 from codesec.project_plan import ProjectPlan, RepositoryPlan
-from codesec.project_review import ProjectContext, ProjectSession
+from codesec.project_review import ProjectContext
 from codesec.reader import ReadLog, Scope
-from codesec.reader_v2 import BeginPass, Changes, Curate, Reader
-from codesec.reading import AGENT_ENGINE, Session
 from codesec.report import Register, reconcile
 from codesec.review import (
     Assessment,
@@ -38,6 +34,11 @@ from codesec.review import (
     project_scope,
 )
 from codesec.review_contract import Infer, Stage
+from codesec.reviewer_v1.project import ProjectSession
+from codesec.reviewer_v1.reading import AGENT_ENGINE, Session
+from codesec.reviewer_v2 import assessment
+from codesec.reviewer_v2 import conversation as v2
+from codesec.reviewer_v2.reader import BeginPass, Changes, Curate, Reader
 from codesec.scripted import DRAFT, scripted
 from codesec.snapshot import Snapshot
 from codesec.stages import FIXED_ENGINE, scripted_inference

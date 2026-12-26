@@ -10,10 +10,10 @@ from temporalio.common import RetryPolicy
 from temporalio.exceptions import ActivityError, ApplicationError, ChildWorkflowError
 
 with workflow.unsafe.imports_passed_through():
-    from codesec.conversation_v2 import ROUTE
     from codesec.domain import ScanRef
     from codesec.hosted import HostedSteps
     from codesec.projects import Job, ProjectJob, Stage
+    from codesec.reviewer_v2.conversation import ROUTE
 
 
 class HostedActivities:
