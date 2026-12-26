@@ -208,7 +208,7 @@ Compose sets the same project list on the API and worker and passes provider key
 New UI runs ignore `LLM_PROVIDER`, `LLM_MODEL_*` and `LLM_BASE_URL_*`.
 
 1. Open [Code Security](http://127.0.0.1:8080/) and select an enabled project.
-2. Select **New run** in the project row or beside **Run history**. Check the [review model](#choose-a-default-review-model) and choose one engine for this scan. **Fixed V4** starts selected and uses the same evidence in all five stages. **Conversational V1** chooses what to read. **Conversational V2** sends every line of every eligible, nonblank primary file in batches. It has no engine call ceiling, so a [full reading pass](#how-the-optional-reading-phase-works) can take longer and cost more on paid models. Changing the model keeps your engine choice.
+2. Select **New run** in the project row or beside **Run history**. Each new run starts with **Conversational V2**. It sends every line of every eligible, nonblank primary text file in batches. V2 has no engine call ceiling, so a [full reading pass](#how-the-optional-reading-phase-works) can take longer and cost more on paid models. To switch for this scan, choose **Conversational V1** to let the model decide what to read or **Fixed V4** to use the same evidence in all five stages. Changing the [review model](#choose-a-default-review-model) keeps your engine choice.
 3. Check the project revision, repository roles, branches, filters, destination, exact model ID and cost warning. **Queue run** selects the latest commit on each named or default branch. The server verifies each repository identity and applies the snapshot limits separately. Unavailable repositories appear as gaps. It never substitutes an older commit and refuses to queue without readable primary source.
 4. Follow **Progress**. The API saves the queued scan, exact plan and request receipt together in MongoDB. **Retry** reuses the same request after a lost response. A second tab with the same project revision, provider revision, model, engine and sharing choice opens the outstanding run. A different choice cannot replace it or start a second run. Reload if settings changed before confirmation. Later edits do not change accepted runs.
 
@@ -331,7 +331,7 @@ All three publish 15 records, retain the deployment gap and recommend checking t
 
 ### How the optional reading phase works
 
-In trusted host code, pass `engine=AGENT_ENGINE.route` for [V1](../backend/codesec/reading.py) or `engine=assessment_v2.ENGINE.route` for [V2](../backend/codesec/assessment_v2.py) to `whole_repository_plan` before approval. Both require approval of the filtered inventory, including eligible filenames. The [standalone host](../backend/codesec/standalone.py) takes a fresh `ReadingInput` for either reader.
+`whole_repository_plan` defaults to [Conversational V2](../backend/codesec/assessment_v2.py). Pass `engine=AGENT_ENGINE.route` for [V1](../backend/codesec/reading.py) or `engine=FIXED_ENGINE.route` to skip the reading phase. Both conversational engines require approval of the filtered inventory, including eligible filenames. The [standalone host](../backend/codesec/standalone.py) takes a fresh `ReadingInput` for either reader.
 
 The model can list eligible files, search for a literal or request lines from the pinned snapshot. Only verified excerpts count as evidence. Listings and search hits do not. Unread and partially read files stay visible as gaps. The model has no shell, filesystem, network or project execution tools.
 
@@ -601,7 +601,9 @@ uv run --locked pytest integration/test_hosted.py -k 'conversational_grouping or
 
 These tests use every supported static model in the default catalog and one simulated Homelab model. They check single-repository and repository-qualified turns, evidence from two repositories, restart, grouping and publication. A first-pass reply and a reply that needs correction must produce the same groups with different request counts. Refusals, missing usage and timeouts must stop without resending the request. This checks how the worker handles replies, not how often a live model will produce a valid one.
 
-`whole_repository_plan` freezes the selected engine's ID, build, contract revision and ordered steps independently of the model. It defaults to `FIXED_ENGINE.route`. The manual API accepts `fixed-v4` (default), `conversation-v4` (V1) or `conversation-v4-v2` (V2) as the `engine` ID. The server supplies the full route and the V2 reading policy. Workers check both against installed code before inference. No engine field on a saved plan means the original five-stage V4 sequence, even if the default later changes. The two-step fixture is installed only by the tests.
+New manual API requests that omit `engine` use **Conversational V2** (`conversation-v4-v2`). Send `conversation-v4` for V1 or `fixed-v4` for Fixed V4. A retry with the same `Idempotency-Key` uses the default that applied when the server accepted the request. A saved plan without an engine still means the original five-stage Fixed V4 sequence.
+
+`whole_repository_plan` freezes the selected engine's ID, build, contract revision and ordered steps independently of the model. The server supplies the full route and the V2 reading policy. Workers check both against installed code before inference. The two-step fixture is installed only by the tests.
 
 Upgrade workers and readers before submitting pinned plans. Keep the original builds installed until queued jobs, retries and in-flight work have drained. To roll back, stop new submissions first, finish pinned jobs with compatible workers and retain a reader that understands their plans. Never rewrite a saved job to select a different build. The worker saves usage and the checkpoint together. Redelivery reuses saved proposals; an unanswered request still consumes its reservation.
 
@@ -645,12 +647,14 @@ from codesec.inventory import inventory
 from codesec.projects import OMLX_GATEWAY, whole_repository_plan
 from codesec.snapshot import snapshot
 
-tree = asyncio.run(snapshot(OMLX_GATEWAY.repository.name, OMLX_GATEWAY))
+tree = asyncio.run(snapshot(OMLX_GATEWAY.repository.name, OMLX_GATEWAY, complete=True))
 plan = whole_repository_plan(tree, budget="development")
 print(inventory(tree).model_dump_json(indent=2))
 print(plan.model_dump_json(indent=2))
 PY
 ```
+
+The default V2 plan requires a complete snapshot. For Fixed V4 or V1, omit `complete=True` and pass the [explicit engine route](#how-the-optional-reading-phase-works) to `whole_repository_plan`.
 
 To narrow the selection, pass `rules=FileRules(include=("src/**",), exclude=("src/generated/**",))` to `snapshot` using [FileRules](../backend/codesec/file_rules.py). The plan saves the rules, the filtered count and one complete range per nonblank eligible file, sorted by path. Its digest covers the rules, selection policy, blob IDs, exclusions and gaps. Changing rules requires a new approval even when the selected paths stay the same.
 
@@ -660,7 +664,7 @@ Whole-repository reads use the approved file and line counts instead of the inte
 
 **Development reviews have no application spending ceiling, shared request quota or overall deadline.** Each stage can request up to three corrections independently. New V2 runs apply this allowance per reading and assessment turn. The engine's context and storage bounds and the provider's context, output and rate limits still apply. A refusal or incomplete response stops the review. Source reads, HTTP calls and Temporal Activities still have timeouts.
 
-For a capped review, import `Budget` from `codesec.projects` and pass `budget=Budget(requests=6, input_tokens=262144, output_tokens=8192, seconds=600)` instead. This allows six requests in ten minutes. The adapter conservatively counts each serialized request byte as one input token plus 1,024 for framing, including the schema and prior stage context. The token limits apply to each request.
+For a capped review, import `Budget` from `codesec.projects` and pass `budget=Budget(requests=10, input_tokens=262144, output_tokens=8192, seconds=600)` instead. This allows ten requests in ten minutes. V2 needs at least eight: one reading batch, reconsideration, finish and five V4 calls. Each extra batch, recall or correction consumes another request. If the budget cannot cover the full pass, V2 stops without switching engines or publishing a sample. The adapter conservatively counts each serialized request byte as one input token plus 1,024 for framing, including the schema and prior stage context. The token limits apply to each request.
 
 To add a dollar ceiling to a `Budget`, supply `max_microusd` (100,000 means $0.10) and set `nanodollars_per_token` at or above the higher input or output rate (1,000 means $1 per million tokens). The app rejects plans whose worst-case estimate exceeds that ceiling. Provider billing depends on actual prices and usage.
 

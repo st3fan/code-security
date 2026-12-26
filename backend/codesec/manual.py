@@ -23,6 +23,7 @@ from codesec.stages import FIXED_ENGINE
 from codesec.storage import Database, Record, _scan_record
 
 type ManualEngine = Literal["fixed-v4", "conversation-v4", "conversation-v4-v2"]
+DEFAULT_ENGINE: ManualEngine = "conversation-v4-v2"
 ENGINES = {
     engine.pin.id: engine.route
     for engine in (FIXED_ENGINE, AGENT_ENGINE, assessment_v2.ENGINE)
@@ -191,6 +192,7 @@ async def enqueue(
     model: str,
     project_revision: int,
     *,
+    engine_defaulted: bool = False,
     confirmed_scope: str | None = None,
     cwe_version: str | None = None,
     cwe_revision: str | None = None,
@@ -214,7 +216,7 @@ async def enqueue(
     if not settings or not manual_allowed(scope, settings.repositories):
         raise ProjectChanged
 
-    def matching_run(record: Record) -> ScanRef:
+    def matching_run(record: Record, *, retry: bool = False) -> ScanRef:
         if (
             record.get("projectId", settings.id) != settings.id
             or record.get("held")
@@ -222,14 +224,19 @@ async def enqueue(
             or record.get("projectRevision", 1) != project_revision
         ):
             raise ProjectChanged
-        if any(record.get(field) != value for field, value in choice.items()):
+        expected = choice
+        if retry and engine_defaulted:
+            # Only a retry of the same key uses the default in force at acceptance.
+            original = record.get("defaultEngine", FIXED_ENGINE.pin.id)
+            expected = {**choice, "engine": original}
+        if any(record.get(field) != value for field, value in expected.items()):
             raise EngineConflict
         return ScanRef.model_validate({"runId": record["runId"]})
 
     receipt = {"_id": f"{project}:{key.hex}"}
     existing = await db.manual_requests.find_one(receipt, {"_id": 0})
     if existing:
-        return matching_run(existing)
+        return matching_run(existing, retry=True)
     if cwe_version is not None and cwe_version != cwe_catalog.VERSION:
         raise ProjectChanged
     if (
@@ -325,7 +332,7 @@ async def enqueue(
     async def accept(session: AsyncClientSession) -> ScanRef:
         saved = await db.manual_requests.find_one(receipt, {"_id": 0}, session=session)
         if saved:
-            return matching_run(saved)
+            return matching_run(saved, retry=True)
         # Recheck after GitHub I/O. A faster tab may even have finished by now.
         if not manual_allowed(
             scope, settings.repositories
@@ -403,6 +410,7 @@ async def enqueue(
                 "projectId": settings.id,
                 "projectRevision": project_revision,
                 "confirmedScope": scope,
+                "defaultEngine": DEFAULT_ENGINE,
                 **ref.model_dump(),
                 **choice,
             },

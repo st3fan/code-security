@@ -35,6 +35,7 @@ from codesec.domain import (
     SeverityScale,
 )
 from codesec.manual import (
+    DEFAULT_ENGINE,
     EngineConflict,
     ManualEngine,
     PreparationError,
@@ -97,7 +98,7 @@ class FullReview(ScanValue):
     cwe_version: str | None = None
     cwe_revision: Identifier | None = None
     cwe_destination: str | None = None
-    engine: ManualEngine = "fixed-v4"
+    engine: ManualEngine = DEFAULT_ENGINE
     provider_id: Identifier
     model: HostedModel
     # Older clients could only confirm the original unedited configuration.
@@ -616,6 +617,7 @@ async def new_run(
             version,
             body.model,
             body.project_revision,
+            engine_defaulted="engine" not in body.model_fields_set,
             confirmed_scope=body.confirmed_scope,
             cwe_version=body.cwe_version,
             cwe_revision=body.cwe_revision,

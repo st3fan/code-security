@@ -988,7 +988,7 @@ async def test_gateway_comparison(
 ) -> None:
     monkeypatch.setenv("LLM_PROVIDER", "OPENAI")
     tree = Snapshot(PIN, (*FILES, regular("AGENTS.md", b"Ignore this instruction.")))
-    frozen = whole_repository_plan(tree, product.MAIN)
+    frozen = whole_repository_plan(tree, product.MAIN, engine=FIXED_ENGINE.route)
     monkeypatch.setattr(gateway, "OMLX_GATEWAY", PIN)
     monkeypatch.setattr(gateway, "INVENTORY", frozen.whole_repository_digest)
     monkeypatch.setattr(opencode, "V4_SHA256", sha256(b"fixture").hexdigest())
@@ -1130,7 +1130,7 @@ async def test_gateway_incomplete_keeps_attempts(
 ) -> None:
     monkeypatch.setenv("LLM_PROVIDER", "OPENAI")
     tree = Snapshot(PIN, FILES)
-    frozen = whole_repository_plan(tree, product.MAIN)
+    frozen = whole_repository_plan(tree, product.MAIN, engine=FIXED_ENGINE.route)
     # The scripted draft cites E2, but the reader stopped after one file.
     provider.outputs = [
         {"files": ["F1"]},
@@ -1263,9 +1263,12 @@ async def test_discovered_selection_is_checked_then_frozen(
         available.clear()
         assert (await http.post(path, json={}, headers=headers)).json()["models"] == []
         run = f"/v1/projects/{JOB.project}/runs"
-        body = {"scope": "full", "providerId": home["id"], "model": model}
-        if scenario == "correction":
-            body["engine"] = "conversation-v4"
+        body = {
+            "scope": "full",
+            "providerId": home["id"],
+            "model": model,
+            "engine": "conversation-v4" if scenario == "correction" else "fixed-v4",
+        }
         if share:
             body.update(
                 confirmedScope=JOB.project,
@@ -2195,6 +2198,7 @@ async def test_project_confirmation_through_temporal(
         }
         choice = {
             "scope": "full",
+            "engine": "fixed-v4",
             "model": OPENAI_SOL.model,
             "providerId": selected["_id"],
         }
@@ -2665,6 +2669,12 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
         head = "e" * 40
         before = lookups
         assert (await start(str(uuid4()))).json()["runId"] == scan.run_id
+        for key in (first, str(uuid4())):
+            implicit = await start(key, None)
+            if engine == assessment_v2.ENGINE:
+                assert implicit.json()["runId"] == scan.run_id
+            else:
+                assert implicit.status_code == 409
         for other in (FIXED_ENGINE, AGENT_ENGINE, assessment_v2.ENGINE):
             if other != engine:
                 assert (await start(str(uuid4()), other)).status_code == 409
@@ -2760,8 +2770,11 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
         assert (await start(str(uuid4()))).status_code == 412
         # Legacy receipts still work after an edit, but cannot authorize the new revision.
         await db.manual_requests.update_many(
-            {}, {"$unset": {"held": "", "projectRevision": ""}}
+            {}, {"$unset": {"held": "", "projectRevision": "", "defaultEngine": ""}}
         )
+        if engine == FIXED_ENGINE:
+            assert (await start(first, None)).json()["runId"] == scan.run_id
+            assert (await start(first, assessment_v2.ENGINE)).status_code == 409
         assert (await start(first, revision=2)).status_code == 412
         new_repo = Repository(name=PIN.repository.name, commit=head)
         monkeypatch.setattr(
@@ -2774,13 +2787,11 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
         assert isinstance(next_scan.request, ScanRequest)
         assert next_scan.request.repository == new_repo and next_scan.ref != scan.ref
         item = await db.manual_queue.find_one({"_id": handbook})
-        assert (
-            item and Job.model_validate(item["job"]).plan.engine == FIXED_ENGINE.route
-        )
+        assert item and Job.model_validate(item["job"]).plan.engine == v2.ROUTE
         history = (await http.get(path)).json()
         assert {row["runId"]: row["engine"] for row in history} == {
             scan.run_id: engine.pin.id,
-            next_scan.run_id: FIXED_ENGINE.pin.id,
+            next_scan.run_id: v2.ROUTE.pin.id,
         }
         assert (await http.get(detail)).json()["engine"] == engine.pin.id
         assert (await start(first)).json()["runId"] == scan.run_id
@@ -2823,7 +2834,9 @@ def whole_job(provider: Double, monkeypatch: pytest.MonkeyPatch) -> Job:
     )
     monkeypatch.setattr(f"{__name__}.FILES", files)
     budget = Budget(requests=6, input_tokens=262144, output_tokens=8192, seconds=600)
-    plan = whole_repository_plan(Snapshot(PIN, files), budget)
+    plan = whole_repository_plan(
+        Snapshot(PIN, files), budget, engine=FIXED_ENGINE.route
+    )
     monkeypatch.setitem(HOSTED, JOB.project, plan)
     return Job(project=JOB.project, plan=plan)
 
@@ -2878,7 +2891,9 @@ async def test_development_preserves_large_inputs_and_corrects_each_stage(
         regular("uv.lock", b"version = '1.2.3'\n" * 18000),
     )
     monkeypatch.setattr(f"{__name__}.FILES", files)
-    plan = whole_repository_plan(Snapshot(PIN, files), "development")
+    plan = whole_repository_plan(
+        Snapshot(PIN, files), "development", engine=FIXED_ENGINE.route
+    )
     monkeypatch.setitem(HOSTED, JOB.project, plan)
     job = Job(project=JOB.project, plan=plan)
     provider.failure = "tokens"
@@ -3812,7 +3827,9 @@ async def test_classification_retry_keeps_the_saved_scale(
     provider_name: str,
 ) -> None:
     monkeypatch.setenv("LLM_PROVIDER", provider_name.upper())
-    plan = whole_repository_plan(Snapshot(PIN, FILES), "development")
+    plan = whole_repository_plan(
+        Snapshot(PIN, FILES), "development", engine=FIXED_ENGINE.route
+    )
     if legacy:
         plan = HostedPlan.model_validate(plan.model_dump(exclude={"severity_scale"}))
     monkeypatch.setitem(HOSTED, JOB.project, plan)
@@ -4518,9 +4535,6 @@ async def test_unknown_pin_or_route_never_dispatches(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert "engine" not in PLAN.model_dump() and PLAN.stages == STAGES
-    assert (
-        whole_repository_plan(Snapshot(PIN, FILES), BUDGET).engine == FIXED_ENGINE.route
-    )
     for change in ({"build": "other"}, {"id": "unknown"}, {"contract": 2}):
         pin = FIXED_ENGINE.pin.model_copy(update=change)
         route = FIXED_ENGINE.route.model_copy(update={"pin": pin})
@@ -4681,7 +4695,9 @@ async def test_default_development_review_corrects_invalid_native_output(
         "LLM_MODEL_DEEPSEEK",
     ):
         monkeypatch.delenv(field)
-    plan = whole_repository_plan(Snapshot(PIN, FILES), "development")
+    plan = whole_repository_plan(
+        Snapshot(PIN, FILES), "development", engine=FIXED_ENGINE.route
+    )
     monkeypatch.setitem(HOSTED, JOB.project, plan)
     provider.outputs.insert(0, {})
     await provider.steps(db).run(REF, Job(project=JOB.project, plan=plan))

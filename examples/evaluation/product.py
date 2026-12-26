@@ -117,7 +117,12 @@ class Review:
     ) -> None:
         if (
             plan.selection != OPENAI_SOL
-            or whole_repository_plan(tree, MAIN, severity_scale=plan.severity_scale)
+            or whole_repository_plan(
+                tree,
+                MAIN,
+                engine=FIXED_ENGINE.route,
+                severity_scale=plan.severity_scale,
+            )
             != plan
         ):
             raise ValueError("Snapshot or model differs from approval")

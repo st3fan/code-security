@@ -74,7 +74,7 @@ def test_development_requires_an_explicit_choice() -> None:
 
 
 def test_whole_repository_is_sorted_and_preserves_git_line_boundaries() -> None:
-    budget = Budget(requests=6, input_tokens=262144, output_tokens=8192, seconds=600)
+    budget = Budget(requests=8, input_tokens=262144, output_tokens=8192, seconds=600)
     files = (
         regular("tests/checks.txt", "å\r\n\nβ\u2028γ".encode()),
         regular("empty", b""),
@@ -82,6 +82,7 @@ def test_whole_repository_is_sorted_and_preserves_git_line_boundaries() -> None:
         regular("Cargo.lock", b"first\nlast\n"),
     )
     plan = whole_repository_plan(Snapshot(HELLO_WEB, files), budget)
+    assert plan.engine == ROUTE and plan.policy and plan.policy.ceiling == 3
     assert plan == whole_repository_plan(Snapshot(HELLO_WEB, files[::-1]), budget)
     assert plan.excerpts == (
         Excerpt(path="Cargo.lock", start=1, end=2),
@@ -117,7 +118,9 @@ def test_approval_freezes_rules_even_when_selected_paths_match() -> None:
 def test_more_than_32_files_requires_a_whole_repository_plan() -> None:
     files = tuple(regular(f"{i}.txt", b"content") for i in range(33))
     budget = Budget(requests=5, input_tokens=32000, output_tokens=4096, seconds=90)
-    plan = whole_repository_plan(Snapshot(HELLO_WEB, files), budget)
+    plan = whole_repository_plan(
+        Snapshot(HELLO_WEB, files), budget, engine=FIXED_ENGINE.route
+    )
     assert len(plan.excerpts) == 33
     manual = plan.model_dump(exclude={"whole_repository_digest"})
     with pytest.raises(ValueError, match="manual excerpts"):
@@ -132,10 +135,9 @@ def test_only_complete_v2_can_approve_resumed_ranges() -> None:
     first = Snapshot(HELLO_WEB, (*files[:-1], pending))
     resumed = Snapshot(HELLO_WEB, files, resumed=True)
     with pytest.raises(ValueError, match="deferred"):
-        whole_repository_plan(first, "development", engine=ROUTE, selection=OPENAI_SOL)
-    full = whole_repository_plan(
-        resumed, "development", engine=ROUTE, selection=OPENAI_SOL
-    )
+        whole_repository_plan(first, "development", selection=OPENAI_SOL)
+    full = whole_repository_plan(resumed, "development", selection=OPENAI_SOL)
+    assert full.engine == ROUTE and full.policy and full.policy.full
     assert len(full.excerpts) == 129
     assert full.excerpts[-1] == Excerpt(path="128.txt", start=1, end=2)
     assert HostedPlan.model_validate_json(full.model_dump_json()) == full

@@ -40,7 +40,6 @@ from codesec.reading import MAX_TURNS, ReadingIssue
 from codesec.review import OutputRule
 from codesec.review_contract import EngineRoute, Stage
 from codesec.snapshot import MAX_READS, MAX_TREE_ENTRIES, Pin, Snapshot
-from codesec.stages import FIXED_ENGINE
 from codesec.storage import Database, _payload
 
 HELLO_WEB = Pin(
@@ -283,7 +282,7 @@ def whole_repository_plan(
     source: Snapshot,
     budget: ReviewBudget,
     *,
-    engine: EngineRoute | None = FIXED_ENGINE.route,
+    engine: EngineRoute | None = ROUTE,
     selection: ModelSelection | None = None,
     target: ProviderTarget | None = None,
     severity_scale: SeverityScale = CURRENT_SEVERITY_SCALE,
