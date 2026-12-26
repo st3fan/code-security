@@ -63,6 +63,20 @@ def _responses_calls(body: dict[str, object]) -> _Calls | str:
             case {"type": "reasoning"}:
                 continue
             case {
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": list(parts),
+            } if parts:
+                for part in parts:
+                    match part:
+                        case {"type": "output_text", "text": str()}:
+                            continue
+                        case {"type": "refusal"}:
+                            return "Provider refused the tool request"
+                        case _:
+                            return "Provider returned malformed assistant content"
+            case {
                 "type": "function_call",
                 "status": "completed",
                 "call_id": str(call_id),
@@ -103,8 +117,8 @@ def _chat_calls(body: dict[str, object]) -> _Calls | str:
         return f"Provider returned 0 tool calls (finish_reason={finish})"
     if finish != "tool_calls":
         return f"Expected finish_reason=tool_calls, received finish_reason={finish}"
-    if message.get("content") not in (None, ""):
-        return "Provider returned assistant text alongside a tool call"
+    if not isinstance(message.get("content"), str | None):
+        return "Provider returned malformed assistant content"
     parsed: _Calls = []
     for call in calls:
         match call:

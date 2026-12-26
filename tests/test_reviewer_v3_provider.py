@@ -162,8 +162,25 @@ async def test_agent_tools_correction_and_per_request_usage(
             body = reply(selection).json()
             second = reply(selection, 4, arguments='{"path":"other.md"}').json()
             if selection == OPENAI_SOL:
+                body["output"].insert(
+                    1,
+                    {
+                        "type": "message",
+                        "id": "msg_1",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": "Comparing files.",
+                                "annotations": [],
+                            }
+                        ],
+                    },
+                )
                 body["output"].append(second["output"][-1])
             else:
+                body["choices"][0]["message"]["content"] = "Comparing files."
                 body["choices"][0]["message"]["tool_calls"].extend(
                     second["choices"][0]["message"]["tool_calls"]
                 )
@@ -336,7 +353,8 @@ async def test_later_failure_does_not_retry_leak_or_reuse_usage(
     "fault",
     [
         "incomplete",
-        "mixed",
+        "refusal",
+        "malformed_content",
         "duplicate",
         "id",
         "name",
@@ -363,8 +381,20 @@ async def test_invalid_tool_call_stops_before_execution(
         function = calls[-1]
         if fault == "incomplete":
             function["status"] = "in_progress"
-        if fault == "mixed":
-            calls.append({"type": "message", "content": [{"type": "refusal"}]})
+        if fault in ("refusal", "malformed_content"):
+            calls.append(
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [
+                        {"type": "output_text", "text": "additional answer"},
+                        {"type": "refusal", "refusal": "No"}
+                        if fault == "refusal"
+                        else {"type": "output_text", "text": 1},
+                    ],
+                }
+            )
         if fault == "id":
             function["call_id"] = " "
     else:
@@ -373,8 +403,11 @@ async def test_invalid_tool_call_stops_before_execution(
         function = calls[0]["function"]
         if fault == "incomplete":
             choice["finish_reason"] = "length"
-        if fault == "mixed":
+        if fault == "refusal":
             choice["message"]["content"] = "additional answer"
+            choice["message"]["refusal"] = "No"
+        if fault == "malformed_content":
+            choice["message"]["content"] = {"text": "additional answer"}
         if fault == "id":
             del calls[0]["id"]
     if fault == "duplicate":
@@ -414,7 +447,8 @@ async def test_invalid_tool_call_stops_before_execution(
     if selection != OPENAI_SOL:
         expected = {
             "incomplete": "finish_reason=length",
-            "mixed": "assistant text",
+            "refusal": "refused",
+            "malformed_content": "assistant content",
             "duplicate": "duplicate tool call ID",
             "handoff": "handoff",
             "oversize": "128 KiB",

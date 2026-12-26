@@ -1670,7 +1670,9 @@ async def test_v3_homelab_lists_both_repositories_then_reports_invalid_reply(
         assert body["parallel_tool_calls"] is True
         assert body["tool_choice"] == "required"
         if len(provider.requests) == 1:
-            data = provider.chat_api(local.model, "", stream=False).json()
+            data = provider.chat_api(
+                local.model, "Private narration", stream=False
+            ).json()
             choice = data["choices"][0]
             choice["finish_reason"] = "tool_calls"
             choice["message"]["tool_calls"] = [
@@ -1700,8 +1702,11 @@ async def test_v3_homelab_lists_both_repositories_then_reports_invalid_reply(
     assert all(json.loads(p["content"]) == ["policy.txt"] for p in results)
     assert all(a.usage and a.usage.completion_tokens == 123 for a in state.attempts)
     assert not state.completed
-    assert "Private reply" not in str(
-        await db.hosted_runs.find_one({"_id": ref.run_id})
+    saved = await db.hosted_runs.find_one({"_id": ref.run_id})
+    assert (
+        saved
+        and "Private narration" not in str(saved)
+        and "Private reply" not in str(saved)
     )
     assert await db.debug_captures.count_documents({}) == 0
 
