@@ -22,7 +22,7 @@ Judge success by whether the review helps people make well-supported decisions a
 
 ## Scope and non-goals
 
-Start with public GitHub projects, a minimal Review Engine and a local interface that is read-only by default. During development, an operator can opt into local project configuration and separately enable one-off reviews for selected projects. Changing a project must preserve its review history. The MVP excludes accounts, authentication and triage tools.
+Start with public GitHub projects, a minimal Review Engine and a local interface whose anonymous development user has all application permissions. One-off reviews still require separate operator approval for selected projects. Changing settings and correcting CWE mappings must preserve immutable review history and must never start a review. The MVP excludes accounts, authentication and finding-lifecycle management.
 
 Reviews assess existing controls without running project code or testing live systems. They do not certify security, accept risk or change the project on a maintainer’s behalf.
 

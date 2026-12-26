@@ -96,7 +96,7 @@ The browser omits the project prefix from generated run IDs. The API and JSON ex
 
 Use the **Global settings** gear in the top right to open **Projects** (`/configuration/projects`). Switch to **Providers** (`/configuration/providers`), **Models** (`/configuration/models`) or **OIDC** (`/configuration/oidc`) without selecting a project, even when all projects are archived. Existing `/configuration/cwe` links open the CWE section of **Models**. Select the Code Security logo to return to the filtered Projects list.
 
-The read-only **OIDC** tab shows a development mode banner instead of configuration values. This local version has no sign-in. Anyone who can reach it has all roles and can start reviews if the server allows them. Keep the service on loopback. Editing and manual reviews remain off by default.
+The read-only **OIDC** tab shows a development mode banner instead of configuration values. This local version has no sign-in. Anyone who can reach it has all application permissions, including editing Projects, Providers, Models and eligible observations' CWE mappings, and reading saved DEBUG data. Keep the service on trusted loopback only. Repository approvals, credential-destination checks and per-run cost/sharing confirmation still apply. OIDC configuration and secrets remain server-managed.
 
 The API and hosted worker seed an empty MongoDB `projects` collection from [projects.json](../backend/codesec/projects.json) without contacting GitHub. Restarting preserves edits and archived projects. The project selector shows display names. Links and the API’s `id` use permanent slugs such as `hello-web`. Archived projects remain accessible through existing links. Back up `projects` with the runs: the generated MongoDB IDs tie each review to its project, even when two projects share a repository.
 
@@ -120,29 +120,29 @@ Select an evidence ID in the executive summary or a source reference in a chapte
 
 The reader formats Markdown in report prose. It shows model-provided link labels and image descriptions as text, never loads embedded content and leaves paths literal. The [renderer](../frontend/content.js) uses only the lexer from [Marked 18.4.2](https://www.npmjs.com/package/marked/v/18.4.2). Its `lib/marked.esm.js` and [license](../frontend/vendor/marked-LICENSE.txt) ship in `frontend/vendor/` so reading reports needs no CDN or build step.
 
-The [API](../backend/codesec/api.py) and UI share one origin and read `codesec_example` in MongoDB. Set `CODESEC_DATABASE` to the database containing your reviews if needed. Keep the server on loopback: it has no authentication. The default reader is read-only and needs neither Temporal nor inference.
+The [API](../backend/codesec/api.py) and UI share one origin and read `codesec_example` in MongoDB. Set `CODESEC_DATABASE` to the database containing your reviews if needed. Keep the server on loopback: it has no authentication and its anonymous user can administer application settings. Reading reports and editing static settings need neither Temporal nor inference. Model discovery needs the worker, but sends no source and starts no review.
 
-For **DEBUG → Raw scan details**, start the reader with `CODESEC_DEBUG=1`. An amber bug badge shows when the reader allows debug access. Select a run and expand its metadata, saved documents, execution details or model calls. Open a prompt and raw response together to compare them. The reader fetches each body only when opened. **Export JSON** never includes these captures.
+The anonymous developer can always open **DEBUG → Raw scan details**. An amber bug badge identifies development access. Select a run and expand its metadata, saved documents, execution details or model calls. Open a prompt and raw response together to compare them. The reader fetches each body only when opened. **Export JSON** never includes these captures.
 
-To capture new calls, also set `CODESEC_DEBUG=1` on the hosted worker or direct runner before scanning. Compose passes this flag to both the reader and worker. Processes started directly still honor `CODESEC_DEVELOPMENT=1` when `CODESEC_DEBUG` is unset. Only the exact value `1` enables debug mode. A development request budget alone does not enable capture. Older runs cannot recover missing calls.
+To capture new calls, set `CODESEC_DEBUG=1` on the hosted worker or direct runner before scanning. Compose passes this flag to both the reader and worker, but it only controls capture, not reader permissions. Processes started directly still honor `CODESEC_DEVELOPMENT=1` when `CODESEC_DEBUG` is unset. Only the exact value `1` enables capture. A development request budget alone does not enable capture. Older runs cannot recover missing calls.
 
-Prompts can contain source code. Protect the local `debug_captures` collection like the review itself: it persists for the scan’s lifetime, with no independent expiry. Disabling the flag stops capture or access without erasing saved data. When manually removing a scan, remove its captures by `_id.runId` too. Each JSON body is limited to 12 MiB. Headers, HTTP error bodies and bodies containing detected credentials are excluded.
+Prompts can contain source code. Protect the local `debug_captures` collection like the review itself: it persists for the scan’s lifetime, with no independent expiry. Disabling the flag stops new capture without erasing saved data or restricting the anonymous developer's access. When manually removing a scan, remove its captures by `_id.runId` too. Each JSON body is limited to 12 MiB. Headers, HTTP error bodies and bodies containing detected credentials are excluded.
 
 ### Configure projects
 
-Open **Global settings → Projects** to see active and archived projects. Expand a project to see its repositories, branches, filters and run history. To enable editing, start the local reader with:
+Open **Global settings → Projects** to see and edit active and archived projects. Expand a project to see its repositories, branches, filters and run history. Start the local reader with:
 
 ```sh
-CODESEC_EDIT_PROJECTS=1 uv run --locked uvicorn codesec.api:app --host 127.0.0.1 --port 8080
+uv run --locked uvicorn codesec.api:app --host 127.0.0.1 --port 8080
 ```
 
 Choose **Add project** and check the suggested slug before saving. Renaming a project keeps its slug and history. **Archive** removes it from the picker without freeing the slug or breaking saved links. **Restore** puts it back.
 
 Add up to 32 public GitHub repositories as `owner/name`. Choose **Scan** for at least one and **Context** for background material. Leave the branch blank to follow the default. Each repository has its own case-sensitive file filters, one pattern per line. `*` stays within a path segment, `**` spans zero or more segments, and exclusions win. Empty includes select all eligible files.
 
-Saving checks repository and branch metadata with GitHub, without downloading source or starting a review. If another editor saved first, copy your draft before reloading. Only the enabled editor can retrieve the current Markdown threat model. When you queue a run, MongoDB keeps a private copy in `project_contexts`. Editing or clearing the project does not erase previous copies. Protect this collection and its backups. Saving the text does not authorize [sharing it with a provider](#use-a-private-threat-model).
+Saving checks repository and branch metadata with GitHub, without downloading source or starting a review. If another editor saved first, copy your draft before reloading. The anonymous developer can retrieve the current Markdown threat model through the project editor; project lists and ordinary review responses omit it. When you queue a run, MongoDB keeps a private copy in `project_contexts`. Editing or clearing the project does not erase previous copies. Protect this collection and its backups. Saving the text does not authorize [sharing it with a provider](#use-a-private-threat-model).
 
-Editing does not enable manual runs or model editing. Expand a project to check its sources. When runs are off, the row shows the exact entry to add to `CODESEC_MANUAL_PROJECTS` on the API and worker. A bare slug still approves only the corresponding original project with its original public repository, default branch and no filters. Other configurations use `slug@fingerprint`. The fingerprint binds the MongoDB project identity, repository names and IDs, branches, roles and filters. It is a configuration value, not a secret. Changing any of those inputs requires a new approval. Reordering repositories or renaming the project does not.
+Editing settings does not enable manual runs. Expand a project to check its sources. When runs are off, the row shows the exact entry to add to `CODESEC_MANUAL_PROJECTS` on the API and worker. A bare slug still approves only the corresponding original project with its original public repository, default branch and no filters. Other configurations use `slug@fingerprint`. The fingerprint binds the MongoDB project identity, repository names and IDs, branches, roles and filters. It is a configuration value, not a secret. Changing any of those inputs requires a new approval. Reordering repositories or renaming the project does not.
 
 For a repository-based policy, use comma-separated `owner/repository` entries or `owner/*` patterns instead. For example, `CODESEC_MANUAL_PROJECTS='st3fan/*,WebGoat/WebGoat,juice-shop/juice-shop'` approves projects only when **every Scan and Context repository** matches at least one entry. GitHub names match case-insensitively; `owner/*` matches that complete owner only. Other wildcard forms are ignored. Apply the same policy to the API and worker. Repository grants cover future projects, branches and file filters within those repositories, but every run still confirms the exact current project configuration and verifies public access and repository identity. They do not enable private-threat sharing or start a review. Use fingerprints instead when approval must bind a specific branch, filter set or repository identity.
 
@@ -150,7 +150,7 @@ For a repository-based policy, use comma-separated `owner/repository` entries or
 
 Open **Global settings → Providers**. At startup the API initializes the `providers` collection from [models.json](../backend/codesec/models.json) only if there are no provider records. It does not contact providers. Removing the last model from a provider leaves it empty. Removing the last provider restores the initial catalog on the next startup.
 
-To edit the catalog, start the reader with `CODESEC_EDIT_MODELS=1` on a trusted machine. This grants anyone with access to the UI permission to change the catalog, independently of DEBUG and manual runs. Save a static provider, then add individual model IDs. MongoDB stores a list of objects such as `[{"id":"kimi-k3"}]`. Labels are for display only. Enter only the **name** of a token variable. Set its value in the manual worker’s environment.
+The anonymous developer can edit the catalog without enabling DEBUG capture or manual runs. The old `CODESEC_EDIT_PROJECTS`, `CODESEC_EDIT_MODELS` and `CODESEC_EDIT_CWE` switches are no longer used, including when set to `0`; they cannot make the anonymous development service read-only. Save a static provider, then add individual model IDs. MongoDB stores a list of objects such as `[{"id":"kimi-k3"}]`. Labels are for display only. Enter only the **name** of a token variable. Set its value in the manual worker’s environment.
 
 | Provider | Worker secret | Initial models |
 | --- | --- | --- |
@@ -159,7 +159,7 @@ To edit the catalog, start the reader with `CODESEC_EDIT_MODELS=1` on a trusted 
 | Kimi | `LLM_API_KEY_KIMI` | `kimi-k3`, `kimi-k3.1-pro`, `kimi-k3.2-flash` (special access, disabled) |
 | Homelab | `LLM_API_KEY_HOMELAB` | Discovered from `https://omlx.sateh.cloud/v1/models` |
 
-For dynamic providers, open **Discover models** or select the provider in **New run**. Discovery needs Temporal and the manual worker below, with either editing or manual runs enabled on the API. The worker sends no repository data. **Refresh** replaces the list. The server rechecks availability on confirmation. Discovery does not guarantee strict JSON output support. Kimi and Homelab use Chat Completions with a strict JSON schema. Kimi estimates need cache read and write counts.
+For dynamic providers, open **Discover models** or select the provider in **New run**. Discovery needs Temporal and the manual worker below, but does not require manual reviews to be enabled. The worker sends no repository data. **Refresh** replaces the list. The server rechecks availability on confirmation. Discovery does not guarantee strict JSON output support. Kimi and Homelab use Chat Completions with a strict JSON schema. Kimi estimates need cache read and write counts.
 
 **No API charge** applies to the trusted Homelab provider, including newly discovered models, with any review engine. The worker still records attempts, tokens and elapsed time. This excludes the cost of running your hardware. A separate paid CWE model still needs approval and incurs its own charges. Unknown prices stay unknown and earlier runs keep their original estimates.
 
@@ -177,7 +177,7 @@ Saving a provider does not authorize a new destination. Only [approved provider,
 
 ### Choose a default review model
 
-With `CODESEC_EDIT_MODELS=1`, open **Global settings → Models**. Under **Default review model**, choose a provider and model and check the destination and price. **Reset to GPT 6.2 Sol** selects the built-in OpenAI default.
+Open **Global settings → Models**. Under **Default review model**, choose a provider and model and check the destination and price. **Reset to GPT 6.2 Sol** selects the built-in OpenAI default.
 
 Use **Save changes** to apply your edits to the review default, the CWE classifier or both together. If either edit conflicts with a newer setting, neither edit takes effect. **Discard** reloads the current settings. Dynamic providers may refresh their model lists, but saving sends no source and starts no review.
 
@@ -193,7 +193,7 @@ If a provider changed, reselect the classifier or reset the preference before qu
 
 ### Queue a one-off review during development
 
-**Only enable this on a trusted machine.** Anyone who can reach the enabled UI can send the selected projects’ source to the configured provider and incur API charges without an application spending cap. Leave `CODESEC_MANUAL_PROJECTS` unset for read-only operation. DEBUG does not enable runs.
+**Only enable this on a trusted machine.** Anyone who can reach the enabled UI can send the selected projects’ source to the configured provider and incur API charges without an application spending cap. Leave `CODESEC_MANUAL_PROJECTS` unset to disable reviews; application settings remain editable. DEBUG does not enable runs.
 
 **With Compose**, load the [selected provider’s API key](#configure-providers-and-models) into your shell environment from a secret manager. For example, use `LLM_API_KEY_OPENAI` for OpenAI. Run this from the checkout to enable just `hello-web`:
 
@@ -201,7 +201,7 @@ If a provider changed, reselect the classifier or reset the preference before qu
 CODESEC_MANUAL_PROJECTS=hello-web docker compose up --build -d --wait
 ```
 
-Compose sets the same project list on the API and worker and passes provider keys only to the worker. Keep keys out of the checkout and avoid sharing `docker compose config` output. After the review finishes, remove the key from your shell and rerun the [default command](../README.md#give-it-a-try) with `CODESEC_MANUAL_PROJECTS` unset to return to read-only mode.
+Compose sets the same project list on the API and worker and passes provider keys only to the worker. Keep keys out of the checkout and avoid sharing `docker compose config` output. After the review finishes, remove the key from your shell and rerun the [default command](../README.md#give-it-a-try) with `CODESEC_MANUAL_PROJECTS` unset to disable new reviews.
 
 **With host processes**, start [only the backing services](#local-development). In both terminals set `CODESEC_MANUAL_PROJECTS` to a comma-separated list of [approved entries](#configure-projects), for example `hello-web,eero-mcp` for two unchanged initial projects. Use the same `CODESEC_DATABASE` in both. The optional public-read `CODESEC_GITHUB_TOKEN` can be used in both processes. Only the worker needs the provider API keys. Start the reader as above and run `uv run --locked python -m examples.hosted manual-worker` in the second terminal.
 
@@ -220,11 +220,11 @@ The [project planner](../backend/codesec/project_plan.py) stores the project rev
 
 New reviews queued from the reader show the CWE ID and official name under the observation title. Expand the row for the reason, catalog version and a link to the definition on MITRE. The reader uses the saved report. Only following the link contacts MITRE.
 
-To correct a mapping, start the reader with `CODESEC_EDIT_CWE=1` on a trusted machine. **Anyone who can reach that reader can change mappings.** This permission is off by default and independent of project editing, model settings, manual runs and DEBUG.
+The anonymous developer can correct mappings without an edit switch. **Anyone who can reach this development reader can change mappings.** Keep the reader on a trusted machine.
 
 Open an observation and choose **Change CWE**. Search the embedded catalog by ID or keyword, select a result to preview its definition, then choose **Save CWE**. **Clear CWE** removes the current mapping without changing the agent’s assessment. **Restore original** returns to that assessment. Both actions save immediately. If another tab changed the mapping, reload before editing again.
 
-The reader marks manual changes in the summary, list and detail. It keeps the original assessment below the change. Corrections apply only to that run and remain visible when editing is off. They never start a scan or call a model. **Export JSON** always downloads the original report. Reports that predate CWE mapping stay read-only.
+The reader marks manual changes in the summary, list and detail. It keeps the original assessment below the change. Corrections apply only to that run. They never start a scan or call a model. **Export JSON** always downloads the original report. Reports that predate CWE mapping have no mapping to correct.
 
 **No applicable CWE** means the observation describes an improvement such as a missing regression test without establishing a weakness. **Insufficient evidence** means the agent could not justify a mapping. **CWE unavailable** means classification did not finish, for example because the worker lacked the approved catalog or the run had no spare requests. Older reports have no CWE line. None of these outcomes changes the severity or priority.
 

@@ -17,9 +17,6 @@ services:
   api:
     <<: *app
     build: .
-    environment:
-      <<: *environment
-      CODESEC_EDIT_MODELS: ${CODESEC_EDIT_MODELS:-0}
     command: uvicorn codesec.api:app --host 0.0.0.0 --port 8080
     ports:
       - "127.0.0.1:8080:8080"

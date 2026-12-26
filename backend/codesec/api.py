@@ -21,7 +21,7 @@ from starlette.middleware.base import RequestResponseEndpoint
 from temporalio.service import RPCError
 
 from codesec import catalog, cwe_catalog, project_catalog
-from codesec.debug import Capture, Part, capture_key, development
+from codesec.debug import Capture, Part, capture_key
 from codesec.discovery import discover
 from codesec.domain import (
     HostedModel,
@@ -232,22 +232,6 @@ def database(request: Request) -> Database:
 DB = Annotated[Database, Depends(database)]
 
 
-def editable() -> bool:
-    return os.getenv("CODESEC_EDIT_MODELS") == "1"
-
-
-def projects_editable() -> bool:
-    return os.getenv("CODESEC_EDIT_PROJECTS") == "1"
-
-
-def cwe_editable() -> bool:
-    return os.getenv("CODESEC_EDIT_CWE") == "1"
-
-
-def discovery_enabled() -> bool:
-    return editable() or bool(manual_grants())
-
-
 @app.middleware("http")
 async def local_only(request: Request, call_next: RequestResponseEndpoint) -> Response:
     host = request.headers.get("host")
@@ -259,13 +243,13 @@ async def local_only(request: Request, call_next: RequestResponseEndpoint) -> Re
     if request.method not in ("GET", "HEAD"):
         path = request.url.path
         if path.startswith("/v1/providers/") and path.endswith("/discover"):
-            allowed = discovery_enabled() and request.method == "POST"
+            allowed = request.method == "POST"
         elif path.startswith("/v1/providers"):
-            allowed = editable() and request.method in ("POST", "PUT", "DELETE")
+            allowed = request.method in ("POST", "PUT", "DELETE")
         elif path.startswith("/v1/project-settings"):
-            allowed = projects_editable() and request.method in ("POST", "PUT", "PATCH")
+            allowed = request.method in ("POST", "PUT", "PATCH")
         elif re.fullmatch(r"/v1/runs/[^/]+/cwe/[^/]+", path):
-            allowed = cwe_editable() and request.method == "PUT"
+            allowed = request.method == "PUT"
         else:
             allowed = request.method == "POST" and bool(manual_grants())
         if not allowed:
@@ -287,7 +271,7 @@ async def local_only(request: Request, call_next: RequestResponseEndpoint) -> Re
     )
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Cache-Control"] = "no-store"
-    if development() and request.url.path.startswith("/v1/"):
+    if request.url.path.startswith("/v1/"):
         response.headers["X-Codesec-Development"] = "1"
     return response
 
@@ -336,8 +320,8 @@ async def inconsistent(request: Request, error: ValueError) -> JSONResponse:
 async def providers(db: DB) -> Record:
     entries = [catalog.saved(row) async for row in db.providers.find()]
     return {
-        "editable": editable(),
-        "discoveryEnabled": discovery_enabled(),
+        "editable": True,
+        "discoveryEnabled": True,
         "providers": [entry.view() for entry in entries],
         "reviewPreference": (await catalog.model_preference(db, "review")).view(
             entries
@@ -447,14 +431,12 @@ async def project_settings(db: DB) -> Record:
                 else SCOPE_PROBLEM,
             }
         )
-    return {"editable": projects_editable(), "projects": entries}
+    return {"editable": True, "projects": entries}
 
 
 async def project_by_slug(
     slug: project_catalog.Slug, db: DB
 ) -> project_catalog.SavedProject:
-    if not projects_editable():
-        raise HTTPException(403, "Project editing is disabled.")
     item = await project_catalog.find(db, slug)
     if not item:
         raise HTTPException(404, "Project not found.")
@@ -885,8 +867,6 @@ async def visible_scan(ref: ScanRef, db: Database, project: str | None = None) -
 
 @app.get("/v1/cwe")
 def search_cwe(q: str) -> tuple[cwe_catalog.Weakness, ...]:
-    if not cwe_editable():
-        raise HTTPException(403, "CWE editing is disabled.")
     return cwe_catalog.search(q)
 
 
@@ -942,9 +922,7 @@ async def run_cwe(run_id: Identifier, db: DB) -> CweCorrections:
         keys[str(row["_id"])]: CweCorrection.model_validate(_payload(row))
         async for row in db.cwe_corrections.find({"_id": {"$in": list(keys)}})
     }
-    return CweCorrections(
-        editable=cwe_editable() and bool(ids), corrections=corrections
-    )
+    return CweCorrections(editable=bool(ids), corrections=corrections)
 
 
 @app.put("/v1/runs/{run_id}/cwe/{observation_id}")
@@ -988,8 +966,6 @@ async def correct_cwe(
 
 
 async def debug_scan(run_id: Identifier, db: DB) -> Scan:
-    if not development():
-        raise HTTPException(404, "Not found.")
     return await visible_scan(ScanRef(run_id=run_id), db)
 
 
@@ -1113,7 +1089,6 @@ if frontend.is_dir():
                 section,
                 re.ASCII,
             )
-            or (section.startswith("debug") and not development())
         ):
             raise HTTPException(404)
         return FileResponse(frontend / "index.html")

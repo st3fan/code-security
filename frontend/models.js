@@ -27,9 +27,6 @@ async function request(method, provider, data, path = '') {
     method, headers, body: JSON.stringify(data), signal: AbortSignal.timeout(30000),
   });
   if (!response.ok) {
-    if (path === '/discover' && response.status === 405) {
-      throw new Error('Discovery requires manual runs or model editing to be enabled.');
-    }
     const error = await response.json().catch(() => null);
     throw new Error(typeof error?.detail === 'string' ? error.detail : `Provider request failed (${response.status}).`);
   }

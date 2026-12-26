@@ -2149,7 +2149,6 @@ async def test_project_confirmation_through_temporal(
     selected = await db.providers.find_one({"name": "OpenAI"})
     assert selected
     monkeypatch.setitem(app.dependency_overrides, database, lambda: db)
-    monkeypatch.setenv("CODESEC_EDIT_PROJECTS", "1")
     monkeypatch.setattr(
         "codesec.manual.prepare",
         partial(prepare, transport=httpx2.MockTransport(project_github)),
@@ -2237,7 +2236,6 @@ async def test_project_confirmation_through_temporal(
             body.update(consent)
             body["cweVersion"] = manual["cweVersion"]
             if dedicated:
-                monkeypatch.setenv("CODESEC_EDIT_MODELS", "1")
                 mapper = next(
                     p
                     for p in (await http.get("/v1/providers")).json()["providers"]
