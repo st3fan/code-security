@@ -63,6 +63,7 @@ from codesec.reviewer_v1.project import ProjectSession
 from codesec.reviewer_v1.reading import AGENT_ENGINE, MAX_TURNS, ReadingIssue, Session
 from codesec.reviewer_v2 import assessment as assessment_v2
 from codesec.reviewer_v2 import conversation as v2
+from codesec.reviewer_v3 import session as v3
 from codesec.scripted import ACTION, CHECK, DRAFT, MODELS, RATING
 from codesec.snapshot import Pin, Snapshot
 from codesec.sol import SolCall
@@ -1500,8 +1501,11 @@ def clones(tmp_path: Path) -> dict[str, Remote]:
     return remotes
 
 
+type V3Call = tuple[str, dict[str, object]]
+
+
 class AgentDouble(Double):
-    def __init__(self, calls: list[tuple[str, dict[str, object]]]) -> None:
+    def __init__(self, calls: list[list[V3Call]]) -> None:
         super().__init__()
         self.calls = calls
         self.outputs[:0] = [None] * len(calls)
@@ -1511,23 +1515,24 @@ class AgentDouble(Double):
         if index >= len(self.calls):
             return await super().respond(request)
         self.requests.append(request)
-        name, args = self.calls[index]
-        assert name in {t["name"] for t in json.loads(request.content)["tools"]}
+        tools = {t["name"] for t in json.loads(request.content)["tools"]}
+        assert all(name in tools for name, _ in self.calls[index])
         data = self.responses_api("").json()
         data["output"] = [
             {
                 "type": "function_call",
-                "id": f"fc_{index}",
-                "call_id": f"call_{index}",
+                "id": f"fc_{index}_{i}",
+                "call_id": f"call_{index}_{i}",
                 "status": "completed",
                 "name": name,
                 "arguments": json.dumps(args),
             }
+            for i, (name, args) in enumerate(self.calls[index])
         ]
         return httpx2.Response(200, json=data)
 
 
-def v3_read(key: int, line: int = 1) -> tuple[str, dict[str, object]]:
+def v3_read(key: int, line: int = 1) -> V3Call:
     return "read_lines", {
         "repository_id": key,
         "path": "policy.txt",
@@ -1536,23 +1541,28 @@ def v3_read(key: int, line: int = 1) -> tuple[str, dict[str, object]]:
     }
 
 
+@pytest.fixture
+def clone_transport(clones: dict[str, Remote]) -> httpx2.MockTransport:
+    def serve(request: httpx2.Request) -> httpx2.Response:
+        name = request.url.path.split("/example/")[1].split("/")[0].removesuffix(".git")
+        return clones[name].serve(request)
+
+    return httpx2.MockTransport(serve)
+
+
 async def test_v3_worker_reopens_pins_and_keeps_scratch_out_of_history(
     db: Database,
     provider: Double,
     monkeypatch: pytest.MonkeyPatch,
     clones: dict[str, Remote],
+    clone_transport: httpx2.MockTransport,
 ) -> None:
-    def serve(request: httpx2.Request) -> httpx2.Response:
-        name = request.url.path.split("/example/")[1].split("/")[0].removesuffix(".git")
-        return clones[name].serve(request)
-
-    transport = httpx2.MockTransport(serve)
     ref, job = await queued_project(
         db,
         monkeypatch,
         "conversation-v4-v3",
         names=tuple(clones),
-        github_transport=transport,
+        github_transport=clone_transport,
     )
     final = {
         "summary": "Compare exports with the checklist.",
@@ -1560,16 +1570,19 @@ async def test_v3_worker_reopens_pins_and_keeps_scratch_out_of_history(
     }
     agent = AgentDouble(
         [
-            (
-                "scratch",
-                {"action": "write", "name": "TODO", "text": "Disposable reminder"},
-            ),
-            v3_read(11),
-            v3_read(12),
-            v3_read(13, 2),
-            ("reconsider", {"gaps": "No deployment evidence."}),
-            ("final_result", {**final, "evidenceIds": ["E3"]}),
-            ("final_result", {**final, "evidenceIds": ["E1", "E2"]}),
+            [
+                ("list_files", {"repository_id": 11}),
+                ("list_files", {"repository_id": 12}),
+                (
+                    "scratch",
+                    {"action": "write", "name": "TODO", "text": "Disposable reminder"},
+                ),
+                v3_read(11),
+                v3_read(12),
+            ],
+            [v3_read(13, 2), ("reconsider", {"gaps": "No deployment evidence."})],
+            [("final_result", {**final, "evidenceIds": ["E3"]})],
+            [("final_result", {**final, "evidenceIds": ["E1", "E2"]})],
         ]
     )
     agent.outputs[-5:] = [
@@ -1580,15 +1593,22 @@ async def test_v3_worker_reopens_pins_and_keeps_scratch_out_of_history(
         {"summary": "No actions proposed.", "recommendations": {}},
     ]
     steps = HostedSteps(
-        db, github=transport, provider=httpx2.MockTransport(agent.respond)
+        db, github=clone_transport, provider=httpx2.MockTransport(agent.respond)
     )
     assert await steps.run_stage(ref, job, "read", pause_at=0)
     assert len(agent.requests) == 1
+    saved = await db.hosted_runs.find_one({"_id": ref.run_id})
+    assert saved
+    session = v3.Session.model_validate(saved["session"])
+    assert session.calls == 1
+    assert [r.repository_id for r in session.receipts] == [11, 12]
     client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
     queue = uuid4().hex
     async with worker(
         client,
-        HostedSteps(db, github=transport, provider=httpx2.MockTransport(agent.respond)),
+        HostedSteps(
+            db, github=clone_transport, provider=httpx2.MockTransport(agent.respond)
+        ),
         queue,
     ):
         handle = await submit(client, job, queue, run_id=ref.run_id)
@@ -1600,9 +1620,9 @@ async def test_v3_worker_reopens_pins_and_keeps_scratch_out_of_history(
     assert state and len(state.attempts) == len(agent.requests) == len(agent.outputs)
     assert summarize(state).totals.total_tokens == 444 * len(agent.requests)
     assert b"resumingWithEmptyScratch" in agent.requests[1].content
-    assert b"every readable scan repository" in agent.requests[6].content
-    assert b"Compare exports" in agent.requests[7].content
-    assert b"Export checks: column order only" in agent.requests[7].content
+    assert b"every readable scan repository" in agent.requests[3].content
+    assert b"Compare exports" in agent.requests[4].content
+    assert b"Export checks: column order only" in agent.requests[4].content
     assert all(
         b"Private threat text" not in r.content and b"Excluded marker" not in r.content
         for r in agent.requests
@@ -1627,41 +1647,66 @@ async def test_v3_worker_reopens_pins_and_keeps_scratch_out_of_history(
     assert len(docs) == 15
 
 
-async def test_v3_homelab_rejection_explains_failure_without_saving_reply(
+async def test_v3_homelab_lists_both_repositories_then_reports_invalid_reply(
     db: Database,
     provider: Double,
     monkeypatch: pytest.MonkeyPatch,
-    clones: dict[str, Remote],
+    clone_transport: httpx2.MockTransport,
 ) -> None:
     monkeypatch.setenv("CODESEC_DEBUG", "1")
-    transport = httpx2.MockTransport(clones["web"].serve)
     local = ModelSelection("homelab", "MacStudio/Local", "chat-strict")
     ref, job = await queued_project(
         db,
         monkeypatch,
         "conversation-v4-v3",
         selection=local,
-        names=("web",),
-        github_transport=transport,
+        names=("web", "api"),
+        github_transport=clone_transport,
     )
 
     def respond(request: httpx2.Request) -> httpx2.Response:
         provider.requests.append(request)
         body = json.loads(request.content)
-        assert body["parallel_tool_calls"] is False
+        assert body["parallel_tool_calls"] is True
         assert body["tool_choice"] == "required"
+        if len(provider.requests) == 1:
+            data = provider.chat_api(
+                local.model, "Private narration", stream=False
+            ).json()
+            choice = data["choices"][0]
+            choice["finish_reason"] = "tool_calls"
+            choice["message"]["tool_calls"] = [
+                {
+                    "id": f"list_{key}",
+                    "type": "function",
+                    "function": {
+                        "name": "list_files",
+                        "arguments": json.dumps({"repository_id": key}),
+                    },
+                }
+                for key in (11, 12)
+            ]
+            return httpx2.Response(200, json=data)
         return provider.chat_api(local.model, "Private reply", stream=False)
 
-    steps = HostedSteps(db, github=transport, provider=httpx2.MockTransport(respond))
+    steps = HostedSteps(
+        db, github=clone_transport, provider=httpx2.MockTransport(respond)
+    )
     with pytest.raises(ProviderFailure, match="0 tool calls"):
         await steps.run(ref, job)
     state = await execution(db, ref)
     assert state and state.problem and "finish_reason=stop" in state.problem
-    assert len(state.attempts) == len(provider.requests) == 1
-    assert state.attempts[0].usage and state.attempts[0].usage.completion_tokens == 123
+    assert len(state.attempts) == len(provider.requests) == 2
+    results = json.loads(provider.requests[1].content)["messages"][-2:]
+    assert [p["tool_call_id"] for p in results] == ["list_11", "list_12"]
+    assert all(json.loads(p["content"]) == ["policy.txt"] for p in results)
+    assert all(a.usage and a.usage.completion_tokens == 123 for a in state.attempts)
     assert not state.completed
-    assert "Private reply" not in str(
-        await db.hosted_runs.find_one({"_id": ref.run_id})
+    saved = await db.hosted_runs.find_one({"_id": ref.run_id})
+    assert (
+        saved
+        and "Private narration" not in str(saved)
+        and "Private reply" not in str(saved)
     )
     assert await db.debug_captures.count_documents({}) == 0
 

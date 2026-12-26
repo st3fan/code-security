@@ -70,18 +70,44 @@ async def test_agent_checks_computed_leads_against_source_and_resumes(
         match len(saved):
             case 0:
                 assert "scan" in last
-                call = ToolCallPart("list_files", {"repository_id": 7})
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart("list_files", {"repository_id": 7}),
+                        ToolCallPart(
+                            "list_files",
+                            {"repository_id": 7, "offset": -1},
+                            tool_call_id="bad_offset",
+                        ),
+                    ]
+                )
             case 1:
                 assert "src/orders.py" in last and "legacy.txt" not in last
+                correction = messages[-1].parts[1]
+                assert (
+                    isinstance(correction, ToolReturnPart)
+                    and correction.outcome == "retried"
+                    and correction.tool_call_id == "bad_offset"
+                )
                 call = ToolCallPart(
                     "run_code",
                     {
                         "code": "text = await analysis_text(repository_id=7, path='src/orders.py', start=1, end=3)\nawait analysis_scratch(action='write', name='TODO.md', text='private reminder')\ntext.count('email') + 41"
                     },
                 )
+                return ModelResponse(
+                    parts=[
+                        call,
+                        ToolCallPart("scratch", {"action": "read", "name": "TODO.md"}),
+                    ]
+                )
             case 2:
                 part = messages[-1].parts[0]
                 assert isinstance(part, ToolReturnPart) and part.content == 42, last
+                note = messages[-1].parts[1]
+                assert (
+                    isinstance(note, ToolReturnPart)
+                    and note.content == "private reminder"
+                )
                 call = ToolCallPart(
                     "read_lines",
                     {"repository_id": 7, "path": "src/orders.py", "start": 2, "end": 2},

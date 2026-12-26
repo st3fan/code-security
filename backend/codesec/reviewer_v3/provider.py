@@ -26,7 +26,9 @@ from codesec.chat import HOMELAB_REQUEST_TIMEOUT, _KimiSchema
 from codesec.pricing import chat_usage, deepseek_usage, sol_usage
 from codesec.projects import ProjectJob, ProviderFailure, Usage
 from codesec.provider import credential, secrets
-from codesec.reviewer_v3.session import ROUTE
+from codesec.reviewer_v3.session import MAX_CALLS_PER_TURN, ROUTE
+
+type _Calls = list[tuple[str, str, str]]
 
 
 def _object(raw: str) -> dict[str, object]:
@@ -49,36 +51,45 @@ def _object(raw: str) -> dict[str, object]:
     return body
 
 
-def _responses_call(body: dict[str, object]) -> tuple[str, str, str] | str:
+def _responses_calls(body: dict[str, object]) -> _Calls | str:
     if body.get("status") != "completed" or body.get("incomplete_details"):
         return "Provider did not complete the response"
     output = body.get("output")
     if not isinstance(output, list):
         return "Provider returned no output list"
-    calls = [
-        item
-        for item in output
-        if not isinstance(item, dict) or item.get("type") != "reasoning"
-    ]
-    if len(calls) != 1:
-        return (
-            f"Expected one function call, received {len(calls)} non-reasoning outputs"
-        )
-    match calls:
-        case [
-            {
+    calls: _Calls = []
+    for item in output:
+        match item:
+            case {"type": "reasoning"}:
+                continue
+            case {
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": list(parts),
+            } if parts:
+                for part in parts:
+                    match part:
+                        case {"type": "output_text", "text": str()}:
+                            continue
+                        case {"type": "refusal"}:
+                            return "Provider refused the tool request"
+                        case _:
+                            return "Provider returned malformed assistant content"
+            case {
                 "type": "function_call",
                 "status": "completed",
                 "call_id": str(call_id),
                 "name": str(name),
                 "arguments": str(arguments),
-            }
-        ]:
-            return call_id, name, arguments
-    return "Expected one completed function call in provider output"
+            }:
+                calls.append((call_id, name, arguments))
+            case _:
+                return "Expected completed function calls in provider output"
+    return calls
 
 
-def _chat_call(body: dict[str, object]) -> tuple[str, str, str] | str:
+def _chat_calls(body: dict[str, object]) -> _Calls | str:
     match body.get("choices"):
         case [{"message": {"role": "assistant"} as message} as choice]:
             finish = choice.get("finish_reason")
@@ -102,20 +113,24 @@ def _chat_call(body: dict[str, object]) -> tuple[str, str, str] | str:
         "function_call",
     ):
         finish = "unknown"
-    if len(calls) != 1:
-        return f"Expected exactly one tool call, received {len(calls)} tool calls (finish_reason={finish})"
+    if not calls:
+        return f"Provider returned 0 tool calls (finish_reason={finish})"
     if finish != "tool_calls":
         return f"Expected finish_reason=tool_calls, received finish_reason={finish}"
-    if message.get("content") not in (None, ""):
-        return "Provider returned assistant text alongside a tool call"
-    match calls[0]:
-        case {
-            "type": "function",
-            "id": str(call_id),
-            "function": {"name": str(name), "arguments": str(arguments)},
-        }:
-            return call_id, name, arguments
-    return "Provider returned a malformed function call"
+    if not isinstance(message.get("content"), str | None):
+        return "Provider returned malformed assistant content"
+    parsed: _Calls = []
+    for call in calls:
+        match call:
+            case {
+                "type": "function",
+                "id": str(call_id),
+                "function": {"name": str(name), "arguments": str(arguments)},
+            }:
+                parsed.append((call_id, name, arguments))
+            case _:
+                return "Provider returned a malformed function call"
+    return parsed
 
 
 class _ToolModel(WrapperModel):
@@ -129,6 +144,7 @@ class _ToolModel(WrapperModel):
         self._pending = False
         self._failure = ""
         self._names: set[str] = set()
+        self._handoff = ""
 
     async def request(
         self,
@@ -142,7 +158,8 @@ class _ToolModel(WrapperModel):
             raise ProviderFailure("V3 requires one output tool and no native tools")
         if logging.getLogger("openai._base_client").isEnabledFor(logging.DEBUG):
             raise ProviderFailure("Disable provider SDK debug logging for V3")
-        self._names = set(params.tool_defs)
+        self._names = set(params.declared_tool_defs)
+        self._handoff = params.output_tools[0].name
         self._pending = True
         self._failure = "Could not prepare the provider request"
         try:
@@ -185,7 +202,7 @@ class _ToolModel(WrapperModel):
             or body.get("previous_response_id")
             or body.get("conversation")
             or body.get("store", selection.provider == "openai") is not False
-            or body.get("parallel_tool_calls") is not False
+            or body.get("parallel_tool_calls") is not True
         ):
             raise ProviderFailure()
         self._pending = False
@@ -225,26 +242,37 @@ class _ToolModel(WrapperModel):
         if body.get("error"):
             self._failure = "Provider returned an error in an HTTP 200 response"
             raise ProviderFailure()
-        call = (
-            _responses_call(body)
+        calls = (
+            _responses_calls(body)
             if selection.provider == "openai"
-            else _chat_call(body)
+            else _chat_calls(body)
         )
-        if isinstance(call, str):
-            self._failure = call
+        if isinstance(calls, str):
+            self._failure = calls
             raise ProviderFailure()
-        call_id, name, arguments = call
-        if not call_id.strip():
-            self._failure = "Provider returned an empty tool call ID"
+        if not 1 <= len(calls) <= MAX_CALLS_PER_TURN:
+            self._failure = f"Expected 1–{MAX_CALLS_PER_TURN} tool calls, received {len(calls)} tool calls"
             raise ProviderFailure()
-        if name not in self._names:
-            self._failure = "Provider requested an unknown tool"
-            raise ProviderFailure()
-        self._failure = "Tool arguments are not a safe, valid JSON object"
-        if len(arguments.encode()) > 128 * 1024:
-            self._failure = "Tool arguments exceed 128 KiB"
-            raise ProviderFailure()
-        _object(arguments)  # Typed validation and corrections belong to the Agent.
+        # Validate the entire envelope before Pydantic AI dispatches any tool.
+        ids: set[str] = set()
+        remaining = 128 * 1024
+        for call_id, name, arguments in calls:
+            if not call_id.strip() or call_id in ids:
+                self._failure = "Provider returned an empty or duplicate tool call ID"
+                raise ProviderFailure()
+            ids.add(call_id)
+            if name not in self._names:
+                self._failure = "Provider requested an unknown tool"
+                raise ProviderFailure()
+            if name == self._handoff and len(calls) != 1:
+                self._failure = "The final handoff must be the only call in its turn"
+                raise ProviderFailure()
+            self._failure = "Tool arguments are not a safe, valid JSON object"
+            remaining -= len(arguments.encode())
+            if remaining < 0:
+                self._failure = "Combined tool arguments exceed 128 KiB"
+                raise ProviderFailure()
+            _object(arguments)  # Typed validation and corrections belong to the Agent.
         self._failure = "Provider SDK could not process the validated tool response"
 
 
@@ -278,7 +306,7 @@ async def connection(
     if selection.provider == "kimi" and selection.model == "kimi-k3.1-pro":
         timeout = 900
     settings: ModelSettings = {
-        "parallel_tool_calls": False,
+        "parallel_tool_calls": True,
         "max_retries": 0,
         "request_timeout": HOMELAB_REQUEST_TIMEOUT
         if selection.provider == "homelab"

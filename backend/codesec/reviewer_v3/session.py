@@ -18,6 +18,8 @@ ROUTE = EngineRoute(
     stages=("read", "assess", "observe", "classify", "consolidate", "report"),
 )
 
+# Even after worker replacement, 100 turns stay below the 512 outer-tool limit.
+MAX_CALLS_PER_TURN = 5
 MAX_EXCERPTS = 256
 MAX_EVIDENCE_BYTES = 128 * 1024
 type Brief = Annotated[str, Field(min_length=1, max_length=2048, pattern=r"\S")]
