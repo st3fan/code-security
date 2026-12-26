@@ -2149,7 +2149,6 @@ async def test_project_confirmation_through_temporal(
     selected = await db.providers.find_one({"name": "OpenAI"})
     assert selected
     monkeypatch.setitem(app.dependency_overrides, database, lambda: db)
-    monkeypatch.setenv("CODESEC_EDIT_PROJECTS", "1")
     monkeypatch.setattr(
         "codesec.manual.prepare",
         partial(prepare, transport=httpx2.MockTransport(project_github)),
@@ -2237,7 +2236,6 @@ async def test_project_confirmation_through_temporal(
             body.update(consent)
             body["cweVersion"] = manual["cweVersion"]
             if dedicated:
-                monkeypatch.setenv("CODESEC_EDIT_MODELS", "1")
                 mapper = next(
                     p
                     for p in (await http.get("/v1/providers")).json()["providers"]
@@ -3417,10 +3415,12 @@ async def test_debug_attempts(
         for flag in ("0", "true", ""):
             monkeypatch.setenv("CODESEC_DEBUG", flag)
             normal = await client.get(path)
-            assert "X-Codesec-Development" not in normal.headers
+            assert normal.headers["X-Codesec-Development"] == "1"
             assert normal.content == review.content
-            assert (await client.get(doc)).status_code == 404
-            assert (await client.get(f"{root}/calls/0/prompt")).status_code == 404
+            assert (await client.get(doc)).status_code == 200
+            assert (await client.get(f"{root}/calls/0/prompt")).json()[
+                "body"
+            ] == provider.requests[0].content.decode()
 
 
 async def test_capture_is_opt_in_and_omits_credentials(

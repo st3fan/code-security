@@ -109,6 +109,10 @@ async def test_browser_deep_links_are_read_only_and_scoped_to_ui_paths(
         f"{run}/recommendations",
         f"{run}/observations/OBS-001",
         f"{run}/chapters/05-dependencies",
+        f"{run}/debug",
+        f"{run}/debug/temporal",
+        f"{run}/debug/documents/00-progress",
+        f"{run}/debug/calls/read/0",
     ):
         response = await client.get(path)
         assert response.status_code == 200 and response.content == shell
@@ -123,20 +127,8 @@ async def test_browser_deep_links_are_read_only_and_scoped_to_ui_paths(
         f"{project}/runs/new/progress",
         f"{run}/progress/more",
         f"{run}/review.js",
-        f"{run}/debug",
-        f"{run}/debug/temporal",
-        f"{run}/debug/documents/00-progress",
-        f"{run}/debug/calls/read/0",
     ):
         assert (await client.get(path)).status_code == 404
-    monkeypatch.setenv("CODESEC_DEBUG", "1")
-    for suffix in (
-        "debug",
-        "debug/temporal",
-        "debug/documents/00-progress",
-        "debug/calls/read/0",
-    ):
-        assert (await client.get(f"{run}/{suffix}")).content == shell
 
 
 async def test_project_seed_is_atomic_and_archived_slugs_stay_reserved(
@@ -168,37 +160,49 @@ async def test_project_seed_is_atomic_and_archived_slugs_stay_reserved(
     ]
 
 
-async def test_project_settings_permissions(
-    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("legacy_flag", [None, "0"])
+async def test_anonymous_settings_permissions(
+    db: Database,
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    legacy_flag: str | None,
 ) -> None:
-    monkeypatch.delenv("CODESEC_EDIT_PROJECTS", raising=False)
-    monkeypatch.setenv("CODESEC_EDIT_MODELS", "1")
-    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "hello-web")
-    assert not (await client.get(SETTINGS)).json()["editable"]
-    url = f"{SETTINGS}/hello-web"
-    assert (await client.get(url)).status_code == 403
-    for method, path in (("POST", SETTINGS), ("PUT", url), ("PATCH", url)):
-        response = await client.request(method, path, headers=ORIGIN, json={})
-        assert response.status_code == 405
-
-    monkeypatch.delenv("CODESEC_EDIT_MODELS")
-    monkeypatch.delenv("CODESEC_MANUAL_PROJECTS")
-    monkeypatch.setenv("CODESEC_EDIT_PROJECTS", "1")
+    for flag in ("CODESEC_EDIT_PROJECTS", "CODESEC_EDIT_MODELS", "CODESEC_EDIT_CWE"):
+        if legacy_flag is None:
+            monkeypatch.delenv(flag, raising=False)
+        else:
+            monkeypatch.setenv(flag, legacy_flag)
+    for flag in ("CODESEC_DEBUG", "CODESEC_DEVELOPMENT", "CODESEC_MANUAL_PROJECTS"):
+        monkeypatch.delenv(flag, raising=False)
+    await catalog.initialize(db)
     assert (await client.get(SETTINGS)).json()["editable"]
-    for path in ("/v1/providers", "/v1/projects/hello-web/runs"):
-        assert (await client.post(path, headers=ORIGIN, json={})).status_code == 405
-    for headers in (
-        {},
-        {"Origin": "https://other.test"},
-        ORIGIN | {"Sec-Fetch-Site": "cross-site"},
-    ):
+    providers = (await client.get("/v1/providers")).json()
+    assert providers["editable"] and providers["discoveryEnabled"]
+    url = f"{SETTINGS}/hello-web"
+    assert (await client.get(url)).status_code == 200
+    archived = await client.patch(
+        url, headers=match_revision(1), json={"archived": True}
+    )
+    assert archived.status_code == 204
+    assert (await client.get(url)).json()["archived"]
+    for path in (SETTINGS, "/v1/providers", "/v1/providers/selections"):
+        for headers in (
+            {},
+            {"Origin": "https://other.test"},
+            ORIGIN | {"Sec-Fetch-Site": "cross-site"},
+        ):
+            assert (
+                await client.post(path, headers=headers, json={})
+            ).status_code == 403
         assert (
-            await client.post(SETTINGS, headers=headers, json={})
-        ).status_code == 403
+            await client.post(path, headers=ORIGIN, content="{}")
+        ).status_code == 415
     assert (
-        await client.post(SETTINGS, headers=ORIGIN, content="{}")
-    ).status_code == 415
+        await client.post("/v1/projects/hello-web/runs", headers=ORIGIN, json={})
+    ).status_code == 405
     assert (await client.delete(url, headers=ORIGIN)).status_code == 405
+    assert not await db.runs.find_one({})
+    assert not await db.manual_queue.find_one({})
 
 
 def match_revision(revision: int) -> dict[str, str]:
@@ -221,7 +225,6 @@ def project_editor(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
         return name.lower(), ids[name.lower()]
 
     monkeypatch.setattr(snapshot, "public_branch", public_branch)
-    monkeypatch.setenv("CODESEC_EDIT_PROJECTS", "1")
     return ids
 
 
@@ -269,7 +272,6 @@ async def test_concurrent_project_edits_have_one_winner(
         return name, HELLO_WEB.repository_id
 
     monkeypatch.setattr(snapshot, "public_branch", public_branch)
-    monkeypatch.setenv("CODESEC_EDIT_PROJECTS", "1")
     url = f"{SETTINGS}/hello-web"
     match = match_revision(1)
     drafts = [
@@ -374,12 +376,11 @@ async def test_project_ownership_survives_edits_and_archive(
     assert docs.selects("docs/a") and not site.selects("docs/a")
     assert docs.selects("src/generated/a") and not site.selects("src/generated/a")
     assert site.selects("src/private/a") and not docs.selects("src/private/a")
-    monkeypatch.delenv("CODESEC_EDIT_PROJECTS")
     settings = await client.get(SETTINGS)
     assert settings.json()["projects"][0]["archived"]
     assert "threatModel" not in settings.text
     assert "Private assumptions" not in settings.text
-    assert (await client.get(url)).status_code == 403
+    assert (await client.get(url)).json()["threatModel"] == edit["threatModel"]
     monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "hello-web,shared")
     summaries = (await client.get(SUMMARIES)).json()
     assert summaries[-1] == {
@@ -420,7 +421,6 @@ async def test_project_ownership_survives_edits_and_archive(
             wrong = "shared" if slug == "hello-web" else "hello-web"
             assert (await client.get(f"{path}?project={wrong}")).status_code == 404
 
-    monkeypatch.setenv("CODESEC_EDIT_PROJECTS", "1")
     restored = await client.patch(
         url, headers=match_revision(3), json={"archived": False}
     )
@@ -474,13 +474,8 @@ async def test_provider_crud(
         "flavour": "openai",
         "models": [{"id": "gpt-6.2-sol"}],
     }
-    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "hello-web")
-    monkeypatch.setenv("CODESEC_DEVELOPMENT", "1")
     monkeypatch.delenv("CODESEC_EDIT_MODELS", raising=False)
-    assert not (await client.get(path)).json()["editable"]
-    assert (await client.post(path, headers=headers, json=record)).status_code == 405
-    monkeypatch.setenv("CODESEC_EDIT_MODELS", "1")
-    monkeypatch.delenv("CODESEC_MANUAL_PROJECTS")
+    assert (await client.get(path)).json()["editable"]
     assert (await client.post(path, json=record)).status_code == 403
     assert (
         await client.post(path, headers={"Origin": "https://other.test"}, json=record)
@@ -526,7 +521,6 @@ async def test_model_preference_permissions_and_revisions(
     field = f"{key}Preference"
     other = "cwePreference" if key == "review" else "reviewPreference"
     monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "hello-web")
-    monkeypatch.setenv("CODESEC_EDIT_CWE", "1")
     monkeypatch.delenv("CODESEC_EDIT_MODELS", raising=False)
     info = (await client.get("/v1/providers")).json()
     assert info[field] == {
@@ -543,8 +537,6 @@ async def test_model_preference_permissions_and_revisions(
     }
     headers = ORIGIN | {"If-Match": '"initial"'}
     body = {"choice": choice}
-    assert (await client.put(path, headers=headers, json=body)).status_code == 405
-    monkeypatch.setenv("CODESEC_EDIT_MODELS", "1")
     assert (
         await client.put(path, headers={"If-Match": '"initial"'}, json=body)
     ).status_code == 403
@@ -597,8 +589,6 @@ async def test_inline_model_edits_commit_together(
         "cwe": {"revision": "initial", "choice": choice | {"model": "deepseek-flash"}},
     }
     monkeypatch.delenv("CODESEC_EDIT_MODELS", raising=False)
-    assert (await client.post(path, headers=ORIGIN, json=changes)).status_code == 405
-    monkeypatch.setenv("CODESEC_EDIT_MODELS", "1")
     assert (await client.post(path, json=changes)).status_code == 403
     for invalid in ({}, {"other": changes["review"]}):
         assert (
@@ -626,7 +616,6 @@ async def test_cwe_confirmation_and_frozen_consent(
     cross_provider: bool,
 ) -> None:
     await catalog.initialize(db)
-    monkeypatch.setenv("CODESEC_EDIT_MODELS", "1")
     monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "hello-web")
     tree = snapshot.Snapshot(
         HELLO_WEB, (regular("readme.txt", b"synthetic"),), branch="main"
@@ -715,7 +704,6 @@ async def test_classifier_rechecked_at_confirmation_and_after_source_reads(
     db: Database, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await catalog.initialize(db)
-    monkeypatch.setenv("CODESEC_EDIT_MODELS", "1")
     monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "hello-web")
     providers = {
         p["name"]: p for p in (await client.get("/v1/providers")).json()["providers"]
@@ -1054,7 +1042,7 @@ async def orders(db: Database, client: AsyncClient) -> ObjectId:
     return (await db.projects.insert_one(project_catalog.record(project))).inserted_id
 
 
-async def test_temporal_requires_a_visible_scan_and_debug(
+async def test_anonymous_debug_requires_a_visible_scan(
     db: Database, client: AsyncClient, orders: ObjectId, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await create_scan(db, REF, REQUEST, START, project_id=orders)
@@ -1063,10 +1051,10 @@ async def test_temporal_requires_a_visible_scan_and_debug(
     monkeypatch.setattr("codesec.api.workflow_history", read)
     path = "/v1/debug/example/temporal"
     monkeypatch.setenv("CODESEC_DEBUG", "0")
-    assert (await client.get(path)).status_code == 404
-    monkeypatch.setenv("CODESEC_DEBUG", "1")
     assert (await client.get("/v1/debug/hidden/temporal")).status_code == 404
-    assert (await client.get("/v1/runs/example")).status_code == 200
+    review = await client.get("/v1/runs/example")
+    assert review.status_code == 200
+    assert review.headers["X-Codesec-Development"] == "1"
     read.assert_not_awaited()
     response = await client.get(path)
     read.assert_awaited_once_with("example")
@@ -1227,7 +1215,7 @@ async def mapped_report(
 
 
 async def test_cwe_corrections_preserve_export_and_detect_concurrent_edits(
-    db: Database, client: AsyncClient, orders: ObjectId, monkeypatch: pytest.MonkeyPatch
+    db: Database, client: AsyncClient, orders: ObjectId
 ) -> None:
     original = CweResult(
         status="matched",
@@ -1238,7 +1226,6 @@ async def test_cwe_corrections_preserve_export_and_detect_concurrent_edits(
     )
     await mapped_report(db, orders, REF, original)
     await mapped_report(db, orders, ScanRef(run_id="another"), original)
-    monkeypatch.setenv("CODESEC_EDIT_CWE", "1")
     for q in ("862", "CWE-862", "missing authorization"):
         results = (await client.get("/v1/cwe", params={"q": q})).json()
         assert results[0]["id"] == 862 and results[0]["description"]
@@ -1274,16 +1261,16 @@ async def test_cwe_corrections_preserve_export_and_detect_concurrent_edits(
         assert await db.project_reviews.find_one({"_id": REF.run_id}) == manifest
     stale = {"revision": 0, "action": "clear"}
     assert (await client.put(url, headers=ORIGIN, json=stale)).status_code == 409
-    monkeypatch.delenv("CODESEC_EDIT_CWE")
-    assert (await client.get(f"{path}/cwe")).json() == {
-        "editable": False,
-        "corrections": {"OBS-001": expected},
-    }
 
 
 @pytest.mark.usefixtures("scripted_report")
+@pytest.mark.parametrize("legacy_flag", [None, "0"])
 async def test_cwe_permissions_and_scope(
-    db: Database, client: AsyncClient, orders: ObjectId, monkeypatch: pytest.MonkeyPatch
+    db: Database,
+    client: AsyncClient,
+    orders: ObjectId,
+    monkeypatch: pytest.MonkeyPatch,
+    legacy_flag: str | None,
 ) -> None:
     original = CweResult(
         status="unavailable",
@@ -1297,14 +1284,12 @@ async def test_cwe_permissions_and_scope(
     path = "/v1/runs/mapped/cwe"
     url = f"{path}/OBS-001"
     body = {"revision": 0, "action": "replace", "id": 862}
-    monkeypatch.delenv("CODESEC_EDIT_CWE", raising=False)
-    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "hello-web")
-    for flag in ("CODESEC_DEBUG", "CODESEC_EDIT_MODELS", "CODESEC_EDIT_PROJECTS"):
-        monkeypatch.setenv(flag, "1")
-    assert not (await client.get(path)).json()["editable"]
-    assert (await client.get("/v1/cwe?q=862")).status_code == 403
-    assert (await client.put(url, headers=ORIGIN, json=body)).status_code == 405
-    monkeypatch.setenv("CODESEC_EDIT_CWE", "1")
+    if legacy_flag is None:
+        monkeypatch.delenv("CODESEC_EDIT_CWE", raising=False)
+    else:
+        monkeypatch.setenv("CODESEC_EDIT_CWE", legacy_flag)
+    assert (await client.get(path)).json()["editable"]
+    assert (await client.get("/v1/cwe?q=862")).status_code == 200
     for headers in (
         {},
         {"Origin": "https://other.test"},
