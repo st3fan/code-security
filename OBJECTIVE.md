@@ -22,7 +22,9 @@ Judge success by whether the review helps people make well-supported decisions a
 
 ## Scope and non-goals
 
-Start with public GitHub projects, a minimal Review Engine and a local interface whose anonymous development user has all application permissions. That user can add and review any public GitHub repository without an operator allow-list. Every review still requires explicit confirmation of source scope, remote processing and potential charges. Changing settings and correcting CWE mappings must preserve immutable review history and must never start a review. The MVP excludes accounts, authentication and finding-lifecycle management.
+Start with public GitHub projects, a minimal Review Engine and a local interface whose anonymous development user has all application permissions. That user can add and review any public GitHub repository without an operator allow-list. Every review still requires explicit confirmation of source scope, remote processing and potential charges. Changing settings and correcting CWE mappings must preserve immutable review history and must never start a review. The MVP excludes finding-lifecycle management.
+
+Let a team share one installation. Readers can inspect every report, maintainers can correct classifications without rewriting evidence, and administrators can manage settings. Grant permission to start reviews and incur costs separately. Require sign-in outside explicit local development. Leave user management to the identity provider.
 
 Reviews assess existing controls without running project code or testing live systems. They do not certify security, accept risk or change the project on a maintainer’s behalf.
 
