@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 
 from pymongo.asynchronous.client_session import AsyncClientSession
+from pymongo.errors import DuplicateKeyError
 
 from codesec.citations import ReadContext, verify_citations
 from codesec.cwe_result import CweResult
@@ -25,6 +26,7 @@ from codesec.report import (
     validate_documents,
 )
 from codesec.review import Assessment, ReportProposal, ReviewInput, Section
+from codesec.review_inputs import InputRef, input_records, load_input
 from codesec.storage import (
     _VERSION,
     Database,
@@ -48,12 +50,30 @@ def _collection(key: str) -> str:
 
 
 async def read_record(
-    db: Database, ref: DocumentRef, session: AsyncClientSession | None = None
+    db: Database,
+    ref: DocumentRef,
+    session: AsyncClientSession | None = None,
+    *,
+    expected_input: InputRef | None = None,
 ) -> ReportDocument:
     record = await db[_collection(ref.key)].find_one(
         {"_id": _document_key(ref)}, session=session
     )
-    doc = ReportDocument.model_validate(_payload(record))
+    payload = _payload(record)
+    content = payload.get("content")
+    if ref.key == "observation-register" and isinstance(content, dict):
+        if "inputRef" in content:
+            stored = InputRef.model_validate(content.pop("inputRef"))
+            if (
+                stored.run_id != ref.run_id
+                or "source" in content
+                or (expected_input and stored != expected_input)
+            ):
+                raise ValueError("Mismatched register input reference")
+            content["source"] = await load_input(db, stored, session)
+        elif expected_input:
+            raise ValueError("Missing register input reference")
+    doc = ReportDocument.model_validate(payload)
     if doc.ref != ref:
         raise ValueError("Report record does not match its reference")
     return doc
@@ -64,14 +84,20 @@ async def _insert(
     scan: Scan,
     docs: tuple[ReportDocument, ...],
     session: AsyncClientSession,
+    input_ref: InputRef | None = None,
 ) -> Scan:
     for doc in docs:
         scan = link_document(scan, doc.ref)
+        if input_ref and isinstance(doc.content, Register):
+            payload = doc.model_dump(exclude={"content": {"source"}})
+            payload["content"]["inputRef"] = input_ref.model_dump()
+        else:
+            payload = doc.model_dump()
         await db[_collection(doc.ref.key)].insert_one(
             {
                 "_id": _document_key(doc.ref),
                 "storageVersion": _VERSION,
-                **doc.model_dump(),
+                **payload,
             },
             session=session,
         )
@@ -111,27 +137,50 @@ async def save_assessment(
     assessment: Assessment,
     *,
     context: ReadContext | ProjectContext | None = None,
+    input_ref: InputRef | None = None,
 ) -> tuple[DocumentRef, ...]:
     _check_source(assessment.source, context)
     docs = assessment_documents(assessment)
+    records = input_records(assessment.source, input_ref) if input_ref else None
+    if records:
+        await db.review_input_files.create_index(
+            [("_id.runId", 1), ("excerpts.id", 1)], unique=True
+        )
+
+    async def verify(scan: Scan, session: AsyncClientSession | None) -> None:
+        for doc in docs:
+            if (
+                doc.ref not in scan.documents
+                or await read_record(db, doc.ref, session, expected_input=input_ref)
+                != doc
+            ):
+                raise ValueError("Conflicting assessment")
 
     async def save(session: AsyncClientSession) -> None:
         scan = await load_scan(db, ref, session=session)
         if assessment.source.scan != ref or assessment.source.request != scan.request:
             raise ValueError("Assessment belongs to another scan")
         if scan.documents:
-            for doc in docs:
-                if (
-                    doc.ref not in scan.documents
-                    or await read_record(db, doc.ref, session) != doc
-                ):
-                    raise ValueError("Conflicting assessment")
+            await verify(scan, session)
             return
-        updated = await _insert(db, scan, docs, session)
+        if records:
+            header, files = records
+            if await db.review_input_files.find_one(
+                {"_id.runId": ref.run_id}, {"_id": 1}, session=session
+            ):
+                raise ValueError("Unexpected evidence before assessment")
+            await db.review_inputs.insert_one(header, session=session)
+            await db.review_input_files.insert_many(files, session=session)
+        updated = await _insert(db, scan, docs, session, input_ref)
         await _save_scan(db, updated, session)
 
-    async with db.client.start_session() as session:
-        await session.with_transaction(save)
+    try:
+        async with db.client.start_session() as session:
+            await session.with_transaction(save)
+    except DuplicateKeyError:
+        # A competing transaction can commit after the scan read. Never fill in
+        # missing records on retry, even if the input digest matches.
+        await verify(await load_scan(db, ref), None)
     return tuple(doc.ref for doc in docs)
 
 

@@ -9,7 +9,7 @@ import httpx2
 import pytest
 from jsonschema import Draft202012Validator
 
-from codesec.catalog import Provider
+from codesec.catalog import Provider, SavedProvider
 from codesec.chat import ChatCall
 from codesec.citations import ReadContext
 from codesec.cwe import Decision
@@ -79,6 +79,49 @@ HOME = Provider(
     flavour="openai",
     source="dynamic",
 )
+
+
+@pytest.mark.parametrize("source", ["static", "dynamic"])
+@pytest.mark.parametrize(
+    "changes,free",
+    [
+        ({}, True),
+        ({"name": "HOMELAB"}, True),
+        ({"name": "Homelab-lookalike"}, False),
+        ({"endpoint": "https://other.invalid/v1"}, False),
+        ({"endpoint": "https://omlx.sateh.cloud.evil.invalid/v1"}, False),
+        ({"endpoint": "https://omlx.sateh.cloud/v2"}, False),
+        ({"token_env": "LLM_API_KEY_KIMI"}, False),
+        ({"flavour": "anthropic"}, False),
+        (
+            {"name": "Kimi", **TRUSTED_TARGETS["kimi"].model_dump(by_alias=False)},
+            False,
+        ),
+    ],
+)
+def test_catalog_no_api_charge_is_a_trusted_provider_property(
+    source: str, changes: dict[str, object], free: bool
+) -> None:
+    provider = SavedProvider.model_validate(
+        {
+            **HOME.model_dump(by_alias=False),
+            "id": "local",
+            "revision": "one",
+            "source": source,
+            "models": [{"id": LOCAL.model}] if source == "static" else [],
+            **changes,
+        }
+    )
+    view = provider.view()
+    assert view["noApiCharge"] is free
+    rates = view["rates"]
+    assert isinstance(rates, dict)
+    if source == "dynamic":
+        assert rates == {}
+    elif free:
+        assert rates == {LOCAL.model: "No API charge"}
+    else:
+        assert "No API charge" not in rates.values()
 
 
 @pytest.mark.asyncio
@@ -247,15 +290,15 @@ def stream(*frames: bytes) -> httpx2.Response:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "selection,seconds",
+    "selection,read,total",
     [
-        (KIMI, 300),
-        (KIMI._replace(model="kimi-k3.1-pro"), 900),
-        (LOCAL._replace(model="kimi-k3.1-pro"), 300),
+        (KIMI, 300, 300),
+        (KIMI._replace(model="kimi-k3.1-pro"), 900, 900),
+        (LOCAL._replace(model="kimi-k3.1-pro"), 300, 900),
     ],
 )
 async def test_chat_deadlines_apply_to_one_dispatch(
-    selection: ModelSelection, seconds: int
+    selection: ModelSelection, read: int, total: int
 ) -> None:
     requests: list[httpx2.Request] = []
     deadlines: list[float] = []
@@ -271,18 +314,24 @@ async def test_chat_deadlines_apply_to_one_dispatch(
         selection=selection,
         target=TRUSTED_TARGETS[selection.provider],
     )
-    with pytest.raises(ProviderFailure, match="timed out"):
+    with pytest.raises(ProviderFailure, match="timed out") as error:
         await adapter.generate(
             agent, "{}", ["E1"], "Assess", AssessmentDraft, selected=selection
         )
     (request,) = requests
-    assert deadlines == [pytest.approx(seconds, abs=2)]
+    assert deadlines == [pytest.approx(total, abs=2)]
     assert request.extensions["timeout"] == {
         "connect": 60,
-        "read": seconds,
+        "read": read,
         "write": 60,
         "pool": 60,
     }
+    if selection.provider == "homelab":
+        assert "transport" in str(error.value) and "no stream events" in str(
+            error.value
+        )
+    else:
+        assert str(error.value) == "Provider request timed out"
     assert adapter.usage is None
 
 
@@ -321,14 +370,43 @@ async def test_catalog_chat_uses_exact_model_native_schema_and_only_its_key(
     assert schema["schema"]["additionalProperties"] is False
     assert schema["schema"]["$defs"]["Identifier"]["enum"] == ["E1"]
     assert model.usage and model.usage.cache_write_tokens == 2
-    assert (model.usage.estimate is not None) == (selection.provider == "kimi")
+    assert model.usage.estimate is not None
     assert body["stream"] is (selection == LOCAL)
     if selection == LOCAL:
+        assert model.usage.estimate.nanodollars == 0
         assert body["stream_options"] == {"include_usage": True}
         assert request.headers["accept-encoding"] == "identity"
         assert (model.usage.prompt_tokens, model.usage.completion_tokens) == (17, 9)
         assert (model.usage.cached_tokens, model.usage.reasoning_tokens) == (3, 4)
         assert model.adapter.captures["response"].body == DRAFT.model_dump_json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_id", [LOCAL.model, "MacStudio/Qwen3.5-Q4_K_M"])
+async def test_discovered_homelab_models_have_no_api_charge_without_cache_details(
+    model_id: str,
+) -> None:
+    def discover(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json={"data": [{"id": model_id}]})
+
+    discovered = await fetch_models(HOME, httpx2.MockTransport(discover))
+    assert discovered.problem is None and discovered.models[0].id == model_id
+    reported = frame(
+        choices=[],
+        usage={"prompt_tokens": 17, "completion_tokens": 9, "total_tokens": 26},
+    )
+    reply = stream(
+        *(
+            part.replace(LOCAL.model.encode(), model_id.encode())
+            for part in (START, ANSWER, STOP, reported, DONE)
+        )
+    )
+    model = call(LOCAL._replace(model=model_id), [], reply)
+    assert await model.infer(model.source, "Assess", AssessmentDraft) == DRAFT
+    assert model.usage and model.usage.estimate
+    assert model.usage.estimate.nanodollars == 0
+    assert (model.usage.prompt_tokens, model.usage.completion_tokens) == (17, 9)
+    assert model.usage.cached_tokens is None and model.usage.cache_write_tokens is None
 
 
 @pytest.mark.asyncio
@@ -525,6 +603,7 @@ async def test_stream_rejection_keeps_usage_without_publishing(
     with pytest.raises(ProviderFailure, match=problem):
         await model.infer(model.source, "Assess", AssessmentDraft)
     assert model.usage and model.usage.completion_tokens == 9 and len(requests) == 1
+    assert model.usage.estimate and model.usage.estimate.nanodollars == 0
     assert "response" not in model.adapter.captures
 
 
@@ -600,7 +679,7 @@ async def test_stream_checks_assembled_content_and_preserves_literal_tags(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fault", ["disconnect", "cancel", "deadline"])
+@pytest.mark.parametrize("fault", ["disconnect", "cancel", "deadline", "timeout"])
 async def test_interruption_closes_stream_even_after_valid_json(
     fault: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -613,6 +692,8 @@ async def test_interruption_closes_stream_even_after_valid_json(
             reading.set()
             if fault == "disconnect":
                 raise httpx2.ReadError("secret-homelab")
+            if fault == "timeout":
+                raise httpx2.ReadTimeout("secret-homelab")
             while True:
                 await asyncio.sleep(0.01)
                 yield b": keepalive\n\n"
@@ -626,7 +707,7 @@ async def test_interruption_closes_stream_even_after_valid_json(
     )
     model = call(LOCAL, requests, reply)
     if fault == "deadline":
-        monkeypatch.setattr(ChatCall, "read_timeout", 0.25)
+        monkeypatch.setattr("codesec.chat.HOMELAB_REQUEST_TIMEOUT", 0.25)
     async with asyncio.timeout(5):
         task = asyncio.create_task(model.infer(model.source, "Assess", AssessmentDraft))
         await reading.wait()
@@ -635,12 +716,18 @@ async def test_interruption_closes_stream_even_after_valid_json(
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-        else:
-            with pytest.raises(
-                ProviderFailure,
-                match="timed out" if fault == "deadline" else "interrupted",
-            ):
+        elif fault == "disconnect":
+            with pytest.raises(ProviderFailure, match="interrupted"):
                 await task
+        else:
+            kind = "total deadline" if fault == "deadline" else "transport"
+            with pytest.raises(ProviderFailure, match=kind) as error:
+                await task
+            message = str(error.value)
+            assert "first event" in message and "last event" in message
+            assert (
+                "secret-homelab" not in message and "private reasoning" not in message
+            )
     assert (
         closed.is_set()
         and len(requests) == 1
@@ -660,6 +747,7 @@ async def test_stream_respects_wire_and_token_limits(
     with pytest.raises(ProviderFailure, match="token limit"):
         await model.infer(model.source, "Assess", AssessmentDraft)
     assert model.usage and model.usage.completion_tokens == 1025
+    assert model.usage.estimate and model.usage.estimate.nanodollars == 0
     for limit in ("MAX_EVENT_BYTES", "MAX_STREAM_BYTES"):
         with monkeypatch.context() as context:
             context.setattr(f"codesec.homelab.{limit}", len(ANSWER) // 2)
@@ -856,6 +944,19 @@ def test_only_trusted_target_and_model_pairs_are_accepted() -> None:
     for field in ("CODESEC_GITHUB_TOKEN", "OPENAI_API_KEY"):
         with pytest.raises(ProviderFailure, match="credential"):
             credential(field)
+    for target in (
+        TRUSTED_TARGETS["kimi"],
+        ProviderTarget(
+            endpoint="https://omlx.sateh.cloud.evil.invalid/v1",
+            token_env="LLM_API_KEY_HOMELAB",
+        ),
+        ProviderTarget(
+            endpoint=TRUSTED_TARGETS["homelab"].endpoint,
+            token_env="LLM_API_KEY_KIMI",
+        ),
+    ):
+        with pytest.raises(ProviderFailure, match="mismatch"):
+            ChatCall("development", None, selection=LOCAL, target=target)
     for target in (
         TRUSTED_TARGETS["homelab"],
         ProviderTarget(endpoint="https://other.invalid", token_env="LLM_API_KEY_KIMI"),

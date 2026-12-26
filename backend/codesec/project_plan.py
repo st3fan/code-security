@@ -10,6 +10,7 @@ from pydantic import Field, InstanceOf, PositiveInt, model_validator
 from pymongo.asynchronous.client_session import AsyncClientSession
 
 from codesec.catalog import SavedProvider
+from codesec.conversation_v2 import ROUTE, Policy
 from codesec.domain import (
     CURRENT_SEVERITY_SCALE,
     Identifier,
@@ -30,10 +31,18 @@ from codesec.projects import (
     CweModel,
     Job,
     ProjectJob,
+    reading_policy,
     whole_repository_plan,
 )
 from codesec.review_contract import EngineRoute
-from codesec.snapshot import BranchHead, Pin, RepositoryUnavailable, Snapshot, snapshot
+from codesec.snapshot import (
+    BranchHead,
+    Pin,
+    RepositoryUnavailable,
+    Snapshot,
+    SnapshotLimit,
+    snapshot,
+)
 from codesec.storage import _VERSION, Database, _payload
 
 
@@ -77,7 +86,10 @@ class RepositoryPlan(ScanValue):
             raise ValueError("Repository inventory differs from approval")
 
     async def reopen(
-        self, transport: httpx2.AsyncBaseTransport | None = None
+        self,
+        transport: httpx2.AsyncBaseTransport | None = None,
+        *,
+        complete: bool = False,
     ) -> Snapshot:
         """Never consult a branch, reuse cached source or fall back to a smaller set."""
         if not self.pin or self.problem:
@@ -87,6 +99,7 @@ class RepositoryPlan(ScanValue):
             self.pin,
             rules=self.source.rules,
             transport=transport,
+            complete=complete,
         )
         self.check_inventory(inventory(tree))
         return tree
@@ -103,6 +116,7 @@ class ProjectPlan(ScanValue):
     project_revision: PositiveInt
     name: str
     engine: EngineRoute
+    policy: Policy | None = Field(default=None, exclude_if=lambda v: v is None)
     severity_scale: SeverityScale = "four-level"
     provider_id: Identifier
     provider_revision: Identifier
@@ -158,6 +172,7 @@ class ProjectPlan(ScanValue):
                 cwe_model=self.cwe_model,
                 request=request,
                 engine=self.engine,
+                policy=self.policy,
                 selection=self.selection,
                 target=self.target,
             )
@@ -173,6 +188,7 @@ class ProjectPlan(ScanValue):
             and self.cwe_version == job.plan.cwe_version
             and self.cwe_model == job.plan.cwe_model
             and self.engine == job.plan.engine
+            and self.policy == job.plan.policy
             and self.severity_scale == job.plan.severity_scale
             and self.selection == job.plan.selection
             and self.target == job.plan.target
@@ -239,6 +255,8 @@ async def prepare(
         raise ValueError("Unapproved model selection")
     repositories: list[RepositoryPlan] = []
     manifests: list[Inventory] = []
+    complete = engine == ROUTE
+    retained = 0
     job = None
     for source in sorted(project.repositories, key=lambda r: r.repository_id):
         try:
@@ -247,7 +265,11 @@ async def prepare(
                 BranchHead(repository_id=source.repository_id, branch=source.branch),
                 rules=source.rules,
                 transport=transport,
+                complete=complete,
             )
+        except SnapshotLimit:
+            # A host limit must not turn a required repository into an optional gap.
+            raise
         except RepositoryUnavailable:
             repositories.append(
                 RepositoryPlan(source=source, problem="access-or-identity")
@@ -264,6 +286,10 @@ async def prepare(
             for f in tree.files
             if f.entry.path in eligible
         )
+        if complete:
+            total = tree.require_complete(retained if usable else 0)
+            if usable:
+                retained = total
         repositories.append(
             RepositoryPlan(
                 source=source,
@@ -293,20 +319,19 @@ async def prepare(
                     cwe_model=cwe_model,
                 ),
             )
+    rates: dict[Literal["review", "cwe"], str] = {"review": rate_label(selection)}
+    if cwe_model:
+        rates["cwe"] = rate_label(cwe_model.selection)
     plan = ProjectPlan(
         cwe_version=cwe_version,
         cwe_model=cwe_model,
-        quoted_rates={
-            "review": rate_label(selection),
-            "cwe": rate_label(cwe_model.selection),
-        }
-        if cwe_model
-        else None,
+        quoted_rates=rates,
         project_id=project.id,
         project=project.slug,
         project_revision=project.revision,
         name=project.name,
         engine=engine,
+        policy=reading_policy(engine, selection, "development"),
         severity_scale=CURRENT_SEVERITY_SCALE,
         provider_id=provider.id,
         provider_revision=provider.revision,

@@ -46,19 +46,35 @@ def offline(monkeypatch: pytest.MonkeyPatch) -> None:
 
 async def test_conversation_distinguishes_repeated_reads_from_new_evidence() -> None:
     result = await conversation.compare()
-    fixed, agent = result.fixed, result.conversation
+    fixed, agent, second = result.fixed, result.conversation, result.conversation_v2
+    assert fixed.records == agent.records == second.records == 15
     assert agent.reads == (*fixed.reads, "README.md:1-1")
-    assert agent.missing == fixed.missing == ("production.toml: unavailable",)
+    assert second.reads == tuple(sorted(fixed.reads)) and second.assessment_recalls == (
+        "E2",
+    )
+    assert (
+        second.missing
+        == agent.missing
+        == fixed.missing
+        == ("production.toml: unavailable",)
+    )
     assert agent.simulated_usage.calls == fixed.simulated_usage.calls + 8 == 13
+    assert (
+        second.simulated_usage.calls == 9
+    )  # Batch, reconsideration, finish, recall and V4.
     assert agent.simulated_usage.estimated_nanodollars
     assert fixed.metrics.contradicted == ("example-off",)
     assert fixed.metrics.omitted == ("example-on",)
+    assert second.metrics == agent.metrics
     assert agent.metrics.scores["supported"] == Count(numerator=3, denominator=3)
     assert agent.metrics.scores["uncertainty"] == Count(numerator=2, denominator=2)
-    assert fixed.next_step == agent.next_step == "Correct the example."
+    assert (
+        fixed.next_step == agent.next_step == second.next_step == "Correct the example."
+    )
     assert (
         fixed.verification
         == agent.verification
+        == second.verification
         == "The example sets include_email to false."
     )
     assert result.original_summary != result.same_assessment_reworded

@@ -6,6 +6,8 @@ from time import perf_counter
 
 from pydantic_ai.models import override_allow_model_requests
 
+from codesec import assessment_v2, reader_v2
+from codesec import conversation_v2 as v2
 from codesec.citations import ReadContext
 from codesec.domain import ScanRequest, ScanValue
 from codesec.inventory import inventory
@@ -21,7 +23,13 @@ from codesec.reading import (
     View,
 )
 from codesec.report import Progress, reconcile
-from codesec.review import AssessmentDraft, ReportProposal, Strength
+from codesec.review import (
+    AssessmentDraft,
+    ChapterSupport,
+    ConcernDraft,
+    ReportProposal,
+    Strength,
+)
 from codesec.review_contract import Infer, ReviewEngine, Stage
 from codesec.scripted import scripted
 from codesec.stages import FIXED_ENGINE, scripted_call
@@ -68,10 +76,47 @@ MOVES = (
     ),
 )
 
+V2_MOVES = (
+    reader_v2.Changes(
+        edits=(
+            v2.Edit(
+                operation="add",
+                note_id=None,
+                kind="question",
+                text="Does the example match the documented default?",
+                evidence_ids=("E1", "E2"),
+            ),
+        ),
+    ),
+    reader_v2.BeginPass(
+        edits=(),
+        action=v2.Reconsider(kind="reconsider", gaps="No production configuration."),
+    ),
+    reader_v2.Curate(
+        edits=(
+            v2.Edit(
+                operation="revise",
+                note_id="N1",
+                kind="statement",
+                text="The example opts in to email despite the documented default.",
+                evidence_ids=("E1", "E2"),
+            ),
+        ),
+        # Deliberately withhold the contrary example. The note cannot stand in for it.
+        action=v2.Finish(
+            kind="finish",
+            evidence_ids=("E1", "E3"),
+            limitations=("Deployment and test results remain unknown.",),
+        ),
+    ),
+)
+
 
 class Result(ScanValue):
     engine: str
+    records: int
     reads: tuple[str, ...]
+    assessment_recalls: tuple[str, ...]
     missing: tuple[str, ...]
     metrics: Grade
     next_step: str
@@ -82,6 +127,7 @@ class Result(ScanValue):
 class Comparison(ScanValue):
     fixed: Result
     conversation: Result
+    conversation_v2: Result
     original_summary: str
     same_assessment_reworded: str
 
@@ -89,6 +135,7 @@ class Comparison(ScanValue):
 async def run(engine: ReviewEngine) -> tuple[Result, ReportProposal]:
     source = await source_for(CONFLICT)
     calls: list[Attempt] = []
+    recalls: list[str] = []
     replay_bytes = 0
     replies: dict[Stage, ScanValue] = {
         "assess": CONFLICT.assessment,
@@ -105,6 +152,14 @@ async def run(engine: ReviewEngine) -> tuple[Result, ReportProposal]:
             nonlocal replay_bytes
             if isinstance(inputs, View):
                 reply = MOVES[len(inputs.history)]
+            elif isinstance(inputs, reader_v2.View):
+                reply = V2_MOVES[inputs.calls_made]
+            elif isinstance(inputs, assessment_v2.AssessmentView) and inputs.can_recall:
+                (omitted,) = inputs.ranges[7]["export.example.toml"]
+                recalls.append(omitted)
+                reply = assessment_v2.AssessmentReply(
+                    proposal=v2.Recall(kind="recall", evidence_id=omitted)
+                )
             else:
                 reply = replies[stage]
             start = perf_counter()
@@ -145,8 +200,25 @@ async def run(engine: ReviewEngine) -> tuple[Result, ReportProposal]:
             statement="The example sets `include_email = true`.",
             evidence_ids=("E3",),
         )
+        check = ORDER
+        concerns = CONFLICT.assessment.concerns
+        if engine == assessment_v2.ENGINE:
+            # V2 delivers the example before the test. Cite the recalled example
+            # in the register without changing the original V1 scripted reply.
+            example = example.model_copy(update={"evidence_ids": ("E2",)})
+            check = ORDER.model_copy(update={"evidence_ids": ("E3",)})
+            concerns = (
+                ConcernDraft(
+                    support=tuple(
+                        ChapterSupport(chapter=s.chapter, evidence_ids=s.evidence_ids)
+                        for s in (POLICY, example)
+                    ),
+                    concern="The README and example disagree on email omission.",
+                    limitation="Production settings unknown.",
+                ),
+            )
         replies["assess"] = CONFLICT.assessment.model_copy(
-            update={"strengths": (POLICY, example, ORDER)}
+            update={"strengths": (POLICY, example, check), "concerns": concerns}
         )
 
     draft = replies["assess"]
@@ -167,9 +239,11 @@ async def run(engine: ReviewEngine) -> tuple[Result, ReportProposal]:
     assert metrics and source.provenance
     return Result(
         engine=engine.pin.id,
+        records=len(docs),
         reads=tuple(
             f"{s.path}:{s.start}-{s.end}" for s in source.provenance.reads.spans
         ),
+        assessment_recalls=tuple(recalls),
         missing=progress.missing,
         metrics=metrics,
         next_step=proposal.recommendations[0].next_step,
@@ -184,6 +258,7 @@ async def compare() -> Comparison:
     with override_allow_model_requests(False):
         fixed, _ = await run(FIXED_ENGINE)
         conversation, report = await run(AGENT_ENGINE)
+        second, _ = await run(assessment_v2.ENGINE)
         saved = ReportProposal.model_validate_json(report.model_dump_json())
         revised = saved.model_copy(
             update={
@@ -199,6 +274,7 @@ async def compare() -> Comparison:
         return Comparison(
             fixed=fixed,
             conversation=conversation,
+            conversation_v2=second,
             original_summary=saved.summary,
             same_assessment_reworded=revised.summary,
         )
