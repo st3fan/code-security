@@ -19,7 +19,7 @@ function providerProblem(provider, discoveryEnabled) {
 }
 
 async function request(method, provider, data, path = '') {
-  const url = '/v1/providers' + (provider ? `/${encodeURIComponent(provider.id)}${path}` : '');
+  const url = '/v1/providers' + (provider ? `/${encodeURIComponent(provider.id)}` : '') + path;
   const headers = {};
   if (provider) headers['If-Match'] = `"${provider.revision}"`;
   if (data) headers['Content-Type'] = 'application/json';
@@ -27,13 +27,10 @@ async function request(method, provider, data, path = '') {
     method, headers, body: JSON.stringify(data), signal: AbortSignal.timeout(30000),
   });
   if (!response.ok) {
-    if (path === '/discover' && response.status === 405) {
-      throw new Error('Discovery requires manual runs or model editing to be enabled.');
-    }
     const error = await response.json().catch(() => null);
     throw new Error(typeof error?.detail === 'string' ? error.detail : `Provider request failed (${response.status}).`);
   }
-  if (method === 'GET' || path === '/discover') return response.json();
+  if (method === 'GET' || path) return response.json();
 }
 
 function status(message) {
@@ -49,7 +46,7 @@ function discovery(root, provider, show) {
   async function load() {
     refresh.disabled = true;
     message.textContent = `Loading models from ${provider.name}…`;
-    show([]);
+    show([], {}, true);
     try {
       const { models, unavailable: reasons } = await request('POST', provider, {}, '/discover');
       // The provider changed, the dialog closed or the group collapsed.
@@ -76,6 +73,18 @@ function option(label, value, reason) {
   return item;
 }
 
+const builtInModel = 'gpt-6.2-sol';
+
+function reviewDefault({ providers, reviewPreference }) {
+  if (reviewPreference?.choice) return resolvePreference(providers, reviewPreference);
+  const provider = providers.find(p => p.name.toLowerCase() === 'openai' && p.source === 'static' &&
+    !p.problem && p.models.some(m => m.id === builtInModel) && !unavailable(p.unavailable, builtInModel));
+  return {
+    provider, choice: provider && { providerId: provider.id, providerRevision: provider.revision, model: builtInModel },
+    problem: provider ? null : `The built-in default OpenAI · ${builtInModel} is unavailable.`,
+  };
+}
+
 export async function modelPicker(root, select) {
   const message = status('Loading providers…');
   root.replaceChildren(message);
@@ -89,17 +98,37 @@ export async function modelPicker(root, select) {
     return;
   }
   if (!message.isConnected) return;
-  const preferred = 'gpt-6.2-sol';
-  const initial = catalog.providers.find(p => !p.problem && p.name.toLowerCase() === 'openai' && p.source === 'static' &&
-    p.models.some(m => m.id === preferred) && !unavailable(p.unavailable, preferred));
-  populatePicker(root, catalog, (provider, model) => select(provider, model, catalog),
-    initial && { providerId: initial.id, model: preferred });
+  const { choice, provider, problem } = reviewDefault(catalog);
+  const hint = status();
+  function start() {
+    populatePicker(root, catalog, (record, model) => {
+      select(record, model, catalog);
+      hint.replaceChildren();
+      if (!model || problem) return;
+      if (record.id === choice.providerId && model === choice.model) {
+        hint.append('Default review model. You can change it for this run.');
+      } else {
+        const revert = button('Use default', () => {
+          start();
+          root.querySelector('select').focus();
+        });
+        revert.className = 'model-link';
+        hint.append(`This run only. Default: ${provider.name} · ${choice.model}. `, revert);
+      }
+    }, problem ? null : choice);
+    if (problem && catalog.providers.length) {
+      const reason = choice ? `The default model ${choice.model} is unavailable or its provider changed.` : problem;
+      root.prepend(el('p', 'notice', `${reason} Choose a model for this run.`));
+    }
+    root.append(hint);
+  }
+  start();
 }
 
 function populatePicker(root, catalog, select, initial) {
   const { providers, discoveryEnabled } = catalog;
   if (!providers.length) {
-    root.replaceChildren(status('No providers configured. See Global settings → Models.'));
+    root.replaceChildren(status('No providers configured. See Global settings → Providers.'));
     return;
   }
   const provider = el('select', '', new Option('Choose a provider', ''),
@@ -113,7 +142,12 @@ function populatePicker(root, catalog, select, initial) {
   function choose(preselect) {
     const record = providers.find(p => p.id === provider.value && !providerProblem(p, discoveryEnabled));
     info.replaceChildren();
-    function show(models, reasons) {
+    // Remember the selection only for this provider, even while discovery clears the list.
+    model.onchange = () => {
+      preselect = model.selectedOptions[0]?.disabled ? '' : model.value;
+      select(record, preselect);
+    };
+    function show(models, reasons, loading = false) {
       warnings.replaceChildren();
       model.replaceChildren(new Option('Choose a model', ''), ...models.map(({ id }) => {
         const reason = unavailable(reasons, id);
@@ -122,9 +156,14 @@ function populatePicker(root, catalog, select, initial) {
         return option(label, id, reason);
       }));
       model.disabled = !models.length;
-      if (preselect) model.value = preselect;
-      model.onchange = () => select(record, model.selectedOptions[0]?.disabled ? '' : model.value);
-      model.onchange();
+      if (preselect && !loading) {
+        if (models.some(m => m.id === preselect) && !unavailable(reasons, preselect)) model.value = preselect;
+        else {
+          warnings.append(el('p', 'notice', `${preselect} is unavailable. Choose another model.`));
+          preselect = null;
+        }
+      }
+      select(record, model.value);
     }
     if (!record) {
       show([]);
@@ -146,7 +185,10 @@ function populatePicker(root, catalog, select, initial) {
 }
 
 export function classifier({ cwePreference, providers }) {
-  const preference = cwePreference ?? { revision: 'initial', choice: null, problem: null };
+  return resolvePreference(providers, cwePreference);
+}
+
+function resolvePreference(providers, preference = { revision: 'initial', choice: null, problem: null }) {
   const { choice, problem } = preference;
   if (!choice) return preference;
   const provider = providers.find(p => p.id === choice.providerId);
@@ -157,7 +199,155 @@ export function classifier({ cwePreference, providers }) {
 }
 
 export function rate(provider, model) {
+  if (provider.noApiCharge) return 'No API charge';
   return Object.hasOwn(provider.rates ?? {}, model) ? provider.rates[model] : 'Price unknown';
+}
+
+function preferencePicker(section, data, update) {
+  const picker = el('div', '');
+  const preview = status();
+  const warning = el('p', 'notice');
+  section.append(warning, picker, preview);
+  const state = { picker, touched: false, choice: null, show, differs };
+
+  // Discovery updates the selection too. An unavailable saved model is not a request to reset it.
+  picker.addEventListener('change', () => { state.touched = true; }, true);
+  function differs({ choice, problem }) {
+    const selected = state.choice;
+    return state.touched && (problem || selected?.providerId !== choice?.providerId ||
+      selected?.providerRevision !== choice?.providerRevision || selected?.model !== choice?.model);
+  }
+  function show({ choice, problem }) {
+    state.touched = false;
+    warning.hidden = !problem;
+    warning.textContent = problem ? `${choice ? choice.model + ': ' : ''}${problem}` : '';
+    populatePicker(picker, data, (provider, model) => {
+      state.choice = model ? { providerId: provider.id, providerRevision: provider.revision, model } : null;
+      if (model) warning.hidden = true;
+      preview.textContent = model ? `${provider.endpoint} · ${rate(provider, model)}` : '';
+      update();
+    }, problem ? null : choice);
+  }
+  return state;
+}
+
+function modelSettings(data, discardChanges) {
+  let review = reviewDefault(data);
+  let cwe = classifier(data);
+  const reviewTitle = el('h2', '', 'Default review model');
+  const cweTitle = el('h2', '', 'CWE classification model');
+  const description = el('p', '', 'Preselected for manual runs across all projects. You can override it for a single run.');
+  const reviewSection = el('section', 'review-default', el('div', 'spread', reviewTitle), description);
+  const classification = el('section', 'classification', cweTitle);
+  reviewSection.setAttribute('aria-label', reviewTitle.textContent);
+  classification.setAttribute('aria-label', cweTitle.textContent);
+  if (!data.editable) {
+    for (const [section, { choice, provider, problem }] of [[reviewSection, review], [classification, cwe]]) {
+      if (choice) section.append(el('p', '', el('strong', '', provider?.name ?? choice.providerId), ' · ', el('code', '', choice.model)));
+      if (problem) section.append(el('p', 'notice', problem));
+      else if (choice) section.append(status(`${provider.endpoint} · ${rate(provider, choice.model)}`));
+      else section.append(el('p', '', 'Use review model'), status('Follows the model chosen for each run, including overrides.'));
+    }
+    return el('div', 'card model-settings', reviewSection, classification);
+  }
+
+  const feedback = status();
+  const save = el('button', 'button primary', 'Save changes');
+  const discard = button('Discard', discardChanges);
+  const actions = el('div', 'row model-actions', feedback, discard, save);
+  const controls = el('fieldset', '', reviewSection, classification, actions);
+  const form = el('form', 'card model-settings', controls);
+  const inherit = el('input', '');
+  const dedicated = el('input', '');
+  inherit.type = dedicated.type = 'radio';
+  inherit.name = dedicated.name = 'classifier';
+  inherit.checked = !cwe.choice;
+  dedicated.checked = !!cwe.choice;
+  const mode = el('div', 'row classifier-mode', el('label', '', inherit, 'Use review model'),
+    el('label', '', dedicated, 'Use a dedicated model'));
+  const hint = status();
+  const consent = el('p', 'model-warning', 'Each run needs your approval before sending findings and cited evidence to another provider.');
+  const fields = el('div', '');
+  classification.append(mode, hint, fields, consent);
+  const primary = preferencePicker(reviewSection, data, update);
+  const mapping = preferencePicker(fields, data, update);
+  let resetting = false;
+  let changes;
+  const reset = button(`Reset to ${modelLabel(builtInModel)}`, () => {
+    resetting = !!data.reviewPreference.choice;
+    primary.show(reviewDefault({ providers: data.providers }));
+    update();
+    showEdits();
+    primary.picker.querySelector('select')?.focus();
+  });
+  reset.className = 'model-link';
+  reviewTitle.after(reset);
+
+  function update() {
+    if (primary.touched) resetting = false;
+    const source = primary.choice;
+    const target = mapping.choice;
+    fields.hidden = inherit.checked;
+    hint.hidden = dedicated.checked;
+    hint.textContent = source ? `Uses ${modelLabel(source.model)} unless you choose another review model for that run.` :
+      'Uses the review model you choose for each run.';
+    consent.hidden = inherit.checked || !target || !source || source.providerId === target.providerId;
+    changes = {};
+    if (resetting || primary.differs(review)) {
+      changes.review = { revision: data.reviewPreference.revision, choice: resetting ? null : source };
+    }
+    if (dedicated.checked !== !!cwe.choice || (dedicated.checked && mapping.differs(cwe))) {
+      changes.cwe = { revision: cwe.revision, choice: inherit.checked ? null : target };
+    }
+    reset.hidden = resetting || (!data.reviewPreference.choice && !changes.review);
+    discard.hidden = !changes.review && !changes.cwe;
+    save.disabled = discard.hidden || (changes.review && !resetting && !source) || (changes.cwe && dedicated.checked && !target);
+  }
+
+  // Only an edit, not a discovery response, supersedes the last save result.
+  function showEdits() {
+    feedback.className = 'model-status';
+    feedback.textContent = discard.hidden ? '' : 'Unsaved changes';
+  }
+  form.onchange = showEdits;
+
+  function changeMode() {
+    if (dedicated.checked && !mapping.picker.hasChildNodes()) mapping.show(cwe);
+    update();
+  }
+  inherit.onchange = dedicated.onchange = changeMode;
+  primary.show(review);
+  changeMode();
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (save.disabled || controls.disabled) return;
+    controls.disabled = true;
+    feedback.className = 'model-status';
+    feedback.textContent = 'Saving…';
+    try {
+      const saved = await request('POST', null, changes, '/selections');
+      if (saved.review) {
+        data.reviewPreference = saved.review;
+        review = reviewDefault(data);
+        resetting = primary.touched = false;
+      }
+      if (saved.cwe) {
+        data.cwePreference = saved.cwe;
+        cwe = classifier(data);
+        mapping.touched = false;
+        if (!cwe.choice) mapping.picker.replaceChildren();
+      }
+      update();
+      feedback.classList.add('saved');
+      feedback.textContent = 'Changes saved.';
+    } catch (error) {
+      feedback.classList.add('error');
+      feedback.textContent = error.message;
+    } finally {
+      controls.disabled = false;
+    }
+  };
+  return form;
 }
 
 function input(value = '') {
@@ -174,25 +364,26 @@ function settings({ name, endpoint, flavour, tokenEnv, source, models }) {
 }
 
 export function renderCatalog(catalog, icon, setAction, tab) {
-  function editor(title, fields, submit, remove = false) {
+  function editor(title, fields, submit, { remove = false } = {}) {
     const cancel = button('Cancel', () => dialog.close());
     const save = el('button', remove ? 'button danger' : 'button primary', remove ? 'Delete' : 'Save');
     const feedback = status();
     const controls = el('fieldset', 'editor-fields', fields);
-    const form = el('form', '', el('h2', '', title), controls, feedback, el('div', 'row', cancel, save));
+    const actions = el('fieldset', 'row', cancel, save);
+    const form = el('form', '', el('h2', '', title), controls, feedback, actions);
     const dialog = el('dialog', 'model-editor', form);
     dialog.setAttribute('aria-label', title);
     dialog.onclose = () => dialog.remove();
-    dialog.oncancel = event => { if (save.disabled) event.preventDefault(); };
+    dialog.oncancel = event => { if (controls.disabled) event.preventDefault(); };
     cancel.autofocus = remove;
     form.onsubmit = async event => {
       event.preventDefault();
-      controls.disabled = cancel.disabled = save.disabled = true;
+      controls.disabled = actions.disabled = true;
       feedback.textContent = remove ? 'Deleting…' : 'Saving…';
       try {
         await submit();
       } catch (error) {
-        controls.disabled = cancel.disabled = save.disabled = false;
+        controls.disabled = actions.disabled = false;
         feedback.textContent = error.message;
         return;
       }
@@ -201,40 +392,6 @@ export function renderCatalog(catalog, icon, setAction, tab) {
     };
     catalog.append(dialog);
     dialog.showModal();
-  }
-
-  function classification(data) {
-    const { revision, choice, provider, problem } = classifier(data);
-    function edit() {
-      const mode = el('select', '', new Option('Use review model', 'review'), new Option('Choose a dedicated model', 'dedicated'));
-      mode.value = choice ? 'dedicated' : 'review';
-      const picker = el('div', '');
-      const preview = status();
-      let selected;
-      mode.onchange = () => {
-        picker.replaceChildren();
-        selected = null;
-        preview.textContent = '';
-        picker.hidden = mode.value === 'review';
-        if (!picker.hidden) populatePicker(picker, data, (record, model) => {
-          selected = model ? { providerId: record.id, providerRevision: record.revision, model } : null;
-          preview.textContent = model ? `${record.endpoint} · ${model} · ${rate(record, model)}` : '';
-        }, problem ? null : choice);
-      };
-      editor('CWE classification', [el('label', '', 'Model for future reviews', mode), picker, preview,
-        status('Saving sends no evidence. Each review requires separate approval to share data with another provider.')], () => {
-        if (mode.value === 'dedicated' && !selected) throw new Error('Choose an available provider and model.');
-        return request('PUT', { id: 'cwe', revision }, { choice: selected }, '/selection');
-      });
-      mode.onchange();
-    }
-    return el('section', 'card classification', el('div', 'spread', el('h2', '', 'CWE classification'),
-      data.editable ? button('Change', edit, 'Change CWE classification') : null),
-    choice ? el('p', '', el('strong', '', provider?.name ?? choice.providerId), ' · ', el('code', '', choice.model)) :
-      el('p', '', 'Use review model'),
-    problem ? el('p', 'notice', `${problem} Update or reset the choice before starting a review.`) :
-      choice ? status(`${provider.endpoint} · ${rate(provider, choice.model)}`) : null,
-    status('Applies only to CWE mapping in future reviews across all projects.'));
   }
 
   function editProvider(provider) {
@@ -289,14 +446,14 @@ export function renderCatalog(catalog, icon, setAction, tab) {
     function deleteProvider() {
       editor('Delete provider?', [el('p', '', `Remove ${name} and its models? Earlier runs will not change.`),
         providers.length === 1 ? el('p', 'notice', 'This is the last provider. The catalog will stay empty until the next startup, when the initial providers will be loaded again.') : null],
-      () => request('DELETE', provider), true);
+      () => request('DELETE', provider), { remove: true });
     }
     function row(model, reasons) {
       const { id } = model;
       const reason = unavailable(reasons, id);
       function deleteModel() {
         editor('Delete model?', el('p', '', `Remove ${modelLabel(id)} (`, el('code', '', id), `) from ${name}? Earlier runs will not change.`),
-          () => request('PUT', provider, { ...settings(provider), models: models.filter(m => m !== model) }), true);
+          () => request('PUT', provider, { ...settings(provider), models: models.filter(m => m !== model) }), { remove: true });
       }
       return el('li', 'spread model-entry', el('div', '', el('strong', '', modelLabel(id)), el('code', '', id),
         reason ? el('p', 'model-warning', reason) : null),
@@ -342,8 +499,9 @@ export function renderCatalog(catalog, icon, setAction, tab) {
       const { editable, providers } = data;
       message.textContent = result || '';
       if (!editable) setAction(null);
-      if (tab === 'cwe') {
-        catalog.append(classification(data));
+      if (tab !== 'providers') {
+        catalog.append(modelSettings(data, () => load()));
+        if (tab === 'cwe') catalog.querySelector('.classification').scrollIntoView({ block: 'nearest' });
         return;
       }
       if (editable) setAction(button('Add provider', () => editProvider()));

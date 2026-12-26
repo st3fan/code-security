@@ -14,14 +14,14 @@ from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, Resp
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import AwareDatetime, Field, InstanceOf
+from pydantic import AwareDatetime, Field, InstanceOf, ValidationError
 from pymongo import AsyncMongoClient
 from pymongo.errors import DuplicateKeyError, PyMongoError
 from starlette.middleware.base import RequestResponseEndpoint
 from temporalio.service import RPCError
 
 from codesec import catalog, cwe_catalog, project_catalog
-from codesec.debug import Capture, Part, capture_key, development
+from codesec.debug import Capture, Part, capture_key
 from codesec.discovery import discover
 from codesec.domain import (
     HostedModel,
@@ -35,13 +35,12 @@ from codesec.domain import (
     SeverityScale,
 )
 from codesec.manual import (
+    DEFAULT_ENGINE,
     EngineConflict,
     ManualEngine,
     PreparationError,
     checked_model,
     enqueue,
-    manual_allowed,
-    manual_grants,
     permission,
     sharing_allowed,
 )
@@ -97,7 +96,7 @@ class FullReview(ScanValue):
     cwe_version: str | None = None
     cwe_revision: Identifier | None = None
     cwe_destination: str | None = None
-    engine: ManualEngine = "fixed-v4"
+    engine: ManualEngine = DEFAULT_ENGINE
     provider_id: Identifier
     model: HostedModel
     # Older clients could only confirm the original unedited configuration.
@@ -231,22 +230,6 @@ def database(request: Request) -> Database:
 DB = Annotated[Database, Depends(database)]
 
 
-def editable() -> bool:
-    return os.getenv("CODESEC_EDIT_MODELS") == "1"
-
-
-def projects_editable() -> bool:
-    return os.getenv("CODESEC_EDIT_PROJECTS") == "1"
-
-
-def cwe_editable() -> bool:
-    return os.getenv("CODESEC_EDIT_CWE") == "1"
-
-
-def discovery_enabled() -> bool:
-    return editable() or bool(manual_grants())
-
-
 @app.middleware("http")
 async def local_only(request: Request, call_next: RequestResponseEndpoint) -> Response:
     host = request.headers.get("host")
@@ -258,15 +241,15 @@ async def local_only(request: Request, call_next: RequestResponseEndpoint) -> Re
     if request.method not in ("GET", "HEAD"):
         path = request.url.path
         if path.startswith("/v1/providers/") and path.endswith("/discover"):
-            allowed = discovery_enabled() and request.method == "POST"
+            allowed = request.method == "POST"
         elif path.startswith("/v1/providers"):
-            allowed = editable() and request.method in ("POST", "PUT", "DELETE")
+            allowed = request.method in ("POST", "PUT", "DELETE")
         elif path.startswith("/v1/project-settings"):
-            allowed = projects_editable() and request.method in ("POST", "PUT", "PATCH")
+            allowed = request.method in ("POST", "PUT", "PATCH")
         elif re.fullmatch(r"/v1/runs/[^/]+/cwe/[^/]+", path):
-            allowed = cwe_editable() and request.method == "PUT"
+            allowed = request.method == "PUT"
         else:
-            allowed = request.method == "POST" and bool(manual_grants())
+            allowed = request.method == "POST"
         if not allowed:
             return Response(status_code=405, headers={"Allow": "GET, HEAD"})
         if (
@@ -286,7 +269,7 @@ async def local_only(request: Request, call_next: RequestResponseEndpoint) -> Re
     )
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Cache-Control"] = "no-store"
-    if development() and request.url.path.startswith("/v1/"):
+    if request.url.path.startswith("/v1/"):
         response.headers["X-Codesec-Development"] = "1"
     return response
 
@@ -335,10 +318,13 @@ async def inconsistent(request: Request, error: ValueError) -> JSONResponse:
 async def providers(db: DB) -> Record:
     entries = [catalog.saved(row) async for row in db.providers.find()]
     return {
-        "editable": editable(),
-        "discoveryEnabled": discovery_enabled(),
+        "editable": True,
+        "discoveryEnabled": True,
         "providers": [entry.view() for entry in entries],
-        "cwePreference": (await catalog.cwe_preference(db)).view(entries),
+        "reviewPreference": (await catalog.model_preference(db, "review")).view(
+            entries
+        ),
+        "cwePreference": (await catalog.model_preference(db, "cwe")).view(entries),
     }
 
 
@@ -358,21 +344,37 @@ def revision(if_match: Annotated[str, Header()]) -> str:
 Revision = Annotated[str, Depends(revision)]
 
 
-@app.put("/v1/providers/cwe/selection")
-async def edit_cwe_selection(
-    body: catalog.CweSettings, db: DB, version: Revision
-) -> Record:
+@app.post("/v1/providers/selections")
+async def edit_model_selections(
+    changes: Annotated[
+        dict[catalog.PreferenceKey, catalog.ModelPreference], Body(min_length=1)
+    ],
+    db: DB,
+) -> dict[catalog.PreferenceKey, Record]:
     providers = []
-    if choice := body.choice:
-        provider = await catalog.current(
-            db, choice.provider_id, choice.provider_revision
-        )
-        try:
-            await checked_model(db, provider, choice.model)
-        except ProviderFailure as exc:
-            raise HTTPException(503, str(exc)) from None
-        providers.append(provider)
-    return (await catalog.save_cwe(db, body, version)).view(providers)
+    for change in changes.values():
+        if choice := change.choice:
+            provider = await catalog.current(
+                db, choice.provider_id, choice.provider_revision
+            )
+            try:
+                await checked_model(db, provider, choice.model)
+            except ProviderFailure as exc:
+                raise HTTPException(503, str(exc)) from None
+            providers.append(provider)
+    saved = await catalog.save_preferences(db, changes)
+    return {key: value.view(providers) for key, value in saved.items()}
+
+
+@app.put("/v1/providers/{key}/selection")
+async def edit_model_selection(
+    key: catalog.PreferenceKey, body: catalog.ModelSettings, db: DB, version: Revision
+) -> Record:
+    try:
+        change = catalog.ModelPreference(revision=version, choice=body.choice)
+    except ValidationError:
+        raise catalog.CatalogChanged from None
+    return (await edit_model_selections({key: change}, db))[key]
 
 
 @app.put("/v1/providers/{provider_id}")
@@ -405,36 +407,26 @@ async def discover_models(provider_id: Identifier, db: DB, version: Revision) ->
     return {"models": models, "unavailable": provider.unavailable(models)}
 
 
-SCOPE_PROBLEM = (
-    "This repository selection needs operator approval. See Configuration → Projects."
-)
-
-
 @app.get("/v1/project-settings")
 async def project_settings(db: DB) -> Record:
     entries = []
     async for row in db.projects.find({}, {"threatModel": 0}).sort("_id"):
         item = project_catalog.saved(row)
         scope = permission(item.slug, item.id, item.repositories)
-        allowed = manual_allowed(scope, item.repositories)
         entries.append(
             {
                 **item.model_dump(exclude={"id", "threat_model"}),
                 "manualPermission": scope,
-                "enabled": not item.archived and allowed,
-                "problem": None
-                if item.archived or allowed or scope == item.slug
-                else SCOPE_PROBLEM,
+                "enabled": not item.archived,
+                "problem": None,
             }
         )
-    return {"editable": projects_editable(), "projects": entries}
+    return {"editable": True, "projects": entries}
 
 
 async def project_by_slug(
     slug: project_catalog.Slug, db: DB
 ) -> project_catalog.SavedProject:
-    if not projects_editable():
-        raise HTTPException(403, "Project editing is disabled.")
     item = await project_catalog.find(db, slug)
     if not item:
         raise HTTPException(404, "Project not found.")
@@ -523,7 +515,6 @@ async def archive_project(body: Archive, db: DB, item: CurrentProject) -> None:
 
 @app.get("/v1/projects")
 async def projects(db: DB) -> list[Project]:
-    enabled = manual_grants()
     entries: list[Project] = []
     projection = {"threatModel": {"$ne": [{"$ifNull": ["$threatModel", ""]}, ""]}}
     async for row in await db.projects.aggregate(
@@ -533,27 +524,22 @@ async def projects(db: DB) -> list[Project]:
         project = project_catalog.saved(row)
         repository = project.primary.repository
         manual = None
-        if enabled and not project.archived:
+        if not project.archived:
             scope = permission(project.slug, project.id, project.repositories)
-            if manual_allowed(scope, project.repositories):
-                manual = ManualRun(
-                    enabled=True,
-                    cwe_version=cwe_catalog.VERSION,
-                    threat_model=(
-                        "absent"
-                        if not has_threat
-                        else "optional"
-                        if sharing_allowed(scope)
-                        else "local"
-                    ),
-                    project_revision=project.revision,
-                    repositories=project.repositories,
-                    confirmed_scope=scope,
-                )
-            elif scope != project.slug:
-                manual = ManualRun(enabled=False, problem=SCOPE_PROBLEM)
-            else:
-                manual = ManualRun(enabled=False)
+            manual = ManualRun(
+                enabled=True,
+                cwe_version=cwe_catalog.VERSION,
+                threat_model=(
+                    "absent"
+                    if not has_threat
+                    else "optional"
+                    if sharing_allowed(scope)
+                    else "local"
+                ),
+                project_revision=project.revision,
+                repositories=project.repositories,
+                confirmed_scope=scope,
+            )
         entries.append(
             Project(
                 id=project.slug,
@@ -575,13 +561,6 @@ async def new_run(
     idempotency_key: Annotated[UUID, Header()],
     version: Revision,
 ) -> Scan:
-    if not any(grant.partition("@")[0] == project for grant in manual_grants()):
-        settings = await project_catalog.find(db, project)
-        if not settings or not manual_allowed(
-            permission(project, settings.id, settings.repositories),
-            settings.repositories,
-        ):
-            raise HTTPException(403, "Manual runs are not enabled for this project.")
     if (
         body.confirmed_scope is not None
         and "project_revision" not in body.model_fields_set
@@ -597,6 +576,7 @@ async def new_run(
             version,
             body.model,
             body.project_revision,
+            engine_defaulted="engine" not in body.model_fields_set,
             confirmed_scope=body.confirmed_scope,
             cwe_version=body.cwe_version,
             cwe_revision=body.cwe_revision,
@@ -864,8 +844,6 @@ async def visible_scan(ref: ScanRef, db: Database, project: str | None = None) -
 
 @app.get("/v1/cwe")
 def search_cwe(q: str) -> tuple[cwe_catalog.Weakness, ...]:
-    if not cwe_editable():
-        raise HTTPException(403, "CWE editing is disabled.")
     return cwe_catalog.search(q)
 
 
@@ -921,9 +899,7 @@ async def run_cwe(run_id: Identifier, db: DB) -> CweCorrections:
         keys[str(row["_id"])]: CweCorrection.model_validate(_payload(row))
         async for row in db.cwe_corrections.find({"_id": {"$in": list(keys)}})
     }
-    return CweCorrections(
-        editable=cwe_editable() and bool(ids), corrections=corrections
-    )
+    return CweCorrections(editable=bool(ids), corrections=corrections)
 
 
 @app.put("/v1/runs/{run_id}/cwe/{observation_id}")
@@ -967,8 +943,6 @@ async def correct_cwe(
 
 
 async def debug_scan(run_id: Identifier, db: DB) -> Scan:
-    if not development():
-        raise HTTPException(404, "Not found.")
     return await visible_scan(ScanRef(run_id=run_id), db)
 
 
@@ -1062,6 +1036,7 @@ frontend = Path(__file__).resolve().parents[2] / "frontend"
 if frontend.is_dir():
     # Only browser routes serve the shell. Leave assets and /v1 errors untouched.
     @app.get("/configuration/projects", include_in_schema=False)
+    @app.get("/configuration/providers", include_in_schema=False)
     @app.get("/configuration/models", include_in_schema=False)
     @app.get("/configuration/cwe", include_in_schema=False)
     @app.get("/configuration/oidc", include_in_schema=False)
@@ -1091,7 +1066,6 @@ if frontend.is_dir():
                 section,
                 re.ASCII,
             )
-            or (section.startswith("debug") and not development())
         ):
             raise HTTPException(404)
         return FileResponse(frontend / "index.html")

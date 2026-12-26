@@ -15,6 +15,7 @@ from codesec.domain import DEEPSEEK_FLASH, TRUSTED_TARGETS, ScanValue
 from codesec.pricing import deepseek_usage
 from codesec.projects import ProviderFailure
 from codesec.provider import ProviderCall, stage_schema
+from codesec.reader_v2 import Changes, Explore, Extendable, FinalPass, RequiredRead
 from codesec.reading import Move, ProjectMove, ReadingIssue
 from codesec.review import ObservationDraft, check_json_keys
 
@@ -64,6 +65,10 @@ class DeepSeekCall(ProviderCall):
             f"{_ONE_ACTION} Sample source lines from each scan repository while turns "
             "permit. Reserve the last turn for finish."
         ),
+        Explore: _ONE_ACTION,
+        Extendable: _ONE_ACTION,
+        RequiredRead: _ONE_ACTION,
+        FinalPass: _ONE_ACTION,
         ObservationDraft: (
             "Write the decisions first. Put only the remaining register IDs in exclusions, "
             "once each. If every register ID appears in a decision, return exclusions: []."
@@ -142,7 +147,7 @@ class DeepSeekCall(ProviderCall):
                 return None
             # Never let the SDK pick a winner. Only a set of well-formed reader
             # proposals can use the host's bounded correction path.
-            if not issubclass(output, Move):
+            if not issubclass(output, (Move, Changes)):
                 return invalid
             try:
                 check_json_keys(arguments)

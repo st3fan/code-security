@@ -44,7 +44,7 @@ def digest(data: bytes) -> str:
 
 
 def approved_files(tree: Snapshot) -> HostedPlan:
-    plan = whole_repository_plan(tree, product.MAIN)
+    plan = whole_repository_plan(tree, product.MAIN, engine=stages.FIXED_ENGINE.route)
     if (
         plan.pin != OMLX_GATEWAY
         or plan.whole_repository_digest != INVENTORY

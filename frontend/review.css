@@ -77,16 +77,16 @@ dialog .row { justify-content: end; margin-top: 22px; gap: 10px; }
 dialog fieldset { border: 0; min-width: 0; padding: 0; margin: 20px 0 0; }
 #confirm-run { width: min(640px, 100% - 32px); }
 #run-cwe { margin-top: 18px; }
-#run-cwe h3, .classification .spread { margin-bottom: 8px; }
-.classification .spread { flex-wrap: wrap; }
+#run-cwe h3 { margin-bottom: 8px; }
+.model-link { background: none; border: 0; padding: 0; font: inherit; font-size: 13px; font-weight: 550; color: var(--link); cursor: pointer; }
+.model-link:hover { text-decoration: underline; }
 #run-details .repo-summary { margin: 10px 0; }
 #run-details .chip { font-size: 12px; letter-spacing: normal; }
-.permission { user-select: all; overflow-wrap: anywhere; }
 .project-row details .row { gap: 18px; }
 .picker-fields, .editor-fields { display: grid; gap: 14px; }
 .picker-fields { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
 :is(.picker-fields, .editor-fields) label { display: grid; min-width: 0; gap: 6px; font-weight: 550; }
-dialog select, .editor-fields input, .cwe-editor input[type=search] {
+dialog select, .picker-fields select, .editor-fields input, .cwe-editor input[type=search] {
   appearance: auto; padding: 0 10px; min-width: 0; width: 100%; height: 38px;
   font: inherit; font-weight: 450; border: 1px solid #d9deea; border-radius: 8px; color: var(--ink);
 }
@@ -217,6 +217,23 @@ main > * { max-width: 1220px; margin-inline: auto; }
 .settings-tabs a[aria-current] { font-weight: 650; box-shadow: 0 3px var(--purple); }
 .catalog > .notice { margin-top: 0; }
 .catalog > .button { justify-self: start; }
+.catalog .card.model-settings { padding: 0; }
+.model-settings fieldset { min-width: 0; border: 0; margin: 0; padding: 0; }
+.model-settings section { margin: 0; padding: 22px 26px; }
+.model-settings section + section { border-top: 1px solid var(--line); scroll-margin-top: var(--top); }
+.model-settings .spread { flex-wrap: wrap; gap: 4px 16px; }
+.model-settings .model-link { min-height: 24px; }
+.model-settings section p { margin-top: 8px; }
+.model-settings .picker-fields { margin-top: 14px; }
+.classifier-mode { margin-top: 12px; gap: 6px 26px; }
+.classifier-mode label { display: flex; align-items: center; gap: 8px; min-height: 28px; font-weight: 550; cursor: pointer; }
+.classifier-mode label:hover, .classifier-mode label:has(:checked) { color: var(--link); }
+.classifier-mode input { accent-color: var(--purple); margin: 0; width: 16px; height: 16px; cursor: pointer; }
+.model-actions { justify-content: end; padding: 16px 26px; border-top: 1px solid var(--line); border-radius: 0 0 14px 14px; background: #fbfbfe; }
+.model-actions .model-status { flex: 1 1 180px; }
+.model-actions .saved { color: var(--green); }
+.model-actions .error { color: #a13030; }
+.model-actions .button.primary:disabled { background: #e6e8f2; border-color: #e6e8f2; color: #59637b; opacity: 1; box-shadow: none; }
 .provider > .spread, .model-entry { flex-wrap: wrap; }
 .provider .row { gap: 8px; }
 .provider .button, .discovery .button { height: 33px; padding-inline: 11px; }
@@ -526,6 +543,13 @@ dd .prose + .prose { margin-top: 6px; }
   dl, dialog dl { grid-template-columns: 1fr; gap: 6px; }
   dialog { padding: 20px; }
   .picker-fields { grid-template-columns: 1fr; }
+  .model-settings section { padding: 16px; }
+  .model-settings .model-link { min-height: 36px; }
+  .model-settings select { min-height: 44px; font-size: 16px; }
+  .classifier-mode { display: grid; gap: 0; margin-top: 6px; }
+  .classifier-mode label, .model-actions .button { min-height: 44px; }
+  .model-actions { padding: 12px 16px; }
+  .model-actions .model-status { flex-basis: 100%; }
   .provider-details { grid-template-columns: auto 1fr; grid-template-rows: none; grid-auto-flow: row; gap: 8px; padding: 12px; }
   .provider-details dt:not(:first-child) { margin-top: 0; }
   .model-entry code { display: block; }

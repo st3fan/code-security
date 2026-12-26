@@ -16,6 +16,9 @@ from codesec.pricing import chat_usage
 from codesec.projects import ProviderFailure
 from codesec.provider import ProviderCall, native_schema
 
+# A stream can keep producing events well past the HTTP inactivity limit.
+HOMELAB_REQUEST_TIMEOUT = 900.0
+
 
 class _KimiSchema(JsonSchemaTransformer):
     """MFJS on the wire; Pydantic still enforces the complete local contract."""
@@ -117,7 +120,11 @@ class ChatCall(ProviderCall):
                 ids,
                 kimi=self.selection.provider == "kimi",
             ),
-            {"request_timeout": self.read_timeout},
+            {
+                "request_timeout": HOMELAB_REQUEST_TIMEOUT
+                if self.stream
+                else self.read_timeout
+            },
             NativeOutput(output, name=output.__name__, strict=True),
         )
 
