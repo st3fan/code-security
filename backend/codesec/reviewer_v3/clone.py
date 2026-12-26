@@ -213,7 +213,9 @@ async def clone_files(
         raise SnapshotLimit("Source exceeds the snapshot memory limit")
 
     base = f"https://github.com/{pin.repository.name}.git"
-    capabilities = [p.removesuffix(b"\n") async for p in _packets(client, base, None, 65536)]
+    capabilities = [
+        p.removesuffix(b"\n") async for p in _packets(client, base, None, 65536)
+    ]
     if capabilities[:1] != [b"version 2"] or not any(
         p.startswith(b"fetch=") and {b"shallow", b"filter"} <= set(p[6:].split())
         for p in capabilities
