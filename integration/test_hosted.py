@@ -19,7 +19,8 @@ from temporalio import activity
 from temporalio.client import Client, WorkflowFailureError
 from temporalio.worker import Replayer
 
-from codesec import catalog, cwe_catalog, project_catalog
+from codesec import assessment_v2, catalog, cwe_catalog, project_catalog
+from codesec import conversation_v2 as v2
 from codesec.api import Review, app, database
 from codesec.discovery import manual_queue
 from codesec.domain import (
@@ -363,7 +364,11 @@ class Double:
     def steps(
         self,
         db: Database,
-        engines: tuple[ReviewEngine, ...] = (FIXED_ENGINE, AGENT_ENGINE),
+        engines: tuple[ReviewEngine, ...] = (
+            FIXED_ENGINE,
+            AGENT_ENGINE,
+            assessment_v2.ENGINE,
+        ),
     ) -> HostedSteps:
         return HostedSteps(
             db,
@@ -1490,6 +1495,8 @@ def check_wire_output(
         slots = schema["properties"]["assignments"]
         assert not slots["additionalProperties"]
         assert slots["required"] == schema["$defs"]["Identifier"]["enum"]
+        for assignment in slots["properties"].values():
+            assert not Draft202012Validator(assignment).is_valid("invalid group")
 
 
 @pytest.mark.parametrize("selection", CONVERSATIONAL_MODELS, ids=lambda s: s.model)
@@ -3847,17 +3854,273 @@ async def test_reading_requires_full_approval_and_reserves_report_calls(
         assert json.loads(body["messages"][-1]["content"])["turnsLeft"] == left
 
 
-@pytest.mark.usefixtures("handbook")
-async def test_reading_worker_resumes_mid_conversation(
+def v2_job(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: Double,
+    selection: ModelSelection = DEEPSEEK_FLASH,
+) -> Job:
+    plan = whole_repository_plan(
+        Snapshot(PIN, FILES),
+        "development",
+        engine=v2.ROUTE,
+        selection=selection,
+        target=TRUSTED_TARGETS[selection.provider],
+    )
+    monkeypatch.setitem(HOSTED, JOB.project, plan)
+    question = {
+        "operation": "add",
+        "noteId": None,
+        "kind": "question",
+        "text": "Does the example test omission?",
+        "evidenceIds": [],
+    }
+    provider.outputs[:0] = [
+        {
+            "edits": [question],
+            "action": {
+                "kind": "read",
+                "repositoryId": 17,
+                "path": "policy.txt",
+                "start": 2,
+                "end": 2,
+                "purpose": "Check the stated default.",
+            },
+        },
+        {
+            "edits": [
+                {
+                    **question,
+                    "operation": "revise",
+                    "noteId": "N1",
+                    "text": "Private revision: is the default checked?",
+                    "evidenceIds": ["E1"],
+                }
+            ],
+            "action": {
+                "kind": "read",
+                "repositoryId": 17,
+                "path": "checks.txt",
+                "start": 1,
+                "end": 1,
+                "purpose": "Compare the checklist.",
+            },
+        },
+        {
+            "edits": [],
+            "action": {"kind": "reconsider", "gaps": "Runtime behavior is unknown."},
+        },
+        {
+            "edits": [],
+            "action": {
+                "kind": "finish",
+                "evidenceIds": ["E1"],
+                "limitations": ["No export results available."],
+            },
+        },
+        {"proposal": {"kind": "recall", "evidenceId": "E2"}},
+    ]
+    return Job(project=JOB.project, plan=plan)
+
+
+@pytest.mark.parametrize("selection", CONVERSATIONAL_MODELS, ids=lambda s: s.model)
+async def test_v2_reader_and_assessment_use_the_selected_adapter(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    selection: ModelSelection,
+) -> None:
+    job = v2_job(monkeypatch, provider, selection)
+    local = selection.provider == "homelab"
+    assert job.plan.policy and job.plan.policy.ceiling == (None if local else 36)
+    await provider.steps(db).run_stage(REF, job, "read")
+    await provider.steps(db).run(REF, job)
+    state = await execution(db, REF)
+    assert state and state.completed == 6 and state.job == job
+    assert summarize(state).totals.total_tokens == 4440
+    if local:
+        for attempt in state.attempts:
+            assert attempt.usage and attempt.usage.estimate
+            assert attempt.usage.estimate.nanodollars == 0
+    names = ["Explore"] * 3 + [
+        "FinalPass",
+        "AssessmentReply",
+        "AssessmentDraft",
+        "ObservationDraft",
+        "FiveLevelClassificationDraft",
+        "ConsolidationDraft",
+        "ReportDraft",
+    ]
+    for request, name, reply in zip(
+        provider.requests, names, provider.outputs, strict=True
+    ):
+        check_wire_output(selection, request, name, reply)
+        assert (
+            b"Unapproved line" not in request.content
+            and b"Private marker" not in request.content
+        )
+        assert REF.run_id.encode() not in request.content
+    assert (b"callsLeft" not in provider.requests[0].content) == local
+    assert b"column order only" not in provider.requests[4].content
+    assert all(b"column order only" in r.content for r in provider.requests[5:])
+    assert all(b"Private revision" not in r.content for r in provider.requests[6:])
+    docs = await load_report(db, REF)
+    assert len(docs) == 15 and (await load_scan(db, REF)).state == "complete"
+    assert "No export results available." in docs[1].content.model_dump_json()
+    register = docs[7].content
+    assert isinstance(register, Register) and register.entries[0].evidence_ids == (
+        "E1",
+        "E2",
+    )
+
+
+@pytest.mark.parametrize("local", [False, True], ids=["grant", "uncapped"])
+async def test_v2_replacements_keep_grants_notes_reconsideration_and_recall(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    local: bool,
+) -> None:
+    extra = 36 if local else 13
+    text = b"".join(f"Checklist line {i}\n".encode() for i in range(1, extra + 1))
+    monkeypatch.setitem(globals(), "FILES", (*FILES, regular("more.txt", text)))
+    selection = (
+        ModelSelection("homelab", "MacStudio/Local", "chat-strict")
+        if local
+        else DEEPSEEK_FLASH
+    )
+    job = v2_job(monkeypatch, provider, selection)
+    for i in range(1, extra + 1):
+        action = {
+            "kind": "read",
+            "repositoryId": 17,
+            "path": "more.txt",
+            "start": i,
+            "end": i,
+            "purpose": "Check the next row.",
+        }
+        move: dict[str, object] = {"edits": [], "action": action}
+        if i == 12 and not local:
+            move["extension"] = {
+                "questionId": "N1",
+                "target": {**action, "start": 13, "end": 13},
+            }
+        provider.outputs.insert(i + 1, move)
+    # The first proposal cites E2 before delivery. Only the identical proposal
+    # after recall should be accepted, even across worker replacement.
+    draft = {"proposal": DRAFT.model_dump(mode="json")}
+    provider.outputs[extra + 5] = draft
+    provider.outputs.insert(extra + 4, draft)
+    pauses = [2, 14, extra + 3, extra + 6]
+
+    class LostWorker(HostedSteps):
+        async def _approved(self, ref: ScanRef, job: Job | ProjectJob) -> bool:
+            if pauses and len(provider.requests) == pauses[0]:
+                pauses.pop(0)
+                raise ConnectionError("Acknowledged slot, worker lost")
+            return await super()._approved(ref, job)
+
+    for stage in ("read", "read", "read", "assess"):
+        if stage == "assess":
+            await provider.steps(db).run_stage(REF, job, "read")
+        steps = LostWorker(
+            db,
+            github=httpx2.MockTransport(github),
+            provider=httpx2.MockTransport(provider.respond),
+        )
+        with pytest.raises(ConnectionError):
+            await steps.run_stage(REF, job, stage)
+    await provider.steps(db).run(REF, job)
+    row = await db.hosted_runs.find_one({"_id": REF.run_id})
+    assert row and not pauses and row["completed"] == 6
+    session = v2.Session.model_validate(row["session"])
+    assert session.allowance == (None if local else 20)
+    assert len(session.revisions) == 2 and session.notes[0].version == 2
+    assert [t.grant for t in session.history if t.grant] == (
+        [] if local else ["granted"]
+    )
+    assert [(d.call, d.recall) for d in session.assessment] == [(2, "E2"), (3, None)]
+    state = await execution(db, REF)
+    assert state and len(provider.requests) == len(state.attempts) == extra + 11
+    assert state.attempts[extra + 4].rejection == OutputRule.UNKNOWN_EVIDENCE
+    assert summarize(state).totals.total_tokens == 444 * (extra + 11)
+    assert len(await load_report(db, REF)) == 15
+
+
+async def test_v2_explicit_operator_limit_reserves_both_closing_calls(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    selection = ModelSelection("homelab", "MacStudio/Local", "chat-strict")
+    budget = BUDGET.model_copy(update={"requests": 8, "max_microusd": None})
+    plan = whole_repository_plan(
+        Snapshot(PIN, FILES),
+        budget,
+        engine=v2.ROUTE,
+        selection=selection,
+        target=TRUSTED_TARGETS[selection.provider],
+    )
+    assert plan.policy and plan.policy.ceiling == 3
+    monkeypatch.setitem(HOSTED, JOB.project, plan)
+    provider.outputs = [
+        {
+            "edits": [],
+            "action": {
+                "kind": "read",
+                "repositoryId": 17,
+                "path": "missing.txt",
+                "start": 1,
+                "end": 1,
+                "purpose": "Check the policy.",
+            },
+        }
+    ]
+    with pytest.raises(ProviderFailure, match="mandatory coverage"):
+        await provider.steps(db).run(REF, Job(project=JOB.project, plan=plan))
+    state = await execution(db, REF)
+    assert state and len(state.attempts) == len(provider.requests) == 1
+    assert state.attempts[0].rejection == OutputRule.READING_ACTION
+    assert not (await load_scan(db, REF)).documents
+
+
+async def test_v2_rejects_changed_policy_and_uncertain_assessment_dispatch(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job = v2_job(monkeypatch, provider)
+    changed = job.plan.model_copy(update={"policy": None})
+    monkeypatch.setitem(HOSTED, job.project, changed)
+    with pytest.raises(ProviderFailure, match="reading policy"):
+        await provider.steps(db).run_stage(
+            REF, Job(project=job.project, plan=changed), "read"
+        )
+    assert not provider.requests
+    monkeypatch.setitem(HOSTED, job.project, job.plan)
+    await provider.steps(db).run_stage(REF, job, "read")
+    provider.failure = "transport"
+    with pytest.raises(ProviderFailure):
+        await provider.steps(db).run_stage(REF, job, "assess")
+    provider.failure = None
+    with pytest.raises(ProviderFailure, match="no matching V2 checkpoint"):
+        await provider.steps(db).run(REF, job)
+    assert len(provider.requests) == 5 and not (await load_scan(db, REF)).documents
+
+
+@pytest.mark.usefixtures("handbook")
+@pytest.mark.parametrize("second", [False, True], ids=["v1", "v2"])
+async def test_reading_worker_resumes_mid_conversation(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, second: bool
+) -> None:
     monkeypatch.setenv("LLM_PROVIDER", "OPENAI")
-    job = reading_job(monkeypatch, provider)
+    job = (
+        v2_job(monkeypatch, provider, OPENAI_SOL)
+        if second
+        else reading_job(monkeypatch, provider)
+    )
     saved = asyncio.Event()
 
     class LostWorker(HostedSteps):
         async def _approved(self, ref: ScanRef, job: Job | ProjectJob) -> bool:
-            if len(provider.requests) == 3:
+            if len(provider.requests) == (5 if second else 3):
                 saved.set()
                 activity.raise_complete_async()
             return await super()._approved(ref, job)
@@ -3876,8 +4139,10 @@ async def test_reading_worker_resumes_mid_conversation(
             ref = await handle.result()
     assert len(provider.requests) == 10
     for i, request in enumerate(provider.requests):
-        assert (b"Exports omit email" in request.content) == (i >= 3)
-        assert (b"Private revision" in request.content) == (i >= 5)
+        assert (b"Exports omit email" in request.content) == (i >= (1 if second else 3))
+        assert (b"Private revision" in request.content) == (
+            2 <= i <= 5 if second else i >= 5
+        )
         assert (
             b"Private marker" not in request.content
             and b"Unapproved line" not in request.content
@@ -3903,7 +4168,10 @@ async def test_reading_worker_resumes_mid_conversation(
         "not-approved.txt: unread",
         "policy.txt: partially read",
     )
-    assert review.usage and review.usage.stages["read"].total_tokens == 2220
+    assert job.plan.engine and review.engine == job.plan.engine.pin.id
+    assert review.usage and review.usage.stages["read"].total_tokens == (
+        1776 if second else 2220
+    )
     assert review.usage.totals.total_tokens == 4440
     fresh = Double()
     fresh.outputs = provider.outputs

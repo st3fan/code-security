@@ -10,6 +10,7 @@ from pydantic import Field, InstanceOf, PositiveInt, model_validator
 from pymongo.asynchronous.client_session import AsyncClientSession
 
 from codesec.catalog import SavedProvider
+from codesec.conversation_v2 import Policy
 from codesec.domain import (
     CURRENT_SEVERITY_SCALE,
     Identifier,
@@ -30,6 +31,7 @@ from codesec.projects import (
     CweModel,
     Job,
     ProjectJob,
+    reading_policy,
     whole_repository_plan,
 )
 from codesec.review_contract import EngineRoute
@@ -103,6 +105,7 @@ class ProjectPlan(ScanValue):
     project_revision: PositiveInt
     name: str
     engine: EngineRoute
+    policy: Policy | None = Field(default=None, exclude_if=lambda v: v is None)
     severity_scale: SeverityScale = "four-level"
     provider_id: Identifier
     provider_revision: Identifier
@@ -158,6 +161,7 @@ class ProjectPlan(ScanValue):
                 cwe_model=self.cwe_model,
                 request=request,
                 engine=self.engine,
+                policy=self.policy,
                 selection=self.selection,
                 target=self.target,
             )
@@ -173,6 +177,7 @@ class ProjectPlan(ScanValue):
             and self.cwe_version == job.plan.cwe_version
             and self.cwe_model == job.plan.cwe_model
             and self.engine == job.plan.engine
+            and self.policy == job.plan.policy
             and self.severity_scale == job.plan.severity_scale
             and self.selection == job.plan.selection
             and self.target == job.plan.target
@@ -293,20 +298,19 @@ async def prepare(
                     cwe_model=cwe_model,
                 ),
             )
+    rates: dict[Literal["review", "cwe"], str] = {"review": rate_label(selection)}
+    if cwe_model:
+        rates["cwe"] = rate_label(cwe_model.selection)
     plan = ProjectPlan(
         cwe_version=cwe_version,
         cwe_model=cwe_model,
-        quoted_rates={
-            "review": rate_label(selection),
-            "cwe": rate_label(cwe_model.selection),
-        }
-        if cwe_model
-        else None,
+        quoted_rates=rates,
         project_id=project.id,
         project=project.slug,
         project_revision=project.revision,
         name=project.name,
         engine=engine,
+        policy=reading_policy(engine, selection, "development"),
         severity_scale=CURRENT_SEVERITY_SCALE,
         provider_id=provider.id,
         provider_revision=provider.revision,

@@ -87,12 +87,17 @@ class SavedProvider(Provider):
     revision: Identifier
 
     def view(self) -> Record:
+        homelab = self.name.lower() == "homelab"
+        no_api_charge = homelab and self.problem is None
         return {
             **self.model_dump(),
             "problem": self.problem,
+            "noApiCharge": no_api_charge,
             "unavailable": self.unavailable(self.models),
             "rates": {
                 item.id: rate_label(selection)
+                if not homelab or no_api_charge
+                else "Price unavailable"
                 for item in self.models
                 if (selection := supported_model(self.name.lower(), item.id))
             },

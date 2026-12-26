@@ -6,9 +6,10 @@ from collections.abc import Awaitable, Callable
 
 import httpx2
 
+from codesec.assessment_v2 import Round, assessment_round
 from codesec.chat import ChatCall
 from codesec.citations import ReadContext, verify_citations
-from codesec.conversation_v2 import LimitReached, Policy
+from codesec.conversation_v2 import ROUTE, LimitReached, Policy
 from codesec.deepseek import DeepSeekCall
 from codesec.domain import ProjectRequest, ScanValue
 from codesec.project_review import ProjectContext, ProjectSession
@@ -22,6 +23,7 @@ from codesec.projects import (
     development_model,
 )
 from codesec.provider import ProviderCall
+from codesec.reader_v2 import Reader, Window
 from codesec.reading import Finish, Move, ReadingIssue, RepositoryView, Session, View
 from codesec.review import (
     Assessment,
@@ -159,7 +161,7 @@ class HostedCall:
     def __init__(
         self,
         job: Job | ProjectJob,
-        context: ReadContext | ProjectContext,
+        context: ReadContext | ProjectContext | Reader,
         transport: httpx2.AsyncBaseTransport | None = None,
         *,
         approved: Callable[[], Awaitable[bool]],
@@ -167,13 +169,44 @@ class HostedCall:
         read_limit: int | None = None,
         session: Session | ProjectSession | None = None,
         assumptions: Assumptions | None = None,
+        calls: int = 0,
     ) -> None:
         plan = job.plan
         self.assumptions = assumptions
-        self.view: View | None = None
+        self.policy = plan.policy
+        self.view: View | Window | None = None
+        self.round: Round | None = None
         self.register: str | None = None
         self._source: ReviewInput | None = None
-        if isinstance(context, ProjectContext):
+        if isinstance(context, Reader):
+            if (
+                plan.engine != ROUTE
+                or context.policy != plan.policy
+                or context.session.request != plan.request
+                or session is not None
+            ):
+                raise ValueError("Mismatched V2 reader")
+            source = context.context
+            if isinstance(source, ProjectContext):
+                if source.plan.combined_job() != job:
+                    raise ValueError("Project differs from the V2 approval")
+            elif (
+                not isinstance(plan, HostedPlan)
+                or source.expected.pin != plan.pin
+                or source.inventory.digest != plan.whole_repository_digest
+            ):
+                raise ValueError("Inventory differs from the V2 approval")
+            assessment = context.session.assessment
+            if not context.session.finished:
+                self.view = context.view(calls)
+            elif not assessment or assessment[-1].recall:
+                self.round = assessment_round(context, calls)
+                self.view = self.round.view
+            else:
+                self._source = context.source()
+        elif plan.engine == ROUTE or self.policy is not None:
+            raise ValueError("Expected a V2 reader")
+        elif isinstance(context, ProjectContext):
             if context.plan.combined_job() != job or not isinstance(
                 context.session, ProjectSession
             ):
@@ -303,13 +336,18 @@ class HostedCall:
             data = self.view.model_dump_json(
                 exclude={"evidence": {"__all__": {"origin": {"span_id"}}}}
             )
-            ids = [e.id for e in self.view.evidence]
+            ids = (
+                sorted(self.round.view.supplied)
+                if self.round
+                else [e.id for e in self.view.evidence]
+            )
         else:
             data = outbound(
                 inputs,
                 self.source,
                 register=self.register,
                 assumptions=self.assumptions,
+                policy=self.policy,
             )
             ids = stage_ids(inputs)
             if self.assumptions and isinstance(inputs, (Observations, CanonicalSet)):
@@ -336,7 +374,7 @@ class HostedCall:
             agent, data, ids, task, output, selected=selected
         )
         if (
-            self.view is not None
+            isinstance(self.view, View)
             and isinstance(result, Move)
             and isinstance(result.action, Finish)
             and not any(
