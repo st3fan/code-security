@@ -1,6 +1,7 @@
 """One host-verified evidence set for a frozen project, independent of publication."""
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import httpx2
 
@@ -20,6 +21,7 @@ from codesec.review import (
 from codesec.reviewer_v1.project import ProjectSession, answer
 from codesec.reviewer_v2.conversation import ROUTE
 from codesec.reviewer_v2.conversation import Session as V2Session
+from codesec.reviewer_v3 import session as v3
 from codesec.snapshot import MAX_BYTES
 from codesec.storage import Database
 
@@ -30,7 +32,7 @@ class ProjectContext:
     plan: ProjectPlan
     inventories: dict[int, Inventory]
     reads: dict[int, ReadContext]
-    session: ProjectSession | V2Session
+    session: ProjectSession | V2Session | v3.Session
 
     def evidence(self) -> tuple[tuple[Evidence, ...], tuple[RepositoryCoverage, ...]]:
         # Number in delivery order, even when a conversation returns to an earlier repo.
@@ -59,7 +61,12 @@ class ProjectContext:
                     )
                     for s in context.log.spans
                 )
-                items, gaps = resolve_reads(context, refs, mode=repo.source.mode)
+                items, gaps = resolve_reads(
+                    context,
+                    refs,
+                    mode=repo.source.mode,
+                    exact_gaps=self.plan.engine == v3.ROUTE,
+                )
                 supplied = tuple(e.id for e in items)
                 evidence.update((e.id, e) for e in items)
             coverage.append(
@@ -101,6 +108,8 @@ async def read_project(
     job: ProjectJob,
     github: httpx2.AsyncBaseTransport | None,
     saved: ProjectSession | None,
+    *,
+    root: Path | None = None,
 ) -> ProjectContext:
     plan = await load_plan(db, ref)
     if plan.combined_job() != job:
@@ -108,10 +117,16 @@ async def read_project(
     request = job.plan.request
     if saved and (saved.scan != ref or saved.request != request):
         raise ValueError("Reading checkpoint belongs to a different project run")
-    session = ProjectSession(version=2, scan=ref, request=request)
+    if (plan.engine == v3.ROUTE) != (root is not None) or (root and saved):
+        raise ValueError("Mismatched project workspace")
+    session = (
+        v3.Session(version=3, scan=ref, request=request)
+        if root
+        else ProjectSession(version=2, scan=ref, request=request)
+    )
     context = ProjectContext(ref, plan, {}, {}, session)
     fixed = "read" not in job.plan.stages
-    complete = plan.engine == ROUTE
+    complete = plan.engine in (ROUTE, v3.ROUTE)
     retained = 0
     ids: list[str] = []
     for repo in plan.repositories:
@@ -122,7 +137,9 @@ async def read_project(
         context.inventories[key] = files
         if repo.problem:
             continue
-        tree = await repo.reopen(github, complete=complete)
+        tree = await repo.reopen(
+            github, complete=complete, clone_dir=root / str(key) if root else None
+        )
         if complete:
             retained = tree.require_complete(retained)
         scope = project_scope(ref, request, repo.pin, repo.source.mode)

@@ -1,0 +1,354 @@
+"""Offline V3 Agent runs through the real SDK and checked HTTP transport."""
+
+import json
+import logging
+
+import httpx2
+import pytest
+from pydantic_ai import Agent
+
+from codesec.domain import (
+    DEEPSEEK_FLASH,
+    DEEPSEEK_PRO,
+    OPENAI_SOL,
+    TRUSTED_TARGETS,
+    ModelSelection,
+    ProjectRequest,
+    ScanConfig,
+    ScanValue,
+)
+from codesec.projects import CombinedPlan, ProjectJob, ProviderFailure, Usage
+from codesec.reviewer_v3.provider import connection
+from codesec.reviewer_v3.session import ROUTE
+
+KIMI = ModelSelection("kimi", "kimi-k3", "chat-strict")
+LOCAL = ModelSelection("homelab", "Example/Local-Q4", "chat-strict")
+
+
+@pytest.fixture(autouse=True)
+def keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    for provider, target in TRUSTED_TARGETS.items():
+        monkeypatch.setenv(target.token_env, f"secret-{provider}")
+    monkeypatch.setenv("CODESEC_GITHUB_TOKEN", "secret-github")
+    monkeypatch.setenv("OPENAI_API_KEY", "ambient-key")
+    monkeypatch.setenv("OPENAI_ORG_ID", "ambient-org")
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "ambient-project")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://ambient.invalid")
+    monkeypatch.setenv("CODESEC_DEBUG", "1")
+
+
+def job(selection: ModelSelection) -> ProjectJob:
+    return ProjectJob(
+        plan=CombinedPlan(
+            request=ProjectRequest(
+                version=2,
+                project_id="a" * 24,
+                project="fixture",
+                project_revision=1,
+                plan_digest="b" * 64,
+                config=ScanConfig(
+                    scope="full", provider=selection.provider, model=selection.model
+                ),
+            ),
+            engine=ROUTE,
+            selection=selection,
+            target=TRUSTED_TARGETS[selection.provider],
+        )
+    )
+
+
+class Answer(ScanValue):
+    evidence: str
+
+
+def read_lines(path: str) -> str:
+    return f"E1: {path}"
+
+
+def reply(
+    selection: ModelSelection,
+    turn: int = 1,
+    *,
+    name: str = "read_lines",
+    arguments: str = '{"path":"README.md"}',
+) -> httpx2.Response:
+    details = {"cached_tokens": 1, "cache_write_tokens": 2}
+    function = {"name": name, "arguments": arguments}
+    if selection == OPENAI_SOL:
+        return httpx2.Response(
+            200,
+            json={
+                "id": f"resp_{turn}",
+                "object": "response",
+                "model": selection.model,
+                "status": "completed",
+                "created_at": 1797966000,
+                "service_tier": "default",
+                "output": [
+                    {"type": "reasoning", "id": f"rs_{turn}", "summary": []},
+                    {
+                        "type": "function_call",
+                        "status": "completed",
+                        "id": f"fc_{turn}",
+                        "call_id": f"call_{turn}",
+                        **function,
+                    },
+                ],
+                "usage": {
+                    "input_tokens": 4,
+                    "output_tokens": turn,
+                    "total_tokens": 4 + turn,
+                    "input_tokens_details": details,
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                },
+            },
+        )
+    return httpx2.Response(
+        200,
+        json={
+            "id": f"chatcmpl_{turn}",
+            "object": "chat.completion",
+            "model": selection.model,
+            "created": 1797966000,
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": f"call_{turn}",
+                                "type": "function",
+                                "function": function,
+                            }
+                        ],
+                    },
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 4,
+                "completion_tokens": turn,
+                "total_tokens": 4 + turn,
+                "prompt_tokens_details": details,
+                "prompt_cache_hit_tokens": 1,
+                "prompt_cache_miss_tokens": 3,
+            },
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "selection,path,price",
+    [
+        (OPENAI_SOL, "/responses", 17100),
+        (DEEPSEEK_FLASH, "/beta/chat/completions", 1053),
+        (DEEPSEEK_PRO, "/beta/chat/completions", 3982),
+        (KIMI, "/chat/completions", 24300),
+        (KIMI._replace(model="kimi-k3.1-pro"), "/chat/completions", 16200),
+        (LOCAL, "/chat/completions", 0),
+    ],
+)
+async def test_agent_tools_correction_and_per_request_usage(
+    selection: ModelSelection, path: str, price: int
+) -> None:
+    requests: list[httpx2.Request] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return reply(selection)
+        return reply(
+            selection,
+            len(requests),
+            name="final_result",
+            arguments="{}" if len(requests) == 2 else '{"evidence":"E1"}',
+        )
+
+    agent = Agent(output_type=Answer, tools=[read_lines])
+    attempts: list[Usage] = []
+    async with connection(job(selection), httpx2.MockTransport(respond)) as conn:
+        assert conn.usage is None
+        async with agent.iter(
+            "review", model=conn.model, model_settings=conn.settings
+        ) as run:
+            async for node in run:
+                if agent.is_call_tools_node(node):
+                    assert conn.usage is not None
+                    attempts.append(conn.usage)
+            assert run.result and run.result.output == Answer(evidence="E1")
+    assert len(requests) == 3
+    assert [attempt.completion_tokens for attempt in attempts] == [1, 2, 3]
+    assert attempts[0].estimate and attempts[0].estimate.nanodollars == price
+    assert b"E1: README.md" in requests[1].content
+    for request in requests:
+        assert str(request.url) == TRUSTED_TARGETS[selection.provider].endpoint + path
+        assert request.headers["authorization"] == f"Bearer secret-{selection.provider}"
+        assert not any("ambient" in value for value in request.headers.values())
+        assert b"secret-" not in request.content
+        body = json.loads(request.content)
+        assert body["model"] == selection.model
+        assert body["parallel_tool_calls"] is False
+        assert not body.get("stream")
+        if selection == OPENAI_SOL:
+            assert body["store"] is False and "previous_response_id" not in body
+            names = {tool["name"] for tool in body["tools"]}
+        else:
+            names = {tool["function"]["name"] for tool in body["tools"]}
+            assert "response_format" not in body
+            if selection.provider == "deepseek":
+                assert body["thinking"] == {"type": "disabled"}
+        assert names == {"read_lines", "final_result"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {
+            "engine": ROUTE.model_copy(
+                update={"pin": ROUTE.pin.model_copy(update={"build": "other"})}
+            )
+        },
+        {"target": TRUSTED_TARGETS["homelab"]},
+        {"selection": KIMI._replace(protocol="responses-strict")},
+        {"selection": KIMI._replace(model="kimi-k3.1-pro")},
+    ],
+)
+async def test_only_frozen_v3_selection(changes: dict[str, object]) -> None:
+    other = ProjectJob(plan=job(KIMI).plan.model_copy(update=changes))
+    with pytest.raises(ProviderFailure):
+        async with connection(other, None):
+            pytest.fail("Opened a connection without the pinned V3 selection")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fault", ["key", "debug", "prompt", "tool_result", "model", "store"]
+)
+async def test_unsafe_dispatch_never_reaches_transport(
+    fault: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    requests: list[httpx2.Request] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return reply(OPENAI_SOL)
+
+    def read_lines(path: str) -> str:
+        return "secret-deepseek" if fault == "tool_result" else path
+
+    if fault == "key":
+        monkeypatch.setenv("LLM_API_KEY_OPENAI", "secret-github")
+    if fault == "debug":
+        caplog.set_level(logging.DEBUG, logger="openai._base_client")
+    agent = Agent(output_type=Answer, tools=[read_lines])
+    with pytest.raises(ProviderFailure) as exc:
+        async with connection(job(OPENAI_SOL), httpx2.MockTransport(respond)) as conn:
+            if fault in ("model", "store"):
+                conn.settings["extra_body"] = {
+                    fault: "other" if fault == "model" else True
+                }
+            prompt = "secret-github" if fault == "prompt" else "review"
+            await agent.run(prompt, model=conn.model, model_settings=conn.settings)
+    assert len(requests) == (1 if fault == "tool_result" else 0)
+    assert "secret-" not in str(exc.value) + caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fault", ["redirect", "rate_limit", "timeout", "usage", "tokens", "model", "echo"]
+)
+async def test_later_failure_does_not_retry_leak_or_reuse_usage(
+    fault: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    requests: list[httpx2.Request] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return reply(KIMI)
+        if fault == "redirect":
+            return httpx2.Response(307, headers={"location": "https://other.invalid/"})
+        if fault == "rate_limit":
+            return httpx2.Response(429, text="secret-kimi")
+        if fault == "timeout":
+            raise httpx2.ReadTimeout("secret-kimi")
+        body = reply(KIMI, 2).json()
+        if fault == "usage":
+            del body["usage"]
+        if fault == "tokens":
+            body["usage"]["completion_tokens"] = True
+        if fault == "model":
+            body["model"] = "other"
+        if fault == "echo":
+            body["choices"][0]["message"]["reasoning_content"] = "secret-github"
+        return httpx2.Response(200, json=body)
+
+    agent = Agent(output_type=Answer, tools=[read_lines])
+    async with connection(job(KIMI), httpx2.MockTransport(respond)) as conn:
+        with pytest.raises(ProviderFailure) as exc:
+            await agent.run("review", model=conn.model, model_settings=conn.settings)
+        assert len(requests) == 2
+        assert "secret-" not in str(exc.value) + caplog.text
+        assert exc.value.__context__ is None
+        if fault == "model":
+            assert conn.usage and conn.usage.completion_tokens == 2
+            assert conn.usage.estimate is None
+        else:
+            assert conn.usage is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selection", [OPENAI_SOL, DEEPSEEK_FLASH])
+@pytest.mark.parametrize(
+    "fault", ["incomplete", "mixed", "multiple", "id", "name", "json", "keys", "secret"]
+)
+async def test_invalid_tool_call_stops_before_execution(
+    selection: ModelSelection, fault: str
+) -> None:
+    executed: list[str] = []
+
+    def read_lines(path: str) -> str:
+        executed.append(path)
+        return path
+
+    body = reply(selection).json()
+    if selection == OPENAI_SOL:
+        calls = body["output"]
+        function = calls[-1]
+        if fault == "incomplete":
+            function["status"] = "in_progress"
+        if fault == "mixed":
+            calls.append({"type": "message", "content": [{"type": "refusal"}]})
+        if fault == "id":
+            function["call_id"] = " "
+    else:
+        choice = body["choices"][0]
+        calls = choice["message"]["tool_calls"]
+        function = calls[0]["function"]
+        if fault == "incomplete":
+            choice["finish_reason"] = "length"
+        if fault == "mixed":
+            choice["message"]["content"] = "additional answer"
+        if fault == "id":
+            del calls[0]["id"]
+    if fault == "multiple":
+        calls.append(calls[-1])
+    if fault == "name":
+        function["name"] = "unavailable"
+    if fault == "json":
+        function["arguments"] = "{"
+    if fault == "keys":
+        function["arguments"] = '{"path":"one","path":"two"}'
+    if fault == "secret":
+        function["arguments"] = r'{"path":"secret\u002dgithub"}'
+    agent = Agent(output_type=Answer, tools=[read_lines])
+    transport = httpx2.MockTransport(lambda _: httpx2.Response(200, json=body))
+    async with connection(job(selection), transport) as conn:
+        with pytest.raises(ProviderFailure):
+            await agent.run("review", model=conn.model, model_settings=conn.settings)
+        assert conn.usage and conn.usage.estimate
+    assert not executed

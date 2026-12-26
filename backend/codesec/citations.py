@@ -30,6 +30,7 @@ def resolve_reads(
     citations: tuple[Citation, ...],
     *,
     mode: Role | None = None,
+    exact_gaps: bool = False,
 ) -> tuple[tuple[Evidence, ...], tuple[str, ...]]:
     """Only the host can supply locations, excerpt text and coverage."""
     scope = context.expected
@@ -87,6 +88,13 @@ def resolve_reads(
             seen = supplied.get(item.path)
             if not files[item.path].decode().strip():
                 gaps.append(f"{item.path}: empty or whitespace only")
+            elif exact_gaps:
+                cursor = 1
+                length = lengths[item.path] if seen else len(lines(files[item.path]))
+                for start, end in (*(seen or ()), (length + 1, length)):
+                    if cursor < start:
+                        gaps.append(f"{item.path}: unread lines {cursor}-{start - 1}")
+                    cursor = end + 1
             elif not seen:
                 gaps.append(f"{item.path}: unread")
             elif seen != ((1, lengths[item.path]),):

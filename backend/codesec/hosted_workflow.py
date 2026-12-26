@@ -14,6 +14,7 @@ with workflow.unsafe.imports_passed_through():
     from codesec.hosted import HostedSteps
     from codesec.projects import Job, ProjectJob, Stage
     from codesec.reviewer_v2.conversation import ROUTE
+    from codesec.reviewer_v3.session import ROUTE as V3
 
 
 class HostedActivities:
@@ -38,7 +39,9 @@ class HostedActivities:
         self, ref: ScanRef, job: Job | ProjectJob, stage: Stage
     ) -> bool | None:
         pause_at = None
-        if job.plan.engine == ROUTE and stage in ("read", "assess"):
+        if (job.plan.engine == ROUTE and stage in ("read", "assess")) or (
+            job.plan.engine == V3 and stage == "read"
+        ):
             # Yield between acknowledged calls, leaving room for one slow request
             # (up to 15 minutes on Homelab). Only the continuation flag leaves here.
             seconds = 60 if job.plan.selection.provider == "deepseek" else 600
