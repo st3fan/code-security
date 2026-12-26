@@ -780,7 +780,7 @@ function temporalDetails(runId) {
   return root;
 }
 
-function rawDetails(scan, execution, previous) {
+function rawDetails({ scan, engine, execution }, previous) {
   const route = page.section;
   const root = el('section', 'card raw');
   root.dataset.route = `${scan.runId}/${route}`;
@@ -843,8 +843,13 @@ function rawDetails(scan, execution, previous) {
     if (rejection) state = `Rejected: ${rejection}`;
     else if (accepted) state = 'Accepted';
     const id = `calls/${stage}/${slot}`;
+    const agentRead = stage === 'read' && engine === 'conversation-v4-v3';
+    const stopped = agentRead && slot === attempts.length - 1 && !accepted && execution.problem;
+    if (stopped) state = 'Stopped';
     group.push(section(id, `Attempt ${group.length + 1}`, state + tokens,
       readingIssue ? text(`${readingIssue}.`) : null,
+      stopped ? text(execution.problem) : null,
+      agentRead ? text('V3 does not save reading prompts or responses because they can contain workspace notes and scripts.') :
       stage === 'assumptions' ? text('Private request and response are never captured.') :
         [part(slot, 'prompt', 'Prompt'), part(slot, 'response', 'Raw response')], more(`debug/${id}`, 'Link to attempt')));
   });
@@ -964,7 +969,7 @@ function renderReview(review) {
       if (temporal) {
         // Scan polling must not trigger additional Temporal reads.
         main.append(workflows?.dataset.run === scan.runId ? workflows : temporalDetails(scan.runId));
-      } else rawDetails(scan, execution, previous);
+      } else rawDetails(review, previous);
     }
   }
 }
