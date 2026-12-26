@@ -30,8 +30,13 @@ def git(directory: Path, *args: str, data: bytes = b"") -> bytes:
 
 
 class Remote:
-    def __init__(self, source: Path) -> None:
+    def __init__(
+        self, source: Path, name: str = NAME, key: int = 7, token: str = TOKEN
+    ) -> None:
         self.source = source
+        self.name = name
+        self.key = key
+        self.token = token
         self.fetches: list[bytes] = []
         self.pin = git(source, "rev-parse", "HEAD").decode().strip()
         self.tree = git(source, "rev-parse", "HEAD^{tree}").decode().strip()
@@ -48,16 +53,16 @@ class Remote:
 
     def serve(self, request: httpx2.Request) -> httpx2.Response:
         url = str(request.url)
-        api = f"https://api.github.com/repos/{NAME}"
+        api = f"https://api.github.com/repos/{self.name}"
         if request.url.host == "api.github.com":
-            assert request.headers["authorization"] == f"Bearer {TOKEN}"
+            assert request.headers["authorization"] == f"Bearer {self.token}"
             assert request.method == "GET"
             if url == api:
                 return httpx2.Response(
                     200,
                     json={
-                        "full_name": NAME,
-                        "id": 7,
+                        "full_name": self.name,
+                        "id": self.key,
                         "private": False,
                         "visibility": "public",
                         "default_branch": "main",
@@ -81,7 +86,7 @@ class Remote:
                 },
             )
 
-        base = f"https://github.com/{NAME}.git"
+        base = f"https://github.com/{self.name}.git"
         assert request.headers["git-protocol"] == "version=2"
         assert (
             "authorization" not in request.headers and "cookie" not in request.headers

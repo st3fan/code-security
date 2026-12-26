@@ -1,7 +1,9 @@
 """Freeze a project at confirmation and verify the same sources on replay."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from hashlib import sha256
+from pathlib import Path
 from typing import Literal, Self
 
 import httpx2
@@ -35,6 +37,8 @@ from codesec.projects import (
 )
 from codesec.review_contract import EngineRoute
 from codesec.reviewer_v2.conversation import ROUTE, Policy
+from codesec.reviewer_v3.session import ROUTE as V3
+from codesec.reviewer_v3.workspace import workspace
 from codesec.snapshot import (
     BranchHead,
     Pin,
@@ -90,6 +94,7 @@ class RepositoryPlan(ScanValue):
         transport: httpx2.AsyncBaseTransport | None = None,
         *,
         complete: bool = False,
+        clone_dir: Path | None = None,
     ) -> Snapshot:
         """Never consult a branch, reuse cached source or fall back to a smaller set."""
         if not self.pin or self.problem:
@@ -100,6 +105,7 @@ class RepositoryPlan(ScanValue):
             rules=self.source.rules,
             transport=transport,
             complete=complete,
+            clone_dir=clone_dir,
         )
         self.check_inventory(inventory(tree))
         return tree
@@ -255,18 +261,22 @@ async def prepare(
         raise ValueError("Unapproved model selection")
     repositories: list[RepositoryPlan] = []
     manifests: list[Inventory] = []
-    complete = engine == ROUTE
+    complete = engine in (ROUTE, V3)
     retained = 0
     job = None
     for source in sorted(project.repositories, key=lambda r: r.repository_id):
         try:
-            tree = await snapshot(
-                source.repository,
-                BranchHead(repository_id=source.repository_id, branch=source.branch),
-                rules=source.rules,
-                transport=transport,
-                complete=complete,
-            )
+            with workspace() if engine == V3 else nullcontext() as root:
+                tree = await snapshot(
+                    source.repository,
+                    BranchHead(
+                        repository_id=source.repository_id, branch=source.branch
+                    ),
+                    rules=source.rules,
+                    transport=transport,
+                    complete=complete,
+                    clone_dir=root / "clone" if root else None,
+                )
         except SnapshotLimit:
             # A host limit must not turn a required repository into an optional gap.
             raise
@@ -301,7 +311,8 @@ async def prepare(
         )
         # Only the combined job binds consent to its request digest.
         if (
-            not share_threat
+            engine != V3
+            and not share_threat
             and len(project.repositories) == 1
             and usable
             and not source.branch
