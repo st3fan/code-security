@@ -10,7 +10,7 @@ from pydantic import Field, InstanceOf, PositiveInt, model_validator
 from pymongo.asynchronous.client_session import AsyncClientSession
 
 from codesec.catalog import SavedProvider
-from codesec.conversation_v2 import Policy
+from codesec.conversation_v2 import ROUTE, Policy
 from codesec.domain import (
     CURRENT_SEVERITY_SCALE,
     Identifier,
@@ -35,7 +35,14 @@ from codesec.projects import (
     whole_repository_plan,
 )
 from codesec.review_contract import EngineRoute
-from codesec.snapshot import BranchHead, Pin, RepositoryUnavailable, Snapshot, snapshot
+from codesec.snapshot import (
+    BranchHead,
+    Pin,
+    RepositoryUnavailable,
+    Snapshot,
+    SnapshotLimit,
+    snapshot,
+)
 from codesec.storage import _VERSION, Database, _payload
 
 
@@ -79,7 +86,10 @@ class RepositoryPlan(ScanValue):
             raise ValueError("Repository inventory differs from approval")
 
     async def reopen(
-        self, transport: httpx2.AsyncBaseTransport | None = None
+        self,
+        transport: httpx2.AsyncBaseTransport | None = None,
+        *,
+        complete: bool = False,
     ) -> Snapshot:
         """Never consult a branch, reuse cached source or fall back to a smaller set."""
         if not self.pin or self.problem:
@@ -89,6 +99,7 @@ class RepositoryPlan(ScanValue):
             self.pin,
             rules=self.source.rules,
             transport=transport,
+            complete=complete,
         )
         self.check_inventory(inventory(tree))
         return tree
@@ -244,6 +255,8 @@ async def prepare(
         raise ValueError("Unapproved model selection")
     repositories: list[RepositoryPlan] = []
     manifests: list[Inventory] = []
+    complete = engine == ROUTE
+    retained = 0
     job = None
     for source in sorted(project.repositories, key=lambda r: r.repository_id):
         try:
@@ -252,7 +265,11 @@ async def prepare(
                 BranchHead(repository_id=source.repository_id, branch=source.branch),
                 rules=source.rules,
                 transport=transport,
+                complete=complete,
             )
+        except SnapshotLimit:
+            # A host limit must not turn a required repository into an optional gap.
+            raise
         except RepositoryUnavailable:
             repositories.append(
                 RepositoryPlan(source=source, problem="access-or-identity")
@@ -269,6 +286,10 @@ async def prepare(
             for f in tree.files
             if f.entry.path in eligible
         )
+        if complete:
+            total = tree.require_complete(retained if usable else 0)
+            if usable:
+                retained = total
         repositories.append(
             RepositoryPlan(
                 source=source,

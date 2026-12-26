@@ -1,7 +1,14 @@
 """One project assessment, with recall limited to the verified reading archive."""
 
 from codesec.assessment import ASSESS_TASK
-from codesec.conversation_v2 import ROUTE, Delivery, Finish, LimitReached, Session
+from codesec.conversation_v2 import (
+    ROUTE,
+    SAMPLED_ROUTE,
+    Delivery,
+    Finish,
+    LimitReached,
+    Session,
+)
 from codesec.domain import ScanValue
 from codesec.reader_v2 import Reader, View, Window, choose
 from codesec.review import (
@@ -13,7 +20,6 @@ from codesec.review import (
     assemble_assessment,
 )
 from codesec.review_contract import AssessmentRound, Infer, Recall, ReviewEngine, step
-from codesec.snapshot import MAX_BYTES
 from codesec.stages import FIXED_ENGINE
 
 
@@ -46,7 +52,13 @@ def assessment_round(reader: Reader, calls: int) -> Round:
     if last and (last.recall is None or calls < last.call):
         raise ValueError("Closed or inconsistent assessment")
     seen = tuple(dict.fromkeys(key for d in previous for key in d.delivered))
-    required = (last.recall,) if last and last.recall else finish.evidence_ids
+    required = finish.evidence_ids
+    if last and last.recall:
+        required = (
+            (last.recall, *required)
+            if reader.policy.expand_required
+            else (last.recall,)
+        )
     # The five V4 calls were set aside before reading. Every correction and
     # recall beyond those calls competes for the same remaining capacity.
     spent = session.history[-1].call + calls
@@ -64,7 +76,7 @@ def assessment_round(reader: Reader, calls: int) -> Round:
         reader.archive,
         required,
         (*finish.evidence_ids, *reversed(seen)),
-        reader.policy.input_bytes,
+        reader.policy,
         "assess",
     )
     return Round(source=source, view=view)
@@ -83,7 +95,7 @@ def record_delivery(
     )
     session = reader.session
     saved = session.model_copy(update={"assessment": (*session.assessment, delivery)})
-    if len(saved.model_dump_json().encode()) > MAX_BYTES:
+    if not reader.fits_checkpoint(saved, reader.archive):
         raise LimitReached("assess: Delivery history exceeds the storage limit")
     reader.session = saved
     return saved
@@ -108,6 +120,8 @@ async def assess(request: Round, infer: Infer) -> Assessment | Recall:
         "Preserve open questions and limitations."
     )
     if view.can_recall:
+        if view.ranges:
+            task += " The ranges index lists omitted E IDs by repository, path and inclusive line range."
         task += " Submit the complete draft or recall one previously undelivered indexed E ID needed to assess a claim."
         proposal = (await infer(view, task, AssessmentReply)).proposal
         if isinstance(proposal, Recall):
@@ -138,3 +152,4 @@ ENGINE = ReviewEngine(
         *FIXED_ENGINE.steps[1:],
     ),
 )
+SAMPLED_ENGINE = ReviewEngine(SAMPLED_ROUTE.pin, ENGINE.steps)

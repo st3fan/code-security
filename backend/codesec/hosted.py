@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from time import monotonic
 
 import httpx2
 from pydantic import ValidationError
@@ -53,7 +54,7 @@ from codesec.review import (
     canonical_set,
 )
 from codesec.review_contract import ReviewEngine
-from codesec.snapshot import MAX_BYTES, RepositoryUnavailable, snapshot
+from codesec.snapshot import MAX_BYTES, RepositoryUnavailable, SnapshotLimit, snapshot
 from codesec.stages import FIXED_ENGINE
 from codesec.storage import (
     _VERSION,
@@ -66,6 +67,20 @@ from codesec.storage import (
 )
 
 
+def _check_policy(approved: v2.Policy | None, expected: v2.Policy | None) -> None:
+    if approved == expected:
+        return
+    # The first build 2 approvals pinned the batch size as a hard context cap.
+    # Accept those exact plans without upgrading them on replay.
+    if (
+        expected
+        and expected.expand_required
+        and approved == expected.model_copy(update={"expand_required": False})
+    ):
+        return
+    raise ProviderFailure("Review requires its original reading policy")
+
+
 async def read_approved(
     ref: ScanRef,
     plan: HostedPlan,
@@ -74,25 +89,28 @@ async def read_approved(
     session: Session | None = None,
 ) -> ReadContext:
     tree = await snapshot(
-        plan.pin.repository.name, plan.pin, rules=plan.rules, transport=github
+        plan.pin.repository.name,
+        plan.pin,
+        rules=plan.rules,
+        transport=github,
+        complete=plan.engine == v2.ROUTE,
     )
     files = inventory(tree)
     scope = Scope(scan=ref, reader="assessment", pin=plan.pin)
     limits = DEFAULT_LIMITS
     if plan.whole_repository_digest is not None:
-        if (
-            whole_repository_plan(
-                tree,
-                plan.budget,
-                engine=plan.engine,
-                selection=plan.selection,
-                target=plan.target,
-                severity_scale=plan.severity_scale,
-                cwe_version=plan.cwe_version,
-                cwe_model=plan.cwe_model,
-            )
-            != plan
-        ):
+        expected = whole_repository_plan(
+            tree,
+            plan.budget,
+            engine=plan.engine,
+            selection=plan.selection,
+            target=plan.target,
+            severity_scale=plan.severity_scale,
+            cwe_version=plan.cwe_version,
+            cwe_model=plan.cwe_model,
+        )
+        _check_policy(plan.policy, expected.policy)
+        if expected.model_copy(update={"policy": plan.policy}) != plan:
             raise ProviderFailure("Whole-repository manifest differs from approval")
         if "read" in plan.stages:
             log = session.log if session else ReadLog(scope=scope, spans=())
@@ -143,6 +161,15 @@ def _correction(
             )
         if not prior or prior[-1].rejection is None:
             return None
+        if plan.engine == v2.ROUTE:
+            # Bound retries of this particular batch or recall. A corrected
+            # response on an earlier batch cannot exhaust a later batch's retries.
+            rejected = []
+            for attempt in reversed(prior):
+                if attempt.rejection is None:
+                    break
+                rejected.append(attempt.rejection)
+            rejected.reverse()
     if not rejected:
         if prior and (budget == "development" or plan.policy):
             raise ProviderFailure(f"{stage}: Previous attempt has no checkpoint.")
@@ -171,6 +198,7 @@ class HostedSteps:
         engines: tuple[ReviewEngine, ...] = (
             FIXED_ENGINE,
             AGENT_ENGINE,
+            assessment_v2.SAMPLED_ENGINE,
             assessment_v2.ENGINE,
         ),
     ) -> None:
@@ -207,8 +235,14 @@ class HostedSteps:
         return await read_approved(ref, job.plan, self.github, session=session)
 
     async def run_stage(
-        self, ref: ScanRef, job: Job | ProjectJob, stage: Stage
-    ) -> None:
+        self,
+        ref: ScanRef,
+        job: Job | ProjectJob,
+        stage: Stage,
+        *,
+        pause_at: float | None = None,
+    ) -> bool | None:
+        """Return True only when another Activity must continue this stage."""
         if not await self._approved(ref, job):
             raise ValueError("No matching hosted review approval")
         plan = job.plan
@@ -217,8 +251,7 @@ class HostedSteps:
         engine = self.engines.get(route.pin)
         if engine is None or engine.route != route:
             raise ProviderFailure("Review requires its original engine build and route")
-        if plan.policy != reading_policy(route, plan.selection, plan.budget):
-            raise ProviderFailure("Review requires its original reading policy")
+        _check_policy(plan.policy, reading_policy(route, plan.selection, plan.budget))
         index = route.stages.index(stage)
         simulated = self.provider is not None
         runs = self.db.hosted_runs
@@ -310,6 +343,18 @@ class HostedSteps:
                         current.completed >= 2
                     ):
                         raise ValueError("V2 phase differs from completed stages")
+                    if reader.full:
+                        progress = reader.progress()
+                        if saved_session is None:
+                            # A preflight or first-call failure must leave all paths unread.
+                            await runs.update_one(
+                                {**key, "session": {"$exists": False}},
+                                {"$set": {"reading": progress.model_dump()}},
+                            )
+                        elif current.reading != progress:
+                            raise ValueError(
+                                "V2 progress differs from accepted deliveries"
+                            )
                 elif saved_session is not None:
                     session = (
                         ProjectSession if isinstance(job, ProjectJob) else Session
@@ -322,9 +367,19 @@ class HostedSteps:
                 ):
                     raise ValueError("Missing final reading checkpoint")
                 if current.completed == index:
-                    checkpoint, context = await self._advance(
-                        ref, current, stage, checkpoint, engine, session, reader
+                    advanced = await self._advance(
+                        ref,
+                        current,
+                        stage,
+                        checkpoint,
+                        engine,
+                        session,
+                        reader,
+                        pause_at,
                     )
+                    if advanced is None:
+                        return True
+                    checkpoint, context = advanced
                 else:
                     context = (
                         reader.context
@@ -350,7 +405,7 @@ class HostedSteps:
                             proposal.consolidated, plan.cwe_version, mappings
                         ),
                     )
-        except (ProviderFailure, v2.LimitReached) as exc:
+        except (ProviderFailure, v2.LimitReached, SnapshotLimit) as exc:
             problem = str(exc)
         except TimeoutError:
             problem = (
@@ -418,7 +473,8 @@ class HostedSteps:
         engine: ReviewEngine,
         session: Session | ProjectSession | None,
         reader: Reader | None,
-    ) -> tuple[ScanValue, ReadContext | ProjectContext]:
+        pause_at: float | None,
+    ) -> tuple[ScanValue, ReadContext | ProjectContext] | None:
         job = current.job
         plan = job.plan
         runs = self.db.hosted_runs
@@ -560,6 +616,8 @@ class HostedSteps:
                         changes["assumptions"] = assumptions.canonical(
                             result.aliases
                         ).model_dump()
+                if reader and reader.full and "session" in changes:
+                    changes["reading"] = reader.progress().model_dump()
                 # Only the latest reservation may acknowledge work. Save its usage
                 # and checkpoint together, even if the worker dies before publication.
                 updated = await runs.update_one(
@@ -583,6 +641,8 @@ class HostedSteps:
             elif result is not None:
                 return result, context
             attempts += (attempt,)
+            if pause_at is not None and monotonic() >= pause_at:
+                return None
 
     async def cwe_ids(self, ref: ScanRef) -> list[str]:
         row = await self.db.hosted_runs.find_one(

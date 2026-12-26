@@ -12,7 +12,16 @@ from codesec.inventory import Inventory, inventory
 from codesec.project_catalog import ProjectRepository
 from codesec.projects import whole_repository_plan
 from codesec.reader import Scope, SourceReader
-from codesec.snapshot import MAX_BYTES, Entry, File, Pin, public_branch, snapshot
+from codesec.snapshot import (
+    MAX_BYTES,
+    BranchHead,
+    Entry,
+    File,
+    Pin,
+    SnapshotLimit,
+    public_branch,
+    snapshot,
+)
 from examples.inventory import regular
 
 pytestmark = pytest.mark.asyncio
@@ -293,6 +302,11 @@ async def test_repository_rules_precede_downloads_probes_and_continuation(
     ]
     assert not any(p.gap for p in frozen.files)
     reads.clear()
+    assert second == await snapshot(
+        NAME, first.pin, rules=api.rules, transport=transport, complete=True
+    )
+    assert reads == ["src/lib.rs", "src/net/io.rs"]
+    reads.clear()
     monkeypatch.setattr("codesec.snapshot.MAX_READS", 10)
     replay = await snapshot(NAME, first.pin, rules=frozen.rules, transport=transport)
     assert inventory(replay) == frozen
@@ -362,7 +376,64 @@ async def test_documented_default_after_first_128_files() -> None:
     assert len(reads) == 2
 
 
-async def test_aggregate_size_exceeds_one_batch() -> None:
+@pytest.mark.parametrize(
+    "change,error",
+    [
+        ("identity", "identity changed"),
+        ("private", "identity changed"),
+        ("commit", "pinned revision"),
+        ("tree", "pinned revision"),
+        ("entry", "inventory changed"),
+    ],
+)
+async def test_complete_rechecks_each_batch_before_more_blob_reads(
+    monkeypatch: pytest.MonkeyPatch, change: str, error: str
+) -> None:
+    monkeypatch.setenv("CODESEC_GITHUB_TOKEN", TOKEN)
+    monkeypatch.setattr("codesec.snapshot.MAX_READS", 1)
+    files = (regular("a", b"a"), regular("b", b"b"))
+    commit, tree = "a" * 40, "b" * 40
+    reads: list[str] = []
+
+    def github(request: httpx2.Request) -> httpx2.Response:
+        path = request.url.path
+        if request.url.host == "raw.githubusercontent.com":
+            assert "authorization" not in request.headers
+            reads.append(path)
+            return httpx2.Response(200, content=b"a")
+        assert request.url.host == "api.github.com"
+        assert request.headers["authorization"] == f"Bearer {TOKEN}"
+        mutation = change if reads else None
+        if path.endswith(NAME):
+            meta = {**META, "id": 8 if mutation == "identity" else 7}
+            return httpx2.Response(200, json={**meta, "private": mutation == "private"})
+        if "/commits/" in path:
+            ref = commit if reads else "heads%2Frelease%2Fv2%231"
+            assert str(request.url).endswith(f"/commits/{ref}")
+            sha = "c" * 40 if mutation == "commit" else commit
+            root = "d" * 40 if mutation == "tree" else tree
+            return httpx2.Response(
+                200, json={"sha": sha, "commit": {"tree": {"sha": root}}}
+            )
+        assert path.endswith(f"/git/trees/{tree}")
+        entries = [file.entry.model_dump() for file in files]
+        if mutation == "entry":
+            entries[0]["sha"] = "e" * 40
+        return httpx2.Response(
+            200, json={"sha": tree, "tree": entries, "truncated": False}
+        )
+
+    head = BranchHead(repository_id=7, branch="release/v2#1")
+    with pytest.raises(ValueError, match=error):
+        await snapshot(
+            NAME, head, complete=True, transport=httpx2.MockTransport(github)
+        )
+    assert reads == [f"/{NAME}/{commit}/a"]
+
+
+async def test_aggregate_size_exceeds_one_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     notes = regular("notes", b"x" * (MAX_BYTES // 2))
     lock = regular("uv.lock", b"version = 1\n" + b"x" * (MAX_BYTES // 2))
     reads: list[str] = []
@@ -376,6 +447,25 @@ async def test_aggregate_size_exceeds_one_batch() -> None:
     assert [f.disposition for f in inventory(second).files] == ["eligible", "eligible"]
     with pytest.raises(ValueError, match="first snapshot batch"):
         whole_repository_plan(second, "development")
+    reads.clear()
+    # The classification probe counts against its batch, not retained bytes.
+    monkeypatch.setattr(
+        "codesec.snapshot.MAX_SNAPSHOT_BYTES", MAX_BYTES + len(b"version = 1\n")
+    )
+    assert second == await snapshot(NAME, first.pin, complete=True, transport=transport)
+    assert reads == ["notes", "uv.lock", "uv.lock"]
+
+
+async def test_complete_stops_at_memory_limit_without_returning_a_sample(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("codesec.snapshot.MAX_READS", 1)
+    monkeypatch.setattr("codesec.snapshot.MAX_SNAPSHOT_BYTES", 2)
+    reads: list[str] = []
+    transport = public_tree(tuple(regular(p, b"x") for p in "abcd"), reads)
+    with pytest.raises(SnapshotLimit, match="memory limit"):
+        await snapshot(NAME, "main", complete=True, transport=transport)
+    assert reads == ["a", "b", "c"]
 
 
 async def test_continuation_only_fetches_deferred_files(
@@ -397,6 +487,9 @@ async def test_continuation_only_fetches_deferred_files(
         "eligible",
     ]
     assert summary.available_lines == 1 and not summary.complete
+    reads.clear()
+    assert second == await snapshot(NAME, first.pin, complete=True, transport=transport)
+    assert reads == ["missing", "image", "notes"]
 
 
 @pytest.mark.parametrize("authenticated", [False, True])

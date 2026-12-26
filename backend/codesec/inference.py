@@ -9,7 +9,7 @@ import httpx2
 from codesec.assessment_v2 import Round, assessment_round
 from codesec.chat import ChatCall
 from codesec.citations import ReadContext, verify_citations
-from codesec.conversation_v2 import ROUTE, LimitReached, Policy
+from codesec.conversation_v2 import ROUTE, SAMPLED_ROUTE, LimitReached, Policy
 from codesec.deepseek import DeepSeekCall
 from codesec.domain import ProjectRequest, ScanValue
 from codesec.project_review import ProjectContext, ProjectSession
@@ -150,7 +150,11 @@ def outbound(
         for rating in data["ratings"]:
             del rating["rationale"]
     encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-    if policy and len(encoded.encode()) > policy.input_bytes:
+    if (
+        policy
+        and not policy.expand_required
+        and len(encoded.encode()) > policy.input_bytes
+    ):
         raise LimitReached(
             f"{stage}: Required records and cited evidence exceed the context limit"
         )
@@ -180,7 +184,7 @@ class HostedCall:
         self._source: ReviewInput | None = None
         if isinstance(context, Reader):
             if (
-                plan.engine != ROUTE
+                plan.engine != context.session.route
                 or context.policy != plan.policy
                 or context.session.request != plan.request
                 or session is not None
@@ -204,7 +208,7 @@ class HostedCall:
                 self.view = self.round.view
             else:
                 self._source = context.source()
-        elif plan.engine == ROUTE or self.policy is not None:
+        elif plan.engine in (ROUTE, SAMPLED_ROUTE) or self.policy is not None:
             raise ValueError("Expected a V2 reader")
         elif isinstance(context, ProjectContext):
             if context.plan.combined_job() != job or not isinstance(
