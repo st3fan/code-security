@@ -3415,10 +3415,12 @@ async def test_debug_attempts(
         for flag in ("0", "true", ""):
             monkeypatch.setenv("CODESEC_DEBUG", flag)
             normal = await client.get(path)
-            assert "X-Codesec-Development" not in normal.headers
+            assert normal.headers["X-Codesec-Development"] == "1"
             assert normal.content == review.content
-            assert (await client.get(doc)).status_code == 404
-            assert (await client.get(f"{root}/calls/0/prompt")).status_code == 404
+            assert (await client.get(doc)).status_code == 200
+            assert (await client.get(f"{root}/calls/0/prompt")).json()[
+                "body"
+            ] == provider.requests[0].content.decode()
 
 
 async def test_capture_is_opt_in_and_omits_credentials(
