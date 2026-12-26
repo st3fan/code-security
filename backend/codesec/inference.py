@@ -147,7 +147,9 @@ class HostedCall:
         self.register: str | None = None
         self._source: ReviewInput | None = None
         if isinstance(context, ProjectContext):
-            if context.plan.combined_job() != job:
+            if context.plan.combined_job() != job or not isinstance(
+                context.session, ProjectSession
+            ):
                 raise ValueError("Combined reports require a matching project job")
             if "read" in plan.stages and not context.session.finished:
                 self.view = context.view()

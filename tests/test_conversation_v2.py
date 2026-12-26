@@ -1,14 +1,32 @@
+from dataclasses import replace
+
 import pytest
+from bson import ObjectId
 from pydantic import ValidationError
 
 from codesec import conversation_v2 as v2
-from codesec.domain import ProjectRequest, ScanRef
+from codesec.citations import ReadContext
+from codesec.domain import (
+    OPENAI_SOL,
+    TRUSTED_TARGETS,
+    ProjectRequest,
+    Repository,
+    ScanRef,
+    ScanRequest,
+)
+from codesec.file_rules import FileRules
 from codesec.fixtures import REQUEST
-from codesec.project_review import ProjectSession
+from codesec.inventory import inventory
+from codesec.project_catalog import ProjectRepository
+from codesec.project_plan import ProjectPlan, RepositoryPlan
+from codesec.project_review import ProjectContext, ProjectSession
 from codesec.reader import ReadLog, Scope
+from codesec.reader_v2 import Reader
 from codesec.reading import AGENT_ENGINE, Session
+from codesec.review import RejectedOutput, project_scope
+from codesec.snapshot import Snapshot
 from codesec.stages import FIXED_ENGINE
-from examples.inventory import mixed_tree
+from examples.inventory import mixed_tree, regular
 
 REF = ScanRef(run_id="reader")
 PROJECT = ProjectRequest(
@@ -71,3 +89,305 @@ def test_saved_v1_sessions_and_v2_are_not_interchangeable() -> None:
         ):
             with pytest.raises(ValidationError, match="Incompatible"):
                 v2.Session.model_validate({**new.model_dump(), "route": route})
+
+
+def single(
+    tree: Snapshot, request: ScanRequest = REQUEST, policy: v2.Policy | None = None
+) -> Reader:
+    scope = Scope(scan=REF, reader="assessment", pin=tree.pin)
+    return Reader(
+        ReadContext(tree, inventory(tree), scope, ReadLog(scope=scope, spans=())),
+        request,
+        policy or v2.policy_for(request.config),
+    )
+
+
+def read(start: int, *, path: str = "src/orders.py", repo: int = 7) -> v2.Read:
+    return v2.Read(
+        kind="read",
+        repository_id=repo,
+        path=path,
+        start=start,
+        end=start,
+        purpose="What does the export include?",
+    )
+
+
+QUESTION = v2.Edit(
+    operation="add",
+    note_id=None,
+    kind="question",
+    text="Does the example follow the policy?",
+    evidence_ids=(),
+)
+PASS = v2.Move(
+    edits=(), action=v2.Reconsider(kind="reconsider", gaps="Deployment unknown")
+)
+FINISH = v2.Move(
+    edits=(),
+    action=v2.Finish(
+        kind="finish", evidence_ids=("E1",), limitations=("Deployment unknown",)
+    ),
+)
+
+
+@pytest.mark.asyncio
+async def test_atomic_notebook_and_dedicated_pass_replay() -> None:
+    tree = replace(mixed_tree(), rules=FileRules(exclude=("README.md", "legacy.txt")))
+    reader = single(tree)
+    initial = reader.view(0)
+    assert initial.missing_primaries == (7,) and not initial.evidence
+    assert (
+        "README.md" not in initial.model_dump_json()
+        and "legacy.txt" not in initial.model_dump_json()
+    )
+    assert "missing.py: unavailable" in initial.repositories[0].gaps
+    for proposal in (PASS, FINISH, v2.Move(edits=(), action=read(1, path="README.md"))):
+        with pytest.raises(RejectedOutput):
+            await reader.answer(proposal, 0)
+    saved = await reader.answer(v2.Move(edits=(QUESTION,), action=read(2)), 0)
+    fact = v2.Edit(
+        operation="revise",
+        note_id="N1",
+        kind="statement",
+        text="Policy omits email.",
+        evidence_ids=("E1",),
+    )
+    for bad in (
+        QUESTION.model_copy(update={"evidence_ids": ("E2",)}),
+        fact,
+        fact.model_copy(update={"note_id": "N9"}),
+    ):
+        with pytest.raises(RejectedOutput):
+            await reader.answer(v2.Move(edits=(fact, bad), action=read(1)), 1)
+        assert reader.session == saved
+    with pytest.raises(RejectedOutput):
+        await reader.answer(FINISH, 1)
+    await reader.answer(PASS.model_copy(update={"edits": (fact,)}), 1)
+    with pytest.raises(ValueError, match="finish"):
+        reader.source()
+    await reader.answer(v2.Move(edits=(), action=read(3)), 2)
+    restored = single(tree)
+    await restored.restore(
+        v2.Session.model_validate_json(reader.session.model_dump_json())
+    )
+    assert restored.view(3) == reader.view(3)
+    assert restored.view(3).phase == "reconsider"
+    replacement = fact.model_copy(
+        update={
+            "operation": "supersede",
+            "text": "Order ID is retained while email is omitted.",
+            "evidence_ids": ("E1", "E2"),
+        }
+    )
+    final = await restored.answer(
+        FINISH.model_copy(update={"edits": (replacement,)}), 3
+    )
+    assert [(n.id, n.version, n.supersedes) for n in final.revisions] == [
+        ("N1", 1, None),
+        ("N1", 2, None),
+        ("N2", 1, "N1"),
+    ]
+    assert final.notes == (final.revisions[-1],)
+    assert "src/orders.py: partially read" in restored.source().missing
+    with pytest.raises(ValueError, match="differs"):
+        await single(tree).restore(final.model_copy(update={"revisions": ()}))
+
+
+@pytest.mark.asyncio
+async def test_reserve_each_readable_primary_and_keep_context_optional() -> None:
+    repos: list[RepositoryPlan] = []
+    trees: dict[int, Snapshot] = {}
+    for key in range(1, 5):
+        source = ProjectRepository(
+            repository=f"demo/repo{key}",
+            repository_id=key,
+            mode="context" if key == 2 else "scan",
+        )
+        if key == 3:
+            repos.append(RepositoryPlan(source=source, problem="unavailable"))
+            continue
+        pin = mixed_tree().pin.model_copy(
+            update={
+                "repository_id": key,
+                "repository": Repository(name=source.repository, commit="a" * 40),
+            }
+        )
+        tree = Snapshot(pin, (regular("src/orders.py", b"\nexport\n"),))
+        trees[key] = tree
+        repos.append(
+            RepositoryPlan(
+                source=source,
+                pin=pin,
+                inventory_digest=inventory(tree).digest,
+                branch="main",
+            )
+        )
+    plan = ProjectPlan(
+        project_id=ObjectId(),
+        project="orders",
+        project_revision=1,
+        name="Orders",
+        engine=v2.ROUTE,
+        provider_id="p",
+        provider_revision="r",
+        selection=OPENAI_SOL,
+        target=TRUSTED_TARGETS["openai"],
+        threat_ref=None,
+        repositories=tuple(repos),
+    )
+    request = plan.combined_job().plan.request
+    context = ProjectContext(
+        REF, plan, {}, {}, ProjectSession(version=2, scan=REF, request=request)
+    )
+    for key, tree in trees.items():
+        scope = project_scope(REF, request, tree.pin, repos[key - 1].source.mode)
+        context.inventories[key] = inventory(tree)
+        context.reads[key] = ReadContext(
+            tree, inventory(tree), scope, ReadLog(scope=scope, spans=())
+        )
+    with pytest.raises(v2.LimitReached, match="reserve"):
+        Reader(context, request, v2.policy_for(request.config, requests=8))
+    reader = Reader(context, request, v2.policy_for(request.config, requests=9))
+    view = reader.view(0)
+    assert (
+        view.missing_primaries == (1, 4)
+        and view.repositories[2].problem == "unavailable"
+    )
+    assert (
+        view.allowed == ("read",) and view.repositories[0].files[0].first_nonblank == 2
+    )
+    for action in (read(2, repo=2), read(1, repo=4)):
+        with pytest.raises(RejectedOutput):
+            await reader.answer(v2.Move(edits=(), action=action), 0)
+    await reader.answer(v2.Move(edits=(), action=read(2, repo=4)), 0)
+    with pytest.raises(RejectedOutput):
+        await reader.answer(PASS, 1)
+    with pytest.raises(v2.LimitReached):
+        reader.view(2)  # A correction consumed the remaining slack.
+    await reader.answer(v2.Move(edits=(), action=read(2, repo=1)), 1)
+    assert reader.view(2).allowed == ("reconsider",)
+    await reader.answer(PASS, 2)
+    assert reader.view(3).allowed == ("finish",)
+    with pytest.raises(RejectedOutput):
+        await reader.answer(FINISH, 3)
+    await reader.answer(
+        v2.Move(
+            edits=(),
+            action=v2.Finish(kind="finish", evidence_ids=("E1", "E2"), limitations=()),
+        ),
+        3,
+    )
+    assert [repo.supplied for repo in reader.source().coverage] == [
+        ("E2",),
+        (),
+        (),
+        ("E1",),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_recall_evicted_excerpt_restores_exact_range_without_another_receipt() -> (
+    None
+):
+    tree = Snapshot(
+        mixed_tree().pin, (regular("src/orders.py", b"a" * 2200 + b"\n" + b"b" * 2200),)
+    )
+    policy = v2.policy_for(REQUEST.config).model_copy(update={"input_bytes": 4000})
+    reader = single(tree, policy=policy)
+    await reader.answer(v2.Move(action=read(1), edits=()), 0)
+    original = reader.view(1).evidence[0]
+    saved = await reader.answer(v2.Move(action=read(2), edits=()), 1)
+    view = reader.view(2)
+    assert [e.id for e in view.evidence] == ["E2"] and [e.id for e in view.index] == [
+        "E1"
+    ]
+    resumed = single(tree, policy=policy)
+    await resumed.restore(saved)
+    with pytest.raises(RejectedOutput):
+        await resumed.answer(
+            v2.Move(edits=(), action=v2.Recall(kind="recall", evidence_id="foreign")), 2
+        )
+    await resumed.answer(
+        v2.Move(edits=(), action=v2.Recall(kind="recall", evidence_id="E1")), 2
+    )
+    assert resumed.view(3).evidence == (original,)
+    assert resumed.session.stalled == 1 and resumed.session.span_ids == saved.span_ids
+    assert resumed.project_map() == reader.project_map()
+
+
+@pytest.mark.asyncio
+async def test_standard_extensions_require_an_open_question_and_new_material() -> None:
+    tree = Snapshot(mixed_tree().pin, (regular("src/orders.py", b"item\n" * 80),))
+    reader = single(tree)
+    for i in range(13):
+        await reader.answer(
+            v2.Move(edits=() if i else (QUESTION,), action=read(i + 1)), i
+        )
+    assert reader.view(13).extension_available
+    denied = single(tree)
+    await denied.restore(reader.session)
+    await denied.answer(
+        v2.Move(
+            edits=(),
+            action=read(14),
+            extension=v2.Extension(question_id="N1", target=read(14)),
+        ),
+        13,
+    )
+    assert denied.view(14).allowed == ("reconsider",) and denied.session.allowance == 16
+    for i in range(13, 34):
+        extension = (
+            v2.Extension(question_id="N1", target=read(i + 2))
+            if i in (13, 17, 21, 25, 29)
+            else None
+        )
+        await reader.answer(
+            v2.Move(edits=(), action=read(i + 1), extension=extension), i
+        )
+    assert reader.view(34).allowed == ("reconsider",) and reader.session.allowance == 36
+    with pytest.raises(v2.LimitReached):
+        reader.view(35)
+    resumed = single(tree)
+    await resumed.restore(reader.session)
+    assert resumed.view(34) == reader.view(34)
+
+
+@pytest.mark.asyncio
+async def test_homelab_restarts_after_72_calls_but_cannot_loop() -> None:
+    tree = Snapshot(mixed_tree().pin, (regular("src/orders.py", b"item\n" * 80),))
+    request = REQUEST.model_copy(
+        update={
+            "config": REQUEST.config.model_copy(
+                update={"provider": "homelab", "model": "dynamic"}
+            )
+        }
+    )
+    reader = single(tree, request)
+    for i in range(73):
+        await reader.answer(v2.Move(edits=(), action=read(i + 1)), i)
+    resumed = single(tree, request)
+    await resumed.restore(
+        v2.Session.model_validate_json(reader.session.model_dump_json())
+    )
+    view = resumed.view(73)
+    assert "callsLeft" not in view.model_dump() and not view.extension_available
+    for i in range(3):
+        await resumed.answer(v2.Move(edits=(QUESTION,), action=read(73)), i + 73)
+    assert resumed.view(76).repositories[0].supplied_lines == 73
+    assert resumed.view(76).allowed == ("reconsider",)
+    await resumed.answer(PASS, 76)
+    assert resumed.view(77).allowed == ("finish",)
+    await resumed.answer(FINISH, 77)
+    assert len(resumed.source().evidence) == 76
+    stalled = single(tree, request)
+    for i in range(3):
+        await stalled.answer(
+            v2.Move(
+                edits=(),
+                action=v2.Search(kind="search", repository_id=7, literal="missing"),
+            ),
+            i,
+        )
+    with pytest.raises(v2.LimitReached, match="Stalled"):
+        await stalled.answer(v2.Move(edits=(), action=read(81)), 3)

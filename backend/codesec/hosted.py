@@ -392,11 +392,12 @@ class HostedSteps:
             if context is None or correction:
                 context = await self._read(ref, job, session)
             if stage == "read" and session is None:
-                session = (
-                    context.session
-                    if isinstance(context, ProjectContext)
-                    else Session(log=context.log)
-                )
+                if isinstance(context, ProjectContext):
+                    if not isinstance(context.session, ProjectSession):
+                        raise TypeError("Expected a fresh project checkpoint")
+                    session = context.session
+                else:
+                    session = Session(log=context.log)
             if not await self._approved(ref, job):
                 raise ProviderFailure("Hosted review approval changed")
             plan.check_selection()

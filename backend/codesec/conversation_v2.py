@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, NonNegativeInt, PositiveInt
 
-from codesec.domain import Request, ScanRef, ScanValue
+from codesec.domain import Request, ScanConfig, ScanRef, ScanValue
 from codesec.reader import Matches
 from codesec.review_contract import EnginePin, EngineRoute
 
@@ -14,6 +14,37 @@ ROUTE = EngineRoute(
 )
 
 type Brief = Annotated[str, Field(pattern=r"\S", max_length=512)]
+
+
+class Policy(ScanValue):
+    # Limits are for data after allowing for instructions, schema and output.
+    profile: Literal["standard-1", "homelab-1"]
+    input_bytes: PositiveInt
+    ceiling: PositiveInt | None
+
+
+def policy_for(
+    config: ScanConfig, *, requests: int | None = None, input_tokens: int | None = None
+) -> Policy:
+    # The catalog only guarantees model IDs, not advertised context lengths.
+    # Use conservative per-adapter envelopes. The wire budget still applies.
+    local = config.provider == "homelab"
+    size = {"openai": 192, "deepseek": 128, "kimi": 128}.get(config.provider, 64) * 1024
+    ceiling = None if local else 36
+    if requests is not None:
+        spare = requests - 5
+        ceiling = spare if ceiling is None else min(ceiling, spare)
+    if input_tokens is not None:
+        size = min(size, input_tokens - 16384)
+    return Policy(
+        profile="homelab-1" if local else "standard-1",
+        input_bytes=size,
+        ceiling=ceiling,
+    )
+
+
+class LimitReached(ValueError):
+    """Safe, host-authored reason to stop instead of manufacturing a finish."""
 
 
 class Edit(ScanValue):
@@ -93,6 +124,7 @@ class Turn(ScanValue):
     move: Move
     delivered: tuple[str, ...]
     result: Matches | str
+    progressed: bool
     grant: str | None = None
 
 
@@ -110,6 +142,15 @@ class Session(ScanValue):
     def model_post_init(self, context: object) -> None:
         if self.route != ROUTE:
             raise ValueError("Incompatible Conversational V2 checkpoint")
+
+    @property
+    def notes(self) -> tuple[Note, ...]:
+        active: dict[str, Note] = {}
+        for note in self.revisions:
+            if note.supersedes:
+                active.pop(note.supersedes, None)
+            active[note.id] = note
+        return tuple(active.values())
 
     @property
     def finished(self) -> bool:
