@@ -5,6 +5,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from hashlib import sha1
+from pathlib import Path
 from typing import Literal
 from urllib.parse import quote
 
@@ -289,8 +290,6 @@ async def _files(
     rules: FileRules,
     resume: Snapshot | None,
 ) -> tuple[File, ...]:
-    if tree.sha != pin.tree or len({e.path for e in tree.tree}) != len(tree.tree):
-        raise ValueError("Inconsistent Git tree")
     entries = {e.path: e for e in tree.tree if e.mode != "040000"}
     previous = {f.entry.path: f for f in resume.files} if resume else {}
     if resume and entries != {path: f.entry for path, f in previous.items()}:
@@ -340,8 +339,11 @@ async def snapshot(
     resume: Snapshot | None = None,
     transport: httpx2.AsyncBaseTransport | None = None,
     complete: bool = False,
+    clone_dir: Path | None = None,
 ) -> Snapshot:
-    """Read one bounded batch, or continue at its pin until no files are deferred."""
+    """Read HTTP batches, or acquire a complete V3 clone in a fresh workspace path."""
+    if clone_dir is not None and resume is not None:
+        raise ValueError("A local clone must start from a fresh pin, not a batch")
     if resume and revision != resume.pin:
         raise ValueError("Continuation requires the original pin")
     if rules is None:
@@ -351,7 +353,7 @@ async def snapshot(
     name = TypeAdapter(RepositoryName).validate_python(name)
     async with _client(transport) as client:
         while True:
-            result = await _batch(client, name, revision, rules, resume)
+            result = await _batch(client, name, revision, rules, resume, clone_dir)
             if not complete:
                 return result
             result._check_size()
@@ -369,6 +371,7 @@ async def _batch(
     revision: str | Pin | BranchHead,
     rules: FileRules,
     resume: Snapshot | None,
+    clone_dir: Path | None,
 ) -> Snapshot:
     base = f"https://api.github.com/repos/{name}"
     async with asyncio.timeout(60):
@@ -414,7 +417,14 @@ async def _batch(
         tree = _Tree.model_validate_json(
             await _get(client, f"{base}/git/trees/{pin.tree}?recursive=1", MAX_BYTES)
         )
-        files = await _files(client, pin, tree, rules, resume)
+        if tree.sha != pin.tree or len({e.path for e in tree.tree}) != len(tree.tree):
+            raise ValueError("Inconsistent Git tree")
+        if clone_dir is None:
+            files = await _files(client, pin, tree, rules, resume)
+        else:
+            from codesec.reviewer_v3.clone import clone_files
+
+            files = await clone_files(client, clone_dir, pin, tree.tree, rules)
         return Snapshot(
             pin,
             files,
