@@ -259,7 +259,8 @@ async def test_unsafe_dispatch_never_reaches_transport(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "fault", ["redirect", "rate_limit", "timeout", "usage", "tokens", "model", "echo"]
+    "fault",
+    ["redirect", "rate_limit", "timeout", "usage", "tokens", "model", "echo", "finish"],
 )
 async def test_later_failure_does_not_retry_leak_or_reuse_usage(
     fault: str, caplog: pytest.LogCaptureFixture
@@ -285,6 +286,8 @@ async def test_later_failure_does_not_retry_leak_or_reuse_usage(
             body["model"] = "other"
         if fault == "echo":
             body["choices"][0]["message"]["reasoning_content"] = "secret-github"
+        if fault == "finish":
+            body["choices"][0]["finish_reason"] = "private-provider-text"
         return httpx2.Response(200, json=body)
 
     agent = Agent(output_type=Answer, tools=[read_lines])
@@ -297,12 +300,16 @@ async def test_later_failure_does_not_retry_leak_or_reuse_usage(
         if fault == "model":
             assert conn.usage and conn.usage.completion_tokens == 2
             assert conn.usage.estimate is None
+        elif fault == "finish":
+            assert conn.usage and conn.usage.completion_tokens == 2
+            assert "finish_reason=unknown" in str(exc.value)
+            assert "private-provider-text" not in str(exc.value) + caplog.text
         else:
             assert conn.usage is None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("selection", [OPENAI_SOL, DEEPSEEK_FLASH])
+@pytest.mark.parametrize("selection", [OPENAI_SOL, DEEPSEEK_FLASH, LOCAL])
 @pytest.mark.parametrize(
     "fault", ["incomplete", "mixed", "multiple", "id", "name", "json", "keys", "secret"]
 )
@@ -348,7 +355,24 @@ async def test_invalid_tool_call_stops_before_execution(
     agent = Agent(output_type=Answer, tools=[read_lines])
     transport = httpx2.MockTransport(lambda _: httpx2.Response(200, json=body))
     async with connection(job(selection), transport) as conn:
-        with pytest.raises(ProviderFailure):
+        with pytest.raises(ProviderFailure) as exc:
             await agent.run("review", model=conn.model, model_settings=conn.settings)
         assert conn.usage and conn.usage.estimate
     assert not executed
+    problem = str(exc.value)
+    assert exc.value.__context__ is None
+    assert not any(
+        s in problem for s in ("additional answer", "unavailable", "secret-")
+    )
+    if selection != OPENAI_SOL:
+        expected = {
+            "incomplete": "finish_reason=length",
+            "mixed": "assistant text",
+            "multiple": "2 tool calls",
+            "id": "malformed function call",
+            "name": "unknown tool",
+            "json": "arguments",
+            "keys": "arguments",
+            "secret": "arguments",
+        }
+        assert expected[fault] in problem

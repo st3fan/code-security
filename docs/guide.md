@@ -337,6 +337,8 @@ The [Pydantic AI agent](../backend/codesec/reviewer_v3/agent.py) gets the reposi
 
 Reading allows up to 100 model requests, including corrections. Each request expects one complete function call. Use a model that supports tools. A failed request never switches providers or engines. The five V4 stages, corrections, optional private interpretation and CWE mapping can add charges. The worker records usage alongside each accepted checkpoint and refuses to repeat an uncertain request.
 
+If reading stops, check **Progress** or expand the last reading attempt under **DEBUG → Raw scan details → Model calls**. For example, `0 tool calls (finish_reason=stop)` means the provider ended its reply without calling a tool. Multiple calls or assistant text alongside a call also stop the run before any tool executes. Homelab model discovery does not guarantee this behavior. V3 keeps validated token counts even for rejected calls, but never saves the reading prompt, response or tool arguments in DEBUG. Older failures retain their original diagnostic.
+
 The agent can ask Monty to compute over approved text. The sandbox has no mounts, shell, network, project execution or private threat model. It can call only the analysis and scratch tools. A script gets up to 32 tool calls, 5 seconds, 32 MiB of memory and 32 KiB of result text. Script output and search results are leads, not evidence. Direct reads allow up to 500 lines or 32 KiB per excerpt and 128 KiB in total.
 
 #### Inspect a V3 workspace

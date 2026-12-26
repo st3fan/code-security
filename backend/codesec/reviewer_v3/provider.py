@@ -49,13 +49,21 @@ def _object(raw: str) -> dict[str, object]:
     return body
 
 
-def _responses_call(body: dict[str, object]) -> tuple[str, str, str]:
+def _responses_call(body: dict[str, object]) -> tuple[str, str, str] | str:
     if body.get("status") != "completed" or body.get("incomplete_details"):
-        raise ProviderFailure()
+        return "Provider did not complete the response"
     output = body.get("output")
     if not isinstance(output, list):
-        raise ProviderFailure()
-    calls = [item for item in output if item["type"] != "reasoning"]
+        return "Provider returned no output list"
+    calls = [
+        item
+        for item in output
+        if not isinstance(item, dict) or item.get("type") != "reasoning"
+    ]
+    if len(calls) != 1:
+        return (
+            f"Expected one function call, received {len(calls)} non-reasoning outputs"
+        )
     match calls:
         case [
             {
@@ -67,36 +75,47 @@ def _responses_call(body: dict[str, object]) -> tuple[str, str, str]:
             }
         ]:
             return call_id, name, arguments
-    raise ProviderFailure()
+    return "Expected one completed function call in provider output"
 
 
-def _chat_call(body: dict[str, object]) -> tuple[str, str, str]:
+def _chat_call(body: dict[str, object]) -> tuple[str, str, str] | str:
     match body.get("choices"):
-        case [
-            {
-                "finish_reason": "tool_calls",
-                "message": {
-                    "role": "assistant",
-                    "tool_calls": [
-                        {
-                            "type": "function",
-                            "id": str(call_id),
-                            "function": {
-                                "name": str(name),
-                                "arguments": str(arguments),
-                            },
-                        }
-                    ],
-                } as message,
-            }
-        ] if (
-            message.get("content") in (None, "")
-            and not message.get("refusal")
-            and not message.get("server_tool_calls")
-            and not message.get("function_call")
-        ):
+        case [{"message": {"role": "assistant"} as message} as choice]:
+            finish = choice.get("finish_reason")
+        case _:
+            return "Expected one assistant choice"
+    if message.get("refusal"):
+        return "Provider refused the tool request"
+    if message.get("server_tool_calls") or message.get("function_call"):
+        return "Provider returned an unsupported tool call format"
+    calls = message.get("tool_calls")
+    if calls is None:
+        calls = []
+    if not isinstance(calls, list):
+        return "Provider returned a malformed tool_calls list"
+    # Only counts and known protocol values may reach the saved failure message.
+    if finish not in (
+        "tool_calls",
+        "stop",
+        "length",
+        "content_filter",
+        "function_call",
+    ):
+        finish = "unknown"
+    if len(calls) != 1:
+        return f"Expected exactly one tool call, received {len(calls)} tool calls (finish_reason={finish})"
+    if finish != "tool_calls":
+        return f"Expected finish_reason=tool_calls, received finish_reason={finish}"
+    if message.get("content") not in (None, ""):
+        return "Provider returned assistant text alongside a tool call"
+    match calls[0]:
+        case {
+            "type": "function",
+            "id": str(call_id),
+            "function": {"name": str(name), "arguments": str(arguments)},
+        }:
             return call_id, name, arguments
-    raise ProviderFailure()
+    return "Provider returned a malformed function call"
 
 
 class _ToolModel(WrapperModel):
@@ -125,7 +144,7 @@ class _ToolModel(WrapperModel):
             raise ProviderFailure("Disable provider SDK debug logging for V3")
         self._names = set(params.tool_defs)
         self._pending = True
-        self._failure = "Provider request failed or returned invalid tool output"
+        self._failure = "Could not prepare the provider request"
         try:
             result = await self.wrapped.request(messages, model_settings, params)
             if self.usage is not None and result.state == "complete":
@@ -138,6 +157,7 @@ class _ToolModel(WrapperModel):
         raise ProviderFailure(self._failure)
 
     async def before(self, request: httpx2.Request) -> None:
+        self._failure = "Provider request failed local safety checks"
         self.plan.check_selection()
         key = credential(self.plan.target.token_env)
         sensitive = secrets()
@@ -169,14 +189,19 @@ class _ToolModel(WrapperModel):
         ):
             raise ProviderFailure()
         self._pending = False
+        self._failure = "Provider request failed before receiving a response"
 
     async def after(self, response: httpx2.Response) -> None:
         if response.status_code != 200:
             self._failure = f"Provider returned HTTP {response.status_code}"
             raise ProviderFailure()
-        body = _object((await response.aread()).decode())
+        self._failure = "Could not read the provider response"
+        raw = await response.aread()
+        self._failure = "Provider returned invalid or unsafe JSON"
+        body = _object(raw.decode())
         selection = self.plan.selection
         matched = body.get("model") == selection.model
+        self._failure = "Provider returned missing or invalid token usage"
         usage = body.get("usage")
         if not isinstance(usage, dict):
             raise ProviderFailure()
@@ -198,19 +223,29 @@ class _ToolModel(WrapperModel):
             self._failure = "Unexpected provider model"
             raise ProviderFailure()
         if body.get("error"):
+            self._failure = "Provider returned an error in an HTTP 200 response"
             raise ProviderFailure()
-        call_id, name, arguments = (
+        call = (
             _responses_call(body)
             if selection.provider == "openai"
             else _chat_call(body)
         )
-        if (
-            not call_id.strip()
-            or name not in self._names
-            or len(arguments.encode()) > 128 * 1024
-        ):
+        if isinstance(call, str):
+            self._failure = call
+            raise ProviderFailure()
+        call_id, name, arguments = call
+        if not call_id.strip():
+            self._failure = "Provider returned an empty tool call ID"
+            raise ProviderFailure()
+        if name not in self._names:
+            self._failure = "Provider requested an unknown tool"
+            raise ProviderFailure()
+        self._failure = "Tool arguments are not a safe, valid JSON object"
+        if len(arguments.encode()) > 128 * 1024:
+            self._failure = "Tool arguments exceed 128 KiB"
             raise ProviderFailure()
         _object(arguments)  # Typed validation and corrections belong to the Agent.
+        self._failure = "Provider SDK could not process the validated tool response"
 
 
 @dataclass(frozen=True)

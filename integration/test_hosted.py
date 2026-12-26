@@ -1627,6 +1627,45 @@ async def test_v3_worker_reopens_pins_and_keeps_scratch_out_of_history(
     assert len(docs) == 15
 
 
+async def test_v3_homelab_rejection_explains_failure_without_saving_reply(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    clones: dict[str, Remote],
+) -> None:
+    monkeypatch.setenv("CODESEC_DEBUG", "1")
+    transport = httpx2.MockTransport(clones["web"].serve)
+    local = ModelSelection("homelab", "MacStudio/Local", "chat-strict")
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v3",
+        selection=local,
+        names=("web",),
+        github_transport=transport,
+    )
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        provider.requests.append(request)
+        body = json.loads(request.content)
+        assert body["parallel_tool_calls"] is False
+        assert body["tool_choice"] == "required"
+        return provider.chat_api(local.model, "Private reply", stream=False)
+
+    steps = HostedSteps(db, github=transport, provider=httpx2.MockTransport(respond))
+    with pytest.raises(ProviderFailure, match="0 tool calls"):
+        await steps.run(ref, job)
+    state = await execution(db, ref)
+    assert state and state.problem and "finish_reason=stop" in state.problem
+    assert len(state.attempts) == len(provider.requests) == 1
+    assert state.attempts[0].usage and state.attempts[0].usage.completion_tokens == 123
+    assert not state.completed
+    assert "Private reply" not in str(
+        await db.hosted_runs.find_one({"_id": ref.run_id})
+    )
+    assert await db.debug_captures.count_documents({}) == 0
+
+
 async def test_v3_single_repository_refuses_uncertain_request(
     db: Database,
     provider: Double,
