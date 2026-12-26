@@ -6,13 +6,11 @@ from collections.abc import Awaitable, Callable
 
 import httpx2
 
-from codesec.assessment_v2 import Round, assessment_round
 from codesec.chat import ChatCall
 from codesec.citations import ReadContext, verify_citations
-from codesec.conversation_v2 import ROUTE, SAMPLED_ROUTE, LimitReached, Policy
 from codesec.deepseek import DeepSeekCall
 from codesec.domain import ProjectRequest, ScanValue
-from codesec.project_review import ProjectContext, ProjectSession
+from codesec.project_review import ProjectContext
 from codesec.projects import (
     Assumptions,
     HostedPlan,
@@ -23,8 +21,6 @@ from codesec.projects import (
     development_model,
 )
 from codesec.provider import ProviderCall
-from codesec.reader_v2 import Reader, Window
-from codesec.reading import Finish, Move, ReadingIssue, RepositoryView, Session, View
 from codesec.review import (
     Assessment,
     CanonicalSet,
@@ -35,6 +31,18 @@ from codesec.review import (
     RejectedOutput,
     ReviewInput,
 )
+from codesec.reviewer_v1.project import ProjectSession, view
+from codesec.reviewer_v1.reading import (
+    Finish,
+    Move,
+    ReadingIssue,
+    RepositoryView,
+    Session,
+    View,
+)
+from codesec.reviewer_v2.assessment import Round, assessment_round
+from codesec.reviewer_v2.conversation import ROUTE, SAMPLED_ROUTE, LimitReached, Policy
+from codesec.reviewer_v2.reader import Reader, Window
 from codesec.sol import SolCall
 from codesec.stages import agent
 
@@ -216,7 +224,7 @@ class HostedCall:
             ):
                 raise ValueError("Combined reports require a matching project job")
             if "read" in plan.stages and not context.session.finished:
-                self.view = context.view()
+                self.view = view(context)
             else:
                 self._source = context.source()
                 if context.session.finished:

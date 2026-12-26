@@ -12,8 +12,7 @@ from bson import BSON
 from pydantic import ValidationError
 from pymongo.common import MAX_BSON_SIZE
 
-from codesec import assessment_v2, cwe, cwe_catalog, project_catalog
-from codesec import conversation_v2 as v2
+from codesec import cwe, cwe_catalog, project_catalog
 from codesec.citations import ReadContext
 from codesec.debug import save_captures
 from codesec.domain import Scan, ScanRef, ScanValue
@@ -21,7 +20,7 @@ from codesec.inference import HostedCall, provider_for
 from codesec.inventory import inventory
 from codesec.manual import approved, permission, sharing_allowed
 from codesec.project_plan import approved_markdown
-from codesec.project_review import ProjectContext, ProjectSession, read_project
+from codesec.project_review import ProjectContext, read_project
 from codesec.projects import (
     HOSTED,
     Assumptions,
@@ -45,8 +44,6 @@ from codesec.publication import (
     save_assessment,
 )
 from codesec.reader import DEFAULT_LIMITS, Limits, ReadLog, Scope, SourceReader
-from codesec.reader_v2 import Reader
-from codesec.reading import AGENT_ENGINE, ProjectMove, Session, View, read_turn
 from codesec.report import Register
 from codesec.review import (
     Assessment,
@@ -58,6 +55,17 @@ from codesec.review import (
 )
 from codesec.review_contract import ReviewEngine
 from codesec.review_inputs import InputRef, StorageLimit
+from codesec.reviewer_v1.project import ProjectSession, answer
+from codesec.reviewer_v1.reading import (
+    AGENT_ENGINE,
+    ProjectMove,
+    Session,
+    View,
+    read_turn,
+)
+from codesec.reviewer_v2 import assessment as assessment_v2
+from codesec.reviewer_v2 import conversation as v2
+from codesec.reviewer_v2.reader import Reader
 from codesec.snapshot import MAX_BYTES, RepositoryUnavailable, SnapshotLimit, snapshot
 from codesec.stages import FIXED_ENGINE
 from codesec.storage import (
@@ -659,7 +667,7 @@ class HostedSteps:
                         move = await engine.advance("read", model.view, model.infer)
                         if not isinstance(move, ProjectMove):
                             raise TypeError("Expected a repository-qualified action")
-                        result = await context.answer(move)
+                        result = await answer(context, move)
                     else:
                         assert isinstance(session, Session)
                         result = await read_turn(

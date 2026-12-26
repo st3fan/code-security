@@ -6,16 +6,16 @@ from dataclasses import dataclass
 
 from pydantic import Field, SerializeAsAny
 
-from codesec import assessment_v2
 from codesec.citations import ReadContext
-from codesec.conversation_v2 import ROUTE, Move, Recall, policy_for
 from codesec.domain import ScanRequest, ScanValue
 from codesec.inference import outbound
-from codesec.reader_v2 import Reader
-from codesec.reading import explore
 from codesec.report import ReportDocument, reconcile
 from codesec.review import Assessment, ReportProposal, ReviewInput
 from codesec.review_contract import Infer, ReviewEngine, Stage
+from codesec.reviewer_v1.reading import explore
+from codesec.reviewer_v2 import assessment as assessment_v2
+from codesec.reviewer_v2.conversation import ROUTE, Move, Recall, policy_for
+from codesec.reviewer_v2.reader import Reader
 
 
 @dataclass(frozen=True)

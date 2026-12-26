@@ -10,7 +10,6 @@ from pydantic import Field, InstanceOf, PositiveInt, model_validator
 from pymongo.asynchronous.client_session import AsyncClientSession
 
 from codesec.catalog import SavedProvider
-from codesec.conversation_v2 import ROUTE, Policy
 from codesec.domain import (
     CURRENT_SEVERITY_SCALE,
     Identifier,
@@ -35,6 +34,7 @@ from codesec.projects import (
     whole_repository_plan,
 )
 from codesec.review_contract import EngineRoute
+from codesec.reviewer_v2.conversation import ROUTE, Policy
 from codesec.snapshot import (
     BranchHead,
     Pin,

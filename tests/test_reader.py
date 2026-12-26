@@ -10,7 +10,8 @@ from codesec.file_rules import FileRules
 from codesec.fixtures import REQUEST
 from codesec.inventory import inventory
 from codesec.reader import Limits, Location, ReadLog, Scope, SourceReader
-from codesec.reading import (
+from codesec.review import Citation
+from codesec.reviewer_v1.reading import (
     AGENT_ENGINE,
     Finish,
     Lines,
@@ -20,7 +21,6 @@ from codesec.reading import (
     View,
     explore,
 )
-from codesec.review import Citation
 from codesec.scripted import scripted
 from codesec.snapshot import File, Snapshot
 from codesec.stages import scripted_call

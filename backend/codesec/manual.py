@@ -10,13 +10,14 @@ from bson import ObjectId
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.errors import DuplicateKeyError
 
-from codesec import assessment_v2, catalog, cwe_catalog, project_catalog
+from codesec import catalog, cwe_catalog, project_catalog
 from codesec.discovery import discover
 from codesec.domain import ModelSelection, Scan, ScanRef, supported_model
 from codesec.project_catalog import ProjectRepository
 from codesec.project_plan import ProjectChanged, load_plan, prepare, save_plan
 from codesec.projects import CATALOG, CweModel, Job, ProjectJob, ProviderFailure
-from codesec.reading import AGENT_ENGINE
+from codesec.reviewer_v1.reading import AGENT_ENGINE
+from codesec.reviewer_v2 import assessment as assessment_v2
 from codesec.snapshot import SnapshotLimit
 from codesec.stages import FIXED_ENGINE
 from codesec.storage import Database, Record, _scan_record

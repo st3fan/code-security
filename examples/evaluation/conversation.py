@@ -6,22 +6,11 @@ from time import perf_counter
 
 from pydantic_ai.models import override_allow_model_requests
 
-from codesec import assessment_v2, reader_v2
-from codesec import conversation_v2 as v2
 from codesec.citations import ReadContext
 from codesec.domain import ScanRequest, ScanValue
 from codesec.inventory import inventory
 from codesec.pricing import sol_usage
 from codesec.reader import ReadLog, Scope
-from codesec.reading import (
-    AGENT_ENGINE,
-    Finish,
-    Lines,
-    ListFiles,
-    Move,
-    Search,
-    View,
-)
 from codesec.report import Progress, reconcile
 from codesec.review import (
     AssessmentDraft,
@@ -31,6 +20,18 @@ from codesec.review import (
     Strength,
 )
 from codesec.review_contract import Infer, ReviewEngine, Stage
+from codesec.reviewer_v1.reading import (
+    AGENT_ENGINE,
+    Finish,
+    Lines,
+    ListFiles,
+    Move,
+    Search,
+    View,
+)
+from codesec.reviewer_v2 import assessment as assessment_v2
+from codesec.reviewer_v2 import conversation as v2
+from codesec.reviewer_v2 import reader as reader_v2
 from codesec.scripted import scripted
 from codesec.stages import FIXED_ENGINE, scripted_call
 from codesec.standalone import ReadingInput, proposals

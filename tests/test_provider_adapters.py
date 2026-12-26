@@ -37,7 +37,6 @@ from codesec.projects import (
 )
 from codesec.provider import credential, secrets
 from codesec.reader import ReadLog, Scope, span_for
-from codesec.reading import Move, ProjectMove
 from codesec.review import (
     AssessmentDraft,
     ClassificationDraft,
@@ -47,6 +46,7 @@ from codesec.review import (
     RejectedOutput,
     ReportDraft,
 )
+from codesec.reviewer_v1.reading import Move, ProjectMove
 from codesec.scripted import MODELS
 from codesec.snapshot import Snapshot
 from codesec.stages import agent

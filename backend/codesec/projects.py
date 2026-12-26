@@ -5,13 +5,6 @@ from typing import ClassVar, Literal, Self
 
 from pydantic import BaseModel, Field, NonNegativeInt, PositiveInt, model_validator
 
-from codesec.conversation_v2 import (
-    ROUTE,
-    SAMPLED_ROUTE,
-    Policy,
-    ReadingProgress,
-    policy_for,
-)
 from codesec.domain import (
     CURRENT_SEVERITY_SCALE,
     DEEPSEEK_FLASH,
@@ -36,9 +29,16 @@ from codesec.file_rules import FileRules
 from codesec.fixtures import REQUEST
 from codesec.inventory import Inventory, inventory
 from codesec.reader import DEFAULT_LIMITS, lines, source_files
-from codesec.reading import MAX_TURNS, ReadingIssue
 from codesec.review import OutputRule
 from codesec.review_contract import EngineRoute, Stage
+from codesec.reviewer_v1.reading import MAX_TURNS, ReadingIssue
+from codesec.reviewer_v2.conversation import (
+    ROUTE,
+    SAMPLED_ROUTE,
+    Policy,
+    ReadingProgress,
+    policy_for,
+)
 from codesec.snapshot import MAX_READS, MAX_TREE_ENTRIES, Pin, Snapshot
 from codesec.storage import Database, _payload
 
