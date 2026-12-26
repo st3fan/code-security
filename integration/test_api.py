@@ -73,6 +73,7 @@ async def test_read_only_origin_and_static_files(client: AsyncClient) -> None:
         "run": True,
     }
     assert (await client.get("/v1/oidc")).json() == {"enabled": False}
+    assert all((await client.get("/v1/permissions")).json()["you"].values())
     home = await client.get("/")
     assert home.status_code == 200 and "/review.js" in home.text
     assert "default-src 'self'" in home.headers["content-security-policy"]
@@ -122,6 +123,8 @@ async def test_locked_startup(issuer: str, monkeypatch: pytest.MonkeyPatch) -> N
         for path in (
             "/health",
             "/configuration/oidc",
+            "/configuration/permissions",
+            "/v1/permissions",
             "/projects/p/runs/one",
             "/review.js",
             "/auth/login",
@@ -173,6 +176,7 @@ async def test_oidc_permissions(
     )
     sessions = access.Sessions(settings)
     app.state.access = sessions
+    assert (await client.get("/v1/permissions")).status_code == 401
     assert (await client.get("/v1/projects")).status_code == 401
     assert (await client.get("/v1/openapi.json")).status_code == 401
     assert (
@@ -185,8 +189,31 @@ async def test_oidc_permissions(
     )
     client.cookies.set("codesec-session", "handle")
     admin = role == "admin"
+    assert (await client.get("/configuration/permissions")).status_code == 200
+    response = await client.get("/v1/permissions")
+    assert (
+        "never-return-this" not in response.text and "id.example" not in response.text
+    )
+    matrix = response.json()
+    assert matrix["you"] == {
+        "read": True,
+        "correct": role != "view",
+        "manage": admin,
+        "discover": admin or run,
+        "start": run,
+        "share": admin and run,
+    }
+    assert matrix["runGroup"] == "codesec-run"
+    assert matrix["roles"][role]["group"] == f"codesec-{role}"
+    assert {
+        key: run if grant == "run" else grant
+        for key, grant in matrix["roles"][role]["grants"].items()
+    } == matrix["you"]
+    assert (await client.post("/v1/permissions", headers=ORIGIN)).status_code == 405
     for url in (
         "/configuration/projects",
+        "/configuration/models",
+        "/configuration/cwe",
         "/configuration/oidc",
         "/v1/oidc",
         SETTINGS,
@@ -338,6 +365,7 @@ async def test_browser_deep_links_are_read_only_and_scoped_to_ui_paths(
         "/configuration/models",
         "/configuration/cwe",
         "/configuration/oidc",
+        "/configuration/permissions",
         project,
         f"{project}/runs",
         f"{project}/runs/new",

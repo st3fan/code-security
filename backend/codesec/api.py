@@ -259,6 +259,8 @@ def discovery_enabled() -> bool:
 
 
 def may_read(path: str, user: access.Actor) -> bool:
+    if path in {"/configuration/permissions", "/v1/permissions"}:
+        return True
     if path.startswith("/configuration/") or re.fullmatch(
         r"/projects/[^/]+/runs/[^/]+/debug(?:/.*)?", path
     ):
@@ -400,6 +402,33 @@ async def session(user: User) -> Record:
         "role": user.role,
         "run": user.run,
     }
+
+
+@app.get("/v1/permissions")
+async def permissions(user: User) -> Record:
+    # Show application grants independently of project and operator restrictions.
+    def grants(actor: access.Actor) -> dict[str, bool]:
+        return {
+            "read": True,
+            "correct": actor.triage,
+            "manage": actor.admin,
+            "discover": actor.admin or actor.run,
+            "start": actor.run,
+            "share": actor.admin and actor.run,
+        }
+
+    roles: Record = {}
+    for role, group in reversed(access.GROUPS.items()):
+        base = grants(access.Actor("", "", role, False))
+        extended = grants(access.Actor("", "", role, True))
+        roles[role] = {
+            "group": group,
+            "grants": {
+                key: "run" if not allowed and extended[key] else allowed
+                for key, allowed in base.items()
+            },
+        }
+    return {"you": grants(user), "roles": roles, "runGroup": access.RUN_GROUP}
 
 
 @app.get("/v1/oidc")
@@ -1212,6 +1241,7 @@ if frontend.is_dir():
     @app.get("/configuration/models", include_in_schema=False)
     @app.get("/configuration/cwe", include_in_schema=False)
     @app.get("/configuration/oidc", include_in_schema=False)
+    @app.get("/configuration/permissions", include_in_schema=False)
     @app.get("/projects/{slug}", include_in_schema=False)
     @app.get("/projects/{slug}/runs", include_in_schema=False)
     @app.get("/projects/{slug}/runs/{run_id}", include_in_schema=False)

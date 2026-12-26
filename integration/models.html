@@ -65,6 +65,15 @@
     if (url === '/v1/session') return response({ development: true, role: 'admin', run: true });
     if (!options.method || options.method === 'GET') reads.push(url);
     if (url === '/v1/oidc') return response({ enabled: false });
+    if (url === '/v1/permissions') {
+      const view = { read: true, correct: false, manage: false, discover: 'run', start: 'run', share: false };
+      const triage = { ...view, correct: true };
+      const admin = { ...triage, manage: true, discover: true, share: 'run' };
+      return response({ runGroup: 'codesec-run', you: { ...admin, start: true, share: true }, roles: {
+        view: { group: 'codesec-view', grants: view }, triage: { group: 'codesec-triage', grants: triage },
+        admin: { group: 'codesec-admin', grants: admin },
+      } });
+    }
     if (url === '/v1/debug/old/temporal') {
       if (++historyReads === 1) return response({ detail: 'Temporal is unavailable.' }, 503);
       const parent = { workflowId: 'review:old', runId: 'parent', name: 'HostedScan', status: 'completed',
@@ -163,6 +172,14 @@
   check(find('main .read-only') && !find('main button, main input, main dl, main table') &&
     !/issuer|client ID|secret|callback/i.test(find('main').textContent), 'no OIDC configuration or editor in development');
   check(reads.join(',') === '/v1/project-summaries,/v1/project-settings,/v1/oidc', 'global pages need no selected project or run');
+  find('.settings-tabs a[href="/configuration/permissions"]').click();
+  await turn();
+  const matrix = find('table[aria-label="Permission Matrix"]');
+  check(matrix && !find('main button, main input, main select') && find('main').textContent.includes('OIDC is off'),
+    'read-only development matrix');
+  const sharing = [...matrix.rows].find(row => row.textContent.includes('Share a private threat model'));
+  check(sharing.cells[1].querySelector('[aria-label="Allowed"]') && sharing.cells[3].querySelector('[aria-label="Not allowed"]') &&
+    sharing.cells[4].textContent === '+ Run', 'personal run grant is distinct from base admin and triage access');
   await navigate('/projects/p');
   check(find('.breadcrumbs [aria-current]').textContent === 'Project P', 'history identifies the project');
   check(!gear.hidden && !find('nav a[href^="/configuration/"]') && find('main').textContent.includes('Awaiting first scan'), 'empty history');

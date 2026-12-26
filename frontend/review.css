@@ -223,10 +223,29 @@ main > * { max-width: 1220px; margin-inline: auto; }
 .read-only, .settings-tabs, .settings-tabs a { display: flex; align-items: center; }
 .read-only { gap: 6px; color: var(--muted); font-size: 13px; }
 .read-only .icon { width: 15px; height: 15px; }
-.settings-tabs { gap: 24px; margin-block: 14px 24px; border-bottom: 1px solid var(--line); }
+.settings-tabs { flex-wrap: wrap; gap: 4px 24px; margin-block: 14px 24px; border-bottom: 1px solid var(--line); }
 .settings-tabs a { gap: 8px; padding: 12px 6px; color: var(--muted); }
 .settings-tabs a:hover, .settings-tabs a[aria-current] { color: var(--link); text-decoration: none; }
 .settings-tabs a[aria-current] { font-weight: 650; box-shadow: 0 3px var(--purple); }
+.permission-matrix { background: white; border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+.permission-matrix > div { padding: 16px 20px; }
+.permission-matrix strong { color: var(--link); }
+.permission-matrix table { width: 100%; table-layout: fixed; border-spacing: 0; font-size: 13px; }
+.permission-matrix :is(th, td) { border-top: 1px solid var(--line); padding: 9px 4px; text-align: center; }
+.permission-matrix th:first-child { width: 44%; text-align: left; padding-left: 20px; }
+.permission-matrix thead { background: #fafbfe; color: var(--muted); }
+.permission-matrix th[scope=row] { font-weight: 500; }
+.permission-matrix th[scope=rowgroup] {
+  background: #f7f8fc; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .08em;
+}
+.permission-matrix tr > :nth-child(2) { background: #f0efff; color: var(--link); }
+.permission-matrix .icon { vertical-align: middle; stroke-width: 2.5; }
+.permission-matrix .tick { padding: 0; background: none; }
+.permission-matrix td:nth-child(2) .tick { color: var(--link); }
+.permission-matrix .cross { color: var(--muted); }
+.permission-matrix .requires-run { color: #885407; font-weight: 600; white-space: nowrap; }
+.permission-matrix small { display: block; color: var(--muted); font-size: 12px; font-weight: 400; }
+.permission-matrix > div:last-child { border-top: 1px solid var(--line); font-size: 13px; }
 .catalog > .notice { margin-top: 0; }
 .catalog > .button { justify-self: start; }
 .provider > .spread, .model-entry { flex-wrap: wrap; }
@@ -527,7 +546,12 @@ dd .prose + .prose { margin-top: 6px; }
   .brand { margin-right: auto; }
   .project { order: 1; flex: 1 0 calc(100% - 64px); }
   .project:not([hidden]) ~ :is(#fixture, #debug-mode) { order: 2; }
-  .settings-tabs { justify-content: space-between; gap: 6px; font-size: 13px; }
+  .settings-tabs { gap: 0 16px; font-size: 13px; }
+  .permission-matrix > div { padding: 12px; font-size: 13px; }
+  .permission-matrix table { font-size: 12px; }
+  .permission-matrix :is(th, td) { padding-inline: 1px; }
+  .permission-matrix th:first-child { width: 36%; padding-left: 8px; }
+  .permission-matrix :is(small, .requires-run) { font-size: 11px; }
   .settings-tabs a { padding-inline: 0; }
   .settings-tabs .icon { display: none; }
   .observations-list summary { display: grid; grid-template-columns: 1fr auto; gap: 6px; }
