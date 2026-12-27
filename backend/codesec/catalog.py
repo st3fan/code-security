@@ -108,7 +108,7 @@ class CatalogChanged(Exception):
     pass
 
 
-type PreferenceKey = Literal["review", "cwe"]
+type PreferenceKey = Literal["review"]
 
 
 class ModelChoice(ScanValue):

@@ -1,4 +1,4 @@
-"""Real SDK, MongoDB and Temporal. Only the two remote HTTPS services are doubles."""
+"""Real SDK, MongoDB and Temporal. Remote HTTPS services are doubles."""
 
 import asyncio
 import json
@@ -19,12 +19,11 @@ from temporalio import activity
 from temporalio.client import Client, WorkflowFailureError
 from temporalio.worker import Replayer
 
-from codesec import catalog, cwe_catalog, project_catalog
+from codesec import catalog, cwe_mcp, project_catalog
 from codesec.api import Review, app, database
 from codesec.discovery import manual_queue
 from codesec.domain import (
     DEEPSEEK_FLASH,
-    DEEPSEEK_PRO,
     OPENAI_SOL,
     TRUSTED_TARGETS,
     ModelSelection,
@@ -45,7 +44,6 @@ from codesec.projects import (
     HOSTED,
     STAGES,
     Budget,
-    CweModel,
     Excerpt,
     HostedPlan,
     Job,
@@ -84,6 +82,8 @@ pytestmark = pytest.mark.asyncio
 SECRET = "fake-credential-for-local-tests"
 SOL_SECRET = "fake-openai-credential"
 GITHUB_SECRET = "fake-github-token-for-tests"
+CWE_ENDPOINT = "https://cwe.example/mcp"
+CWE_SECRET = "fake-cwe-credential"
 CONVERSATIONAL_MODELS = [
     selection
     for config in catalog.load_defaults()
@@ -194,10 +194,52 @@ class Double:
         self.outputs: list[object] = [MODELS[s].custom_output_args for s in STAGES]
         self.blocked = asyncio.Event()
         self.failure: str | None = None
+        self.cwe_calls: list[tuple[str, str]] = []
+        self.cwe_failure: str | None = None
+        self.cwe_output: dict[str, object] = {
+            "outcome": "abstained",
+            "catalog_version": "5.1",
+            "missing_evidence": "Only a checklist gap was demonstrated.",
+        }
+
+    async def respond_cwe(self, request: httpx2.Request) -> httpx2.Response:
+        assert request.headers["authorization"] == f"Bearer {CWE_SECRET}"
+        body = json.loads(request.content)
+        if body["method"] == "notifications/initialized":
+            return httpx2.Response(202)
+        result: dict[str, object]
+        if body["method"] == "initialize":
+            result = {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "cwe-mcp", "version": "1"},
+            }
+        else:
+            assert body["method"] == "tools/call"
+            assert body["params"]["name"] == "classify_vulnerability"
+            args = body["params"]["arguments"]
+            assert (
+                set(args) == {"description", "context", "live"} and args["live"] is True
+            )
+            self.cwe_calls.append((args["description"], args["context"]))
+            if self.cwe_failure == "block":
+                self.blocked.set()
+                await asyncio.Event().wait()
+            if self.cwe_failure == "timeout":
+                raise httpx2.ReadTimeout(CWE_SECRET)
+            if self.cwe_failure == "auth":
+                return httpx2.Response(401, text=CWE_SECRET)
+            result = {"content": [], "structuredContent": self.cwe_output}
+        return httpx2.Response(
+            200, json={"jsonrpc": "2.0", "id": body["id"], "result": result}
+        )
 
     async def respond(self, request: httpx2.Request) -> httpx2.Response:
         assert GITHUB_SECRET.encode() not in request.content
         assert all(GITHUB_SECRET not in value for value in request.headers.values())
+        if str(request.url) == CWE_ENDPOINT:
+            return await self.respond_cwe(request)
+        assert all(CWE_SECRET not in value for value in request.headers.values())
         self.requests.append(request)
         if self.failure == "http":
             return httpx2.Response(503, text=SECRET)
@@ -399,6 +441,16 @@ def provider(monkeypatch: pytest.MonkeyPatch) -> Double:
     monkeypatch.setenv("LLM_API_KEY", "unused-legacy-key")
     monkeypatch.setenv("OPENAI_API_KEY", "unused-sdk-key")
     return Double()
+
+
+@pytest.fixture
+def mcp(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def worker_configuration(db: Database) -> cwe_mcp.Configuration:
+        return cwe_mcp.configuration()
+
+    monkeypatch.setenv("CWE_MCP_ENDPOINT", CWE_ENDPOINT)
+    monkeypatch.setenv("CWE_MCP_BEARER_TOKEN", CWE_SECRET)
+    monkeypatch.setattr("codesec.manual.worker_configuration", worker_configuration)
 
 
 @pytest.mark.parametrize(
@@ -1405,7 +1457,7 @@ async def queued_project(
     share: bool = False,
     selection: ModelSelection = OPENAI_SOL,
     names: tuple[str, ...] = ("web", "api", "docs", "empty", "unavailable"),
-    cwe_revision: str | None = None,
+    cwe_mcp_endpoint: str | None = None,
     github_transport: httpx2.AsyncBaseTransport | None = None,
 ) -> tuple[ScanRef, ProjectJob]:
     await catalog.initialize(db)
@@ -1461,11 +1513,7 @@ async def queued_project(
         1,
         confirmed_scope=grant,
         threat_destination=selected.endpoint if share else None,
-        cwe_version=cwe_catalog.VERSION if cwe_revision else None,
-        cwe_revision=cwe_revision,
-        cwe_destination=TRUSTED_TARGETS["deepseek"].endpoint
-        if cwe_revision and selection.provider != "deepseek"
-        else None,
+        cwe_mcp_endpoint=cwe_mcp_endpoint,
     )
     return ref, (await load_plan(db, ref)).combined_job()
 
@@ -1550,6 +1598,7 @@ def clone_transport(clones: dict[str, Remote]) -> httpx2.MockTransport:
     return httpx2.MockTransport(serve)
 
 
+@pytest.mark.usefixtures("mcp")
 async def test_v3_worker_reopens_pins_and_keeps_scratch_out_of_history(
     db: Database,
     provider: Double,
@@ -1562,6 +1611,7 @@ async def test_v3_worker_reopens_pins_and_keeps_scratch_out_of_history(
         monkeypatch,
         "conversation-v4-v3",
         names=tuple(clones),
+        cwe_mcp_endpoint=CWE_ENDPOINT,
         github_transport=clone_transport,
     )
     final = {
@@ -1618,6 +1668,7 @@ async def test_v3_worker_reopens_pins_and_keeps_scratch_out_of_history(
         )
     state = await execution(db, ref)
     assert state and len(state.attempts) == len(agent.requests) == len(agent.outputs)
+    assert not agent.cwe_calls  # No canonical observations to classify.
     assert summarize(state).totals.total_tokens == 444 * len(agent.requests)
     assert b"resumingWithEmptyScratch" in agent.requests[1].content
     assert b"every readable scan repository" in agent.requests[3].content
@@ -2394,18 +2445,27 @@ async def test_pinned_assumptions_survive_worker_replacement(
     assert len(await load_report(db, ref)) == 15
 
 
+@pytest.mark.usefixtures("mcp")
 @pytest.mark.parametrize(
-    "share,dedicated,policy",
-    [(False, False, None), (True, False, ""), (True, True, "st3fan/*")],
+    "share,cwe,policy",
+    [
+        (False, "disabled", None),
+        (True, "unconfirmed", ""),
+        (True, "confirmed", "st3fan/*"),
+    ],
 )
 async def test_project_confirmation_through_temporal(
     db: Database,
     provider: Double,
     monkeypatch: pytest.MonkeyPatch,
     share: bool,
-    dedicated: bool,
+    cwe: str,
     policy: str | None,
 ) -> None:
+    with_cwe = cwe == "confirmed"
+    if cwe == "disabled":
+        monkeypatch.delenv("CWE_MCP_ENDPOINT")
+        monkeypatch.delenv("CWE_MCP_BEARER_TOKEN")
     if policy is None:
         monkeypatch.delenv("CODESEC_MANUAL_PROJECTS", raising=False)
     else:
@@ -2452,7 +2512,12 @@ async def test_project_confirmation_through_temporal(
         assert grant.startswith("exports@") and info["enabled"]
         manual = (await http.get("/v1/projects")).json()[0]["manual"]
         assert manual["enabled"] and manual["confirmedScope"] == grant
-        assert manual["cweVersion"] == cwe_catalog.VERSION
+        assert "cweVersion" not in manual
+        config = await http.get("/v1/cwe/configuration")
+        assert config.json()["endpoint"] == (
+            None if cwe == "disabled" else CWE_ENDPOINT
+        )
+        assert CWE_SECRET not in config.text and not provider.cwe_calls
         assert manual["threatModel"] == "local"
         assert [r["repository"] for r in manual["repositories"]] == names
         headers = {
@@ -2476,7 +2541,11 @@ async def test_project_confirmation_through_temporal(
         assert not await db.runs.find_one({})
         body = choice | {"confirmedScope": grant, "projectRevision": 1}
         assert (
-            await http.post(path, json=body | {"cweVersion": "stale"}, headers=headers)
+            await http.post(
+                path,
+                json=body | {"cweMcpEndpoint": "https://stale.example/mcp"},
+                headers=headers,
+            )
         ).status_code == 412
         consent = {"threatDestination": selected["endpoint"]}
         assert (
@@ -2498,42 +2567,18 @@ async def test_project_confirmation_through_temporal(
         link = {"observationId": "OBS-001", "section": 2, "effect": "uncertain"}
         if share:
             body.update(consent)
-            body["cweVersion"] = manual["cweVersion"]
-            if dedicated:
-                mapper = next(
-                    p
-                    for p in (await http.get("/v1/providers")).json()["providers"]
-                    if p["name"] == "DeepSeek"
-                )
-                saved = await http.put(
-                    "/v1/providers/cwe/selection",
-                    headers={"If-Match": '"initial"'},
-                    json={
-                        "choice": {
-                            "providerId": mapper["id"],
-                            "providerRevision": mapper["revision"],
-                            "model": DEEPSEEK_FLASH.model,
-                        }
-                    },
-                )
-                body["cweRevision"] = saved.json()["revision"]
-                body["cweDestination"] = mapper["endpoint"]
             provider.outputs.insert(2, {"links": [link]})
-            provider.outputs.insert(
-                -1,
-                {
-                    "status": "not-applicable",
-                    "query": None,
-                    "id": None,
-                    "rationale": "Only a checklist gap was demonstrated.",
-                },
-            )
+        if with_cwe:
+            body["cweMcpEndpoint"] = config.json()["endpoint"]
         first = await http.post(path, json=body, headers=headers)
         assert first.status_code == 202
-        conflict = body | {"threatDestination": None if share else selected["endpoint"]}
-        assert (
-            await http.post(path, json=conflict, headers=headers)
-        ).status_code == 409
+        for conflict in (
+            {"threatDestination": None if share else selected["endpoint"]},
+            {"cweMcpEndpoint": None if with_cwe else CWE_ENDPOINT},
+        ):
+            assert (
+                await http.post(path, json=body | conflict, headers=headers)
+            ).status_code == 409
         assert (
             await http.post(path, json=body, headers=headers)
         ).json() == first.json()
@@ -2580,32 +2625,44 @@ async def test_project_confirmation_through_temporal(
         result = await http.get(url + "?project=exports")
         history = await http.get(path)
         assert "Private threat text" not in result.text + history.text
+        assert CWE_SECRET not in result.text + history.text
         assert "threatRef" not in result.text + history.text
         review = result.json()
         (entry,) = history.json()
         assert entry["projectScope"] == review["projectScope"] == scope
         assert entry["state"] == "complete" and len(review["report"]) == 15
         assert entry["cost"] == review["usage"]["totals"]["cost"]
-        assert entry["cost"]["attempts"] == len(provider.requests) == 5 + 2 * share
+        assert len(provider.requests) == 5 + share
+        assert entry["cost"]["attempts"] == len(provider.requests) + with_cwe
+        assert review["usage"]["totals"]["reportedAttempts"] == len(provider.requests)
         index = next(
             doc["content"]
             for doc in review["report"]
             if doc["ref"]["key"] == "11-observation-index"
         )
-        if share:
-            assert index["items"][0]["cwe"]["status"] == "not-applicable"
-            assert review["usage"]["stages"]["cwe"]["reportedAttempts"] == 1
-            if dedicated:
-                assert review["execution"]["job"]["plan"]["cweModel"][
-                    "selection"
-                ] == list(DEEPSEEK_FLASH)
-                assert provider.requests[-2].url.host == "api.deepseek.com"
-                assert provider.requests[-1].url.host == "api.openai.com"
-                await Replayer(
-                    workflows=[HostedScan, MapCwe], data_converter=client.data_converter
-                ).replay_workflow(await handle.fetch_history())
+        if with_cwe:
+            assert review["execution"]["job"]["plan"]["cweMcpEndpoint"] == CWE_ENDPOINT
+            mapping = index["items"][0]["cwe"]
+            assert mapping["status"] == "insufficient-evidence"
+            assert mapping["rationale"] == provider.cwe_output["missing_evidence"]
+            stage = review["usage"]["stages"]["cwe"]
+            assert stage["reportedAttempts"] == 0 and stage["totalTokens"] is None
+            assert stage["cost"]["estimatedNanodollars"] is None
+            assert provider.cwe_calls == [
+                (
+                    f"{CHECK.title}\n{CHECK.current}",
+                    (
+                        "policy.txt:1: Exports omit email addresses.\n"
+                        "policy.txt:1: Export checks: column order only."
+                    ),
+                )
+            ]
+            await Replayer(
+                workflows=[HostedScan, MapCwe], data_converter=client.data_converter
+            ).replay_workflow(await handle.fetch_history())
         else:
             assert "cwe" not in index["items"][0]
+            assert "cwe" not in review["usage"]["stages"] and not provider.cwe_calls
         assert review["threatContext"] == {
             "revision": 1,
             "status": "included" if share else "withheld",
@@ -2621,12 +2678,12 @@ async def test_project_confirmation_through_temporal(
             assert review["usage"]["stages"]["assumptions"]["reportedAttempts"] == 1
         assert all(
             b"Private threat text" not in e.SerializeToString()
+            and CWE_SECRET.encode() not in e.SerializeToString()
             for e in (await handle.fetch_history()).events
         )
         captures = await db.debug_captures.find({}).to_list()
-        assert len(captures) == 10 + 2 * share and "Private threat text" not in str(
-            captures
-        )
+        assert len(captures) == 10 and "Private threat text" not in str(captures)
+        assert CWE_SECRET not in str(captures)
 
 
 @pytest.mark.usefixtures("provider")
@@ -3470,10 +3527,6 @@ async def test_empty_review_constrains_lists_and_keeps_summary(
 ) -> None:
     if job is None:
         job = reading_job(monkeypatch, provider)
-        job = Job(
-            project=job.project,
-            plan=job.plan.model_copy(update={"cwe_version": cwe_catalog.VERSION}),
-        )
     monkeypatch.setitem(HOSTED, job.project, job.plan)
     monkeypatch.setenv("LLM_PROVIDER", job.plan.provider.upper())
     provider.outputs[-5:] = [
@@ -4387,18 +4440,6 @@ async def test_v2_resumes_the_assessment_save_then_requires_the_saved_files(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, damage: str | None
 ) -> None:
     job = v2_job(monkeypatch, provider, OPENAI_SOL)
-    plan = job.plan.model_copy(update={"cwe_version": cwe_catalog.VERSION})
-    job = Job(project=job.project, plan=plan)
-    monkeypatch.setitem(HOSTED, job.project, plan)
-    provider.outputs[-1:-1] = [
-        {"status": "search", "id": None, "query": "testing", "rationale": "Check."},
-        {
-            "status": "not-applicable",
-            "id": None,
-            "query": None,
-            "rationale": "Checklist gap only.",
-        },
-    ]
 
     async def lost(*args: object, **kwargs: object) -> None:
         raise ConnectionError("Worker stopped before commit")
@@ -4441,13 +4482,10 @@ async def test_v2_resumes_the_assessment_save_then_requires_the_saved_files(
 
     for stage in ("observe", "classify", "consolidate"):
         await provider.steps(db).run_stage(REF, job, stage)
-    assert await provider.steps(db).cwe_ids(REF) == ["OBS-001"]
-    assert await provider.steps(db).cwe_turn(REF, "OBS-001", False)
-    # A new worker must refine the saved search, not repeat the first call.
     await provider.steps(db).run(REF, job)
     state = await execution(db, REF)
-    assert state and len(provider.requests) == len(state.attempts) == 11
-    assert summarize(state).totals.total_tokens == 11 * 444
+    assert state and len(provider.requests) == len(state.attempts) == 9
+    assert summarize(state).totals.total_tokens == 9 * 444
     path = "checkpoint.consolidated.classified.observations.assessment"
     assert await db.hosted_runs.find_one(
         {f"{path}.inputRef": link, f"{path}.source": {"$exists": False}}
@@ -4455,7 +4493,7 @@ async def test_v2_resumes_the_assessment_save_then_requires_the_saved_files(
     docs = await load_report(db, REF)
     register, index = docs[7].content, docs[11].content
     assert isinstance(register, Register) and isinstance(index, Index)
-    assert index.items[0].cwe and index.items[0].cwe.status == "not-applicable"
+    assert index.items[0].cwe is None
     assert (
         sha256(register.source.model_dump_json().encode()).hexdigest() == link["sha256"]
     )
@@ -5362,32 +5400,18 @@ async def test_development_does_not_resend_an_unconfirmed_request(
     assert len(provider.requests) == 1
 
 
-async def test_dedicated_cwe_requires_manual_development_approval(
+@pytest.mark.usefixtures("mcp")
+async def test_cwe_mcp_requires_manual_development_approval(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    choice = CweModel(
-        preference_revision="pref",
-        provider_id="classifier",
-        provider_revision="rev",
-        selection=OPENAI_SOL,
-        target=TRUSTED_TARGETS["openai"],
-    )
-    with pytest.raises(ProviderFailure, match="Unapproved CWE"):
-        CweModel.model_validate(
-            {
-                **choice.model_dump(),
-                "selection": OPENAI_SOL._replace(protocol="responses"),
-            }
-        ).check_target()
     plan = whole_repository_plan(
         Snapshot(PIN, FILES),
         "development",
         selection=DEEPSEEK_FLASH,
         target=TRUSTED_TARGETS["deepseek"],
-        cwe_version=cwe_catalog.VERSION,
-        cwe_model=choice,
+        cwe_mcp_endpoint=CWE_ENDPOINT,
     )
-    for change in ({"budget": BUDGET}, {"target": None}, {"cweVersion": None}):
+    for change in ({"budget": BUDGET}, {"target": None}, {"cweVersion": "legacy"}):
         with pytest.raises(ValueError, match="manual development"):
             HostedPlan.model_validate(plan.model_dump() | change)
     monkeypatch.setitem(HOSTED, JOB.project, plan)
@@ -5395,170 +5419,75 @@ async def test_dedicated_cwe_requires_manual_development_approval(
         await provider.steps(db).run_stage(
             REF, Job(project=JOB.project, plan=plan), "assess"
         )
-    assert not provider.requests
+    assert not provider.requests and not provider.cwe_calls
 
 
-@pytest.mark.parametrize(
-    "case", ["same", "cross", "missing-key", "wrong-model", "revoked", "changed"]
-)
-async def test_dedicated_cwe_isolated_and_pinned_on_resume(
-    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, case: str
+@pytest.mark.usefixtures("mcp")
+async def test_legacy_cwe_version_does_not_authorize_mcp(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    await catalog.initialize(db)
-    row = await db.providers.find_one({"name": "DeepSeek"})
-    assert row
-    classifier = catalog.saved(row)
-    initial = catalog.ModelPreference(
-        revision="initial",
-        choice=catalog.ModelChoice(
-            provider_id=classifier.id,
-            provider_revision=classifier.revision,
-            model=DEEPSEEK_PRO.model,
-        ),
-    )
-    preference = (await catalog.save_preferences(db, {"cwe": initial}))["cwe"]
-    same = case == "same"
-    ref, job = await queued_project(
-        db,
-        monkeypatch,
-        "fixed-v4",
-        share=True,
-        selection=DEEPSEEK_FLASH if same else OPENAI_SOL,
-        cwe_revision=preference.revision,
-    )
-    assert job.plan.cwe_model and job.plan.cwe_model.selection == DEEPSEEK_PRO
-    provider.outputs.insert(2, {"links": []})
-    steps = project_steps(db, provider)
+    plan = HostedPlan.model_validate(DEV.plan.model_dump() | {"cweVersion": "legacy"})
+    monkeypatch.setitem(HOSTED, JOB.project, plan)
+    job = Job(project=JOB.project, plan=plan)
+    steps = provider.steps(db)
     for stage in STAGES[:-1]:
-        await steps.run_stage(ref, job, stage)
-    assert b"Private threat text" in provider.requests[2].content
-    if case == "missing-key":
-        monkeypatch.delenv("LLM_API_KEY_DEEPSEEK")
-    elif case == "revoked":
-        monkeypatch.delitem(TRUSTED_TARGETS, "deepseek")
-    elif case == "changed":
-        monkeypatch.setitem(TRUSTED_TARGETS, "deepseek", TRUSTED_TARGETS["openai"])
-    else:
-        provider.outputs.insert(
-            -1,
-            {
-                "status": "search",
-                "id": None,
-                "query": "CWE-862",
-                "rationale": "Compare checks.",
-            },
-        )
-    if case == "wrong-model":
-        provider.failure = "model"
-    success = case in ("same", "cross")
-    assert await steps.cwe_turn(ref, "OBS-001", False) == success
-    provider.failure = None
-    await catalog.save_preferences(
-        db, {"cwe": catalog.ModelPreference(choice=None, revision=preference.revision)}
-    )
-    if success:
-        provider.outputs.insert(
-            -1,
-            {
-                "status": "not-applicable",
-                "id": None,
-                "query": None,
-                "rationale": "Checklist gap only.",
-            },
-        )
-    # Resume from the saved search (or unavailable result), not current settings.
-    await project_steps(db, provider).run(ref, job)
-    docs = await load_report(db, ref)
-    index = next(doc.content for doc in docs if isinstance(doc.content, Index))
-    result = index.items[0].cwe
-    assert result and result.status == ("not-applicable" if success else "unavailable")
-    assert len(provider.requests) == len(provider.outputs)
-    for i, request in enumerate(provider.requests):
-        mapping = 5 <= i < len(provider.requests) - 1
-        model = DEEPSEEK_PRO if mapping else job.plan.selection
-        assert json.loads(request.content)["model"] == model.model
-        assert str(request.url).startswith(
-            TRUSTED_TARGETS[model.provider].endpoint + "/"
-        )
-        key = SECRET if mapping or same else SOL_SECRET
-        assert request.headers["authorization"] == f"Bearer {key}"
-        if mapping:
-            assert b"Private threat text" not in request.content
-            assert b"Extra documentation" not in request.content
-            assert b"assumptions" not in request.content
-    state = await execution(db, ref)
-    assert state and state.job == job
-    if case in ("revoked", "changed"):
-        assert "cwe" not in summarize(state).stages
-        assert len(provider.requests) == 6
-        return
-    assert summarize(state).stages["cwe"].cost.attempts == (2 if success else 1)
-    if success:
-        for attempt in state.attempts:
-            assert attempt.usage and attempt.usage.estimate
-            expected = (
-                442_002 if attempt.stage == "cwe" else 118_863 if same else 1_858_500
-            )
-            assert attempt.usage.estimate.nanodollars == expected
+        await steps.run_stage(REF, job, stage)
+    await steps.cwe_turn(REF, "OBS-001")
+    await steps.run(REF, job)
+    assert len(await load_report(db, REF)) == 15
+    assert not provider.cwe_calls and len(provider.requests) == 5
 
 
-@pytest.mark.parametrize("number", [862, 863])
-async def test_cwe_child_refines_once_and_survives_lost_ack(
-    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, number: int
+@pytest.mark.usefixtures("mcp")
+@pytest.mark.parametrize("engine", ["fixed-v4", "conversation-v4-v2"])
+async def test_cwe_child_classifies_once_and_survives_lost_ack(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    engine: ManualEngine,
 ) -> None:
-    job = Job(
-        project=JOB.project,
-        plan=DEV.plan.model_copy(update={"cwe_version": cwe_catalog.VERSION}),
+    ref, job = await queued_project(
+        db, monkeypatch, engine, names=("web", "api"), cwe_mcp_endpoint=CWE_ENDPOINT
     )
-    monkeypatch.setitem(HOSTED, job.project, job.plan)
-    cause = "Missing Authorization" if number == 862 else "Incorrect Authorization"
-    current = (
-        "Billing changes require no permission check."
-        if number == 862
-        else "Billing changes check membership instead of the billing role."
-    )
-    monkeypatch.setitem(
-        globals(),
-        "FILES",
-        (regular("policy.txt", b"Skipped\n" + current.encode()), *FILES[1:]),
-    )
-    decision = CHECK.model_dump() | {
-        "title": "Check billing permissions",
-        "current": current,
-    }
+    decision = CHECK.model_dump()
     provider.outputs[1] = {"decisions": [decision, decision], "exclusions": []}
     provider.outputs[2] = {
         "ratings": dict.fromkeys(["OBS-001", "OBS-002"], RATING.model_dump())
     }
-    provider.outputs[3:4] = [
-        DUPLICATES,
-        {
-            "status": "search",
-            "query": "CWE-862 CWE-863",
-            "id": None,
-            "rationale": "Compare permission checks.",
-        },
-        {"status": "matched", "query": None, "id": number, "rationale": current},
-    ]
+    provider.outputs[3] = DUPLICATES
+    if engine == "conversation-v4-v2":
+        provider.outputs[:0] = project_v2()
+    provider.cwe_output = {
+        "outcome": "answered",
+        "catalog_version": "5.1",
+        "ranked": [
+            {
+                "role": "primary",
+                "id": 201,
+                "name": "Insertion of Sensitive Information Into Sent Data",
+                "explanation": "Exports may include email addresses.",
+            }
+        ],
+    }
+    attempts: list[int] = []
 
     class LostCweAck(HostedSteps):
-        async def cwe_turn(
-            self, ref: ScanRef, observation_id: str, refine: bool
-        ) -> bool:
-            result = await super().cwe_turn(ref, observation_id, refine)
+        async def cwe_turn(self, ref: ScanRef, observation_id: str) -> None:
+            attempts.append(activity.info().attempt)
+            await super().cwe_turn(ref, observation_id)
             if activity.info().attempt == 1:
                 raise RuntimeError("Lost acknowledgement")
-            return result
 
     steps = LostCweAck(
         db,
-        github=httpx2.MockTransport(github),
+        github=httpx2.MockTransport(project_github),
         provider=httpx2.MockTransport(provider.respond),
     )
     client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
     async with asyncio.timeout(40), worker(client, steps, db.name):
-        handle = await submit(client, job, db.name)
-        ref = await handle.result()
+        handle = await submit(client, job, db.name, run_id=ref.run_id)
+        assert await handle.result() == ref
+    assert attempts == [1, 2]
     child = client.get_workflow_handle(f"{handle.id}:cwe:OBS-001")
     replay = Replayer(
         workflows=[HostedScan, MapCwe], data_converter=client.data_converter
@@ -5567,95 +5496,114 @@ async def test_cwe_child_refines_once_and_survives_lost_ack(
         history = await run.fetch_history()
         await replay.replay_workflow(history)
         assert all(
-            current.encode() not in event.SerializeToString()
+            CHECK.current.encode() not in event.SerializeToString()
+            and CWE_SECRET.encode() not in event.SerializeToString()
             for event in history.events
         )
-    assert len(provider.requests) == 7
-    assert b"CWE-862 CWE-863" not in provider.requests[-1].content
-    assert b"OBS-002" not in provider.requests[4].content
-    assert b"Private marker" not in provider.requests[4].content
+    if engine == "conversation-v4-v2":
+        assert await db.review_input_files.count_documents({}) == 2
+    ((description, context),) = provider.cwe_calls
+    assert description == f"{CHECK.title}\n{CHECK.current}"
+    assert "Exports omit email addresses." in context and "column order only" in context
+    assert b"Exports may include email addresses." not in provider.requests[-1].content
     docs = await load_report(db, ref)
     index = next(doc.content for doc in docs if isinstance(doc.content, Index))
     (item,) = index.items
-    assert item.cwe and (item.cwe.id, item.cwe.name) == (number, cause)
-    assert item.cwe.version == cwe_catalog.VERSION
-    assert await provider.steps(db).run(ref, job) == ref
-    assert len(provider.requests) == 7
+    assert item.cwe and item.cwe.status == "matched" and item.cwe.id == 201
+    assert item.cwe.name == "Insertion of Sensitive Information Into Sent Data"
+    assert item.cwe.version == "5.1"
+    assert item.cwe.rationale == "Exports may include email addresses."
+    assert await project_steps(db, provider).run(ref, job) == ref
+    assert (
+        len(provider.requests) == len(provider.outputs) and len(provider.cwe_calls) == 1
+    )
+    state = await execution(db, ref)
+    assert state and state.job == job
+    (attempt,) = [a for a in state.attempts if a.stage == "cwe"]
+    assert attempt.usage is None
+    assert summarize(state).totals.total_tokens == 444 * len(provider.requests)
 
 
+@pytest.mark.usefixtures("mcp")
 @pytest.mark.parametrize(
-    "case", ["budget", "unknown", "ambiguous", "version", "interrupted"]
+    "case",
+    [
+        "missing-token",
+        "changed",
+        "auth",
+        "timeout",
+        "malformed",
+        "no-candidates",
+        "interrupted",
+    ],
 )
 async def test_cwe_cannot_block_report_or_resend_lost_attempt(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    base = PLAN if case == "budget" else DEV.plan
-    version = "previous" if case == "version" else cwe_catalog.VERSION
-    job = Job(
-        project=JOB.project, plan=base.model_copy(update={"cwe_version": version})
+    ref, job = await queued_project(
+        db, monkeypatch, "fixed-v4", cwe_mcp_endpoint=CWE_ENDPOINT
     )
-    monkeypatch.setitem(HOSTED, job.project, job.plan)
-    steps = provider.steps(db)
-    if case in ("unknown", "ambiguous", "interrupted"):
-        provider.outputs.insert(
-            -1,
-            {
-                "status": "matched" if case == "unknown" else "insufficient-evidence",
-                "id": 999999 if case == "unknown" else None,
-                "query": None,
-                "rationale": "The excerpt does not establish a failure.",
-            },
-        )
+    steps = project_steps(db, provider)
+    for stage in STAGES[:-1]:
+        await steps.run_stage(ref, job, stage)
+    if case == "missing-token":
+        monkeypatch.delenv("CWE_MCP_BEARER_TOKEN")
+    elif case == "changed":
+        monkeypatch.setenv("CWE_MCP_ENDPOINT", "https://changed.example/mcp")
+    elif case in ("auth", "timeout"):
+        provider.cwe_failure = case
+    elif case == "malformed":
+        provider.cwe_output = {"outcome": "answered", "ranked": []}
+    elif case == "no-candidates":
+        provider.cwe_output = {"outcome": "no_candidates", "catalog_version": "5.1"}
     if case == "interrupted":
-        for stage in STAGES[:-1]:
-            await steps.run_stage(REF, job, stage)
-        provider.failure = "block"
-        task = asyncio.create_task(steps.cwe_turn(REF, "OBS-001", False))
+        provider.cwe_failure = "block"
+        task = asyncio.create_task(steps.cwe_turn(ref, "OBS-001"))
         await asyncio.wait_for(provider.blocked.wait(), timeout=5)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        provider.failure = None
-    await steps.run(REF, job)
-    assert len(provider.requests) == len(provider.outputs)
-    docs = await load_report(db, REF)
+    else:
+        await steps.cwe_turn(ref, "OBS-001")
+    provider.cwe_failure = None
+    await project_steps(db, provider).run(ref, job)
+    assert len(provider.requests) == len(provider.outputs) == 5
+    expected_calls = 0 if case in ("missing-token", "changed") else 1
+    assert len(provider.cwe_calls) == expected_calls
+    state = await execution(db, ref)
+    assert state and sum(a.stage == "cwe" for a in state.attempts) == expected_calls
+    assert CWE_SECRET not in str(await db.hosted_runs.find_one({"_id": ref.run_id}))
+    docs = await load_report(db, ref)
     index = next(doc.content for doc in docs if isinstance(doc.content, Index))
     result = index.items[0].cwe
-    assert result and result.version == version and result.id is None
-    assert result.status == (
-        "insufficient-evidence" if case == "ambiguous" else "unavailable"
-    )
+    assert result and result.id is None and result.name is None
+    if case == "no-candidates":
+        assert result.status == "no-candidates" and result.version == "5.1"
+    else:
+        assert result.status == "unavailable" and result.version is None
 
 
+@pytest.mark.usefixtures("mcp")
 async def test_cancel_during_cwe_stops_publication(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    job = Job(
-        project=JOB.project,
-        plan=DEV.plan.model_copy(update={"cwe_version": cwe_catalog.VERSION}),
+    ref, job = await queued_project(
+        db, monkeypatch, "fixed-v4", cwe_mcp_endpoint=CWE_ENDPOINT
     )
-    monkeypatch.setitem(HOSTED, job.project, job.plan)
-
-    async def block_mapping(request: httpx2.Request) -> httpx2.Response:
-        if len(provider.requests) == 4:
-            provider.failure = "block"
-        return await provider.respond(request)
-
-    steps = HostedSteps(
-        db,
-        github=httpx2.MockTransport(github),
-        provider=httpx2.MockTransport(block_mapping),
-    )
+    provider.cwe_failure = "block"
     client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
-    async with asyncio.timeout(40), worker(client, steps, db.name):
-        handle = await submit(client, job, db.name)
+    async with (
+        asyncio.timeout(40),
+        worker(client, project_steps(db, provider), db.name),
+    ):
+        handle = await submit(client, job, db.name, run_id=ref.run_id)
         await provider.blocked.wait()
         await handle.cancel()
         with pytest.raises(WorkflowFailureError):
             await handle.result()
-    ref = ScanRef(run_id=handle.id.removeprefix("review:"))
     assert (await load_scan(db, ref)).state == "failed"
-    assert len(provider.requests) == 5
+    assert not await db.project_reviews.find_one({})
+    assert len(provider.requests) == 4 and len(provider.cwe_calls) == 1
 
 
 @pytest.mark.parametrize("job", [JOB, DEV, SOL_DEV])

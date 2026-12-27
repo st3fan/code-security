@@ -102,7 +102,7 @@ export async function modelPicker(root, select) {
   const hint = status();
   function start() {
     populatePicker(root, catalog, (record, model) => {
-      select(record, model, catalog);
+      select(record, model);
       hint.replaceChildren();
       if (!model || problem) return;
       if (record.id === choice.providerId && model === choice.model) {
@@ -184,13 +184,8 @@ function populatePicker(root, catalog, select, initial) {
   choose(initial?.model);
 }
 
-export function classifier({ cwePreference, providers }) {
-  return resolvePreference(providers, cwePreference);
-}
-
-function resolvePreference(providers, preference = { revision: 'initial', choice: null, problem: null }) {
+function resolvePreference(providers, preference) {
   const { choice, problem } = preference;
-  if (!choice) return preference;
   const provider = providers.find(p => p.id === choice.providerId);
   const stale = !provider || provider.revision !== choice.providerRevision ||
     (provider.source === 'static' && !provider.models.some(m => m.id === choice.model));
@@ -233,46 +228,26 @@ function preferencePicker(section, data, update) {
 
 function modelSettings(data, discardChanges) {
   let review = reviewDefault(data);
-  let cwe = classifier(data);
   const reviewTitle = el('h2', '', 'Default review model');
-  const cweTitle = el('h2', '', 'CWE classification model');
   const description = el('p', '', 'Preselected for manual runs across all projects. You can override it for a single run.');
   const reviewSection = el('section', 'review-default', el('div', 'spread', reviewTitle), description);
-  const classification = el('section', 'classification', cweTitle);
   reviewSection.setAttribute('aria-label', reviewTitle.textContent);
-  classification.setAttribute('aria-label', cweTitle.textContent);
   if (!data.editable) {
-    for (const [section, { choice, provider, problem }] of [[reviewSection, review], [classification, cwe]]) {
-      if (choice) section.append(el('p', '', el('strong', '', provider?.name ?? choice.providerId), ' · ', el('code', '', choice.model)));
-      if (problem) section.append(el('p', 'notice', problem));
-      else if (choice) section.append(status(`${provider.endpoint} · ${rate(provider, choice.model)}`));
-      else section.append(el('p', '', 'Use review model'), status('Follows the model chosen for each run, including overrides.'));
-    }
-    return el('div', 'card model-settings', reviewSection, classification);
+    const { choice, provider, problem } = review;
+    if (choice) reviewSection.append(el('p', '', el('strong', '', provider?.name ?? choice.providerId), ' · ', el('code', '', choice.model)));
+    if (problem) reviewSection.append(el('p', 'notice', problem));
+    else reviewSection.append(status(`${provider.endpoint} · ${rate(provider, choice.model)}`));
+    return el('div', 'card model-settings', reviewSection);
   }
 
   const feedback = status();
   const save = el('button', 'button primary', 'Save changes');
   const discard = button('Discard', discardChanges);
   const actions = el('div', 'row model-actions', feedback, discard, save);
-  const controls = el('fieldset', '', reviewSection, classification, actions);
+  const controls = el('fieldset', '', reviewSection, actions);
   const form = el('form', 'card model-settings', controls);
-  const inherit = el('input', '');
-  const dedicated = el('input', '');
-  inherit.type = dedicated.type = 'radio';
-  inherit.name = dedicated.name = 'classifier';
-  inherit.checked = !cwe.choice;
-  dedicated.checked = !!cwe.choice;
-  const mode = el('div', 'row classifier-mode', el('label', '', inherit, 'Use review model'),
-    el('label', '', dedicated, 'Use a dedicated model'));
-  const hint = status();
-  const consent = el('p', 'model-warning', 'Each run needs your approval before sending findings and cited evidence to another provider.');
-  const fields = el('div', '');
-  classification.append(mode, hint, fields, consent);
   const primary = preferencePicker(reviewSection, data, update);
-  const mapping = preferencePicker(fields, data, update);
   let resetting = false;
-  let changes;
   const reset = button(`Reset to ${modelLabel(builtInModel)}`, () => {
     resetting = !!data.reviewPreference.choice;
     primary.show(reviewDefault({ providers: data.providers }));
@@ -285,23 +260,9 @@ function modelSettings(data, discardChanges) {
 
   function update() {
     if (primary.touched) resetting = false;
-    const source = primary.choice;
-    const target = mapping.choice;
-    fields.hidden = inherit.checked;
-    hint.hidden = dedicated.checked;
-    hint.textContent = source ? `Uses ${modelLabel(source.model)} unless you choose another review model for that run.` :
-      'Uses the review model you choose for each run.';
-    consent.hidden = inherit.checked || !target || !source || source.providerId === target.providerId;
-    changes = {};
-    if (resetting || primary.differs(review)) {
-      changes.review = { revision: data.reviewPreference.revision, choice: resetting ? null : source };
-    }
-    if (dedicated.checked !== !!cwe.choice || (dedicated.checked && mapping.differs(cwe))) {
-      changes.cwe = { revision: cwe.revision, choice: inherit.checked ? null : target };
-    }
-    reset.hidden = resetting || (!data.reviewPreference.choice && !changes.review);
-    discard.hidden = !changes.review && !changes.cwe;
-    save.disabled = discard.hidden || (changes.review && !resetting && !source) || (changes.cwe && dedicated.checked && !target);
+    discard.hidden = !resetting && !primary.differs(review);
+    reset.hidden = resetting || (!data.reviewPreference.choice && discard.hidden);
+    save.disabled = discard.hidden || (!resetting && !primary.choice);
   }
 
   // Only an edit, not a discovery response, supersedes the last save result.
@@ -311,13 +272,8 @@ function modelSettings(data, discardChanges) {
   }
   form.onchange = showEdits;
 
-  function changeMode() {
-    if (dedicated.checked && !mapping.picker.hasChildNodes()) mapping.show(cwe);
-    update();
-  }
-  inherit.onchange = dedicated.onchange = changeMode;
   primary.show(review);
-  changeMode();
+  update();
   form.onsubmit = async event => {
     event.preventDefault();
     if (save.disabled || controls.disabled) return;
@@ -325,18 +281,11 @@ function modelSettings(data, discardChanges) {
     feedback.className = 'model-status';
     feedback.textContent = 'Saving…';
     try {
-      const saved = await request('POST', null, changes, '/selections');
-      if (saved.review) {
-        data.reviewPreference = saved.review;
-        review = reviewDefault(data);
-        resetting = primary.touched = false;
-      }
-      if (saved.cwe) {
-        data.cwePreference = saved.cwe;
-        cwe = classifier(data);
-        mapping.touched = false;
-        if (!cwe.choice) mapping.picker.replaceChildren();
-      }
+      const change = { revision: data.reviewPreference.revision, choice: resetting ? null : primary.choice };
+      const saved = await request('POST', null, { review: change }, '/selections');
+      data.reviewPreference = saved.review;
+      review = reviewDefault(data);
+      resetting = primary.touched = false;
       update();
       feedback.classList.add('saved');
       feedback.textContent = 'Changes saved.';
@@ -499,9 +448,8 @@ export function renderCatalog(catalog, icon, setAction, tab) {
       const { editable, providers } = data;
       message.textContent = result || '';
       if (!editable) setAction(null);
-      if (tab !== 'providers') {
+      if (tab === 'models') {
         catalog.append(modelSettings(data, () => load()));
-        if (tab === 'cwe') catalog.querySelector('.classification').scrollIntoView({ block: 'nearest' });
         return;
       }
       if (editable) setAction(button('Add provider', () => editProvider()));

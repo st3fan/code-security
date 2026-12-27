@@ -1,6 +1,6 @@
 import { coverageGaps, cweLabel, cweMapping, el, evidenceList, evidenceReferences, inline, prose, repositoryProblems, scanStatus } from './content.js';
 import { renderHome } from './home.js';
-import { classifier, modelLabel, modelPicker, rate, renderCatalog } from './models.js';
+import { modelLabel, modelPicker, rate, renderCatalog } from './models.js';
 import { editableMapping, effectiveCwe } from './cwe.js';
 import { renderProjects, repositoryList } from './projects.js';
 import { historyPath, parsePath, projectPath, runPath } from './routes.js';
@@ -141,14 +141,27 @@ function historyNav() {
   if (current) nav.append(link(runPath(selected, current.scan.runId), icon('summary'), 'Selected review'));
 }
 
-function renderSettings() {
+async function cweConfiguration() {
+  try {
+    const response = await fetch('/v1/cwe/configuration', { cache: 'no-store', signal: AbortSignal.timeout(10000) });
+    if (response.ok) {
+      const { endpoint, problem } = await response.json();
+      return { endpoint: problem ? null : endpoint, problem };
+    }
+  } catch {
+    // Without a confirmed destination the review must omit CWE mapping.
+  }
+  return { endpoint: null, problem: 'Could not load the worker’s CWE MCP settings.' };
+}
+
+async function renderSettings() {
   const tabs = el('div', 'settings-tabs');
   tabs.setAttribute('role', 'navigation');
   tabs.setAttribute('aria-label', 'Global settings');
-  const tab = page.configuration === 'cwe' ? 'models' : page.configuration;
+  const tab = page.configuration;
   for (const [key, image, caption] of [
     ['projects', 'repo', 'Projects'], ['providers', 'groups', 'Providers'],
-    ['models', 'models', 'Models'], ['oidc', 'key', 'OIDC'],
+    ['models', 'models', 'Models'], ['cwe', 'validation', 'CWE MCP'], ['oidc', 'key', 'OIDC'],
   ]) {
     const item = link(`/configuration/${key}`, icon(image), caption);
     if (tab === key) item.setAttribute('aria-current', 'page');
@@ -167,7 +180,18 @@ function renderSettings() {
     }
   }
   if (tab === 'projects') renderProjects(catalog, icon, setAction);
-  if (tab === 'providers' || tab === 'models') renderCatalog(catalog, icon, setAction, page.configuration);
+  if (tab === 'providers' || tab === 'models') renderCatalog(catalog, icon, setAction, tab);
+  if (tab === 'cwe') {
+    setAction(null);
+    catalog.append(text('Loading CWE MCP settings…'));
+    const { endpoint, problem } = await cweConfiguration();
+    catalog.replaceChildren(card(title('CWE mapping'), fields({
+      Status: problem ? 'Configuration problem' : endpoint ? 'Configured' : 'Not configured',
+      Endpoint: endpoint && el('code', '', endpoint),
+    }), problem ? el('p', 'notice', problem) : null,
+    text(endpoint ? 'Each review asks for your approval before sending observations and cited evidence. This page does not check the service’s availability.' :
+      'Reviews will skip CWE mapping. The worker manages this connection.')));
+  }
   if (tab === 'oidc') {
     setAction(null);
     catalog.append(el('div', 'notice', icon('gap'), el('div', '',
@@ -250,20 +274,22 @@ function costLabel(scan, cost) {
 
 function costCard(scan, usage, execution) {
   const { provider, model } = scan.request.config;
-  const cwe = execution?.job.plan.cweModel?.selection;
+  const plan = execution?.job.plan;
+  const cwe = plan?.cweModel?.selection;
   const review = `${provider} · ${model}`;
-  const mapping = cwe && `${cwe[0]} · ${cwe[1]}`;
+  const mapping = plan?.cweMcpEndpoint ? 'CWE MCP' : cwe && `${cwe[0]} · ${cwe[1]}`;
   const totals = usage?.totals;
   const cost = totals?.cost;
   const status = costLabel(scan, cost);
   const heading = el('div', 'row spread', title('Cost'), el('span', 'cost-note',
-    cwe ? `Review: ${review} / CWE: ${mapping}` : review));
+    plan?.cweMcpEndpoint ? `Review: ${review} / CWE MCP` : cwe ? `Review: ${review} / CWE: ${mapping}` : review));
   if (!cost?.attempts) return card(heading, text(status === 'Simulated' ? 'Simulated scan.' :
     active(scan) ? 'Waiting for the first model request.' : 'No model usage recorded.'));
 
   const { attempts, pricedAttempts, simulated } = cost;
   const { reportedAttempts, cachedTokens, cacheWriteTokens, reasoningTokens } = totals;
   const notes = [];
+  if (plan?.cweMcpEndpoint && usage.stages.cwe) notes.push('CWE MCP token usage and costs are unknown and excluded from the totals.');
   if (reportedAttempts < attempts) {
     notes.push(reportedAttempts ? `Token subtotals cover ${reportedAttempts} of ${attempts} attempts.` :
       'No attempt has reported token usage.');
@@ -283,7 +309,7 @@ function costCard(scan, usage, execution) {
     const count = group.cost.attempts;
     const partial = group.reportedAttempts < count;
     const subtotal = group.cost.pricedAttempts > 0 && group.cost.pricedAttempts < count;
-    return el('tr', '', el('th', '', label(stage), cwe ? el('small', '', stage === 'cwe' ? mapping : review) : null,
+    return el('tr', '', el('th', '', label(stage), mapping ? el('small', '', stage === 'cwe' ? mapping : review) : null,
       count > 1 ? el('small', '', `${count} attempts`) : null),
       el('td', '', tokens(group.inputTokens), partial && group.reportedAttempts ? el('small', '', 'Subtotal') : null),
       el('td', '', tokens(group.outputTokens), partial && group.reportedAttempts ? el('small', '', 'Subtotal') : null),
@@ -562,6 +588,7 @@ function renderReport({ report, scan, usage, engine, projectScope, threatContext
             el('span', '', assessed(key) ? 'Assessed' : 'Unassessed')))),
           card(title('Review details'), fields({ Commit: progress.request.repository?.commit, Engine: engineName(engine),
             Provider: progress.request.config.provider, Model: progress.request.config.model,
+            'CWE MCP': execution?.job.plan.cweMcpEndpoint,
             'Prompt revision': progress.promptRevision, 'Knowledge base': progress.knowledgeBase, Stage: progress.stage }))];
       }
       case 'register': return card(title('Observation register'), register.entries.length ? register.entries.map(e =>
@@ -600,11 +627,11 @@ dialog.onclose = () => {
   if (history.state?.project) history.back();
   else navigate(historyPath(page.slug), true);
 };
-function confirmRun() {
+async function confirmRun() {
   toggleMenu(false);
   const confirmation = page;
   const slug = confirmation.slug;
-  const { projectRevision, repositories, confirmedScope, threatModel, cweVersion } = manual;
+  const { projectRevision, repositories, confirmedScope, threatModel } = manual;
   const threat = document.querySelector('#run-threat');
   const mapping = document.querySelector('#run-cwe');
   mapping.hidden = threat.hidden = true;
@@ -637,14 +664,18 @@ function confirmRun() {
   dialog.scrollTop = 0;
   if (!enabled) return;
   let selection;
-  modelPicker(picker, (provider, model, catalog) => {
+  let cwe;
+  function updateQueue() {
+    mapping.hidden = !selection || !mapping.hasChildNodes();
+    queueRun.disabled = !selection || !cwe || (!!cwe.endpoint && !share.checked);
+  }
+  mapping.replaceChildren(el('p', 'model-status', 'Loading CWE MCP settings…'));
+  modelPicker(picker, (provider, model) => {
     share.checked = consent.checked = false;
-    mapping.hidden = !cweVersion || !model;
-    mapping.replaceChildren();
-    threat.hidden = !model;
-    queueRun.disabled = runNotice.hidden = !model;
+    selection = model && { providerId: provider.id, revision: provider.revision, model, endpoint: provider.endpoint };
+    threat.hidden = runNotice.hidden = !model;
+    updateQueue();
     if (!model) return;
-    selection = { providerId: provider.id, revision: provider.revision, model, endpoint: provider.endpoint };
     if (threatModel === 'optional') {
       threat.replaceChildren(el('label', '', consent, el('span', '', 'Share the private threat model for this run',
         el('small', '', `Send the full text from project revision ${projectRevision} to ${provider.name} (${provider.endpoint}) using `,
@@ -657,40 +688,25 @@ function confirmRun() {
       ` (${provider.endpoint}) using ${modelLabel(model)} (`, el('code', '', model), `). ${rate(provider, model)}.`);
     if (!provider.noApiCharge) disclosure.append(' Conversational reviews add model calls. ',
       el('strong', '', 'This app does not cap API spending.'));
-    if (!cweVersion) return;
-    const cwe = classifier(catalog);
-    mapping.append(el('h3', '', 'CWE classification'));
-    if (cwe.problem) {
-      queueRun.disabled = true;
-      mapping.append(el('p', 'notice', `${cwe.problem} Update or reset the CWE classification model in Global settings → Models.`));
-      return;
-    }
-    selection.cweRevision = cwe.revision;
-    const target = cwe.provider ?? provider;
-    const id = cwe.choice?.model ?? model;
-    const destination = `${target.name} (${target.endpoint})`;
-    const separate = target.id !== provider.id;
-    mapping.append(el('p', '', cwe.choice ? 'Dedicated model' : 'Use review model', ' · ',
-      el('code', '', id), ` · ${rate(target, id)}`),
-    el('p', 'model-status', `CWE mapping (catalog ${cweVersion}) adds up to two calls per distinct observation. `,
-      'The classifier receives the observation, cited excerpts, source locations, local candidate definitions and any refinement query. ',
-      'Observations may reveal project context. The review conversation and private threat model stay out of these calls. No data goes to MITRE.'));
-    if (separate) {
-      selection.cweDestination = target.endpoint;
-      queueRun.disabled = true;
-      share.onchange = () => { queueRun.disabled = !share.checked; };
-      mapping.append(el('label', '', share, el('span', '',
-        `Send each observation and its cited evidence to ${destination} for CWE classification using `, el('code', '', id),
-        target.noApiCharge ? null : el('small', '', 'CWE calls may incur separate API charges. This app does not cap spending.'),
-        el('small', '', 'Required for this run. To keep both stages together, choose Use review model in Models.'))));
-    } else {
-      mapping.append(el('p', 'model-status', `Same destination as the review: ${destination}.`));
-    }
   });
+  cwe = await cweConfiguration();
+  if (page !== confirmation || !dialog.open) return;
+  mapping.replaceChildren();
+  if (cwe.endpoint) {
+    share.required = true;
+    share.onchange = updateQueue;
+    mapping.append(el('h3', '', 'CWE MCP · Required for this run'),
+      el('label', '', share, el('span', '', 'Send each observation and its cited evidence to ', el('code', '', cwe.endpoint),
+        ' for CWE mapping.', el('small', '', 'This excludes the review conversation and private threat model.'),
+        el('small', '', 'Depending on the deployment, the service may send this data to another model and incur charges.'))));
+  } else if (cwe.problem) {
+    mapping.append(el('p', 'notice', `This review will skip CWE mapping. ${cwe.problem}`));
+  }
+  updateQueue();
   const key = crypto.randomUUID();
   queueRun.onclick = async () => {
-    const { providerId, revision, model, endpoint, cweRevision, cweDestination } = selection;
-    if (cweDestination && !share.checked) return;
+    if (!selection || (cwe.endpoint && !share.checked)) return;
+    const { providerId, revision, model, endpoint } = selection;
     share.disabled = consent.disabled = engines.disabled = picker.disabled = cancelRun.disabled = queueRun.disabled = true;
     const threatDestination = threatModel === 'optional' && consent.checked ? endpoint : undefined;
     const engine = engines.querySelector(':checked').value;
@@ -701,7 +717,7 @@ function confirmRun() {
       const response = await fetch(`/v1/projects/${slug}/runs`, {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key, 'If-Match': `"${revision}"` },
         body: JSON.stringify({ scope: 'full', engine, providerId, model, projectRevision, confirmedScope, threatDestination,
-          ...(cweVersion && { cweVersion, cweRevision, cweDestination }) }),
+          ...(share.checked && { cweMcpEndpoint: cwe.endpoint }) }),
         signal: AbortSignal.timeout(15000 + 60000 * repositories.length),
       });
       const body = await response.json();
@@ -900,11 +916,17 @@ function progressMessage(scan, execution, status) {
       read: 'reading', assess: 'assessment', observe: 'observation', classify: 'classification',
       consolidate: 'consolidation', report: 'report generation', assumptions: 'private assessment', cwe: 'CWE mapping',
     };
-    const stage = stages[execution.attempts.at(-1)?.stage];
-    const provider = execution.attempts.at(-1)?.stage === 'cwe' && execution.job.plan.cweModel
+    const last = execution.attempts.at(-1)?.stage;
+    const stage = stages[last];
+    const heading = title(`Gateway timeout${stage ? ` during ${stage}` : ''} (HTTP 524)`);
+    if (last === 'cwe' && execution.job.plan.cweMcpEndpoint) {
+      return [heading,
+        text('The gateway timed out waiting for the CWE MCP service. It may still be processing the request.')];
+    }
+    const provider = last === 'cwe' && execution.job.plan.cweModel
       ? execution.job.plan.cweModel.selection[0] : scan.request.config.provider;
     const name = { homelab: 'Homelab', openai: 'OpenAI', deepseek: 'DeepSeek', kimi: 'Kimi' }[provider] ?? provider;
-    return [title(`Gateway timeout${stage ? ` during ${stage}` : ''} (HTTP 524)`),
+    return [heading,
       text(`The gateway timed out waiting for ${name} to respond. The model may still be processing the request.`),
       text('Check the inference server’s load and the gateway timeout settings, or choose a faster model for a new run.')];
   }
@@ -1009,7 +1031,7 @@ async function load() {
       nav.replaceChildren();
       projects.replaceChildren();
       if (page.configuration) {
-        renderSettings();
+        await renderSettings();
         return;
       }
       main.replaceChildren(text('Loading…'));

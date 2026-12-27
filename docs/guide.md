@@ -94,7 +94,7 @@ Bookmark `/projects/hello-web` to see the latest run each time. Once the review 
 
 The browser omits the project prefix from generated run IDs. The API and JSON exports keep the full IDs. Replace old query-string and hash bookmarks with links from **Run history**.
 
-Use the **Global settings** gear in the top right to open **Projects** (`/configuration/projects`). Switch to **Providers** (`/configuration/providers`), **Models** (`/configuration/models`) or **OIDC** (`/configuration/oidc`) without selecting a project, even when all projects are archived. Existing `/configuration/cwe` links open the CWE section of **Models**. Select the Code Security logo to return to the filtered Projects list.
+Use the **Global settings** gear in the top right to open **Projects** (`/configuration/projects`). Switch to **Providers** (`/configuration/providers`), **Models** (`/configuration/models`), **CWE MCP** (`/configuration/cwe`) or **OIDC** (`/configuration/oidc`) without selecting a project, even when all projects are archived. Select the Code Security logo to return to the filtered Projects list.
 
 The read-only **OIDC** tab shows a development mode banner instead of configuration values. This local version has no sign-in. Anyone who can reach it has all application permissions, including editing Projects, Providers, Models and eligible observations' CWE mappings, and reading saved DEBUG data. Keep the service on trusted loopback only. Repository approvals, credential-destination checks and per-run cost/sharing confirmation still apply. OIDC configuration and secrets remain server-managed.
 
@@ -161,13 +161,13 @@ The anonymous developer can edit the catalog without enabling DEBUG capture or s
 
 For dynamic providers, open **Discover models** or select the provider in **New run**. Discovery needs Temporal and the manual worker below, but does not require manual reviews to be enabled. The worker sends no repository data. **Refresh** replaces the list. The server rechecks availability on confirmation. Discovery does not guarantee strict JSON output support. Kimi and Homelab use Chat Completions with a strict JSON schema. Kimi estimates need cache read and write counts.
 
-**No API charge** applies to the trusted Homelab provider, including newly discovered models, with any review engine. The worker still records attempts, tokens and elapsed time. This excludes the cost of running your hardware. A separate paid CWE model still needs approval and incurs its own charges. Unknown prices stay unknown and earlier runs keep their original estimates.
+**No API charge** applies to the trusted Homelab provider, including newly discovered models, with any review engine. The worker still records attempts, tokens and elapsed time. This excludes the cost of running your hardware and any separate CWE MCP processing. Unknown prices stay unknown and earlier runs keep their original estimates.
 
 Kimi receives schemas in its MFJS dialect: action constants become enums, and constraints outside that dialect remain visible as descriptions. The worker still validates the full local contract, including register length, evidence IDs and report integrity. Invalid output uses the existing bounded correction allowance; the worker does not repair JSON, truncate notes or switch models. Finishing before reading scan evidence also consumes a correction; it cannot publish an evidence-free review. Kimi's documented no-hit usage omits `cached_tokens` while reporting cache writes; only that omission counts as zero. Missing or invalid usage otherwise remains unknown.
 
-Kimi returns the full answer at once. The worker waits up to 15 minutes per `kimi-k3.1-pro` request and five minutes for `kimi-k3`. A shorter review deadline still wins. Temporal allows 30 minutes per Activity, including corrections. Optional CWE calls keep their five-minute limit. A timeout does not trigger another paid request.
+Kimi returns the full answer at once. The worker waits up to 15 minutes per `kimi-k3.1-pro` request and five minutes for `kimi-k3`. A shorter review deadline still wins. Temporal allows 30 minutes per Activity, including corrections. A timeout does not trigger another paid request.
 
-Homelab streams replies to the worker. Each request can take up to 15 minutes in total, with at most five minutes waiting for the next HTTP read. A shorter review deadline still wins. Corrections share the same 30-minute Activity limit, and optional CWE calls still have five minutes. A proxy can return HTTP 524 sooner if the connection goes quiet.
+Homelab streams replies to the worker. Each request can take up to 15 minutes in total, with at most five minutes waiting for the next HTTP read. A shorter review deadline still wins. Corrections share the same 30-minute Activity limit. A proxy can return HTTP 524 sooner if the connection goes quiet.
 
 For a Homelab timeout, **Progress** shows whether the total deadline expired or the transport timed out, the elapsed time and when the first and last stream events arrived. Keepalive comments do not count as events. The worker accepts up to 4 MiB per event and 32 MiB per stream, including reasoning and framing.
 
@@ -179,17 +179,17 @@ Saving a provider does not authorize a new destination. Only [approved provider,
 
 Open **Global settings → Models**. Under **Default review model**, choose a provider and model and check the destination and price. **Reset to GPT 6.2 Sol** selects the built-in OpenAI default.
 
-Use **Save changes** to apply your edits to the review default, the CWE classifier or both together. If either edit conflicts with a newer setting, neither edit takes effect. **Discard** reloads the current settings. Dynamic providers may refresh their model lists, but saving sends no source and starts no review.
+Use **Save changes** to apply your review default. **Discard** reloads the current settings. Dynamic providers may refresh their model lists, but saving sends no source and starts no review.
 
 **New run** preselects the default after checking availability. Choose another model for just that run or select **Use default** to undo the override. If the provider configuration changed or the model is unavailable, choose a model explicitly. The app never substitutes another provider or model. Editing the default does not change an open confirmation, an accepted run, a schedule or a command-line plan.
 
-### Choose a CWE classifier
+### Configure CWE MCP
 
-In **Global settings → Models → CWE classification model**, select **Use review model** to follow the model chosen for each run, including one-time overrides. To classify findings with a fixed model instead, select **Use a dedicated model** and choose its provider and model. Select **Save changes** to apply the setting to future manual reviews across all projects.
+Leave both variables unset to skip CWE generation. To enable it, supply `CWE_MCP_ENDPOINT` (the full [Streamable HTTP URL](https://github.com/st3fan/cwe-mcp#streamable-http), for example `https://cwe.example.org/mcp`) and `CWE_MCP_BEARER_TOKEN` (a separate secret, without the `Bearer ` prefix) to the manual worker. Use HTTPS except for loopback. In Compose, loopback refers to the worker container. Restart the worker after changes, or recreate it with `docker compose up -d --force-recreate worker`.
 
-**New run** shows both destinations, exact model IDs and indicative prices. If the providers differ, you must approve sending each observation and its cited evidence to the second provider for that run. Changing the review model clears this approval. The classifier receives no review conversation or private threat document, but observations and excerpts can disclose project context. To keep a local review local, check both destinations. Supply credentials for both providers only to the worker.
+**Global settings → CWE MCP** shows the worker configuration without testing connectivity or exposing the token. Missing or invalid configuration skips classification. Check where the deployment processes data before confirming a run. It may use a local model or send data to a paid provider. This is independent of the review model.
 
-If a provider changed, reselect the classifier or reset the preference before queueing. Accepted runs keep their original models through recovery. If the dedicated classifier cannot run, affected observations show **CWE unavailable** instead of switching models. **Progress → Cost** lists usage by stage. Capped command-line plans do not support a dedicated classifier.
+**New run** requests separate approval to send each distinct observation’s title, current behavior and cited public evidence to the displayed endpoint. The worker limits each submission to 4,096 UTF-8 bytes. The review conversation and private threat document stay out of the request. Observation text can still reveal project context.
 
 ### Queue a one-off review during development
 
@@ -218,7 +218,7 @@ The [project planner](../backend/codesec/project_plan.py) stores the project rev
 
 ### Read an observation’s CWE mapping
 
-New reviews queued from the reader show the CWE ID and official name under the observation title. Expand the row for the reason, catalog version and a link to the definition on MITRE. The reader uses the saved report. Only following the link contacts MITRE.
+When the service returns a match, the reader shows the primary CWE ID and official name under the observation title. Expand the row for the reason, catalog version and a link to the definition on MITRE. The reader uses the saved report. Only following the link contacts MITRE.
 
 The anonymous developer can correct mappings without an edit switch. **Anyone who can reach this development reader can change mappings.** Keep the reader on a trusted machine.
 
@@ -226,11 +226,11 @@ Open an observation and choose **Change CWE**. Search the embedded catalog by ID
 
 The reader marks manual changes in the summary, list and detail. It keeps the original assessment below the change. Corrections apply only to that run. They never start a scan or call a model. **Export JSON** always downloads the original report. Reports that predate CWE mapping have no mapping to correct.
 
-**No applicable CWE** means the observation describes an improvement such as a missing regression test without establishing a weakness. **Insufficient evidence** means the agent could not justify a mapping. **CWE unavailable** means classification did not finish, for example because the worker lacked the approved catalog or the run had no spare requests. Older reports have no CWE line. None of these outcomes changes the severity or priority.
+The service can abstain for lack of evidence or find no eligible candidates. **CWE unavailable** means classification did not finish, for example after a service error or endpoint change. Earlier reports can also say **No applicable CWE**. Reviews without classification have no CWE line. None of these outcomes changes severity or priority.
 
-All three review engines consolidate duplicates first. A separate Temporal child workflow handles each distinct observation in sequence. Its agent receives that observation, its cited excerpts and up to six definitions from the [embedded catalog](cwe-catalog.md). It can refine the search once. **Each observation adds up to two calls to the selected model**, shown under **CWE mapping** in usage. Development runs have no overall spending cap. Capped plans reserve the last request for reporting. If a worker loses a response, it keeps the reservation and does not resend the call.
+After consolidation, the worker calls `classify_vulnerability` once per distinct observation, in sequence. Each call has a two-minute timeout. The worker records the attempt but the service does not report token usage or prices. If a worker loses a response, it keeps the reservation and does not resend the call.
 
-The confirmation sends `manual.cweVersion` as `cweVersion`, the model preference revision as `cweRevision` and, only for a separate provider, the approved endpoint as `cweDestination`. Older clients and command-line plans that omit `cweVersion` do not authorize extra calls. A stale version requires fresh confirmation. Retrying an accepted run never substitutes a newer catalog or model.
+The confirmation sends `cweMcpEndpoint`. The worker checks that exact destination before dispatch. Plans that omit it, including earlier plans and command-line reviews, never authorize MCP calls.
 
 ### Use a private threat model
 

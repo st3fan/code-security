@@ -13,6 +13,7 @@ from temporalio.common import RetryPolicy
 from temporalio.contrib.pydantic import pydantic_data_converter
 from temporalio.service import RPCError
 
+from codesec import cwe_mcp
 from codesec.catalog import CatalogChanged, Model, Provider, SavedProvider, current
 from codesec.domain import HostedModel, ScanValue
 from codesec.projects import ProviderFailure
@@ -90,6 +91,10 @@ class DiscoveryActivity:
         self.transport = transport
 
     @activity.defn
+    async def cwe_configuration(self) -> cwe_mcp.Configuration:
+        return cwe_mcp.configuration()
+
+    @activity.defn
     async def discover(self, provider_id: str, revision: str) -> Discovery:
         try:
             provider = await current(self.db, provider_id, revision)
@@ -100,6 +105,25 @@ class DiscoveryActivity:
 
 def manual_queue(db: Database) -> str:
     return f"codesec-catalog-manual-{db.name}"
+
+
+async def worker_configuration(db: Database) -> cwe_mcp.Configuration:
+    try:
+        async with asyncio.timeout(4):
+            client = await Client.connect(
+                TEMPORAL_ADDRESS, data_converter=pydantic_data_converter
+            )
+            return await client.execute_activity_method(
+                DiscoveryActivity.cwe_configuration,
+                id=f"cwe-config:{uuid4().hex}",
+                task_queue=manual_queue(db),
+                schedule_to_close_timeout=timedelta(seconds=3),
+                retry_policy=RetryPolicy(maximum_attempts=1),
+            )
+    except ActivityFailureError, RPCError, RuntimeError, TimeoutError:
+        return cwe_mcp.Configuration(
+            problem="Could not read CWE MCP settings. Check the manual worker."
+        )
 
 
 async def discover(db: Database, provider: SavedProvider) -> tuple[Model, ...]:

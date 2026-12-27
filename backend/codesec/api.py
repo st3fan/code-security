@@ -20,7 +20,7 @@ from pymongo.errors import DuplicateKeyError, PyMongoError
 from starlette.middleware.base import RequestResponseEndpoint
 from temporalio.service import RPCError
 
-from codesec import catalog, cwe_catalog, project_catalog
+from codesec import catalog, cwe_catalog, cwe_mcp, manual, project_catalog
 from codesec.debug import Capture, Part, capture_key
 from codesec.discovery import discover
 from codesec.domain import (
@@ -75,7 +75,6 @@ if preview := os.environ.get("CODESEC_PREVIEW_ORIGIN"):
 
 class ManualRun(ScanValue):
     enabled: bool
-    cwe_version: str | None = Field(default=None, exclude_if=lambda v: v is None)
     threat_model: Literal["absent", "local", "optional"] | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
@@ -93,9 +92,7 @@ class ManualRun(ScanValue):
 
 class FullReview(ScanValue):
     scope: Literal["full"]
-    cwe_version: str | None = None
-    cwe_revision: Identifier | None = None
-    cwe_destination: str | None = None
+    cwe_mcp_endpoint: str | None = None
     engine: ManualEngine = DEFAULT_ENGINE
     provider_id: Identifier
     model: HostedModel
@@ -324,7 +321,6 @@ async def providers(db: DB) -> Record:
         "reviewPreference": (await catalog.model_preference(db, "review")).view(
             entries
         ),
-        "cwePreference": (await catalog.model_preference(db, "cwe")).view(entries),
     }
 
 
@@ -528,7 +524,6 @@ async def projects(db: DB) -> list[Project]:
             scope = permission(project.slug, project.id, project.repositories)
             manual = ManualRun(
                 enabled=True,
-                cwe_version=cwe_catalog.VERSION,
                 threat_model=(
                     "absent"
                     if not has_threat
@@ -578,9 +573,7 @@ async def new_run(
             body.project_revision,
             engine_defaulted="engine" not in body.model_fields_set,
             confirmed_scope=body.confirmed_scope,
-            cwe_version=body.cwe_version,
-            cwe_revision=body.cwe_revision,
-            cwe_destination=body.cwe_destination,
+            cwe_mcp_endpoint=body.cwe_mcp_endpoint,
             threat_destination=body.threat_destination,
         )
     except ProjectChanged:
@@ -840,6 +833,11 @@ async def visible_scan(ref: ScanRef, db: Database, project: str | None = None) -
         return await project_catalog.visible_scan(db, ref, project)
     except LookupError:
         raise HTTPException(404, "Run not found.") from None
+
+
+@app.get("/v1/cwe/configuration")
+async def cwe_configuration(db: DB) -> cwe_mcp.Configuration:
+    return await manual.worker_configuration(db)
 
 
 @app.get("/v1/cwe")

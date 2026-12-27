@@ -56,7 +56,11 @@ class HostedActivities:
 
     @activity.defn
     async def cwe_turn(self, ref: ScanRef, observation_id: str, refine: bool) -> bool:
-        return await self._heartbeat(self.steps.cwe_turn(ref, observation_id, refine))
+        # Keep the activity signature and boolean result for existing histories.
+        # Only replay of a recorded True can schedule the old refinement turn.
+        if not refine:
+            await self._heartbeat(self.steps.cwe_turn(ref, observation_id))
+        return False
 
     @activity.defn
     async def interrupt_hosted(self, ref: ScanRef, job: Job | ProjectJob) -> None:
@@ -142,7 +146,9 @@ class HostedScan:
                     ),
                 ):
                     continue
-                if stage == "consolidate" and job.plan.cwe_version:
+                if stage == "consolidate" and (
+                    job.plan.cwe_mcp_endpoint or job.plan.cwe_version
+                ):
                     await _map_observations(ref)
         except ActivityError, asyncio.CancelledError:
             await workflow.execute_activity_method(

@@ -112,6 +112,7 @@ class RepositoryPlan(ScanValue):
 
 
 class ProjectPlan(ScanValue):
+    cwe_mcp_endpoint: str | None = Field(default=None, exclude_if=lambda v: v is None)
     cwe_version: str | None = Field(default=None, exclude_if=lambda v: v is None)
     cwe_model: CweModel | None = Field(default=None, exclude_if=lambda v: v is None)
     quoted_rates: dict[Literal["review", "cwe"], str] | None = Field(
@@ -174,6 +175,7 @@ class ProjectPlan(ScanValue):
         )
         return ProjectJob(
             plan=CombinedPlan(
+                cwe_mcp_endpoint=self.cwe_mcp_endpoint,
                 cwe_version=self.cwe_version,
                 cwe_model=self.cwe_model,
                 request=request,
@@ -191,6 +193,7 @@ class ProjectPlan(ScanValue):
         return (
             not repo.problem
             and self.project == job.project
+            and self.cwe_mcp_endpoint == job.plan.cwe_mcp_endpoint
             and self.cwe_version == job.plan.cwe_version
             and self.cwe_model == job.plan.cwe_model
             and self.engine == job.plan.engine
@@ -243,8 +246,7 @@ async def prepare(
     model: str,
     *,
     share_threat: bool = False,
-    cwe_version: str | None = None,
-    cwe_model: CweModel | None = None,
+    cwe_mcp_endpoint: str | None = None,
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> Prepared:
     """Check the entire trusted scope before the first read, including context."""
@@ -326,17 +328,12 @@ async def prepare(
                     engine=engine,
                     selection=selection,
                     target=provider.target,
-                    cwe_version=cwe_version,
-                    cwe_model=cwe_model,
+                    cwe_mcp_endpoint=cwe_mcp_endpoint,
                 ),
             )
-    rates: dict[Literal["review", "cwe"], str] = {"review": rate_label(selection)}
-    if cwe_model:
-        rates["cwe"] = rate_label(cwe_model.selection)
     plan = ProjectPlan(
-        cwe_version=cwe_version,
-        cwe_model=cwe_model,
-        quoted_rates=rates,
+        cwe_mcp_endpoint=cwe_mcp_endpoint,
+        quoted_rates={"review": rate_label(selection)},
         project_id=project.id,
         project=project.slug,
         project_revision=project.revision,

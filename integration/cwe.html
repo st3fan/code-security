@@ -59,7 +59,7 @@
   const scan = { runId: 'saved', state: 'complete', requestedAt: '2026-12-24T12:00:00Z', documents: [],
     request: { repository: { name: 'example/billing', commit: 'a'.repeat(40) },
       config: { provider: 'fixture', model: 'scripted', scope: 'full' } } };
-  const manual = { enabled: true, threatModel: 'absent', projectRevision: 1, confirmedScope: 'billing@approved', cweVersion: version,
+  const manual = { enabled: true, threatModel: 'optional', projectRevision: 1, confirmedScope: 'billing@approved',
     repositories: [{ repository: 'example/billing', mode: 'scan', branch: null, include: [], exclude: [] }] };
   const totals = { reportedAttempts: 2, inputTokens: 80, outputTokens: 20, totalTokens: 100,
     cost: { attempts: 2, pricedAttempts: 2, simulated: true, estimatedNanodollars: 0 } };
@@ -67,14 +67,11 @@
   const providers = [
     { id: 'offline', revision: 'rev-1', name: 'OpenAI', endpoint: 'https://example.invalid/v1',
       source: 'static', models: [{ id: 'gpt-6.2-sol' }, { id: 'mini' }], unavailable: {}, rates: { mini: '$2 per million tokens' } },
-    { id: 'lab', revision: 'rev-2', name: 'Research Lab', endpoint: 'https://lab.example.invalid/v1',
-      source: 'static', models: [{ id: 'lab-classifier' }], unavailable: {}, rates: { 'lab-classifier': '$1 per million tokens' } },
     { id: 'home', revision: 'rev-3', name: 'Homelab', endpoint: 'https://home.example.invalid/v1',
       source: 'static', models: [{ id: 'local' }], unavailable: {}, noApiCharge: true },
   ];
-  const choice = { providerId: 'lab', providerRevision: 'rev-2', model: 'lab-classifier' };
-  let cwePreference, execution;
-  const preferences = [];
+  const endpoint = 'https://cwe.example.org/mcp';
+  let config = { endpoint, problem: null }, execution;
   const writes = [];
   const local = { editable: true, corrections: {} };
   const candidates = [
@@ -121,15 +118,9 @@
       return response(local.corrections['OBS-002'] = { action, revision: revision + 1,
         id, name: match?.name, version: match && version });
     }
-    if (url === '/v1/providers') return response({ editable: true, discoveryEnabled: false, providers, cwePreference,
+    if (url === '/v1/cwe/configuration') return response(config);
+    if (url === '/v1/providers') return response({ editable: true, discoveryEnabled: false, providers,
       reviewPreference: { revision: 'initial', choice: null } });
-    if (url === '/v1/providers/selections' && options.method === 'POST') {
-      const changes = JSON.parse(options.body);
-      preferences.push(changes);
-      if (changes.cwe.revision !== (cwePreference?.revision ?? 'initial')) return response({ detail: 'Reload models.' }, 412);
-      cwePreference = { revision: `pref-${preferences.length}`, choice: changes.cwe.choice, problem: null };
-      return response({ cwe: cwePreference });
-    }
     if (url === '/v1/projects/billing/runs' && options.method === 'POST') {
       writes.push(JSON.parse(options.body));
       return response({ detail: 'Offline fixture: no run started.' }, 412);
@@ -147,9 +138,9 @@
   if (view) {
     legacy = view === 'legacy';
     empty = view === 'empty';
-    if (view === 'cross' || view === 'stale') cwePreference = { revision: 'pref-1', choice,
-      problem: view === 'stale' ? 'The saved provider has changed.' : null };
-    await navigate(view === 'cwe' ? '/configuration/cwe' : ['preflight', 'cross', 'stale'].includes(view) ? '/projects/billing/runs/new' :
+    if (view === 'off') config = { endpoint: null, problem: null };
+    if (view === 'invalid') config = { endpoint: null, problem: 'Set a distinct CWE_MCP_BEARER_TOKEN on the worker.' };
+    await navigate(['cwe', 'off', 'invalid'].includes(view) ? '/configuration/cwe' : view === 'preflight' ? '/projects/billing/runs/new' :
       view === 'summary' ? root : view === 'detail' ? `${root}/observations/OBS-002` : `${root}/observations`);
   } else {
     check(cweLabel() === null && cweMapping() === null, 'legacy helpers omit absent mapping');
@@ -230,103 +221,43 @@
     await navigate('/projects/missing/runs');
     await navigate(`${root}/progress`);
     check(find('.cost-table tbody th').textContent.includes('previous · old-model'), 'frozen classifier cost attribution');
-    await navigate('/projects/billing/runs/new');
-    const disclosure = find('#run-cwe').textContent;
-    check(disclosure.includes(`CWE mapping (catalog ${version}) adds up to two calls per distinct observation`) &&
-      disclosure.includes('No data goes to MITRE.') && disclosure.includes('Use review model'), 'preflight disclosure');
-    check(!find('#queue-run').disabled, 'selected fixture model enables confirmation');
-    find('#queue-run').click();
-    await turn();
-    check(writes.length === 1 && writes[0].cweVersion === version && writes[0].model === 'gpt-6.2-sol', 'queue sends pinned CWE version consent');
-    check(writes[0].cweRevision === 'initial' && !('cweDestination' in writes[0]), 'inherit without preference');
-    find('#cancel-run').click();
-    await turn();
+    execution = { attempts: [], job: { plan: { cweMcpEndpoint: endpoint } } };
+    await navigate('/projects/missing/runs');
+    await navigate(`${root}/progress`);
+    check(find('.cost-table tbody th').textContent.includes('CWE MCP'), 'MCP is separate from review model usage');
+    await navigate('/configuration/cwe');
+    check(find('.settings-tabs [aria-current=page]').textContent === 'CWE MCP' &&
+      find('main').textContent.includes(endpoint) && !find('main input'), 'read-only worker endpoint');
     await navigate('/configuration/models');
-    check(find('.review-default select') && find('.classification input:checked') &&
-      !find('.provider, .classification select, .settings-heading button, .read-only'), 'inline classifier follows review by default');
+    check(find('.review-default select') && !find('.classification'), 'only the review model is editable');
     const change = (node, value) => {
       node.value = value;
       node.dispatchEvent(new Event('change'));
     };
-    find('.classifier-mode label:last-child input').click();
-    check(find('.model-actions .primary').disabled, 'incomplete dedicated choice cannot be saved');
-    change(find('.classification select'), 'lab');
-    change(find('.classification label:last-child select'), 'lab-classifier');
-    check(!find('.classification .model-warning').hidden, 'explain cross-provider approval before saving');
-    find('.model-actions .primary').click();
-    await turn();
-    check(!preferences[0].review && JSON.stringify(cwePreference.choice) === JSON.stringify(choice) &&
-      find('.classification').textContent.includes(providers[1].endpoint),
-      'save exact target and provider revision');
-    manual.threatModel = 'optional';
     await navigate('/projects/missing/runs');
     await navigate('/projects/billing/runs/new');
     const queue = find('#queue-run');
     const share = find('#run-cwe input');
     find('#run-threat input').click();
-    check(!share.checked && queue.disabled && share.parentNode.textContent.includes(providers[1].endpoint), 'independent consent required');
+    check(!share.checked && queue.disabled && share.parentNode.textContent.includes(endpoint), 'independent consent required');
     share.click();
     check(!queue.disabled, 'classifier consent enables submission');
-    change(find('#run-picker label:last-child select'), 'mini');
-    check(!share.checked && queue.disabled, 'review change clears consent');
+    change(find('#run-picker select'), 'home');
+    change(find('#run-picker label:last-child select'), 'local');
+    check(!share.checked && queue.disabled && find('#run-notice').textContent.includes('No API charge'), 'local review still needs consent');
     share.click();
     queue.click();
     await turn();
-    check(writes[1].cweRevision === 'pref-1' && writes[1].cweDestination === providers[1].endpoint && !writes[1].threatDestination &&
-      queue.hidden, 'cross-provider disclosure and stale confirmation');
+    check(writes[0].cweMcpEndpoint === endpoint && !writes[0].threatDestination && queue.hidden, 'approved destination and stale confirmation');
     find('#cancel-run').click();
     await turn();
-    cwePreference = { revision: 'same', choice: { providerId: 'offline', providerRevision: 'rev-1', model: 'mini' } };
-    await navigate('/projects/billing/runs/new');
-    check(!queue.disabled && !find('#run-cwe input') && find('#run-cwe').textContent.includes('$2') &&
-      find('#run-provider').textContent.includes('Price unknown'), 'same destination, independent rates');
-    change(find('#run-picker select'), 'home');
-    change(find('#run-picker label:last-child select'), 'local');
-    check(queue.disabled && !find('#run-cwe input').checked && find('#run-notice').textContent.includes('No API charge') &&
-      find('#run-cwe').textContent.includes('$2') && find('#run-cwe').textContent.includes('separate API charges'),
-      'a free review does not waive a paid classifier or second consent');
-    change(find('#run-picker select'), 'offline');
-    change(find('#run-picker label:last-child select'), 'gpt-6.2-sol');
-    queue.click();
-    await turn();
-    check(writes[2].cweRevision === 'same' && !('cweDestination' in writes[2]), 'same provider has no second consent');
-    find('#cancel-run').click();
-    await turn();
-    cwePreference.problem = 'Classifier unavailable';
-    await navigate('/projects/billing/runs/new');
-    check(queue.disabled && find('#run-cwe').textContent.includes('Classifier unavailable'), 'no silent fallback');
-    check(find('#run-cwe').textContent.includes('Global settings → Models'), 'point to the Models tab');
-    find('#cancel-run').click();
-    await turn();
-    await navigate('/configuration/cwe');
-    check(find('.settings-tabs [aria-current=page]').textContent === 'Models' &&
-      find('.classification .notice').textContent.includes('Classifier unavailable'), 'legacy link opens Models at stale classifier');
-    find('.classifier-mode input').click();
-    find('.model-actions .primary').click();
-    await turn();
-    check(cwePreference.choice === null && preferences[1].cwe.revision === 'same', 'reset against displayed revision');
-    change(find('.review-default label:last-child select'), 'mini');
-    find('.classifier-mode label:last-child input').click();
-    change(find('.classification select'), 'lab');
-    change(find('.classification label:last-child select'), 'lab-classifier');
-    cwePreference = { revision: 'changed', choice };
-    find('.model-actions .primary').click();
-    await turn();
-    check(preferences.length === 3 && preferences[2].review.choice.model === 'mini' && preferences[2].cwe.revision === 'pref-2' &&
-      find('.model-actions .error').textContent.includes('Reload models.') && find('.review-default label:last-child select').value === 'mini' &&
-      cwePreference.choice === choice, 'one save for both settings keeps draft on conflict');
-    find('.model-actions button').click();
-    await turn();
-    check(preferences.length === 3 && find('.review-default label:last-child select').value === 'gpt-6.2-sol' &&
-      find('.classification label:last-child select').value === choice.model, 'discard reloads current settings without writing');
-    delete manual.cweVersion;
-    // A project switch reloads manual metadata and the saved report.
+    config = { endpoint: null, problem: null };
     await navigate('/projects/missing/runs');
     await navigate('/projects/billing/runs/new');
-    check(find('#run-cwe').hidden, 'legacy preflight has no mapping disclosure');
+    check(find('#run-cwe').hidden, 'unconfigured preflight has no mapping disclosure');
     find('#queue-run').click();
     await turn();
-    check(writes.length === 4 && !Object.keys(writes[3]).some(key => key.startsWith('cwe')), 'legacy queue omits consent');
+    check(writes.length === 2 && !Object.keys(writes[1]).some(key => key.startsWith('cwe')), 'unconfigured queue omits consent');
     find('#cancel-run').click();
     await turn();
     legacy = true;
