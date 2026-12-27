@@ -222,7 +222,9 @@ When the service returns a match, the reader shows the primary CWE ID and offici
 
 The anonymous developer can correct mappings without an edit switch. **Anyone who can reach this development reader can change mappings.** Keep the reader on a trusted machine.
 
-Open an observation and choose **Change CWE**. Search the embedded catalog by ID or keyword, select a result to preview its definition, then choose **Save CWE**. **Clear CWE** removes the current mapping without changing the agent’s assessment. **Restore original** returns to that assessment. Both actions save immediately. If another tab changed the mapping, reload before editing again.
+Open an observation and choose **Change CWE**. With [CWE MCP configured](#configure-cwe-mcp), search by ID or keyword and select a result to preview its definition. Search sends only the query or ID to the service. **Save CWE** checks eligibility again and records the current name and catalog version.
+
+**Clear CWE** removes the current mapping without changing the original assessment. **Restore original** returns to that assessment. Both actions save immediately, even without a worker or CWE MCP. If another tab changed the mapping, reload before editing again.
 
 The reader marks manual changes in the summary, list and detail. It keeps the original assessment below the change. Corrections apply only to that run. They never start a scan or call a model. **Export JSON** always downloads the original report. Reports that predate CWE mapping have no mapping to correct.
 

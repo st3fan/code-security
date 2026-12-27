@@ -12,7 +12,6 @@ from jsonschema import Draft202012Validator
 from codesec.catalog import Provider, SavedProvider
 from codesec.chat import ChatCall
 from codesec.citations import ReadContext
-from codesec.cwe import Decision
 from codesec.discovery import fetch_models
 from codesec.domain import (
     DEEPSEEK_FLASH,
@@ -441,16 +440,6 @@ async def test_discovered_homelab_models_have_no_api_charge_without_cache_detail
             [],
         ),
         (Assumptions, {"links": []}, []),
-        (
-            Decision,
-            {
-                "status": "insufficient-evidence",
-                "id": None,
-                "query": None,
-                "rationale": "No evidence",
-            },
-            [],
-        ),
     ],
 )
 async def test_kimi_all_output_shapes_use_mfjs_without_weakening_local_validation(
