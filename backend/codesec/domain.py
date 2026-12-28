@@ -137,6 +137,9 @@ class Scan(ScanValue):
     requested_at: AwareDatetime
     started_at: AwareDatetime | None = None
     finished_at: AwareDatetime | None = None
+    cancel_requested_at: AwareDatetime | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     documents: tuple[DocumentRef, ...] = ()
 
     @model_validator(mode="after")
@@ -159,6 +162,12 @@ class Scan(ScanValue):
 
         if self.state in ("complete", "partial") and not self.documents:
             raise ValueError("A complete or partial scan must link to its output")
+        if self.cancel_requested_at and self.state not in (
+            "running",
+            "failed",
+            "skipped",
+        ):
+            raise ValueError("A cancelled scan cannot be queued or published")
         return self
 
     @model_validator(mode="after")
@@ -190,6 +199,7 @@ def transition(scan: Scan, state: Literal["running"] | Outcome, at: datetime) ->
         requested_at=scan.requested_at,
         started_at=at if state == "running" else scan.started_at,
         finished_at=None if state == "running" else at,
+        cancel_requested_at=scan.cancel_requested_at,
         documents=scan.documents,
     )
 
@@ -209,6 +219,8 @@ def link_document(scan: Scan, document: DocumentRef) -> Scan:
         return scan
     if scan.state != "running":
         raise ValueError("Only a running scan can link new documents")
+    if scan.cancel_requested_at:
+        raise ValueError("Cannot add documents after cancellation")
     return Scan(
         run_id=scan.run_id,
         request=scan.request,

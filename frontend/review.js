@@ -1,14 +1,16 @@
-import { coverageGaps, cweLabel, cweMapping, el, evidenceList, evidenceReferences, inline, prose, repositoryProblems, scanStatus } from './content.js';
+import { coverageGaps, cweLabel, cweMapping, el, engineName, evidenceList, evidenceReferences, inline, prose, repositoryProblems, scanStatus, scanTime } from './content.js';
 import { renderHome } from './home.js';
 import { classifier, modelPicker, renderCatalog } from './models.js';
 import { editableMapping, effectiveCwe } from './cwe.js';
 import { renderProjects, repositoryList } from './projects.js';
+import { renderQueue } from './queue.js';
 import { historyPath, parsePath, projectPath, runPath } from './routes.js';
 
 const main = document.querySelector('main');
 const nav = document.querySelector('nav');
 const menu = document.querySelector('#menu');
 const settings = document.querySelector('#settings');
+const queueLink = document.querySelector('#queue');
 const projects = document.querySelector('#projects');
 const fixture = document.querySelector('#fixture');
 const debugMode = document.querySelector('#debug-mode');
@@ -41,6 +43,7 @@ const paths = {
   down: 'm7 10 5 5 5-5',
   flask: 'M9 3h6M10 3v7L4 20q0 1 1 1h14q1 0 1-1l-6-10V3M8 14h8',
   history: 'M3 5v5h5M3 10a9 9 0 1 1 1 7M12 7v5l3 2',
+  queue: 'M3 5h18M3 12h8M3 19h6M22 16a5 5 0 1 1-10 0 5 5 0 1 1 10 0M17 13v3l2 1',
   models: 'm12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10',
   plus: 'M12 5v14M5 12h14',
   summary: 'M4 3h6v7H4zM14 3h6v4h-6zM4 14h6v7H4zM14 11h6v10h-6z',
@@ -83,6 +86,7 @@ activeRun.prepend(icon('progress'));
 fixture.prepend(icon('flask'));
 debugMode.prepend(icon('debug'));
 menu.append(icon('menu'));
+queueLink.prepend(icon('queue'));
 settings.append(icon('settings'));
 
 function toggleMenu(open) {
@@ -185,18 +189,7 @@ function fields(values) {
   return list;
 }
 
-function engineName(id) {
-  if (id === 'fixed-v4') return 'Fixed V4';
-  if (id === 'conversation-v4') return 'Conversational V1';
-  if (id === 'conversation-v4-v2') return 'Conversational V2';
-  if (id === 'conversation-v4-v3') return 'Conversational V3';
-  return id;
-}
-
 function metadata(scan, engine, projectScope) {
-  const date = new Date(scan.requestedAt).toLocaleString('en-US', {
-    dateStyle: 'medium', timeStyle: 'short',
-  });
   const { repository, config, version, project, projectRevision } = scan.request;
   let revision;
   let scope = `${label(config.scope)} scan`;
@@ -212,7 +205,8 @@ function metadata(scan, engine, projectScope) {
     commit.title = repository.commit;
     revision = el('span', '', icon('commit'), commit);
   }
-  return el('div', 'meta', el('span', '', icon('clock'), date),
+  return el('div', 'meta', el('span', '', icon('clock'), scanTime(scan.requestedAt)),
+    scan.cancelRequestedAt && scan.finishedAt ? el('span', '', 'Finished ', scanTime(scan.finishedAt)) : null,
     revision, el('span', '', icon('scope'), scope),
     engine ? el('span', '', icon('engine'), engineName(engine)) : null,
     el('span', '', icon('models'), `${config.provider} · ${config.model}`));
@@ -260,7 +254,7 @@ function costCard(scan, usage, execution) {
   const heading = el('div', 'row spread', title('Cost'), el('span', 'cost-note',
     cwe ? `Review: ${review} / CWE: ${mapping}` : review));
   if (!cost?.attempts) return card(heading, text(status === 'Simulated' ? 'Simulated scan.' :
-    active(scan) ? 'Waiting for the first model request.' : 'No model usage recorded.'));
+    active(scan) && !scan.cancelRequestedAt ? 'Waiting for the first model request.' : 'No model usage recorded.'));
 
   const { attempts, pricedAttempts, simulated } = cost;
   const { reportedAttempts, cachedTokens, cacheWriteTokens, reasoningTokens } = totals;
@@ -856,6 +850,11 @@ function readingRejections(execution) {
 }
 
 function progressMessage(scan, execution, status) {
+  if (status === 'cancelling') return [title('Waiting for the scan to stop'),
+    text('Cancellation requested. You can start another scan for this project once the worker confirms it has stopped.')];
+  if (status === 'cancelled-before-start') return [title('Cancelled before start'), text('The worker did not start this scan.')];
+  if (status === 'cancelled') return [title('Scan cancelled'),
+    text('No report was published. Saved work and any recorded usage are shown below.')];
   if (execution?.problem === 'Reading attempt has no checkpoint') {
     const last = execution.attempts.at(-1);
     if (last?.stage === 'read' && last.rejection && last.usage && !last.readingIssue) {
@@ -947,8 +946,8 @@ function renderReview(review) {
   }
 }
 
-async function get(path) {
-  const response = await fetch(`/v1/${path}`);
+async function get(path, options) {
+  const response = await fetch(`/v1/${path}`, options);
   development = response.headers.get('X-Codesec-Development') === '1';
   debugMode.hidden = !development;
   if (!response.ok) {
@@ -963,6 +962,7 @@ let polling = false;
 let retry = 5000;
 let current;
 let selected;
+let queue;
 let generation = 0;
 
 async function load() {
@@ -970,6 +970,8 @@ async function load() {
   clearTimeout(timer);
   main.classList.toggle('home', !!page.home);
   document.querySelector('.project').hidden = !page.slug;
+  if (page.queue) queueLink.setAttribute('aria-current', 'page');
+  else queueLink.removeAttribute('aria-current');
   if (page.configuration) settings.setAttribute('aria-current', 'true');
   else settings.removeAttribute('aria-current');
   try {
@@ -981,6 +983,16 @@ async function load() {
       runControls();
       nav.replaceChildren();
       projects.replaceChildren();
+      if (page.queue) {
+        polling = true;
+        queue ??= renderQueue(main, icon, load);
+        const scans = await get('queue', { signal: AbortSignal.timeout(15000) });
+        if (request !== generation) return;
+        queue.update(scans);
+        retry = 5000;
+        return;
+      }
+      queue = null;
       if (page.configuration) {
         renderSettings();
         return;
@@ -1059,6 +1071,7 @@ async function load() {
   } catch (error) {
     if (request !== generation) return;
     retry = Math.min(60000, retry * 2);
+    if (queue) return queue.failed();
     nav.replaceChildren();
     historyNav();
     const retryLink = link(location.href, 'Retry');
@@ -1099,7 +1112,7 @@ document.addEventListener('click', event => {
   if (event.defaultPrevented || event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
   const a = event.target.closest('a[href]');
   if (!a || a.target || a.hasAttribute('download') || a.origin !== location.origin) return;
-  if (a.pathname !== '/' && !a.pathname.startsWith('/projects/') && !a.pathname.startsWith('/configuration/')) return;
+  if (!['/', '/queue'].includes(a.pathname) && !a.pathname.startsWith('/projects/') && !a.pathname.startsWith('/configuration/')) return;
   event.preventDefault();
   navigate(a.pathname + a.search);
 });
