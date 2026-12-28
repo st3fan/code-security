@@ -8,6 +8,8 @@ All 16 design questions are settled. G3 excludes external scan results from v1. 
 
 **Manual reviews ([#232](https://github.com/st3fan/code-security/issues/232)).** Default to Conversational V3 and [trust the configured review and CWE providers](09-web-interface-and-api.md#use-configured-providers) without per-run confirmation. Verify that a local review can use a configured hosted classifier, stale selections block submission and private threat sharing stays off by default.
 
+**Local scan queue ([#221](https://github.com/st3fan/code-security/issues/221)).** The [development reader](09-web-interface-and-api.md#local-scan-queue) can cancel one or more manual scans by exact ID. Verify that cancellation survives worker downtime, prevents publication if it commits first and never targets a replacement run.
+
 ### P0 / Prove the work survives a failure
 
 | ID and boundary | Decision for v1 | Acceptance check |

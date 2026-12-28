@@ -60,6 +60,8 @@ Apply strict first-in, first-out (FIFO) order to scans and reassessments within 
 
 If a Workflow closed without recording a terminal outcome, inspect its status and the committed units. Record cancellation or exhaustion once. Recover other interrupted work only within its remaining budget, under a new generation and explicit recovery ID. Do not restart a healthy workflow because an Activity is slow. A terminal MongoDB run rejects new work even after Temporal history expires.
 
+The [local scan queue](09-web-interface-and-api.md#local-scan-queue) records a cancellation request and revokes the matching manual slot in one transaction. A queued scan closes immediately. For a running scan the worker requests cancellation of the matching Temporal execution and checks again after a restart or lost reply. Keep the project occupied until cleanup or confirmed workflow closure. Check for cancellation before every model dispatch, including HTTP retries, and in the transaction that publishes the report.
+
 ## Retry policy and observable outcomes
 
 Keep orchestration deterministic. Use [durable agent execution](06-agent-led-security-review.md#durable-agent-execution) for model and tool calls. Activities perform I/O. Temporal replays recorded results, but an Activity that did work before losing its acknowledgment may execute again.

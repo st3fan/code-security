@@ -40,7 +40,7 @@ from codesec.file_rules import FileRules
 from codesec.hosted import HostedSteps
 from codesec.hosted_workflow import HostedActivities, HostedScan, MapCwe
 from codesec.inference import provider_for
-from codesec.manual import ManualEngine, approved, enqueue, permission
+from codesec.manual import ManualEngine, approved, cancel_run, enqueue, permission
 from codesec.project_plan import ProjectChanged, load_inventory, load_plan, prepare
 from codesec.project_review import read_project
 from codesec.projects import (
@@ -2540,6 +2540,84 @@ async def test_combined_project_report(
             f"example/{name}".encode() in request.content
             for name in ("web", "api", "docs")
         )
+
+
+async def test_cancel_dispatched_scan_before_worker_claim(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ref, job = await queued_project(db, monkeypatch, "fixed-v4")
+    client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
+    await dispatch(client, db, db.name)
+    assert await cancel_run(db, job.project, ref) == "cancelled"
+    slot = await db.manual_queue.find_one({"runId": ref.run_id})
+    assert slot
+    replacement = await enqueue(
+        db,
+        job.project,
+        uuid4(),
+        "fixed-v4",
+        str(slot["providerId"]),
+        str(slot["revision"]),
+        OPENAI_SOL.model,
+        1,
+        confirmed_scope=str(slot["confirmedScope"]),
+    )
+    assert replacement != ref
+    assert await cancel_run(db, job.project, ref) == "cancelled"
+    async with (
+        asyncio.timeout(30),
+        worker(client, project_steps(db, provider), db.name),
+    ):
+        with pytest.raises(WorkflowFailureError):
+            await client.get_workflow_handle(f"review:{ref.run_id}").result()
+    assert not provider.requests
+    assert (await load_scan(db, ref)).state == "skipped"
+    assert await approved(
+        db, replacement, (await load_plan(db, replacement)).combined_job()
+    )
+
+
+async def test_cancel_running_scan_through_manual_dispatch(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ref, job = await queued_project(db, monkeypatch, "fixed-v4")
+    client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
+    provider.failure = "block"
+    async with (
+        asyncio.timeout(30),
+        worker(client, project_steps(db, provider), db.name),
+    ):
+        await dispatch(client, db, db.name)
+        await provider.blocked.wait()
+        assert await cancel_run(db, job.project, ref) == "cancelling"
+        pending = await load_scan(db, ref)
+        assert pending.cancel_requested_at and not pending.finished_at
+        await dispatch(client, db, db.name)
+        with pytest.raises(WorkflowFailureError):
+            await client.get_workflow_handle(f"review:{ref.run_id}").result()
+    stopped = await load_scan(db, ref)
+    assert (
+        stopped.state == "failed"
+        and stopped.cancel_requested_at == pending.cancel_requested_at
+    )
+    assert await cancel_run(db, job.project, ref) == "cancelled"
+    assert len(provider.requests) == 1 and not await db.project_reviews.find_one({})
+
+
+async def test_cancel_during_provider_backoff_blocks_retry(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ref, job = await queued_project(db, monkeypatch, "fixed-v4")
+    provider.failure = "http"
+
+    async def stop(delay: float) -> None:
+        assert await cancel_run(db, job.project, ref) == "cancelling"
+
+    monkeypatch.setattr(provider_http, "sleep", stop)
+    with pytest.raises(ProviderFailure):
+        await project_steps(db, provider).run(ref, job)
+    assert len(provider.requests) == 1
+    assert await cancel_run(db, job.project, ref) == "cancelled"
 
 
 async def test_project_receipt_changed_between_dispatch_and_first_activity(

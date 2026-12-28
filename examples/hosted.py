@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import logging
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -24,7 +25,7 @@ from codesec.hosted import HostedSteps
 from codesec.hosted_workflow import HostedActivities, HostedScan, MapCwe
 from codesec.manual import approved
 from codesec.projects import HOSTED, Job, ProjectJob, development_model
-from codesec.storage import MONGO_URI, Database, Record, load_scan
+from codesec.storage import MONGO_URI, Database, Record, interrupt_scan, load_scan
 
 
 def hosted_queue() -> str:
@@ -71,6 +72,30 @@ _JOB = TypeAdapter(Job | ProjectJob)
 
 
 async def dispatch(client: Client, db: Database, queue: str) -> None:
+    # Revisit pending stops even after a lost RPC reply or worker restart. An
+    # accepted cancel is not a stopped workflow: normally its cleanup closes the scan.
+    pending = {"state": "running", "cancelRequestedAt": {"$exists": True}}
+    async for row in db.runs.find(pending, {"_id": 1}):
+        ref = ScanRef.model_validate({"runId": row["_id"]})
+        workflow_id = f"review:{ref.run_id}"
+        try:
+            async with asyncio.timeout(10):
+                info = await client.get_workflow_handle(workflow_id).describe()
+                if info.task_queue != queue or info.workflow_type != "HostedScan":
+                    continue
+                if info.close_time:
+                    # The workflow closed but its final MongoDB write did not commit.
+                    scan = await load_scan(db, ref)
+                    await interrupt_scan(db, ref, scan.request, datetime.now(UTC))
+                else:
+                    await client.get_workflow_handle(
+                        workflow_id, run_id=info.run_id
+                    ).cancel(reason="Cancelled from Scan queue")
+        except RPCError, TimeoutError:
+            logging.getLogger(__name__).warning(
+                "Could not confirm scan stop. Retrying."
+            )
+
     async for item in db.manual_queue.find({"dispatched": False}):
         job = _JOB.validate_python(item["job"])
         ref = ScanRef.model_validate({"runId": item["runId"]})
