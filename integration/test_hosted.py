@@ -3194,11 +3194,14 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
         before = lookups
         assert (await start(str(uuid4()))).json()["runId"] == scan.run_id
         for key in (first, str(uuid4())):
-            implicit = await start(key, None)
-            if engine == assessment_v2.ENGINE:
-                assert implicit.json()["runId"] == scan.run_id
-            else:
-                assert implicit.status_code == 409
+            assert (await start(key, None)).status_code == 409
+        if engine == assessment_v2.ENGINE:
+            # A retry of a request accepted when V2 was the default still matches.
+            await db.manual_requests.update_many(
+                {}, {"$set": {"defaultEngine": "conversation-v4-v2"}}
+            )
+            assert (await start(first, None)).json()["runId"] == scan.run_id
+            assert (await start(str(uuid4()), None)).status_code == 409
         for other in (FIXED_ENGINE, AGENT_ENGINE, assessment_v2.ENGINE):
             if other != engine:
                 assert (await start(str(uuid4()), other)).status_code == 409
@@ -3300,7 +3303,7 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
             f"{__name__}.PIN", PIN.model_copy(update={"repository": new_repo})
         )
         next_scan = Scan.model_validate_json(
-            (await start(str(uuid4()), None, revision=2)).content
+            (await start(str(uuid4()), assessment_v2.ENGINE, revision=2)).content
         )
         assert (await load_plan(db, next_scan.ref)).project_revision == 2
         assert isinstance(next_scan.request, ScanRequest)

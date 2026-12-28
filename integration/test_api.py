@@ -35,7 +35,7 @@ from codesec.projects import (
     JUICE_SHOP,
     SOLOID,
     WEBGOAT,
-    Job,
+    ProjectJob,
 )
 from codesec.publication import load_report, publish_review, run_direct, save_assessment
 from codesec.report import Progress
@@ -669,11 +669,10 @@ async def test_cwe_confirmation_and_frozen_consent(
     plan = await project_plan.load_plan(db, ref)
     row = await db.manual_queue.find_one({"runId": ref.run_id})
     assert row
-    job = Job.model_validate(row["job"])
-    assert (
-        plan.cwe_model
-        and plan.cwe_model == job.plan.cwe_model == plan.combined_job().plan.cwe_model
-    )
+    job = ProjectJob.model_validate(row["job"])
+    assert plan.engine.pin.id == "conversation-v4-v3"
+    assert job == plan.combined_job()
+    assert plan.cwe_model
     assert (
         plan.cwe_model.selection.model == choice["model"]
         and plan.selection.model == body["model"]

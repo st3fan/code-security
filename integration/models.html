@@ -191,20 +191,21 @@
     !find('main button, main details, .provider') && !writes.length, 'read-only classifier without discovery or provider actions');
   find('.settings-tabs a[href="/configuration/providers"]').click();
   await turn();
-  check(path === '/configuration/providers' && find('.provider') && !find('main button, .model-settings, details') &&
+  check(path === '/configuration/providers' && find('.provider') && !find('main button, .model-settings, main details') &&
     !writes.length, 'read-only providers without discovery or model preferences');
   discoveryEnabled = true;
   await navigate('/projects/p/runs');
   await navigate('/configuration/providers');
-  check(document.querySelectorAll('details').length === 1 && !writes.length, 'only supported providers allow discovery');
-  const opened = new Promise(resolve => find('details').addEventListener('toggle', resolve, { once: true }));
-  find('details').open = true;
+  const discovery = document.querySelectorAll('.provider details');
+  check(discovery.length === 1 && !writes.length, 'only supported providers allow discovery');
+  const opened = new Promise(resolve => discovery[0].addEventListener('toggle', resolve, { once: true }));
+  discovery[0].open = true;
   await opened;
   check(writes[0].body === '{}' && writes[0].headers['If-Match'] === '"rev-A"', 'discovery request');
   discover(response({ detail: 'Missing credential' }, 503));
   await turn();
-  check(find('details').textContent.includes('Missing credential'), 'discovery error');
-  find('details button').click();
+  check(discovery[0].textContent.includes('Missing credential'), 'discovery error');
+  discovery[0].querySelector('button').click();
   discover(response({ models: [{ id: '<img>' }], unavailable: { '<img>': 'Special access' } }));
   await turn();
   check(!find('details img, details li button') && find('details code').textContent === '<img>', 'literal, read-only ID');
@@ -219,11 +220,13 @@
   const [provider, model] = document.querySelectorAll('#run-picker select');
   const queue = find('#queue-run');
   check(provider.value === openai.id && model.value === 'gpt-6.2-sol' && !queue.disabled, 'preferred pair');
-  check(find('#run-engine :checked').value === 'conversation-v4-v2' && find('#run-provider').textContent.includes('does not cap API spending'),
-    'Conversational V2 by default and unknown pricing is not free');
-  const v2 = find('[value="conversation-v4-v2"] + span small').textContent;
-  check(['every line', 'nonblank primary text', 'in batches', 'Context is optional', 'doesn’t cap model calls',
-    'take longer and cost more'].every(part => v2.includes(part)), 'V2 discloses primary delivery and paid call risk');
+  const advanced = find('#run-advanced');
+  const summary = advanced.querySelector('summary');
+  check(!advanced.open && !model.checkVisibility() && summary.textContent.includes(model.value), 'model controls start collapsed');
+  check(!find('#confirm-run [name="engine"]') && find('#confirm-run').innerText.includes('Conversational V3'),
+    'V3 is visible without an engine picker');
+  summary.click();
+  check(provider.checkVisibility() && model.checkVisibility(), 'Advanced reveals both controls');
   check(model.options[1].text !== model.options[2].text && provider.options[4].disabled, 'collisions and unsupported providers');
   const consent = find('#run-threat input');
   check(!consent.checked && find('#run-threat').textContent.includes(openai.endpoint), 'explicit disclosure, off by default');
@@ -248,10 +251,10 @@
   await turn();
   check(!model.value && queue.disabled && !model.textContent.includes('old') && model.options[2].disabled, 'refresh replaces stale choices');
   change(model, exact);
-  const disclosure = find('#run-notice').textContent;
-  check(disclosure.includes(exact) && disclosure.includes(dynamic.endpoint) && disclosure.includes('No API charge') && !disclosure.includes('spending'),
-    'free discovery still discloses the source destination');
-  find('[value="conversation-v4"]').click();
+  check(find('#run-threat').innerText.includes(exact) && find('#run-threat').innerText.includes(dynamic.endpoint),
+    'private sharing identifies the exact destination');
+  summary.click();
+  check(!advanced.open && summary.textContent.includes(exact) && consent.checkVisibility(), 'collapsed override keeps consent visible');
   consent.click();
   queue.click();
   await turn();
@@ -260,7 +263,7 @@
   check(payload.threatDestination === dynamic.endpoint && consent.disabled, 'bind consent to the selected destination');
   check(payload.projectRevision === 3 && payload.confirmedScope === 'p@approved', 'confirmation uses the project scope shown');
   check(run.headers['If-Match'] === '"rev-A"' && run.headers['Idempotency-Key'] && payload.model === exact &&
-    payload.providerId === dynamic.id && payload.engine === 'conversation-v4' && queue.hidden, 'pinned request and stale response');
+    payload.providerId === dynamic.id && payload.engine === 'conversation-v4-v3' && queue.hidden, 'pinned request and stale response');
   find('#cancel-run').click();
   await turn();
 
@@ -268,14 +271,16 @@
   find('#new-run').click();
   await turn();
   const [other, otherModel] = document.querySelectorAll('#run-picker select');
-  check(!other.value && !otherModel.value && queue.disabled, 'never substitute a missing default');
+  check(!other.value && !otherModel.value && queue.disabled && !advanced.open && summary.textContent.includes('unavailable'),
+    'explain a missing default without substituting a model');
+  summary.click();
   change(other, restricted.id);
   change(otherModel, 'constructor');
   queue.click();
   await turn();
   const defaultRun = writes.at(-1);
   check(!('threatDestination' in JSON.parse(defaultRun.body)), 'never carry consent into another run');
-  check(JSON.parse(defaultRun.body).engine === 'conversation-v4-v2', 'a new run resets the V1 override to V2');
+  check(JSON.parse(defaultRun.body).engine === 'conversation-v4-v3', 'a replacement model still uses V3');
   find('#cancel-run').click();
 
   editable = true;
@@ -354,13 +359,22 @@
   find('.project-row a[href$="/new"]').click();
   await turn();
   const [autoProvider, autoModel] = document.querySelectorAll('#run-picker select');
-  check(autoProvider.value === dynamic.id && !autoModel.value && queue.disabled, 'project row waits for discovery');
+  check(!advanced.open && summary.textContent.includes('Loading') && autoProvider.value === dynamic.id && !autoModel.value && queue.disabled,
+    'project row shows pending discovery with Advanced collapsed');
   discover(response({ models: available }));
   await turn();
-  check(autoModel.value === exact && !queue.disabled, 'preselect only the exact discovered ID');
+  check(autoModel.value === exact && !queue.disabled && !advanced.open, 'preselect the exact discovered ID without expanding');
+  summary.click();
   find('#run-threat input').click();
   find('#run-picker .discovery button').click();
   check(queue.disabled && !autoModel.value, 'do not queue during refresh');
+  summary.click();
+  discover(response({ detail: 'Missing credential' }, 503));
+  await turn();
+  check(queue.disabled && summary.textContent.includes('Retry') && find('#run-threat').hidden,
+    'discovery failure replaces the collapsed selection and hides the stale destination');
+  summary.click();
+  find('#run-picker .discovery button').click();
   discover(response({ models: available }));
   await turn();
   check(autoModel.value === exact && !queue.disabled && !find('#run-threat input').checked, 'refresh restores the model without restoring consent');
@@ -379,8 +393,8 @@
   find('#new-run').click();
   await turn();
   const [overrideProvider, overrideModel] = document.querySelectorAll('#run-picker select');
-  check(overrideProvider.value === dynamic.id, 'history reopens the saved default');
-  find('[value="fixed-v4"]').click();
+  check(!advanced.open && overrideProvider.value === dynamic.id, 'history reopens collapsed with the saved default');
+  summary.click();
   change(overrideProvider, openai.id);
   change(overrideModel, 'gpt_6.2_sol');
   discover(response({ models: [{ id: exact }] }));
@@ -388,8 +402,8 @@
   queue.click();
   await turn();
   const override = JSON.parse(writes.at(-1).body);
-  check(override.engine === 'fixed-v4' && override.model === 'gpt_6.2_sol' && reviewPreference.choice.model === exact,
-    'model changes and late discovery preserve the chosen engine and the model default');
+  check(override.engine === 'conversation-v4-v3' && override.model === 'gpt_6.2_sol' && reviewPreference.choice.model === exact,
+    'model changes and late discovery preserve V3 and the model default');
   find('#cancel-run').click();
   await turn();
   providers = [openai, { ...dynamic, revision: 'changed' }];

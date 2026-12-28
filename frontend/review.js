@@ -1,6 +1,6 @@
 import { coverageGaps, cweLabel, cweMapping, el, evidenceList, evidenceReferences, inline, prose, repositoryProblems, scanStatus } from './content.js';
 import { renderHome } from './home.js';
-import { classifier, modelLabel, modelPicker, rate, renderCatalog } from './models.js';
+import { classifier, modelPicker, renderCatalog } from './models.js';
 import { editableMapping, effectiveCwe } from './cwe.js';
 import { renderProjects, repositoryList } from './projects.js';
 import { historyPath, parsePath, projectPath, runPath } from './routes.js';
@@ -16,8 +16,8 @@ const newRun = document.querySelector('#new-run');
 const activeRun = document.querySelector('#active-run');
 const dialog = document.querySelector('#confirm-run');
 const picker = document.querySelector('#run-picker');
-const engines = document.querySelector('#run-engine');
-const runNotice = document.querySelector('#run-notice');
+const advanced = document.querySelector('#run-advanced');
+const engine = 'conversation-v4-v3';
 const cancelRun = document.querySelector('#cancel-run');
 const queueRun = document.querySelector('#queue-run');
 const runStatus = document.querySelector('#run-status');
@@ -77,7 +77,8 @@ document.querySelector('.project').prepend(icon('repo'));
 document.querySelector('.project').append(icon('down'));
 historyLink.prepend(icon('history'));
 newRun.prepend(icon('plus'));
-runNotice.prepend(icon('gap'));
+advanced.querySelector('summary').prepend(icon('down'));
+document.querySelector('#run-engine').append(icon('engine'), engineName(engine));
 activeRun.prepend(icon('progress'));
 fixture.prepend(icon('flask'));
 debugMode.prepend(icon('debug'));
@@ -606,25 +607,26 @@ function confirmRun() {
   const slug = confirmation.slug;
   const { projectRevision, repositories, confirmedScope, threatModel, cweVersion } = manual;
   const threat = document.querySelector('#run-threat');
-  const mapping = document.querySelector('#run-cwe');
-  mapping.hidden = threat.hidden = true;
+  threat.hidden = true;
   const consent = el('input', '');
   consent.type = 'checkbox';
   consent.autocomplete = 'off';
-  const share = consent.cloneNode();
   const enabled = manual.enabled && !!repositories?.length;
-  const name = projects.selectedOptions[0].text;
-  document.querySelector('#run-title').textContent = enabled ? 'Start a full review?' : 'Manual runs unavailable';
+  document.querySelector('#run-title').textContent = enabled ? 'New run' : 'Manual runs unavailable';
   const details = document.querySelector('#run-details');
-  engines.hidden = picker.hidden = !enabled;
-  runNotice.hidden = true;
+  document.querySelector('#run-engine').hidden = advanced.hidden = !enabled;
+  advanced.open = false;
   if (enabled) {
-    engines.disabled = picker.disabled = false;
-    engines.querySelector('[checked]').checked = true;
-    details.replaceChildren(el('div', 'spread', el('strong', '', name), el('span', 'model-status', `Revision ${projectRevision}`)),
-      repositoryList(repositories), el('p', 'model-status', 'Use the latest commit on each branch. Context provides background only.'));
+    picker.disabled = false;
+    const [repo] = repositories;
+    if (repositories.length === 1 && !repo.include.length && !repo.exclude.length) {
+      details.replaceChildren(el('div', 'run-repo', icon('repo'), el('div', '', el('strong', '', repo.repository),
+        el('p', 'model-status', `Latest commit on ${repo.branch || 'the default branch'}`))));
+    } else {
+      details.replaceChildren(el('strong', '', projects.selectedOptions[0].text), repositoryList(repositories));
+    }
   } else {
-    details.replaceChildren(text(manual.enabled ? 'Restart the API and worker with the project update before confirming this run.' :
+    details.replaceChildren(text(manual.enabled ? 'Restart the API and worker with the project update before starting this run.' :
       manual.problem ?? `This project is unavailable. Reload and check its current settings before starting a review.`));
   }
   cancelRun.textContent = enabled ? 'Cancel' : 'Close';
@@ -637,63 +639,34 @@ function confirmRun() {
   dialog.scrollTop = 0;
   if (!enabled) return;
   let selection;
-  modelPicker(picker, (provider, model, catalog) => {
-    share.checked = consent.checked = false;
-    mapping.hidden = !cweVersion || !model;
-    mapping.replaceChildren();
-    threat.hidden = !model;
-    queueRun.disabled = runNotice.hidden = !model;
+  modelPicker(picker, advanced.querySelector('summary span'), (provider, model, catalog) => {
+    consent.checked = false;
+    threat.hidden = !model || threatModel !== 'optional';
+    runStatus.hidden = true;
+    queueRun.disabled = !model;
     if (!model) return;
     selection = { providerId: provider.id, revision: provider.revision, model, endpoint: provider.endpoint };
     if (threatModel === 'optional') {
       threat.replaceChildren(el('label', '', consent, el('span', '', 'Share the private threat model for this run',
         el('small', '', `Send the full text from project revision ${projectRevision} to ${provider.name} (${provider.endpoint}) using `,
           el('code', '', model), '. Adds one request if there are observations to assess.'))));
-    } else {
-      threat.replaceChildren(el('p', 'model-status', threatModel === 'absent' ? 'No threat model configured.' : 'The threat model stays local.'));
     }
-    const disclosure = document.querySelector('#run-provider');
-    disclosure.replaceChildren(el('strong', '', provider.name),
-      ` (${provider.endpoint}) using ${modelLabel(model)} (`, el('code', '', model), `). ${rate(provider, model)}.`);
-    if (!provider.noApiCharge) disclosure.append(' Conversational reviews add model calls. ',
-      el('strong', '', 'This app does not cap API spending.'));
     if (!cweVersion) return;
     const cwe = classifier(catalog);
-    mapping.append(el('h3', '', 'CWE classification'));
     if (cwe.problem) {
       queueRun.disabled = true;
-      mapping.append(el('p', 'notice', `${cwe.problem} Update or reset the CWE classification model in Global settings → Models.`));
+      runStatus.hidden = false;
+      runStatus.textContent = `${cwe.problem} Update or reset the CWE classification model in Global settings → Models.`;
       return;
     }
     selection.cweRevision = cwe.revision;
-    const target = cwe.provider ?? provider;
-    const id = cwe.choice?.model ?? model;
-    const destination = `${target.name} (${target.endpoint})`;
-    const separate = target.id !== provider.id;
-    mapping.append(el('p', '', cwe.choice ? 'Dedicated model' : 'Use review model', ' · ',
-      el('code', '', id), ` · ${rate(target, id)}`),
-    el('p', 'model-status', `CWE mapping (catalog ${cweVersion}) adds up to two calls per distinct observation. `,
-      'The classifier receives the observation, cited excerpts, source locations, local candidate definitions and any refinement query. ',
-      'Observations may reveal project context. The review conversation and private threat model stay out of these calls. No data goes to MITRE.'));
-    if (separate) {
-      selection.cweDestination = target.endpoint;
-      queueRun.disabled = true;
-      share.onchange = () => { queueRun.disabled = !share.checked; };
-      mapping.append(el('label', '', share, el('span', '',
-        `Send each observation and its cited evidence to ${destination} for CWE classification using `, el('code', '', id),
-        target.noApiCharge ? null : el('small', '', 'CWE calls may incur separate API charges. This app does not cap spending.'),
-        el('small', '', 'Required for this run. To keep both stages together, choose Use review model in Models.'))));
-    } else {
-      mapping.append(el('p', 'model-status', `Same destination as the review: ${destination}.`));
-    }
+    if (cwe.provider && cwe.provider.id !== provider.id) selection.cweDestination = cwe.provider.endpoint;
   });
   const key = crypto.randomUUID();
   queueRun.onclick = async () => {
     const { providerId, revision, model, endpoint, cweRevision, cweDestination } = selection;
-    if (cweDestination && !share.checked) return;
-    share.disabled = consent.disabled = engines.disabled = picker.disabled = cancelRun.disabled = queueRun.disabled = true;
+    consent.disabled = picker.disabled = cancelRun.disabled = queueRun.disabled = true;
     const threatDestination = threatModel === 'optional' && consent.checked ? endpoint : undefined;
-    const engine = engines.querySelector(':checked').value;
     queueRun.textContent = 'Preparing…';
     runStatus.hidden = false;
     runStatus.textContent = 'Preparing the selected repositories from GitHub…';

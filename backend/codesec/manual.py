@@ -26,7 +26,7 @@ from codesec.storage import Database, Record, _scan_record
 type ManualEngine = Literal[
     "fixed-v4", "conversation-v4", "conversation-v4-v2", "conversation-v4-v3"
 ]
-DEFAULT_ENGINE: ManualEngine = "conversation-v4-v2"
+DEFAULT_ENGINE: ManualEngine = "conversation-v4-v3"
 ENGINES = {
     route.pin.id: route
     for route in (
