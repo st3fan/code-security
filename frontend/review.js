@@ -16,7 +16,7 @@ const newRun = document.querySelector('#new-run');
 const activeRun = document.querySelector('#active-run');
 const dialog = document.querySelector('#confirm-run');
 const picker = document.querySelector('#run-picker');
-const engines = document.querySelector('#run-engine');
+const advanced = document.querySelector('#run-advanced');
 const runNotice = document.querySelector('#run-notice');
 const cancelRun = document.querySelector('#cancel-run');
 const queueRun = document.querySelector('#queue-run');
@@ -616,13 +616,15 @@ function confirmRun() {
   const name = projects.selectedOptions[0].text;
   document.querySelector('#run-title').textContent = enabled ? 'Start a full review?' : 'Manual runs unavailable';
   const details = document.querySelector('#run-details');
-  engines.hidden = picker.hidden = !enabled;
+  advanced.hidden = !enabled;
+  advanced.open = false;
   runNotice.hidden = true;
+  const engine = 'conversation-v4-v3';
   if (enabled) {
-    engines.disabled = picker.disabled = false;
-    engines.querySelector('[checked]').checked = true;
+    picker.disabled = false;
     details.replaceChildren(el('div', 'spread', el('strong', '', name), el('span', 'model-status', `Revision ${projectRevision}`)),
-      repositoryList(repositories), el('p', 'model-status', 'Use the latest commit on each branch. Context provides background only.'));
+      repositoryList(repositories), el('p', 'model-status', 'Use the latest commit on each branch. Context provides background only.'),
+      el('p', 'model-status', el('strong', '', engineName(engine)), ' selects what to read and reports unread lines.'));
   } else {
     details.replaceChildren(text(manual.enabled ? 'Restart the API and worker with the project update before confirming this run.' :
       manual.problem ?? `This project is unavailable. Reload and check its current settings before starting a review.`));
@@ -637,7 +639,7 @@ function confirmRun() {
   dialog.scrollTop = 0;
   if (!enabled) return;
   let selection;
-  modelPicker(picker, (provider, model, catalog) => {
+  modelPicker(picker, advanced.querySelector('summary span'), (provider, model, catalog) => {
     share.checked = consent.checked = false;
     mapping.hidden = !cweVersion || !model;
     mapping.replaceChildren();
@@ -655,7 +657,7 @@ function confirmRun() {
     const disclosure = document.querySelector('#run-provider');
     disclosure.replaceChildren(el('strong', '', provider.name),
       ` (${provider.endpoint}) using ${modelLabel(model)} (`, el('code', '', model), `). ${rate(provider, model)}.`);
-    if (!provider.noApiCharge) disclosure.append(' Conversational reviews add model calls. ',
+    if (!provider.noApiCharge) disclosure.append(' Reading alone can use up to 100 model calls. ',
       el('strong', '', 'This app does not cap API spending.'));
     if (!cweVersion) return;
     const cwe = classifier(catalog);
@@ -691,9 +693,8 @@ function confirmRun() {
   queueRun.onclick = async () => {
     const { providerId, revision, model, endpoint, cweRevision, cweDestination } = selection;
     if (cweDestination && !share.checked) return;
-    share.disabled = consent.disabled = engines.disabled = picker.disabled = cancelRun.disabled = queueRun.disabled = true;
+    share.disabled = consent.disabled = picker.disabled = cancelRun.disabled = queueRun.disabled = true;
     const threatDestination = threatModel === 'optional' && consent.checked ? endpoint : undefined;
-    const engine = engines.querySelector(':checked').value;
     queueRun.textContent = 'Preparing…';
     runStatus.hidden = false;
     runStatus.textContent = 'Preparing the selected repositories from GitHub…';

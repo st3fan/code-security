@@ -234,10 +234,12 @@
     const disclosure = find('#run-cwe').textContent;
     check(disclosure.includes(`CWE mapping (catalog ${version}) adds up to two calls per distinct observation`) &&
       disclosure.includes('No data goes to MITRE.') && disclosure.includes('Use review model'), 'preflight disclosure');
-    check(!find('#queue-run').disabled, 'selected fixture model enables confirmation');
+    check(!find('#run-advanced').open && find('#run-cwe').checkVisibility() && !find('#queue-run').disabled,
+      'CWE disclosure and confirmation do not require opening Advanced');
     find('#queue-run').click();
     await turn();
-    check(writes.length === 1 && writes[0].cweVersion === version && writes[0].model === 'gpt-6.2-sol', 'queue sends pinned CWE version consent');
+    check(writes.length === 1 && writes[0].engine === 'conversation-v4-v3' && writes[0].cweVersion === version &&
+      writes[0].model === 'gpt-6.2-sol', 'queue sends V3 with the default model and pinned CWE version consent');
     check(writes[0].cweRevision === 'initial' && !('cweDestination' in writes[0]), 'inherit without preference');
     find('#cancel-run').click();
     await turn();
@@ -267,6 +269,7 @@
     check(!share.checked && queue.disabled && share.parentNode.textContent.includes(providers[1].endpoint), 'independent consent required');
     share.click();
     check(!queue.disabled, 'classifier consent enables submission');
+    find('#run-advanced summary').click();
     change(find('#run-picker label:last-child select'), 'mini');
     check(!share.checked && queue.disabled, 'review change clears consent');
     share.click();
@@ -280,6 +283,7 @@
     await navigate('/projects/billing/runs/new');
     check(!queue.disabled && !find('#run-cwe input') && find('#run-cwe').textContent.includes('$2') &&
       find('#run-provider').textContent.includes('Price unknown'), 'same destination, independent rates');
+    find('#run-advanced summary').click();
     change(find('#run-picker select'), 'home');
     change(find('#run-picker label:last-child select'), 'local');
     check(queue.disabled && !find('#run-cwe input').checked && find('#run-notice').textContent.includes('No API charge') &&

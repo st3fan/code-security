@@ -46,7 +46,7 @@ function discovery(root, provider, show) {
   async function load() {
     refresh.disabled = true;
     message.textContent = `Loading models from ${provider.name}…`;
-    show([], {}, true);
+    show([], {}, message.textContent);
     try {
       const { models, unavailable: reasons } = await request('POST', provider, {}, '/discover');
       // The provider changed, the dialog closed or the group collapsed.
@@ -59,7 +59,9 @@ function discovery(root, provider, show) {
         'The provider returned no models.';
       refresh.textContent = 'Refresh';
     } catch (error) {
+      if (!message.isConnected) return;
       message.textContent = `Could not load models. ${error.message}`;
+      show([], {}, 'Could not load models. Retry or choose another provider.');
       refresh.textContent = 'Retry';
     }
     refresh.disabled = false;
@@ -74,6 +76,7 @@ function option(label, value, reason) {
 }
 
 const builtInModel = 'gpt-6.2-sol';
+const noProviders = 'No providers configured. See Global settings → Providers.';
 
 function reviewDefault({ providers, reviewPreference }) {
   if (reviewPreference?.choice) return resolvePreference(providers, reviewPreference);
@@ -85,8 +88,9 @@ function reviewDefault({ providers, reviewPreference }) {
   };
 }
 
-export async function modelPicker(root, select) {
+export async function modelPicker(root, summary, select) {
   const message = status('Loading providers…');
+  summary.textContent = message.textContent;
   root.replaceChildren(message);
   let catalog;
   try {
@@ -94,14 +98,18 @@ export async function modelPicker(root, select) {
   } catch (error) {
     if (!message.isConnected) return;
     message.textContent = `Could not load providers. ${error.message}`;
-    root.append(button('Retry', () => modelPicker(root, select)));
+    summary.textContent = 'Could not load providers. Expand to retry.';
+    root.append(button('Retry', () => modelPicker(root, summary, select)));
     return;
   }
   if (!message.isConnected) return;
+  if (!catalog.providers.length) summary.textContent = noProviders;
   const { choice, provider, problem } = reviewDefault(catalog);
   const hint = status();
   function start() {
-    populatePicker(root, catalog, (record, model) => {
+    populatePicker(root, catalog, (record, model, message) => {
+      summary.textContent = model ? `${record.name} · ${model}` : message ||
+        (problem ? 'Default unavailable. Choose a model.' : 'Choose a model.');
       select(record, model, catalog);
       hint.replaceChildren();
       if (!model || problem) return;
@@ -128,7 +136,7 @@ export async function modelPicker(root, select) {
 function populatePicker(root, catalog, select, initial) {
   const { providers, discoveryEnabled } = catalog;
   if (!providers.length) {
-    root.replaceChildren(status('No providers configured. See Global settings → Providers.'));
+    root.replaceChildren(status(noProviders));
     return;
   }
   const provider = el('select', '', new Option('Choose a provider', ''),
@@ -147,7 +155,7 @@ function populatePicker(root, catalog, select, initial) {
       preselect = model.selectedOptions[0]?.disabled ? '' : model.value;
       select(record, preselect);
     };
-    function show(models, reasons, loading = false) {
+    function show(models, reasons, message) {
       warnings.replaceChildren();
       model.replaceChildren(new Option('Choose a model', ''), ...models.map(({ id }) => {
         const reason = unavailable(reasons, id);
@@ -156,14 +164,15 @@ function populatePicker(root, catalog, select, initial) {
         return option(label, id, reason);
       }));
       model.disabled = !models.length;
-      if (preselect && !loading) {
+      if (preselect && !message) {
         if (models.some(m => m.id === preselect) && !unavailable(reasons, preselect)) model.value = preselect;
         else {
           warnings.append(el('p', 'notice', `${preselect} is unavailable. Choose another model.`));
+          message = 'Model unavailable. Choose another model.';
           preselect = null;
         }
       }
-      select(record, model.value);
+      select(record, model.value, message);
     }
     if (!record) {
       show([]);

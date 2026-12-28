@@ -181,7 +181,7 @@ Open **Global settings → Models**. Under **Default review model**, choose a pr
 
 Use **Save changes** to apply your edits to the review default, the CWE classifier or both together. If either edit conflicts with a newer setting, neither edit takes effect. **Discard** reloads the current settings. Dynamic providers may refresh their model lists, but saving sends no source and starts no review.
 
-**New run** preselects the default after checking availability. Choose another model for just that run or select **Use default** to undo the override. If the provider configuration changed or the model is unavailable, choose a model explicitly. The app never substitutes another provider or model. Editing the default does not change an open confirmation, an accepted run, a schedule or a command-line plan.
+**New run** preselects the default after checking availability. Expand **Advanced** to choose another provider or model for just that run or select **Use default** to undo the override. If the provider configuration changed or the model is unavailable, choose a model explicitly. The app never substitutes another provider or model. Editing the default does not change an open confirmation, an accepted run, a schedule or a command-line plan.
 
 ### Choose a CWE classifier
 
@@ -208,7 +208,7 @@ Compose passes provider keys only to the worker. Keep keys out of the checkout a
 New UI runs ignore `LLM_PROVIDER`, `LLM_MODEL_*` and `LLM_BASE_URL_*`.
 
 1. Open [Code Security](http://127.0.0.1:8080/) and select an enabled project.
-2. Select **New run** in the project row or beside **Run history**. Each new run starts with **Conversational V2**. It sends every line of every eligible, nonblank primary text file in batches. V2 has no engine call ceiling, so a [full reading pass](#how-the-optional-reading-phase-works) can take longer and cost more on paid models. Choose [Conversational V3](#conversational-v3) for agent-directed reading of local clones with optional Python analysis. **Conversational V1** offers up to 16 reading turns. **Fixed V4** uses the same evidence in all five stages. Changing the [review model](#choose-a-default-review-model) keeps your engine choice.
+2. Select **New run** in the project row or beside **Run history**. The dialog always uses [Conversational V3](#conversational-v3), which chooses what to read from local clones and reports unread lines. **Advanced** starts collapsed. Expand it to override the [review model](#choose-a-default-review-model) for this run.
 3. Check the project revision, repository roles, branches, filters, destination, exact model ID and cost warning. **Queue run** selects the latest commit on each named or default branch. The server verifies each repository identity and applies the snapshot limits separately. Unavailable repositories appear as gaps. It never substitutes an older commit and refuses to queue without readable primary source.
 4. Follow **Progress**. The API saves the queued scan, exact plan and request receipt together in MongoDB. **Retry** reuses the same request after a lost response. A second tab with the same project revision, provider revision, model, engine and sharing choice opens the outstanding run. A different choice cannot replace it or start a second run. Reload if settings changed before confirmation. Later edits do not change accepted runs.
 
@@ -649,7 +649,7 @@ uv run --locked pytest integration/test_hosted.py -k 'conversational_grouping or
 
 These tests use every supported static model in the default catalog and one simulated Homelab model. They check single-repository and repository-qualified turns, evidence from two repositories, restart, grouping and publication. A first-pass reply and a reply that needs correction must produce the same groups with different request counts. Refusals, missing usage and timeouts must stop without resending the request. This checks how the worker handles replies, not how often a live model will produce a valid one.
 
-New manual API requests that omit `engine` use **Conversational V2** (`conversation-v4-v2`). Send `conversation-v4-v3` for V3, `conversation-v4` for V1 or `fixed-v4` for Fixed V4. A retry with the same `Idempotency-Key` uses the default that applied when the server accepted the request. A saved plan without an engine still means the original five-stage Fixed V4 sequence.
+New manual API requests that omit `engine` use [Conversational V3](#conversational-v3) (`conversation-v4-v3`). Send `conversation-v4-v2` for a full V2 reading pass, `conversation-v4` for V1 or `fixed-v4` for Fixed V4. A retry with the same `Idempotency-Key` uses the default that applied when the server accepted the request. A saved plan without an engine still means the original five-stage Fixed V4 sequence.
 
 `whole_repository_plan` freezes the selected engine's ID, build, contract revision and ordered steps independently of the model. The server supplies the full route and the V2 reading policy. Workers check both against installed code before inference. The two-step fixture is installed only by the tests.
 
