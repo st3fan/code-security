@@ -31,10 +31,9 @@ jobs:
             google-chrome --headless --allow-file-access-from-files --virtual-time-budget=2000 --dump-dom \
               "file://$PWD/integration/$fixture.html" | grep -F '<title>Passed</title>'
           done
-      - run: docker compose up -d --wait mongo
+      - run: docker compose up -d --wait mongo temporal
       - run: uv run --locked pytest integration/test_storage.py integration/test_api.py
-      - run: docker compose up -d --wait temporal
-      - run: uv run --locked pytest integration/test_workflow.py integration/test_hosted.py
+      - run: uv run --locked pytest -n 2 integration/test_workflow.py integration/test_hosted.py
 
   live-contract:
     runs-on: ubuntu-latest
