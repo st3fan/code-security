@@ -278,7 +278,7 @@ Read `GET /v1/findings/F-104`. A null `verification` means no explicit recheck i
 
 In one transaction, check the version, latest result, project, finding, scan eligibility and freshness. Reject superseded decisions with 409 and missing or ineligible proof with 422. On success, record version 9, the run, note, time and one resolution event. A retry with the same key replays that decision.
 
-**Trusted installation** · The UI requires deliberate confirmation. The agent and scheduler have no resolution action. The API records a request and a note. Without authentication it cannot verify who sent the request or distinguish a person from a script.
+**Trusted installation** · The UI requires deliberate confirmation. The agent and scheduler have no resolution action. Record the decision and note with the authenticated actor. In local development a shared developer identity cannot distinguish people from scripts.
 
 ## Review queue API
 

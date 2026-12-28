@@ -6,6 +6,8 @@
 
 All 16 design questions are settled. G3 excludes external scan results from v1. The acceptance checks below describe what the implementation must demonstrate before release.
 
+**Access boundary** · Outside explicit development, require OpenID Connect for the reader and its API. Check that an unconfigured installation serves only the warning, group removal takes effect within 15 minutes, and even an administrator cannot queue a review without run permission. [Technology](../TECHNOLOGY.md#local-application) defines the independent operator controls.
+
 ### P0 / Prove the work survives a failure
 
 | ID and boundary | Decision for v1 | Acceptance check |

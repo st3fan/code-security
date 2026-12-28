@@ -65,7 +65,7 @@ The [frontend](03-architecture-and-standalone-review.md#the-frontend-uses-only-h
 | Earlier assumption | Decision for the consolidated design |
 | :---- | :---- |
 | **Go application and custom leases** | Use Python 3.15, FastAPI, Pydantic AI, Temporal and MongoDB. The example project uses Go. G1 requires [recovery testing](05-scheduling-and-recovery.md#recovery-tests). |
-| **Private repository access** | Both repository modes require [public visibility](02-projects-evidence-and-findings.md#from-a-public-repository-to-a-citation). No GitHub App, installation token or repository secrets. The local API has no accounts, roles or authentication. |
+| **Private repository access** | Both repository modes require [public visibility](02-projects-evidence-and-findings.md#from-a-public-repository-to-a-citation). Signing in to Code Security grants no repository access. No GitHub App, installation token or repository secrets. |
 | **Broad administration in the UI** | Use Findings, Needs Review and Runs, plus a finding detail page. Promote, dismiss, resolve and reopen from the browser. Manage projects through the 19-operation API. |
 | **All overlapping requests merge** | Process scans and reassessments in strict FIFO order per project. Keep distinct manual requests. Only missed scheduled slots combine. Retries keep their place. Other projects can run concurrently. |
 | **Threat model for human triage alone** | Give the agent the optional project threat model. Use its assumptions to prioritize review and explain severity. A new revision flags affected work for the next scan. |
