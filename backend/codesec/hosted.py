@@ -10,6 +10,14 @@ from time import monotonic
 import httpx2
 from bson import BSON
 from pydantic import ValidationError
+from pydantic_ai.exceptions import (
+    ModelRequestTimeout,
+    ModelTimeoutError,
+    OutputRetriesExceeded,
+    ToolRetriesExceeded,
+    UnexpectedModelBehavior,
+    UsageLimitExceeded,
+)
 from pymongo.common import MAX_BSON_SIZE
 
 from codesec import cwe, cwe_catalog, project_catalog
@@ -355,13 +363,18 @@ class HostedSteps:
                 if not result.matched_count:
                     raise ProviderFailure("Attempt already reserved or stage advanced")
                 conn.model.usage = None
+                conn.model.http.attempts.clear()
                 reserved = True
 
             async def acknowledge(saved: v3.Session) -> bool:
                 nonlocal slot, reserved
                 if not reserved or saved.calls != slot + 1 or conn.usage is None:
                     raise ProviderFailure("Missing V3 request or usage")
-                attempt = Attempt(stage="read", usage=conn.usage)
+                attempt = Attempt(
+                    stage="read",
+                    usage=conn.usage,
+                    http_attempts=conn.model.http.diagnostics,
+                )
                 result = await runs.update_one(
                     {
                         **key,
@@ -392,16 +405,36 @@ class HostedSteps:
                 )
             except ProviderFailure:
                 raise
-            except Exception:  # noqa: BLE001 - framework exceptions can contain tool inputs
-                raise ProviderFailure(
-                    "V3 agent stopped before a valid handoff"
-                ) from None
+            except Exception as exc:  # noqa: BLE001 - never expose framework inputs
+                match exc:
+                    case ModelRequestTimeout() | ModelTimeoutError():
+                        problem = "Provider request timed out"
+                    case OutputRetriesExceeded():
+                        problem = "V3 handoff validation corrections exhausted"
+                    case ToolRetriesExceeded():
+                        problem = "V3 tool argument or execution corrections exhausted"
+                    case UsageLimitExceeded():
+                        problem = "V3 request, token or tool-call limit reached"
+                    case UnexpectedModelBehavior():
+                        problem = "V3 framework rejected the model response"
+                    case _:
+                        problem = "V3 unexpected tool or framework failure"
+                raise ProviderFailure(problem) from None
             finally:
                 # Keep billable usage even on invalid output. Never credit failed tools.
-                if reserved and conn.usage is not None:
+                if reserved:
+                    attempt = Attempt(
+                        stage="read",
+                        usage=conn.usage,
+                        http_attempts=conn.model.http.diagnostics,
+                    )
                     await runs.update_one(
-                        {**key, f"attempts.{slot}.usage": None},
-                        {"$set": {f"attempts.{slot}.usage": conn.usage.model_dump()}},
+                        {
+                            **key,
+                            f"attempts.{slot}.usage": None,
+                            f"attempts.{slot + 1}": {"$exists": False},
+                        },
+                        {"$set": {f"attempts.{slot}": attempt.model_dump()}},
                     )
 
     async def _expand_checkpoint(
@@ -440,6 +473,7 @@ class HostedSteps:
         stage: Stage,
         *,
         pause_at: float | None = None,
+        prior_timeout: str | None = None,
     ) -> bool | None:
         """Return True only when another Activity must continue this stage."""
         if not await self._approved(ref, job):
@@ -653,6 +687,8 @@ class HostedSteps:
             problem = f"{stage}: Source, checkpoint or publication validation failed"
         else:
             return
+        if prior_timeout:
+            problem = f"{prior_timeout}; {problem} Uncertain requests were not resent."
         await runs.update_one(
             {**key, "interrupted": {"$ne": True}, "completed": current.completed},
             {"$set": {"problem": problem}},
@@ -834,6 +870,7 @@ class HostedSteps:
                 attempt = Attempt(
                     stage=purpose,
                     usage=model.usage,
+                    http_attempts=model.adapter.http.diagnostics,
                     rejection=rejection,
                     reading_issue=model.adapter.reading_issue,
                 )
@@ -1015,7 +1052,9 @@ class HostedSteps:
                 )
         except ProviderFailure, ValueError, OSError:
             result = fallback
-        attempt = Attempt(stage="cwe", usage=adapter.usage).model_dump()
+        attempt = Attempt(
+            stage="cwe", usage=adapter.usage, http_attempts=adapter.http.diagnostics
+        ).model_dump()
         changes: Record = {
             path: result if isinstance(result, str) else result.model_dump()
         }
@@ -1031,7 +1070,9 @@ class HostedSteps:
             await save_captures(self.db, ref, slot, adapter.captures)
         return bool(updated.matched_count) and isinstance(result, str)
 
-    async def interrupt(self, ref: ScanRef, job: Job | ProjectJob) -> None:
+    async def interrupt(
+        self, ref: ScanRef, job: Job | ProjectJob, problem: str | None = None
+    ) -> None:
         state = await execution(self.db, ref)
         if state is None:
             # Permission may have been revoked after dispatch but before the
@@ -1043,9 +1084,12 @@ class HostedSteps:
         elif state.job != job or state.simulated != (self.provider is not None):
             return
         elif state.completed < len(job.plan.stages):
+            changes: Record = {"interrupted": True}
+            if problem:
+                changes["problem"] = problem
             await self.db.hosted_runs.update_one(
                 {"_id": ref.run_id, "completed": {"$lt": len(job.plan.stages)}},
-                {"$set": {"interrupted": True}},
+                {"$set": changes},
             )
         await interrupt_scan(self.db, ref, job.plan.request, datetime.now(UTC))
 

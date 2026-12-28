@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from collections.abc import Awaitable
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from hashlib import sha256
@@ -19,7 +20,7 @@ from temporalio import activity
 from temporalio.client import Client, WorkflowFailureError
 from temporalio.worker import Replayer
 
-from codesec import catalog, cwe_catalog, project_catalog
+from codesec import catalog, cwe_catalog, project_catalog, provider_http
 from codesec.api import Review, app, database
 from codesec.discovery import manual_queue
 from codesec.domain import (
@@ -36,7 +37,8 @@ from codesec.domain import (
 )
 from codesec.file_rules import FileRules
 from codesec.hosted import HostedSteps
-from codesec.hosted_workflow import HostedScan, MapCwe
+from codesec.hosted_workflow import HostedActivities, HostedScan, MapCwe
+from codesec.inference import provider_for
 from codesec.manual import ManualEngine, approved, enqueue, permission
 from codesec.project_plan import ProjectChanged, load_inventory, load_plan, prepare
 from codesec.project_review import read_project
@@ -57,17 +59,18 @@ from codesec.projects import (
 )
 from codesec.publication import load_report
 from codesec.report import Backlog, Groups, Index, Progress, Register, Summary
-from codesec.review import Observations, OutputRule, ReviewInput
+from codesec.review import AssessmentDraft, Observations, OutputRule, ReviewInput
 from codesec.review_contract import ReviewEngine
 from codesec.reviewer_v1.project import ProjectSession
 from codesec.reviewer_v1.reading import AGENT_ENGINE, MAX_TURNS, ReadingIssue, Session
 from codesec.reviewer_v2 import assessment as assessment_v2
 from codesec.reviewer_v2 import conversation as v2
 from codesec.reviewer_v3 import session as v3
+from codesec.reviewer_v3.workspace import Scratch
 from codesec.scripted import ACTION, CHECK, DRAFT, MODELS, RATING
 from codesec.snapshot import Pin, Snapshot
 from codesec.sol import SolCall
-from codesec.stages import FIXED_ENGINE
+from codesec.stages import FIXED_ENGINE, agent
 from codesec.storage import Database, create_scan, load_scan
 from codesec.usage import summarize
 from examples import provider_contracts
@@ -1737,6 +1740,271 @@ async def test_v3_single_repository_refuses_uncertain_request(
     with pytest.raises(ProviderFailure, match="no matching V3 checkpoint"):
         await steps.run_stage(ref, job, "read")
     assert len(provider.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        ModelSelection("homelab", "MacStudio/Local", "chat-strict"),
+        ModelSelection("kimi", "kimi-k3", "chat-strict"),
+        OPENAI_SOL,
+        DEEPSEEK_FLASH,
+    ],
+)
+@pytest.mark.parametrize("development", [False, True])
+async def test_report_adapters_retry_5xx_for_every_provider_without_exceeding_budgets(
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    selection: ModelSelection,
+    development: bool,
+) -> None:
+    requests: list[httpx2.Request] = []
+
+    async def backoff(seconds: float) -> None:
+        assert seconds in (2, 4)
+
+    monkeypatch.setattr(provider_http, "sleep", backoff)
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        if len(requests) <= 2:
+            return httpx2.Response(500 if len(requests) == 1 else 504, text=SECRET)
+        return await provider.respond(request)
+
+    plan = HostedPlan(
+        pin=PLAN.pin,
+        provider=selection.provider,
+        model=selection.model,
+        protocol=selection.protocol,
+        target=TRUSTED_TARGETS[selection.provider],
+        excerpts=PLAN.excerpts,
+        budget="development" if development else BUDGET,
+    )
+    adapter = provider_for(
+        Job(project=JOB.project, plan=plan), httpx2.MockTransport(respond)
+    )
+    if development:
+        result = await adapter.generate(
+            agent, "{}", ["E1", "E2"], "Assess", AssessmentDraft, selected=selection
+        )
+        assert result == DRAFT and adapter.usage is not None
+        assert [a.status for a in adapter.http.diagnostics] == [500, 504, 200]
+    else:
+        with pytest.raises(ProviderFailure, match="HTTP 500"):
+            await adapter.generate(
+                agent, "{}", ["E1", "E2"], "Assess", AssessmentDraft, selected=selection
+            )
+        assert adapter.usage is None
+    assert len(requests) == (3 if development else 1)
+    assert all(r.content == requests[0].content for r in requests)
+    assert SECRET not in str(adapter.http.diagnostics)
+
+
+@pytest.mark.parametrize("outcome", ["recovered", "exhausted", "cancelled", "deadline"])
+async def test_v3_persists_5xx_dispatches_without_replaying_uncertain_calls(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    outcome: str,
+) -> None:
+    local = ModelSelection("homelab", "MacStudio/Local", "chat-strict")
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v3",
+        selection=local,
+        names=("web",),
+        github_transport=clone_transport,
+    )
+
+    async def backoff(seconds: float) -> None:
+        if outcome == "cancelled":
+            raise asyncio.CancelledError
+        if outcome == "deadline":
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(provider_http, "sleep", backoff)
+    if outcome == "deadline":
+        monkeypatch.setattr(
+            "codesec.reviewer_v3.provider.HOMELAB_REQUEST_TIMEOUT", 0.05
+        )
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        provider.requests.append(request)
+        if outcome != "recovered" or len(provider.requests) < 3:
+            return httpx2.Response(
+                502 if len(provider.requests) == 1 else 503,
+                headers={"cf-ray": "123abc-AMS", "x-request-id": SECRET},
+                text="Private upstream body",
+            )
+        data = provider.chat_api(local.model, "", stream=False).json()
+        data["choices"][0].update(
+            finish_reason="tool_calls",
+            message={
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "list_web",
+                        "type": "function",
+                        "function": {
+                            "name": "list_files",
+                            "arguments": '{"repository_id":11}',
+                        },
+                    }
+                ],
+            },
+        )
+        return httpx2.Response(200, json=data)
+
+    steps = HostedSteps(
+        db, github=clone_transport, provider=httpx2.MockTransport(respond)
+    )
+    if outcome == "recovered":
+        assert await steps.run_stage(ref, job, "read", pause_at=0)
+    else:
+        with pytest.raises(
+            asyncio.CancelledError if outcome == "cancelled" else ProviderFailure
+        ) as error:
+            await steps.run_stage(ref, job, "read")
+        if outcome == "deadline":
+            assert str(error.value) == "Provider request timed out"
+        with pytest.raises(ProviderFailure, match="no matching V3 checkpoint"):
+            await steps.run_stage(ref, job, "read")
+    state = await execution(db, ref)
+    assert state
+    (attempt,) = state.attempts
+    statuses = (
+        [502, 503, 200]
+        if outcome == "recovered"
+        else [502]
+        if outcome in ("cancelled", "deadline")
+        else [502, 503, 503]
+    )
+    assert [a.status for a in attempt.http_attempts] == statuses
+    assert all(a.request_id is None for a in attempt.http_attempts)
+    assert attempt.http_attempts[0].cf_ray == "123abc-AMS"
+    assert (
+        len(provider.requests) == summarize(state).totals.cost.attempts == len(statuses)
+    )
+    assert summarize(state).totals.total_tokens == (
+        444 if outcome == "recovered" else None
+    )
+    saved = str(await db.hosted_runs.find_one({"_id": ref.run_id}))
+    assert all(
+        private not in saved
+        for private in (
+            SECRET,
+            "Private upstream body",
+            "Exports omit email",
+            "list_web",
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("fault", "problem", "count"),
+    [
+        ("tool", "tool argument or execution corrections exhausted", 4),
+        ("handoff", "handoff validation corrections exhausted", 4),
+        ("limit", "request, token or tool-call limit reached", 100),
+        ("unexpected", "unexpected tool or framework failure", 1),
+    ],
+)
+async def test_v3_agent_failures_keep_safe_categories_and_usage(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    fault: str,
+    problem: str,
+    count: int,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v3",
+        names=("web",),
+        github_transport=clone_transport,
+    )
+    call: V3Call = ("list_files", {"repository_id": 11})
+    if fault == "tool":
+        call = ("read_lines", {"repository_id": 11, "path": "Private tool input"})
+    elif fault == "handoff":
+        call = ("final_result", {"summary": "Private handoff"})
+    elif fault == "unexpected":
+        call = ("scratch", {"action": "list"})
+
+        def fail(self: Scratch) -> list[str]:
+            raise RuntimeError("Private exception text " + SECRET)
+
+        monkeypatch.setattr(Scratch, "names", fail)
+    agent = AgentDouble([[call]] * count)
+    steps = HostedSteps(
+        db, github=clone_transport, provider=httpx2.MockTransport(agent.respond)
+    )
+    with pytest.raises(ProviderFailure, match=problem):
+        await steps.run(ref, job)
+    state = await execution(db, ref)
+    assert state and state.problem == "V3 " + problem
+    assert len(agent.requests) == summarize(state).totals.reported_attempts == count
+    assert summarize(state).totals.total_tokens == 444 * count
+    assert (await load_scan(db, ref)).state == "failed"
+    saved = str(await db.hosted_runs.find_one({"_id": ref.run_id}))
+    assert "Private " not in saved and SECRET not in saved
+    with pytest.raises(ProviderFailure, match=problem):
+        await steps.run(ref, job)
+    assert len(agent.requests) == count
+
+
+async def test_v3_temporal_redelivery_preserves_heartbeat_timeout_without_resend(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v3",
+        names=("web",),
+        github_transport=clone_transport,
+    )
+    heartbeat = HostedActivities._heartbeat
+
+    async def omit_first_heartbeat[T](self: HostedActivities, work: Awaitable[T]) -> T:
+        if activity.info().attempt == 1:
+            return await work
+        return await heartbeat(self, work)
+
+    monkeypatch.setattr(HostedActivities, "_heartbeat", omit_first_heartbeat)
+    provider.failure = "block"
+    steps = HostedSteps(
+        db, github=clone_transport, provider=httpx2.MockTransport(provider.respond)
+    )
+    client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
+    async with asyncio.timeout(40), worker(client, steps, db.name):
+        handle = await submit(client, job, db.name, run_id=ref.run_id)
+        with pytest.raises(WorkflowFailureError):
+            await handle.result()
+        history = await handle.fetch_history()
+    state = await execution(db, ref)
+    assert state and state.problem and "heartbeat timed out" in state.problem
+    assert "no matching V3 checkpoint" in state.problem
+    assert "Uncertain requests were not resent" in state.problem
+    assert len(provider.requests) == len(state.attempts) == 1
+    assert state.attempts[0].usage is None
+    assert (await load_scan(db, ref)).state == "failed"
+    replay = Replayer(
+        workflows=[HostedScan, MapCwe], data_converter=client.data_converter
+    )
+    await replay.replay_workflow(history)
+    payload = b"".join(e.SerializeToString() for e in history.events)
+    assert all(
+        private not in payload
+        for private in (SECRET.encode(), SOL_SECRET.encode(), b"Exports omit email")
+    )
 
 
 def project_read(key: int, path: str = "policy.txt") -> dict[str, object]:
@@ -4847,8 +5115,11 @@ class LostAcknowledgement(HostedSteps):
         stage: Stage,
         *,
         pause_at: float | None = None,
+        prior_timeout: str | None = None,
     ) -> None:
-        await super().run_stage(ref, job, stage, pause_at=pause_at)
+        await super().run_stage(
+            ref, job, stage, pause_at=pause_at, prior_timeout=prior_timeout
+        )
         self.saved.set()
         activity.raise_complete_async()
 
@@ -5703,4 +5974,4 @@ async def test_temporal_history_and_cancellation(
             await blocked.result()
         stopped = ScanRef(run_id=blocked.id.removeprefix("review:"))
         assert (await load_scan(db, stopped)).state == "failed"
-        assert len(provider.requests) == 7
+        assert len(provider.requests) == (9 if job.plan.budget == "development" else 7)

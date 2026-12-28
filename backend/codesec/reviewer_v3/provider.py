@@ -26,6 +26,7 @@ from codesec.chat import HOMELAB_REQUEST_TIMEOUT, _KimiSchema
 from codesec.pricing import chat_usage, deepseek_usage, sol_usage
 from codesec.projects import ProjectJob, ProviderFailure, Usage
 from codesec.provider import credential, secrets
+from codesec.provider_http import ProviderHTTP
 from codesec.reviewer_v3.session import MAX_CALLS_PER_TURN, ROUTE
 
 type _Calls = list[tuple[str, str, str]]
@@ -136,10 +137,13 @@ def _chat_calls(body: dict[str, object]) -> _Calls | str:
 class _ToolModel(WrapperModel):
     """Only request() opens the gate. Streaming and hidden resends have no reservation."""
 
-    def __init__(self, wrapped: Model, job: ProjectJob, url: str) -> None:
+    def __init__(
+        self, wrapped: Model, job: ProjectJob, url: str, http: ProviderHTTP
+    ) -> None:
         super().__init__(wrapped)
         self.plan = job.plan
         self.url = url
+        self.http = http
         self.usage: Usage | None = None
         self._pending = False
         self._failure = ""
@@ -153,6 +157,7 @@ class _ToolModel(WrapperModel):
         model_request_parameters: ModelRequestParameters,
     ) -> ModelResponse:
         self.usage = None
+        self.http.attempts.clear()
         params = model_request_parameters
         if params.native_tools or len(params.output_tools) != 1:
             raise ProviderFailure("V3 requires one output tool and no native tools")
@@ -210,7 +215,7 @@ class _ToolModel(WrapperModel):
 
     async def after(self, response: httpx2.Response) -> None:
         if response.status_code != 200:
-            self._failure = f"Provider returned HTTP {response.status_code}"
+            self._failure = self.http.status_problem(response.status_code)
             raise ProviderFailure()
         self._failure = "Could not read the provider response"
         raw = await response.aread()
@@ -312,8 +317,9 @@ async def connection(
         if selection.provider == "homelab"
         else timeout,
     }
+    checked = ProviderHTTP(transport, retry=True, secrets=secrets())
     async with httpx2.AsyncClient(
-        transport=transport,
+        transport=checked,
         trust_env=False,
         follow_redirects=False,
         timeout=httpx2.Timeout(60, read=timeout),
@@ -353,7 +359,7 @@ async def connection(
                         else None,
                     ),
                 )
-        model = _ToolModel(wrapped, job, target.endpoint + path)
+        model = _ToolModel(wrapped, job, target.endpoint + path, checked)
         http.event_hooks["request"].append(model.before)
         http.event_hooks["response"].append(model.after)
         yield Connection(model, settings)

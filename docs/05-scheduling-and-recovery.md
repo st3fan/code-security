@@ -71,6 +71,10 @@ Keep orchestration deterministic. Use [durable agent execution](06-agent-led-sec
 | **Capacity wait** | Wait in the Workflow without occupying an Activity slot. Rotate among ready projects. Reserve [budget](11-decisions-and-delivery-plan.md#g12-scheduling-on-a-single-host) for each actual call, including retries. A lost response may still cost money. |
 | **Database unavailable** | Do not advance a deadline or report completion without a commit. Retry within limits and reconcile the unfinished run when storage returns. |
 
+The hosted runner does not resend an uncertain model request, even when Temporal redelivers the Activity. On redelivery it recovers the previous timeout category from Temporal when available, so the checkpoint guard does not hide an earlier heartbeat or execution timeout. Terminal timeout handling also preserves the category. Only fixed diagnostic categories leave the Activity; provider bodies, exception text and agent transcripts do not.
+
+Development inference for every provider permits one bounded retry loop for an explicit HTTP 5xx response: three total HTTP attempts with 2- and 4-second waits inside the original deadlines. The SDK's automatic retries stay disabled. The runner never retries uncertain transport failures, timeouts, broken streams, cancellation, non-5xx statuses or capped budgets. It counts dispatches separately from returned usage and retains only bounded status/timing metadata and sanitized correlation IDs. A server error can still follow upstream work, so this exception can duplicate work and charges. See the [hosted runner guide](guide.md#save-the-review-directly-or-through-temporal).
+
 ### Translate execution into the API
 
 | Outcome | Public behaviour |
