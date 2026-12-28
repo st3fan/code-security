@@ -367,8 +367,8 @@ function input(value = '') {
   return node;
 }
 
-function settings({ name, endpoint, flavour, tokenEnv, source, models }) {
-  return { name, endpoint, flavour, tokenEnv, source, ...(source === 'static' && { models }) };
+function settings({ name, endpoint, flavour, tokenEnv, maxConcurrentRequests, source, models }) {
+  return { name, endpoint, flavour, tokenEnv, maxConcurrentRequests, source, ...(source === 'static' && { models }) };
 }
 
 export function renderCatalog(catalog, icon, setAction, tab) {
@@ -411,6 +411,12 @@ export function renderCatalog(catalog, icon, setAction, tab) {
     const tokenEnv = input(provider?.tokenEnv);
     tokenEnv.pattern = '[A-Za-z_][A-Za-z0-9_]*';
     tokenEnv.title = 'Enter an environment variable name, not a token.';
+    const limit = input(provider?.maxConcurrentRequests ?? 1);
+    limit.name = 'maxConcurrentRequests';
+    limit.type = 'number';
+    limit.min = '1';
+    limit.max = String(Number.MAX_SAFE_INTEGER);
+    limit.step = '1';
     const source = el('select', '', new Option('Static', 'static'), new Option('Dynamic', 'dynamic'));
     source.value = provider?.source ?? 'static';
     const note = status();
@@ -424,11 +430,13 @@ export function renderCatalog(catalog, icon, setAction, tab) {
       el('label', '', 'Provider name', name), el('label', '', 'Base URL', endpoint),
       el('label', '', 'API flavour', flavour), el('label', '', 'Token environment variable', tokenEnv,
         el('small', '', 'Variable name only. Never enter a token.')),
+      el('label', '', 'Max concurrent requests', limit),
       el('label', '', 'Model source', source), note,
     ], () => {
       if (!name.value.trim()) throw new Error('Enter a provider name.');
       const data = settings({ name: name.value, endpoint: endpoint.value, flavour: flavour.value,
-        tokenEnv: tokenEnv.value, source: source.value, models: provider?.models ?? [] });
+        tokenEnv: tokenEnv.value, maxConcurrentRequests: limit.valueAsNumber,
+        source: source.value, models: provider?.models ?? [] });
       return request(provider ? 'PUT' : 'POST', provider, data);
     });
   }
@@ -478,7 +486,8 @@ export function renderCatalog(catalog, icon, setAction, tab) {
       editable ? el('div', 'row', button('Edit', () => editProvider(provider), `Edit provider ${name}`),
         button('Delete', deleteProvider, `Delete provider ${name}`)) : null),
     el('dl', 'provider-details', el('dt', '', 'Base URL'), el('dd', '', endpoint),
-      el('dt', '', 'API flavour'), el('dd', '', flavour), el('dt', '', 'Token variable'), el('dd', '', el('code', '', tokenEnv))),
+      el('dt', '', 'API flavour'), el('dd', '', flavour), el('dt', '', 'Token variable'), el('dd', '', el('code', '', tokenEnv)),
+      el('dt', '', 'Max concurrent requests'), el('dd', '', provider.maxConcurrentRequests)),
     problem ? el('p', 'notice', `Unavailable for runs: ${problem}`) : null);
     if (dynamic) {
       if (problem) return card;

@@ -116,7 +116,7 @@ The operator protects [MongoDB backups](https://www.mongodb.com/docs/manual/core
 
 ## G12. Scheduling on a single host
 
-**Decided for v1.** Deploy on one host. Start with one Temporal worker and one model request at a time. Make the model limit configurable across the installation. All reviews share it. Each review has its own resource budget.
+**Decided for v1.** Deploy on one host. Start with one Temporal worker and one simultaneous request **per provider**. All reviews and workers sharing the installation database share each [provider’s configurable limit](guide.md#configure-providers-and-models). A busy provider does not block a different one. Each review has its own resource budget.
 
 ### How the worker shares capacity
 

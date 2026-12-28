@@ -849,7 +849,12 @@ function readingRejections(execution) {
     el('div', 'rejection', text(reason), el('p', 'row', calls.map(call => el('span', '', call))))));
 }
 
-function progressMessage(scan, execution, status) {
+function progressMessage({ scan, execution, waitingForProvider }, status) {
+  const names = { homelab: 'Homelab', openai: 'OpenAI', deepseek: 'DeepSeek', kimi: 'Kimi' };
+  if (status === 'running' && waitingForProvider) {
+    return [title(`Waiting for ${names[waitingForProvider] ?? waitingForProvider} capacity`),
+      text('This review will resume automatically when a request slot opens. Waiting does not use a model attempt.')];
+  }
   if (status === 'cancelling') return [title('Waiting for the scan to stop'),
     text('Cancellation requested. You can start another scan for this project once the worker confirms it has stopped.')];
   if (status === 'cancelled-before-start') return [title('Cancelled before start'), text('The worker did not start this scan.')];
@@ -875,7 +880,7 @@ function progressMessage(scan, execution, status) {
     const stage = stages[execution.attempts.at(-1)?.stage];
     const provider = execution.attempts.at(-1)?.stage === 'cwe' && execution.job.plan.cweModel
       ? execution.job.plan.cweModel.selection[0] : scan.request.config.provider;
-    const name = { homelab: 'Homelab', openai: 'OpenAI', deepseek: 'DeepSeek', kimi: 'Kimi' }[provider] ?? provider;
+    const name = names[provider] ?? provider;
     return [title(`Gateway timeout${stage ? ` during ${stage}` : ''} (HTTP 524)`),
       text(`The gateway timed out waiting for ${name} to respond. The model may still be processing the request.`),
       text('Check the inference server’s load and the gateway timeout settings, or choose a faster model for a new run.')];
@@ -918,7 +923,7 @@ function renderReview(review) {
     if (review.local === null) main.append(text('Local CWE changes could not be loaded. Showing the original report. Reload to retry.'));
     renderReport(review);
   } else if (!debug) {
-    main.append(el('div', 'stack', card(progressMessage(scan, execution, status),
+    main.append(el('div', 'stack', card(progressMessage(review, status),
       scan.state === 'queued' && manual ? text('If the run stays queued, check Temporal and the review worker.') : null,
       text(`Run ${scan.runId} · ${scan.documents.length} saved records`),
       active(scan) ? text('Checking for updates every 5 seconds.') : link(historyPath(page.slug), 'Run history', icon('arrow'))),

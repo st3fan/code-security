@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Awaitable
 from datetime import timedelta
 from time import monotonic
+from typing import Literal
 
 from temporalio import activity, workflow
 from temporalio.common import RetryPolicy
@@ -17,6 +18,7 @@ from temporalio.exceptions import (
 from temporalio.service import RPCError
 
 with workflow.unsafe.imports_passed_through():
+    from codesec.capacity import POLL_SECONDS, CapacityWait
     from codesec.domain import ScanRef
     from codesec.hosted import HostedSteps
     from codesec.projects import Job, ProjectJob, Stage
@@ -51,7 +53,7 @@ class HostedActivities:
     @activity.defn
     async def hosted_stage(
         self, ref: ScanRef, job: Job | ProjectJob, stage: Stage
-    ) -> bool | None:
+    ) -> bool | None | Literal["waiting"]:
         pause_at = None
         if (job.plan.engine == ROUTE and stage in ("read", "assess")) or (
             job.plan.engine == V3 and stage == "read"
@@ -88,15 +90,25 @@ class HostedActivities:
                 ref, job, stage, pause_at=pause_at, prior_timeout=prior_timeout
             )
 
-        return await self._heartbeat(run())
+        try:
+            return await self._heartbeat(run())
+        except CapacityWait:
+            return "waiting"
 
     @activity.defn
     async def cwe_ids(self, ref: ScanRef) -> list[str]:
         return await self.steps.cwe_ids(ref)
 
     @activity.defn
-    async def cwe_turn(self, ref: ScanRef, observation_id: str, refine: bool) -> bool:
-        return await self._heartbeat(self.steps.cwe_turn(ref, observation_id, refine))
+    async def cwe_turn(
+        self, ref: ScanRef, observation_id: str, refine: bool
+    ) -> bool | Literal["waiting"]:
+        try:
+            return await self._heartbeat(
+                self.steps.cwe_turn(ref, observation_id, refine)
+            )
+        except CapacityWait:
+            return "waiting"
 
     @activity.defn
     async def interrupt_hosted(
@@ -110,14 +122,18 @@ class MapCwe:
     @workflow.run
     async def run(self, ref: ScanRef, observation_id: str) -> None:
         for refine in (False, True):
-            more = await workflow.execute_activity_method(
-                HostedActivities.cwe_turn,
-                args=[ref, observation_id, refine],
-                start_to_close_timeout=timedelta(minutes=6),
-                heartbeat_timeout=timedelta(seconds=10),
-                cancellation_type=workflow.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
-                retry_policy=RetryPolicy(maximum_attempts=2),
-            )
+            while True:
+                more = await workflow.execute_activity_method(
+                    HostedActivities.cwe_turn,
+                    args=[ref, observation_id, refine],
+                    start_to_close_timeout=timedelta(minutes=6),
+                    heartbeat_timeout=timedelta(seconds=10),
+                    cancellation_type=workflow.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+                    retry_policy=RetryPolicy(maximum_attempts=2),
+                )
+                if more != "waiting":
+                    break
+                await workflow.sleep(POLL_SECONDS)
             if not more:
                 break
 
@@ -163,7 +179,7 @@ class HostedScan:
         )
         try:
             for stage in job.plan.stages:
-                while await workflow.execute_activity_method(
+                while result := await workflow.execute_activity_method(
                     HostedActivities.hosted_stage,
                     args=[ref, job, stage],
                     start_to_close_timeout=stage_timeout,
@@ -183,7 +199,8 @@ class HostedScan:
                         ],
                     ),
                 ):
-                    continue
+                    if result == "waiting":
+                        await workflow.sleep(POLL_SECONDS)
                 if stage == "consolidate" and job.plan.cwe_version:
                     await _map_observations(ref)
         except (ActivityError, asyncio.CancelledError) as exc:

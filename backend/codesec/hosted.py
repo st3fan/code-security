@@ -1,6 +1,8 @@
 """Run one approved V4 stage at a time, directly or inside a Temporal Activity."""
 
 import asyncio
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -20,7 +22,7 @@ from pydantic_ai.exceptions import (
 )
 from pymongo.common import MAX_BSON_SIZE
 
-from codesec import cwe, cwe_catalog, project_catalog
+from codesec import capacity, cwe, cwe_catalog, project_catalog
 from codesec.citations import ReadContext
 from codesec.debug import save_captures
 from codesec.domain import Scan, ScanRef, ScanValue
@@ -66,10 +68,10 @@ from codesec.review_inputs import InputRef, StorageLimit
 from codesec.reviewer_v1.project import ProjectSession, answer
 from codesec.reviewer_v1.reading import (
     AGENT_ENGINE,
+    Move,
     ProjectMove,
     Session,
     View,
-    read_turn,
 )
 from codesec.reviewer_v2 import assessment as assessment_v2
 from codesec.reviewer_v2 import conversation as v2
@@ -362,19 +364,26 @@ class HostedSteps:
         async with connection(job, self.provider) as conn:
             conn.model.http.before_dispatch = partial(self._check_dispatch, ref)
 
-            async def reserve() -> None:
+            @asynccontextmanager
+            async def reserve() -> AsyncGenerator[None]:
                 nonlocal reserved
                 if not await self._approved(ref, job):
                     raise ProviderFailure("Hosted review approval changed")
-                result = await runs.update_one(
-                    {**key, f"attempts.{slot}": {"$exists": False}},
-                    {"$push": {"attempts": Attempt(stage="read").model_dump()}},
-                )
-                if not result.matched_count:
-                    raise ProviderFailure("Attempt already reserved or stage advanced")
-                conn.model.usage = None
-                conn.model.http.attempts.clear()
-                reserved = True
+                async with capacity.request_slot(
+                    self.db, ref, job.plan.selection.provider
+                ):
+                    result = await runs.update_one(
+                        {**key, f"attempts.{slot}": {"$exists": False}},
+                        {"$push": {"attempts": Attempt(stage="read").model_dump()}},
+                    )
+                    if not result.matched_count:
+                        raise ProviderFailure(
+                            "Attempt already reserved or stage advanced"
+                        )
+                    conn.model.usage = None
+                    conn.model.http.attempts.clear()
+                    reserved = True
+                    yield
 
             async def acknowledge(saved: v3.Session) -> bool:
                 nonlocal slot, reserved
@@ -413,7 +422,7 @@ class HostedSteps:
                     reserve=reserve,
                     acknowledge=acknowledge,
                 )
-            except ProviderFailure:
+            except ProviderFailure, capacity.CapacityWait:
                 raise
             except Exception as exc:  # noqa: BLE001 - never expose framework inputs
                 match exc:
@@ -556,7 +565,9 @@ class HostedSteps:
         try:
             if remaining is not None and remaining <= 0:
                 raise TimeoutError
-            async with asyncio.timeout(remaining):
+            async with asyncio.timeout(remaining), AsyncExitStack() as request:
+                # Avoid reacquiring the source on every timer tick while queued.
+                await capacity.check_wait(self.db, ref, plan.selection.provider)
                 session = None
                 reader = None
                 input_ref = None
@@ -640,6 +651,7 @@ class HostedSteps:
                     advanced = await self._advance(
                         ref,
                         current,
+                        request,
                         stage,
                         checkpoint,
                         engine,
@@ -746,6 +758,7 @@ class HostedSteps:
         self,
         ref: ScanRef,
         current: Execution,
+        request: AsyncExitStack,
         stage: Stage,
         previous: object,
         engine: ReviewEngine,
@@ -822,6 +835,9 @@ class HostedSteps:
             reservation = Attempt(stage=purpose).model_dump()
             if worker is not None and not _stage_attempt(worker, slot, reservation, {}):
                 raise StorageLimit(_WORKER_LIMIT)
+            await request.enter_async_context(
+                capacity.request_slot(self.db, ref, plan.selection.provider)
+            )
             reserved = await runs.update_one(
                 {**key, f"attempts.{slot}": {"$exists": False}},
                 {"$push": {"attempts": reservation}},
@@ -840,6 +856,7 @@ class HostedSteps:
                         ) from None
                 elif reader and stage == "read":
                     move = await engine.advance("read", model.view, model.infer)
+                    await request.aclose()
                     assert isinstance(move, v2.Move)
                     result = await reader.answer(move, calls)
                 elif reader and model.round:
@@ -853,16 +870,17 @@ class HostedSteps:
                     result = proposal
                 elif stage == "read":
                     assert session is not None and isinstance(model.view, View)
+                    move = await engine.advance("read", model.view, model.infer)
+                    await request.aclose()
                     if isinstance(context, ProjectContext):
-                        move = await engine.advance("read", model.view, model.infer)
                         if not isinstance(move, ProjectMove):
                             raise TypeError("Expected a repository-qualified action")
                         result = await answer(context, move)
                     else:
                         assert isinstance(session, Session)
-                        result = await read_turn(
-                            engine, session, context, model.view, model.infer
-                        )
+                        if not isinstance(move, Move):
+                            raise TypeError("Expected a read proposal")
+                        result = await session.answer(context, move)
                 else:
                     result = await engine.advance(
                         stage,
@@ -878,6 +896,7 @@ class HostedSteps:
                     raise
                 rejection = error.rule
             finally:
+                await request.aclose()
                 attempt = Attempt(
                     stage=purpose,
                     usage=model.usage,
@@ -1051,19 +1070,23 @@ class HostedSteps:
                 available, {"$set": {"interrupted": True, "problem": _WORKER_LIMIT}}
             )
             return False
-        reserved = await runs.update_one(
-            available,
-            {"$push": {"attempts": reservation}, "$set": pending},
-        )
-        if not reserved.matched_count:
-            return False
-        try:
-            async with asyncio.timeout(timeout):
-                result = await cwe.classify(
-                    adapter, item, assessment, saved if isinstance(saved, str) else None
-                )
-        except ProviderFailure, ValueError, OSError:
-            result = fallback
+        async with capacity.request_slot(self.db, ref, adapter.selection.provider):
+            reserved = await runs.update_one(
+                available,
+                {"$push": {"attempts": reservation}, "$set": pending},
+            )
+            if not reserved.matched_count:
+                return False
+            try:
+                async with asyncio.timeout(timeout):
+                    result = await cwe.classify(
+                        adapter,
+                        item,
+                        assessment,
+                        saved if isinstance(saved, str) else None,
+                    )
+            except ProviderFailure, ValueError, OSError:
+                result = fallback
         attempt = Attempt(
             stage="cwe", usage=adapter.usage, http_attempts=adapter.http.diagnostics
         ).model_dump()
@@ -1104,15 +1127,26 @@ class HostedSteps:
                 {"$set": changes},
             )
         await interrupt_scan(self.db, ref, job.plan.request, datetime.now(UTC))
+        await capacity.leave_queue(self.db, ref)
 
     async def run(self, ref: ScanRef, job: Job | ProjectJob) -> ScanRef:
+        async def direct[T](work: Callable[[], Awaitable[T]]) -> T:
+            while True:
+                try:
+                    return await work()
+                except capacity.CapacityWait:
+                    await asyncio.sleep(capacity.POLL_SECONDS)
+
         try:
             for stage in job.plan.stages:
-                await self.run_stage(ref, job, stage)
+                await direct(partial(self.run_stage, ref, job, stage))
                 if stage == "consolidate" and job.plan.cwe_version:
                     for observation_id in await self.cwe_ids(ref):
-                        if await self.cwe_turn(ref, observation_id, False):
-                            await self.cwe_turn(ref, observation_id, True)
+                        for refine in (False, True):
+                            if not await direct(
+                                partial(self.cwe_turn, ref, observation_id, refine)
+                            ):
+                                break
         except BaseException:
             await self.interrupt(ref, job)
             raise
