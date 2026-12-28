@@ -1227,7 +1227,7 @@ async def test_workers_share_provider_capacity_through_end_of_stream(
     monkeypatch.setitem(app.dependency_overrides, database, lambda: db)
     client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
     remote = asyncio.Event()
-    local = asyncio.Event()
+    local = {"homelab-0": asyncio.Event(), "homelab-1": asyncio.Event()}
     started: set[str] = set()
     doubles: dict[str, Double] = {}
 
@@ -1246,7 +1246,7 @@ async def test_workers_share_provider_capacity_through_end_of_stream(
             async def __aiter__(self) -> AsyncIterator[bytes]:
                 yield b": keepalive\n\n"
                 started.add(run)
-                await local.wait()
+                await local[run].wait()
                 yield response.content
 
         return httpx2.Response(
@@ -1315,11 +1315,12 @@ async def test_workers_share_provider_capacity_through_end_of_stream(
             data = (await api.get(f"/v1/runs/{ref.run_id}")).json()
             assert data["waitingForProvider"] == run.split("-")[0]
             assert not data["execution"]["attempts"] and not doubles[run].requests
-        local.set()
+        local["homelab-0"].set()
         while "homelab-1" not in started:
             await asyncio.sleep(0.05)
         assert len(doubles["homelab-0"].requests) == 1  # Waiting run goes first.
         assert "openai-3" not in started
+        local["homelab-1"].set()
         remote.set()
     assert all(len(d.requests) == len(STAGES) for d in doubles.values())
 
