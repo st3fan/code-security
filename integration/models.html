@@ -36,9 +36,9 @@
   const openai = {
     id: 'opaque:01', revision: 'rev-A', name: 'OPENAI', endpoint: 'https://example.invalid/v1',
     flavour: 'openai', tokenEnv: 'TEST_TOKEN', source: 'static', problem: null, unavailable: {},
-    models: [{ id: 'gpt-6.2-sol' }, { id: 'gpt_6.2_sol' }],
+    maxConcurrentRequests: 3, models: [{ id: 'gpt-6.2-sol' }, { id: 'gpt_6.2_sol' }],
   };
-  const dynamic = { ...openai, id: 'two', name: 'Local', source: 'dynamic', models: [], noApiCharge: true };
+  const dynamic = { ...openai, id: 'two', name: 'Local', source: 'dynamic', maxConcurrentRequests: 1, models: [], noApiCharge: true };
   const restricted = { ...openai, id: 'three', name: 'Kimi', unavailable: { 'kimi-k3.2-flash': 'Special access' },
     models: [{ id: 'constructor' }, { id: 'kimi-k3.2-flash' }] };
   let providers = [openai, dynamic, restricted, { ...dynamic, id: 'four', name: 'Other', problem: 'Unsupported' }];
@@ -193,6 +193,9 @@
   await turn();
   check(path === '/configuration/providers' && find('.provider') && !find('main button, .model-settings, main details') &&
     !writes.length, 'read-only providers without discovery or model preferences');
+  const limits = [...document.querySelectorAll('.provider-details dt')].filter(dt => dt.textContent === 'Max concurrent requests');
+  check(limits[0].nextElementSibling.textContent === '3' && limits[1].nextElementSibling.textContent === '1',
+    'display each static and dynamic provider limit');
   discoveryEnabled = true;
   await navigate('/projects/p/runs');
   await navigate('/configuration/providers');
@@ -298,15 +301,37 @@
   const edit = writes.at(-1);
   check(edit.url === '/v1/providers/opaque%3A01' && edit.method === 'PUT' && edit.headers['If-Match'] === '"rev-A"' &&
     JSON.stringify(JSON.parse(edit.body).models) === '[{"id":"gpt-6.2-sol"},{"id":"New-ID"}]', 'sibling IDs preserved');
+  check(JSON.parse(edit.body).maxConcurrentRequests === 3, 'model edits preserve the provider limit');
   find('[aria-label="Delete provider OPENAI"]').click();
   check(find('form').textContent.includes('next startup'), 'last provider warning');
   providers = [];
   find('form').requestSubmit();
   await turn();
   check(writes.at(-1).method === 'DELETE' && !writes.at(-1).body && !find('.provider'), 'delete and refresh');
+  find('.settings-heading button').click();
+  check(find('[name=maxConcurrentRequests]').valueAsNumber === 1, 'new providers default to one request');
+  find('.model-editor').close();
 
   providers = [openai, dynamic];
   await navigate('/configuration/projects');
+  await navigate('/configuration/providers');
+  for (const entry of providers) {
+    find(`[aria-label="Edit provider ${entry.name}"]`).click();
+    const limit = find('[name=maxConcurrentRequests]');
+    check(limit.valueAsNumber === entry.maxConcurrentRequests, 'edit the saved limit');
+    for (const invalid of ['', '0', '-1', '1.5', '9007199254740992']) {
+      limit.value = invalid;
+      check(!limit.checkValidity(), `invalid provider limit: ${invalid}`);
+    }
+    limit.value = '5';
+    limit.form.requestSubmit();
+    await turn();
+    const put = writes.at(-1);
+    const data = JSON.parse(put.body);
+    check(put.method === 'PUT' && put.headers['If-Match'] === '"rev-A"' && data.maxConcurrentRequests === 5 &&
+      data.source === entry.source && JSON.stringify(data.models ?? []) === JSON.stringify(entry.models),
+      'save numeric limit without changing model IDs or source');
+  }
   await navigate('/configuration/models');
   check(find('.model-actions .primary').disabled && !find('.model-editor'), 'inline form starts clean');
   const [target, selected] = document.querySelectorAll('.review-default select');

@@ -2,7 +2,8 @@
 
 import asyncio
 import json
-from collections.abc import Awaitable
+from collections.abc import AsyncIterator, Awaitable
+from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from hashlib import sha256
@@ -20,7 +21,7 @@ from temporalio import activity
 from temporalio.client import Client, WorkflowFailureError
 from temporalio.worker import Replayer
 
-from codesec import catalog, cwe_catalog, project_catalog, provider_http
+from codesec import capacity, catalog, cwe_catalog, project_catalog, provider_http
 from codesec.api import Review, app, database
 from codesec.discovery import manual_queue
 from codesec.domain import (
@@ -1172,6 +1173,157 @@ async def handbook(db: Database) -> ObjectId:
     return (await db.projects.insert_one(project_catalog.record(project))).inserted_id
 
 
+async def test_busy_provider_applies_live_limits_to_new_requests(db: Database) -> None:
+    await catalog.initialize(db)
+    second = ScanRef(run_id="second")
+    third = ScanRef(run_id="third")
+    async with capacity.request_slot(db, REF, "openai"):
+        with pytest.raises(capacity.CapacityWait):
+            async with capacity.request_slot(db, second, "openai"):
+                pytest.fail("The default limit is one")
+        await db.providers.update_one(
+            {"name": "OpenAI"}, {"$set": {"maxConcurrentRequests": 2}}
+        )
+        async with capacity.request_slot(db, second, "openai"):
+            assert await capacity.waiting_for(db, second) is None
+            await db.providers.update_one(
+                {"name": "OpenAI"}, {"$set": {"maxConcurrentRequests": 1}}
+            )
+            with pytest.raises(capacity.CapacityWait):
+                async with capacity.request_slot(db, third, "openai"):
+                    pytest.fail("Both existing calls must drain")
+        with pytest.raises(capacity.CapacityWait):
+            await capacity.check_wait(db, third, "openai")
+    async with capacity.request_slot(db, third, "openai"):
+        assert await capacity.waiting_for(db, third) is None
+
+
+async def test_late_release_cannot_free_a_recovered_slot(db: Database) -> None:
+    other = ScanRef(run_id="other")
+    async with AsyncExitStack() as replacement:
+        async with capacity.request_slot(db, REF, "homelab"):
+            # Simulate an expired lease and a replacement worker for the same run.
+            await db.provider_capacity.update_one(
+                {"_id": "homelab"}, {"$set": {"tickets.0.expires": datetime.now(UTC)}}
+            )
+            await replacement.enter_async_context(
+                capacity.request_slot(db, REF, "homelab")
+            )
+        with pytest.raises(capacity.CapacityWait):
+            async with capacity.request_slot(db, other, "homelab"):
+                pytest.fail("The replacement is still running")
+    async with capacity.request_slot(db, other, "homelab"):
+        assert await capacity.waiting_for(db, other) is None
+
+
+@pytest.mark.usefixtures("provider")
+async def test_workers_share_provider_capacity_through_end_of_stream(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await catalog.initialize(db)
+    await db.providers.update_one(
+        {"name": "OpenAI"}, {"$set": {"maxConcurrentRequests": 3}}
+    )
+    monkeypatch.setitem(app.dependency_overrides, database, lambda: db)
+    client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
+    remote = asyncio.Event()
+    local = asyncio.Event()
+    started: set[str] = set()
+    doubles: dict[str, Double] = {}
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        run = str(activity.info().workflow_id).removeprefix(f"review:{db.name}-")
+        double = doubles[run]
+        response = await double.respond(request)
+        if len(double.requests) > 1:
+            return response
+        if request.url.host == "api.openai.com":
+            started.add(run)
+            await remote.wait()
+            return response
+
+        class Stream(httpx2.AsyncByteStream):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                yield b": keepalive\n\n"
+                started.add(run)
+                await local.wait()
+                yield response.content
+
+        return httpx2.Response(
+            200, headers={"content-type": "text/event-stream"}, stream=Stream()
+        )
+
+    async def start(index: int, selection: ModelSelection) -> None:
+        run = f"{selection.provider}-{index}"
+        doubles[run] = Double()
+        project = project_catalog.Project(
+            slug=run,
+            name=run,
+            repositories=(
+                project_catalog.ProjectRepository(
+                    repository=PIN.repository.name, repository_id=PIN.repository_id
+                ),
+            ),
+        )
+        await db.projects.insert_one(project_catalog.record(project))
+        plan = HostedPlan(
+            pin=PIN,
+            provider=selection.provider,
+            model=selection.model,
+            protocol=selection.protocol,
+            target=TRUSTED_TARGETS[selection.provider],
+            excerpts=PLAN.excerpts,
+            budget="development",
+        )
+        monkeypatch.setitem(HOSTED, run, plan)
+        ref = ScanRef(run_id=f"{db.name}-{run}")
+        handle = await submit(
+            client,
+            Job(project=run, plan=plan),
+            f"{db.name}-{index % 2}",
+            run_id=ref.run_id,
+        )
+        assert await handle.result() == ref
+
+    def steps() -> HostedSteps:
+        return HostedSteps(
+            db,
+            github=httpx2.MockTransport(github),
+            provider=httpx2.MockTransport(respond),
+        )
+
+    async with (
+        asyncio.timeout(90),
+        worker(client, steps(), f"{db.name}-0"),
+        worker(client, steps(), f"{db.name}-1"),
+        httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app), base_url="http://127.0.0.1:8080"
+        ) as api,
+        asyncio.TaskGroup() as group,
+    ):
+        for i in range(3):
+            group.create_task(start(i, OPENAI_SOL))
+        group.create_task(start(0, ModelSelection("homelab", "Local/A", "chat-strict")))
+        while len(started) < 4:
+            await asyncio.sleep(0.05)
+        group.create_task(start(3, OPENAI_SOL))
+        group.create_task(start(1, ModelSelection("homelab", "Local/B", "chat-strict")))
+        for run in ("openai-3", "homelab-1"):
+            ref = ScanRef(run_id=f"{db.name}-{run}")
+            while not await capacity.waiting_for(db, ref):
+                await asyncio.sleep(0.05)
+            data = (await api.get(f"/v1/runs/{ref.run_id}")).json()
+            assert data["waitingForProvider"] == run.split("-")[0]
+            assert not data["execution"]["attempts"] and not doubles[run].requests
+        local.set()
+        while "homelab-1" not in started:
+            await asyncio.sleep(0.05)
+        assert len(doubles["homelab-0"].requests) == 1  # Waiting run goes first.
+        assert "openai-3" not in started
+        remote.set()
+    assert all(len(d.requests) == len(STAGES) for d in doubles.values())
+
+
 @pytest.mark.usefixtures("handbook")
 @pytest.mark.parametrize(
     "scenario", ["fixed", "interrupted", "timeout", "private", "correction"]
@@ -1598,6 +1750,10 @@ async def test_v3_worker_reopens_pins_and_keeps_scratch_out_of_history(
     steps = HostedSteps(
         db, github=clone_transport, provider=httpx2.MockTransport(agent.respond)
     )
+    async with capacity.request_slot(db, REF, "openai"):
+        with pytest.raises(capacity.CapacityWait):
+            await steps.run_stage(ref, job, "read")
+        assert not agent.requests
     assert await steps.run_stage(ref, job, "read", pause_at=0)
     assert len(agent.requests) == 1
     saved = await db.hosted_runs.find_one({"_id": ref.run_id})
@@ -5725,6 +5881,12 @@ async def test_dedicated_cwe_isolated_and_pinned_on_resume(
     if case == "wrong-model":
         provider.failure = "model"
     success = case in ("same", "cross")
+    if case == "cross":
+        async with capacity.request_slot(db, REF, "deepseek"):
+            with pytest.raises(capacity.CapacityWait):
+                await steps.cwe_turn(ref, "OBS-001", False)
+            assert await capacity.waiting_for(db, ref) == "deepseek"
+            assert len(provider.requests) == 5
     assert await steps.cwe_turn(ref, "OBS-001", False) == success
     provider.failure = None
     await catalog.save_preferences(
@@ -5930,6 +6092,28 @@ async def test_cancel_during_cwe_stops_publication(
     ref = ScanRef(run_id=handle.id.removeprefix("review:"))
     assert (await load_scan(db, ref)).state == "failed"
     assert len(provider.requests) == 5
+
+
+async def test_cancel_while_waiting_for_capacity(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(HOSTED, JOB.project, JOB.plan)
+    client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
+    async with (
+        asyncio.timeout(30),
+        worker(client, provider.steps(db), db.name),
+        capacity.request_slot(db, REF, JOB.plan.provider),
+    ):
+        handle = await submit(client, JOB, db.name)
+        ref = ScanRef(run_id=handle.id.removeprefix("review:"))
+        while not await capacity.waiting_for(db, ref):
+            await asyncio.sleep(0.05)
+        await handle.cancel()
+        with pytest.raises(WorkflowFailureError):
+            await handle.result()
+        assert await capacity.waiting_for(db, ref) is None
+        assert (await load_scan(db, ref)).state == "failed"
+        assert not provider.requests
 
 
 @pytest.mark.parametrize("job", [JOB, DEV, SOL_DEV])

@@ -20,11 +20,12 @@ from pymongo.errors import DuplicateKeyError, PyMongoError
 from starlette.middleware.base import RequestResponseEndpoint
 from temporalio.service import RPCError
 
-from codesec import catalog, cwe_catalog, project_catalog
+from codesec import capacity, catalog, cwe_catalog, project_catalog
 from codesec.debug import Capture, Part, capture_key
 from codesec.discovery import discover
 from codesec.domain import (
     HostedModel,
+    HostedProvider,
     Identifier,
     Outcome,
     ProjectRequest,
@@ -187,6 +188,9 @@ class ThreatContext(ScanValue):
 
 class Review(ScanValue):
     scan: Scan
+    waiting_for_provider: HostedProvider | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     threat_context: ThreatContext | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
@@ -381,13 +385,7 @@ async def edit_model_selection(
 async def edit_provider(
     provider_id: Identifier, body: catalog.Provider, db: DB, version: Revision
 ) -> Record:
-    row = catalog.record(body, provider_id)
-    result = await db.providers.replace_one(
-        {"_id": provider_id, "revision": version}, row
-    )
-    if not result.matched_count:
-        raise catalog.CatalogChanged
-    return catalog.saved(row).view()
+    return (await catalog.replace_provider(db, provider_id, version, body)).view()
 
 
 @app.delete("/v1/providers/{provider_id}", status_code=204)
@@ -1023,6 +1021,9 @@ async def review(
         context = threat_context(plan, details)
     return Review(
         scan=scan,
+        waiting_for_provider=await capacity.waiting_for(db, ref)
+        if scan.state == "running"
+        else None,
         project_scope=scope,
         threat_context=context,
         engine=engine,

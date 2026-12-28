@@ -450,6 +450,7 @@ async def test_seed_only_an_empty_catalog(db: Database, tmp_path: Path) -> None:
     await asyncio.gather(*(catalog.initialize(db) for _ in range(3)))
     rows = {p["name"]: p async for p in db.providers.find()}
     assert len(rows) == 4
+    assert all(p["maxConcurrentRequests"] == 1 for p in rows.values())
     assert rows["DeepSeek"]["models"] == [
         {"id": "deepseek-flash"},
         {"id": "deepseek-v4-pro"},
@@ -488,6 +489,13 @@ async def test_provider_crud(
         {"models": [{}]},
         {"models": [{"id": "X"}, {"id": "X"}]},
         {"source": "dynamic"},
+        {"maxConcurrentRequests": 0},
+        {"maxConcurrentRequests": -1},
+        {"maxConcurrentRequests": 2**53},
+        {"maxConcurrentRequests": True},
+        {"maxConcurrentRequests": "2"},
+        {"maxConcurrentRequests": 1.5},
+        {"maxConcurrentRequests": None},
         {"endpoint": "https://user:do-not-echo@example.org"},
         {"token": "do-not-echo"},
     ):
@@ -495,6 +503,7 @@ async def test_provider_crud(
         assert result.status_code == 422 and "do-not-echo" not in result.text
     added = await client.post(path, headers=headers, json=record)
     assert added.status_code == 201 and added.json()["problem"]
+    assert added.json()["maxConcurrentRequests"] == 1
     assert (
         await client.post(path, headers=headers, json=record | {"name": "another"})
     ).status_code == 409
@@ -513,6 +522,97 @@ async def test_provider_crud(
     match["If-Match"] = f'"{updated.json()["revision"]}"'
     assert (await client.delete(url, headers=match)).status_code == 204
     assert await db.providers.count_documents({}) == 4
+
+
+async def test_provider_limit_on_existing_dynamic_provider(
+    db: Database, client: AsyncClient
+) -> None:
+    await catalog.initialize(db)
+    await db.providers.update_one(
+        {"source": "dynamic"}, {"$unset": {"maxConcurrentRequests": ""}}
+    )
+    path = "/v1/providers"
+    info = (await client.get(path)).json()
+    item = next(p for p in info["providers"] if p["source"] == "dynamic")
+    assert item["maxConcurrentRequests"] == 1
+    body = next(
+        p for p in catalog.load_defaults() if p.source == "dynamic"
+    ).model_dump()
+    body["maxConcurrentRequests"] = 2**53 - 1
+    result = await client.put(
+        f"{path}/{item['id']}",
+        headers=ORIGIN | {"If-Match": f'"{item["revision"]}"'},
+        json=body,
+    )
+    assert result.status_code == 200 and not result.json()["problem"]
+    assert result.json()["maxConcurrentRequests"] == 2**53 - 1
+    assert result.json() in (await client.get(path)).json()["providers"]
+
+
+async def test_provider_limit_preserves_only_current_model_choices(
+    db: Database, client: AsyncClient
+) -> None:
+    await catalog.initialize(db)
+    path = "/v1/providers"
+    info = (await client.get(path)).json()
+    item = next(p for p in info["providers"] if p["name"] == "DeepSeek")
+    url = f"{path}/{item['id']}"
+    changes = {
+        key: {
+            "revision": "initial",
+            "choice": {
+                "providerId": item["id"],
+                "providerRevision": item["revision"],
+                "model": model["id"],
+            },
+        }
+        for key, model in zip(("review", "cwe"), item["models"], strict=True)
+    }
+    saved = (
+        await client.post(f"{path}/selections", headers=ORIGIN, json=changes)
+    ).json()
+    headers = ORIGIN | {"If-Match": f'"{item["revision"]}"'}
+    body = next(p for p in catalog.load_defaults() if p.name == "DeepSeek").model_dump()
+    body["maxConcurrentRequests"] = 4
+    updated = (await client.put(url, headers=headers, json=body)).json()
+    assert updated["revision"] != item["revision"]
+    assert (await client.put(url, headers=headers, json=body)).status_code == 412
+    row = await db.providers.find_one({"_id": item["id"]})
+    assert row and row["maxConcurrentRequests"] == 4
+    current = (await client.get(path)).json()
+    for key in changes:
+        preference = current[f"{key}Preference"]
+        assert (
+            not preference["problem"]
+            and preference["revision"] != saved[key]["revision"]
+        )
+        assert preference["choice"] == saved[key]["choice"] | {
+            "providerRevision": updated["revision"]
+        }
+        stale_reset = await client.put(
+            f"{path}/{key}/selection",
+            headers=ORIGIN | {"If-Match": f'"{saved[key]["revision"]}"'},
+            json={"choice": None},
+        )
+        assert stale_reset.status_code == 412
+
+    # Adding a model invalidates both pins, even if the selected models remain.
+    # Older editors omit the limit; changing it later must not revive stale pins.
+    headers["If-Match"] = f'"{updated["revision"]}"'
+    del body["maxConcurrentRequests"]
+    body["models"] = [*item["models"], {"id": "another"}]
+    changed = (await client.put(url, headers=headers, json=body)).json()
+    assert changed["maxConcurrentRequests"] == 4
+    headers["If-Match"] = f'"{changed["revision"]}"'
+    body["maxConcurrentRequests"] = 2
+    assert (await client.put(url, headers=headers, json=body)).status_code == 200
+    stale = (await client.get(path)).json()
+    for key in changes:
+        field = f"{key}Preference"
+        assert (
+            stale[field]["problem"]
+            and stale[field]["choice"] == current[field]["choice"]
+        )
 
 
 @pytest.mark.parametrize("key", ["review", "cwe"])
