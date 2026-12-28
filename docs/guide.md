@@ -343,6 +343,8 @@ The model can explain what it’s doing alongside tool calls. That text stays in
 
 If reading stops, check **Progress** or expand the last reading attempt under **DEBUG → Raw scan details → Model calls**. For example, `0 tool calls (finish_reason=stop)` means the provider ended its reply without calling a tool. A model listed by Homelab may still lack compatible tool support. V3 keeps validated token counts even for rejected calls, but never saves the reading prompt, response or tool arguments in DEBUG. Older failures retain their original diagnostic.
 
+New V3 failures distinguish exhausted handoff corrections, exhausted tool corrections, framework limits and unexpected tool/framework failures. These categories omit exception text and tool inputs. If Temporal redelivers an activity after a timeout, the worker preserves its timeout category when available and explains that an uncertain model request was not resent. An execution-environment interruption does not establish a model failure.
+
 The agent can ask Monty to compute over approved text. The sandbox has no mounts, shell, network, project execution or private threat model. It can call only the analysis and scratch tools. A script gets up to 32 tool calls, 5 seconds, 32 MiB of memory and 32 KiB of result text. Script output and search results are leads, not evidence. Direct reads allow up to 500 lines or 32 KiB per excerpt and 128 KiB in total.
 
 #### Inspect a V3 workspace
@@ -732,6 +734,10 @@ Only after outbound approval, supply the selected provider's secret to the worke
 - Temporal: start `uv run --locked python -m examples.hosted worker`, then run `uv run --locked python -m examples.hosted submit PROJECT` in another terminal.
 
 Both return a scan reference. The [hosted runner](../backend/codesec/hosted.py) records attempts in MongoDB before inference. A lost response leaves usage unknown. Development runs stop rather than repeat an unconfirmed call. A worker restart preserves the correction count, and a saved checkpoint can finish publication without another model call. Temporal Activities keep source text and model results out of workflow history.
+
+Development calls for every provider have one exception: an explicit HTTP 5xx response permits up to three total HTTP attempts with the same request, waiting 2 and then 4 seconds. The existing request and stage deadlines still apply. Timeouts, connection failures, interrupted streams, cancellation and non-5xx status codes never trigger this retry. Capped budgets keep their single-dispatch policy. A server error does not prove that inference never started upstream, so retrying can duplicate upstream work and charges.
+
+After a failure or retry, each saved attempt can include `httpAttempts`: at most three status codes, elapsed milliseconds through response headers, and sanitized Cloudflare Ray/request IDs. Unknown status and usage stay unknown. Cost attempt totals count these HTTP dispatches; token totals include only validated usage returned by the provider. No gateway bodies or arbitrary response headers are retained.
 
 Sol allows five minutes per request, with 60 seconds each for connecting, writing and waiting for a connection. Temporal allows 30 minutes per Sol Activity, including source checks and corrections. DeepSeek keeps its 60-second HTTP timeouts and three-minute Activity limit. A shorter review deadline always wins. If a provider request times out, the runner reports `Provider request timed out`, keeps the last checkpoint and stops without requesting a correction.
 

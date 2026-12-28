@@ -36,7 +36,7 @@ def cost(attempts: tuple[Attempt, ...], simulated: bool) -> Cost:
         if not simulated and a.usage and a.usage.estimate
     ]
     return Cost(
-        attempts=len(attempts),
+        attempts=sum(max(1, len(a.http_attempts)) for a in attempts),
         priced_attempts=len(amounts),
         estimated_nanodollars=sum(amounts) if amounts else None,
         simulated=simulated,

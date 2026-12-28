@@ -1,12 +1,15 @@
 """Offline V3 Agent runs through the real SDK and checked HTTP transport."""
 
+import asyncio
 import json
 import logging
 
 import httpx2
 import pytest
 from pydantic_ai import Agent
+from pydantic_ai.exceptions import ModelRequestTimeout
 
+from codesec import provider_http
 from codesec.domain import (
     DEEPSEEK_FLASH,
     DEEPSEEK_PRO,
@@ -23,6 +26,107 @@ from codesec.reviewer_v3.session import ROUTE
 
 KIMI = ModelSelection("kimi", "kimi-k3", "chat-strict")
 LOCAL = ModelSelection("homelab", "Example/Local-Q4", "chat-strict")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selection", [LOCAL, KIMI, OPENAI_SOL, DEEPSEEK_FLASH])
+@pytest.mark.parametrize("failures", [1, 2, 3])
+@pytest.mark.parametrize("status", [500, 502, 503, 504, 599])
+async def test_5xx_backoff_is_bounded_and_keeps_safe_details(
+    selection: ModelSelection,
+    failures: int,
+    status: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests: list[httpx2.Request] = []
+    delays: list[float] = []
+
+    async def backoff(seconds: float) -> None:
+        delays.append(seconds)
+
+    monkeypatch.setattr(provider_http, "sleep", backoff)
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        if len(requests) <= failures:
+            return httpx2.Response(
+                status,
+                headers={"cf-ray": "123abc-AMS", "x-request-id": "secret-homelab"},
+                text="private gateway body with secret-github",
+            )
+        return reply(selection, name="final_result", arguments='{"evidence":"E1"}')
+
+    async with connection(job(selection), httpx2.MockTransport(respond)) as conn:
+        review = Agent(output_type=Answer)
+        if failures == 3:
+            with pytest.raises(
+                ProviderFailure, match=f"HTTP {status} after 3 HTTP attempts"
+            ):
+                await review.run(
+                    "review", model=conn.model, model_settings=conn.settings
+                )
+            assert conn.usage is None
+        else:
+            result = await review.run(
+                "review", model=conn.model, model_settings=conn.settings
+            )
+            assert result.output == Answer(evidence="E1") and conn.usage is not None
+        saved = conn.model.http.diagnostics
+        assert [a.status for a in saved] == [status] * failures + (
+            [200] if failures < 3 else []
+        )
+        assert all(
+            a.cf_ray == "123abc-AMS" and a.request_id is None for a in saved[:failures]
+        )
+        assert "secret-" not in str(saved) and "private gateway" not in str(saved)
+    assert len(requests) == min(failures + 1, 3)
+    assert delays == [2, 4][: min(failures, 2)]
+    assert all(r.content == requests[0].content for r in requests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selection", [LOCAL, KIMI, OPENAI_SOL, DEEPSEEK_FLASH])
+@pytest.mark.parametrize(
+    "fault", ["timeout", "cancel", "deadline", "redirect", "rate", "client-error"]
+)
+async def test_5xx_retry_stops_on_uncertainty_or_an_unapproved_response(
+    selection: ModelSelection, fault: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    requests: list[httpx2.Request] = []
+
+    async def backoff(seconds: float) -> None:
+        if fault == "cancel":
+            raise asyncio.CancelledError
+        if fault == "deadline":
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(provider_http, "sleep", backoff)
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx2.Response(502)
+        if fault == "timeout":
+            raise httpx2.ReadTimeout("private upstream error")
+        return httpx2.Response(
+            {"redirect": 307, "rate": 429}.get(fault, 499),
+            headers={"location": "https://unapproved.invalid"},
+        )
+
+    async with connection(job(selection), httpx2.MockTransport(respond)) as conn:
+        if fault == "deadline":
+            conn.settings["request_timeout"] = 0.05
+        with pytest.raises(
+            asyncio.CancelledError
+            if fault == "cancel"
+            else ModelRequestTimeout
+            if fault == "deadline"
+            else ProviderFailure
+        ):
+            await Agent(output_type=Answer).run(
+                "review", model=conn.model, model_settings=conn.settings
+            )
+    assert len(requests) == (1 if fault in ("cancel", "deadline") else 2)
 
 
 @pytest.fixture(autouse=True)

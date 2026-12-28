@@ -39,6 +39,7 @@ from codesec.domain import (
     supported_model,
 )
 from codesec.projects import ProviderFailure, ReviewBudget, Usage
+from codesec.provider_http import ProviderHTTP
 from codesec.review import OutputRule, RejectedOutput
 from codesec.reviewer_v1.reading import Move, ReadingIssue, reading_issue
 
@@ -154,11 +155,15 @@ class ProviderCall(ABC):
         if target is not None and target != self.target:
             raise ProviderFailure("Hosted model configuration mismatch")
         self.budget = budget
-        self.transport = transport
         self.stream: HomelabStream | None = None
         self.usage: Usage | None = None
         self.reading_issue: ReadingIssue | None = None
         self.captures: dict[Part, Capture] = {}
+        self.http = ProviderHTTP(
+            transport,
+            retry=budget == "development",
+            secrets=secrets(),
+        )
 
     @abstractmethod
     def configure[T: ScanValue](
@@ -255,7 +260,7 @@ class ProviderCall(ABC):
         async def after(response: httpx2.Response) -> None:
             nonlocal failure
             if response.status_code != 200:
-                failure = f"Provider returned HTTP {response.status_code}"
+                failure = self.http.status_problem(response.status_code)
                 if response.status_code in (400, 422):
                     await response.aread()
                     error = response.json().get("error") or {}
@@ -299,7 +304,7 @@ class ProviderCall(ABC):
 
         try:
             async with httpx2.AsyncClient(
-                transport=self.transport,
+                transport=self.http,
                 trust_env=False,
                 follow_redirects=False,
                 timeout=httpx2.Timeout(60, read=self.read_timeout),

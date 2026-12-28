@@ -7,7 +7,14 @@ from time import monotonic
 
 from temporalio import activity, workflow
 from temporalio.common import RetryPolicy
-from temporalio.exceptions import ActivityError, ApplicationError, ChildWorkflowError
+from temporalio.exceptions import (
+    ActivityError,
+    ApplicationError,
+    ChildWorkflowError,
+    TimeoutError,
+    TimeoutType,
+)
+from temporalio.service import RPCError
 
 with workflow.unsafe.imports_passed_through():
     from codesec.domain import ScanRef
@@ -15,6 +22,13 @@ with workflow.unsafe.imports_passed_through():
     from codesec.projects import Job, ProjectJob, Stage
     from codesec.reviewer_v2.conversation import ROUTE
     from codesec.reviewer_v3.session import ROUTE as V3
+
+TIMEOUT_PROBLEMS = {
+    TimeoutType.HEARTBEAT: "Review activity heartbeat timed out",
+    TimeoutType.START_TO_CLOSE: "Review activity execution deadline exceeded",
+    TimeoutType.SCHEDULE_TO_CLOSE: "Review activity scheduling deadline exceeded",
+    TimeoutType.SCHEDULE_TO_START: "Review activity was not picked up before its deadline",
+}
 
 
 class HostedActivities:
@@ -46,9 +60,35 @@ class HostedActivities:
             # (up to 15 minutes on Homelab). Only the continuation flag leaves here.
             seconds = 60 if job.plan.selection.provider == "deepseek" else 600
             pause_at = monotonic() + seconds
-        return await self._heartbeat(
-            self.steps.run_stage(ref, job, stage, pause_at=pause_at)
-        )
+
+        async def run() -> bool | None:
+            prior_timeout = None
+            info = activity.info()
+            if info.attempt > 1 and info.workflow_id:
+                # Temporal's redelivery hides the first timeout behind the
+                # checkpoint guard. Recover only its enum, never failure text.
+                try:
+                    handle = activity.client().get_workflow_handle(
+                        info.workflow_id, run_id=info.workflow_run_id
+                    )
+                    description = await handle.describe()
+                    for pending in description.raw_description.pending_activities:
+                        if (
+                            pending.activity_id == info.activity_id
+                            and pending.attempt == info.attempt
+                        ):
+                            prior_timeout = TIMEOUT_PROBLEMS.get(
+                                pending.last_failure.timeout_failure_info.timeout_type
+                            )
+                except RPCError:
+                    activity.logger.warning(
+                        "Earlier activity timeout category unavailable"
+                    )
+            return await self.steps.run_stage(
+                ref, job, stage, pause_at=pause_at, prior_timeout=prior_timeout
+            )
+
+        return await self._heartbeat(run())
 
     @activity.defn
     async def cwe_ids(self, ref: ScanRef) -> list[str]:
@@ -59,8 +99,10 @@ class HostedActivities:
         return await self._heartbeat(self.steps.cwe_turn(ref, observation_id, refine))
 
     @activity.defn
-    async def interrupt_hosted(self, ref: ScanRef, job: Job | ProjectJob) -> None:
-        await self.steps.interrupt(ref, job)
+    async def interrupt_hosted(
+        self, ref: ScanRef, job: Job | ProjectJob, problem: str | None = None
+    ) -> None:
+        await self.steps.interrupt(ref, job, problem)
 
 
 @workflow.defn
@@ -144,10 +186,15 @@ class HostedScan:
                     continue
                 if stage == "consolidate" and job.plan.cwe_version:
                     await _map_observations(ref)
-        except ActivityError, asyncio.CancelledError:
+        except (ActivityError, asyncio.CancelledError) as exc:
+            problem = None
+            if isinstance(exc, ActivityError) and isinstance(exc.cause, TimeoutError):
+                problem = TIMEOUT_PROBLEMS.get(exc.cause.type)
             await workflow.execute_activity_method(
                 HostedActivities.interrupt_hosted,
-                args=[ref, job],
+                args=[ref, job, problem]
+                if workflow.patched("hosted-timeout-provenance")
+                else [ref, job],
                 start_to_close_timeout=timedelta(seconds=10),
                 retry_policy=RetryPolicy(maximum_attempts=3),
             )
