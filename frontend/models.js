@@ -123,7 +123,7 @@ export async function modelPicker(root, summary, select) {
         revert.className = 'model-link';
         hint.append(`This run only. Default: ${provider.name} · ${choice.model}. `, revert);
       }
-    }, problem ? null : choice);
+    }, problem ? null : choice, true);
     if (problem && catalog.providers.length) {
       const reason = choice ? `The default model ${choice.model} is unavailable or its provider changed.` : problem;
       root.prepend(el('p', 'notice', `${reason} Choose a model for this run.`));
@@ -133,7 +133,7 @@ export async function modelPicker(root, summary, select) {
   start();
 }
 
-function populatePicker(root, catalog, select, initial) {
+function populatePicker(root, catalog, select, initial, compact = false) {
   const { providers, discoveryEnabled } = catalog;
   if (!providers.length) {
     root.replaceChildren(status(noProviders));
@@ -157,9 +157,10 @@ function populatePicker(root, catalog, select, initial) {
     };
     function show(models, reasons, message) {
       warnings.replaceChildren();
+      const uniqueLabels = compact && new Set(models.map(m => modelLabel(m.id))).size === models.length;
       model.replaceChildren(new Option('Choose a model', ''), ...models.map(({ id }) => {
         const reason = unavailable(reasons, id);
-        const label = `${modelLabel(id)} · ${id}`;
+        const label = uniqueLabels ? modelLabel(id) : `${modelLabel(id)} · ${id}`;
         if (reason) warnings.append(status(`${label}: ${reason}`));
         return option(label, id, reason);
       }));
@@ -207,7 +208,7 @@ function resolvePreference(providers, preference = { revision: 'initial', choice
   return { ...preference, provider, problem: problem || reason };
 }
 
-export function rate(provider, model) {
+function rate(provider, model) {
   if (provider.noApiCharge) return 'No API charge';
   return Object.hasOwn(provider.rates ?? {}, model) ? provider.rates[model] : 'Price unknown';
 }
@@ -275,9 +276,8 @@ function modelSettings(data, discardChanges) {
   const mode = el('div', 'row classifier-mode', el('label', '', inherit, 'Use review model'),
     el('label', '', dedicated, 'Use a dedicated model'));
   const hint = status();
-  const consent = el('p', 'model-warning', 'Each run needs your approval before sending findings and cited evidence to another provider.');
   const fields = el('div', '');
-  classification.append(mode, hint, fields, consent);
+  classification.append(mode, hint, fields);
   const primary = preferencePicker(reviewSection, data, update);
   const mapping = preferencePicker(fields, data, update);
   let resetting = false;
@@ -297,10 +297,9 @@ function modelSettings(data, discardChanges) {
     const source = primary.choice;
     const target = mapping.choice;
     fields.hidden = inherit.checked;
-    hint.hidden = dedicated.checked;
-    hint.textContent = source ? `Uses ${modelLabel(source.model)} unless you choose another review model for that run.` :
+    hint.textContent = dedicated.checked ? 'This provider receives observations and cited evidence on future runs, even when the review model is local.' :
+      source ? `Uses ${modelLabel(source.model)} unless you choose another review model for that run.` :
       'Uses the review model you choose for each run.';
-    consent.hidden = inherit.checked || !target || !source || source.providerId === target.providerId;
     changes = {};
     if (resetting || primary.differs(review)) {
       changes.review = { revision: data.reviewPreference.revision, choice: resetting ? null : source };

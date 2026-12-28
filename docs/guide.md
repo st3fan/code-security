@@ -85,7 +85,7 @@ Bookmark `/projects/hello-web` to see the latest run each time. Once the review 
 | Page | Browser path |
 | --- | --- |
 | Run history | `/projects/hello-web/runs` |
-| New run confirmation | `/projects/hello-web/runs/new` |
+| New run dialog | `/projects/hello-web/runs/new` |
 | Executive summary | `/projects/hello-web/runs/{id}` |
 | Progress | `/projects/hello-web/runs/{id}/progress` |
 | Medium observations | `/projects/hello-web/runs/{id}/observations?severity=medium` |
@@ -96,7 +96,7 @@ The browser omits the project prefix from generated run IDs. The API and JSON ex
 
 Use the **Global settings** gear in the top right to open **Projects** (`/configuration/projects`). Switch to **Providers** (`/configuration/providers`), **Models** (`/configuration/models`) or **OIDC** (`/configuration/oidc`) without selecting a project, even when all projects are archived. Existing `/configuration/cwe` links open the CWE section of **Models**. Select the Code Security logo to return to the filtered Projects list.
 
-The read-only **OIDC** tab shows a development mode banner instead of configuration values. This local version has no sign-in. Anyone who can reach it has all application permissions, including editing Projects, Providers, Models and eligible observations' CWE mappings, and reading saved DEBUG data. Keep the service on trusted loopback only. Repository approvals, credential-destination checks and per-run cost/sharing confirmation still apply. OIDC configuration and secrets remain server-managed.
+The read-only **OIDC** tab shows a development mode banner instead of configuration values. This local version has no sign-in. Anyone who can reach it has all application permissions, including editing Projects, Providers, Models and eligible observations' CWE mappings, and reading saved DEBUG data. Keep the service on trusted loopback only. The server still checks public access and credential destinations. OIDC configuration and secrets remain server-managed.
 
 The API and hosted worker seed an empty MongoDB `projects` collection from [projects.json](../backend/codesec/projects.json) without contacting GitHub. Restarting preserves edits and archived projects. The project selector shows display names. Links and the API’s `id` use permanent slugs such as `hello-web`. Archived projects remain accessible through existing links. Back up `projects` with the runs: the generated MongoDB IDs tie each review to its project, even when two projects share a repository.
 
@@ -144,7 +144,7 @@ Saving checks repository and branch metadata with GitHub, without downloading so
 
 The anonymous developer can add and review any public GitHub repository, including Scan and Context repositories from different owners. `CODESEC_MANUAL_PROJECTS` is no longer used: leaving it unset, empty or set to an old restrictive list does not block reviews. Expand a project to check its sources, then choose **New run**. Saving or opening a project never starts a review.
 
-Every run confirms the current project revision and exact source scope and verifies public access and repository identity. A `slug@fingerprint` scope binds the MongoDB project identity, repository names and IDs, branches, roles and filters. It is a confirmation value, not an allow-list or secret. Changing those inputs requires fresh confirmation. Reordering repositories or renaming the project does not change the fingerprint. Private-threat sharing remains [separately approved](#use-a-private-threat-model).
+The server checks the current project revision, source scope, public access and repository identity on submission. A `slug@fingerprint` scope binds the MongoDB project identity, repository names and IDs, branches, roles and filters. If those inputs change, reload the settings before queueing. Reordering repositories or renaming the project does not change the fingerprint. Private-threat sharing remains [separately approved](#use-a-private-threat-model).
 
 ### Configure providers and models
 
@@ -159,9 +159,9 @@ The anonymous developer can edit the catalog without enabling DEBUG capture or s
 | Kimi | `LLM_API_KEY_KIMI` | `kimi-k3`, `kimi-k3.1-pro`, `kimi-k3.2-flash` (special access, disabled) |
 | Homelab | `LLM_API_KEY_HOMELAB` | Discovered from `https://omlx.sateh.cloud/v1/models` |
 
-For dynamic providers, open **Discover models** or select the provider in **New run**. Discovery needs Temporal and the manual worker below, but does not require manual reviews to be enabled. The worker sends no repository data. **Refresh** replaces the list. The server rechecks availability on confirmation. Discovery does not guarantee strict JSON output support. Kimi and Homelab use Chat Completions with a strict JSON schema. Kimi estimates need cache read and write counts.
+For dynamic providers, open **Discover models** or select the provider in **New run → Advanced**. Discovery needs Temporal and the manual worker below, but does not require manual reviews to be enabled. The worker sends no repository data. **Refresh** replaces the list. The server rechecks availability on submission. Discovery does not guarantee strict JSON output support. Kimi and Homelab use Chat Completions with a strict JSON schema. Kimi estimates need cache read and write counts.
 
-**No API charge** applies to the trusted Homelab provider, including newly discovered models, with any review engine. The worker still records attempts, tokens and elapsed time. This excludes the cost of running your hardware. A separate paid CWE model still needs approval and incurs its own charges. Unknown prices stay unknown and earlier runs keep their original estimates.
+**No API charge** applies to the trusted Homelab provider, including newly discovered models, with any review engine. The worker still records attempts, tokens and elapsed time. This excludes the cost of running your hardware. A separate paid CWE model incurs its own charges. Unknown prices stay unknown and earlier runs keep their original estimates.
 
 Kimi receives schemas in its MFJS dialect: action constants become enums, and constraints outside that dialect remain visible as descriptions. The worker still validates the full local contract, including register length, evidence IDs and report integrity. Invalid output uses the existing bounded correction allowance; the worker does not repair JSON, truncate notes or switch models. Finishing before reading scan evidence also consumes a correction; it cannot publish an evidence-free review. Kimi's documented no-hit usage omits `cached_tokens` while reporting cache writes; only that omission counts as zero. Missing or invalid usage otherwise remains unknown.
 
@@ -181,19 +181,19 @@ Open **Global settings → Models**. Under **Default review model**, choose a pr
 
 Use **Save changes** to apply your edits to the review default, the CWE classifier or both together. If either edit conflicts with a newer setting, neither edit takes effect. **Discard** reloads the current settings. Dynamic providers may refresh their model lists, but saving sends no source and starts no review.
 
-**New run** preselects the default after checking availability. Expand **Advanced** to choose another provider or model for just that run or select **Use default** to undo the override. If the provider configuration changed or the model is unavailable, choose a model explicitly. The app never substitutes another provider or model. Editing the default does not change an open confirmation, an accepted run, a schedule or a command-line plan.
+**New run** preselects the default after checking availability. Expand **Advanced** to choose another provider or model for just that run or select **Use default** to undo the override. If the provider configuration changed or the model is unavailable, choose a model explicitly. The app never substitutes another provider or model. Editing the default does not change an open dialog, an accepted run, a schedule or a command-line plan.
 
 ### Choose a CWE classifier
 
 In **Global settings → Models → CWE classification model**, select **Use review model** to follow the model chosen for each run, including one-time overrides. To classify findings with a fixed model instead, select **Use a dedicated model** and choose its provider and model. Select **Save changes** to apply the setting to future manual reviews across all projects.
 
-**New run** shows both destinations, exact model IDs and indicative prices. If the providers differ, you must approve sending each observation and its cited evidence to the second provider for that run. Changing the review model clears this approval. The classifier receives no review conversation or private threat document, but observations and excerpts can disclose project context. To keep a local review local, check both destinations. Supply credentials for both providers only to the worker.
+**Queue run** uses the configured classifier without another prompt. A dedicated provider receives each observation and its cited evidence even if the review runs locally. The classifier receives no review conversation or private threat document, but observations and excerpts can disclose project context. To keep a local review local, choose **Use review model** or a local classifier. Supply credentials for both providers only to the worker.
 
 If a provider changed, reselect the classifier or reset the preference before queueing. Accepted runs keep their original models through recovery. If the dedicated classifier cannot run, affected observations show **CWE unavailable** instead of switching models. **Progress → Cost** lists usage by stage. Capped command-line plans do not support a dedicated classifier.
 
 ### Queue a one-off review during development
 
-**Run this only on a trusted machine.** Anyone who can reach the anonymous UI can request a review of any public GitHub repository, send its source to the configured provider and incur API charges without an application spending cap. Each run requires confirmation. No repository allow-list or DEBUG switch enables or disables anonymous reviews. Stop the API to prevent new submissions; stopping the worker only pauses execution of accepted work.
+**Run this only on a trusted machine.** Anyone who can reach the anonymous UI can request a review of any public GitHub repository, send its source to the configured provider and incur API charges without an application spending cap. No repository allow-list or DEBUG switch enables or disables anonymous reviews. Stop the API to prevent new submissions; stopping the worker only pauses execution of accepted work.
 
 **With Compose**, load the [selected provider’s API key](#configure-providers-and-models) into your shell environment from a secret manager. For example, use `LLM_API_KEY_OPENAI` for OpenAI. Run this from the checkout:
 
@@ -209,8 +209,8 @@ New UI runs ignore `LLM_PROVIDER`, `LLM_MODEL_*` and `LLM_BASE_URL_*`.
 
 1. Open [Code Security](http://127.0.0.1:8080/) and select an enabled project.
 2. Select **New run** in the project row or beside **Run history**. The dialog always uses [Conversational V3](#conversational-v3), which chooses what to read from local clones and reports unread lines. **Advanced** starts collapsed. Expand it to override the [review model](#choose-a-default-review-model) for this run.
-3. Check the project revision, repository roles, branches, filters, destination, exact model ID and cost warning. **Queue run** selects the latest commit on each named or default branch. The server verifies each repository identity and applies the snapshot limits separately. Unavailable repositories appear as gaps. It never substitutes an older commit and refuses to queue without readable primary source.
-4. Follow **Progress**. The API saves the queued scan, exact plan and request receipt together in MongoDB. **Retry** reuses the same request after a lost response. A second tab with the same project revision, provider revision, model, engine and sharing choice opens the outstanding run. A different choice cannot replace it or start a second run. Reload if settings changed before confirmation. Later edits do not change accepted runs.
+3. Select **Queue run** to review the latest commit on each named or default branch. The server verifies each repository identity and applies the snapshot limits separately. Unavailable repositories appear as gaps. It never substitutes an older commit and refuses to queue without readable primary source.
+4. Follow **Progress**. The API saves the queued scan, exact plan and request receipt together in MongoDB. **Retry** reuses the same request after a lost response. A second tab with the same project revision, provider revision, model, engine and sharing choice opens the outstanding run. A different choice cannot replace it or start a second run. Reload if settings changed before submission. Later edits do not change accepted runs.
 
 If a run stays queued, check Temporal and start or restart the matching manual worker. It checks for pending work every five seconds and reuses `review:<runId>` after an uncertain start. Closing the browser does not cancel an accepted run. Disabling new submissions does not erase queued work. The separate command-line runner still uses the explicit `HOSTED` plans below.
 
@@ -230,7 +230,7 @@ The reader marks manual changes in the summary, list and detail. It keeps the or
 
 All three review engines consolidate duplicates first. A separate Temporal child workflow handles each distinct observation in sequence. Its agent receives that observation, its cited excerpts and up to six definitions from the [embedded catalog](cwe-catalog.md). It can refine the search once. **Each observation adds up to two calls to the selected model**, shown under **CWE mapping** in usage. Development runs have no overall spending cap. Capped plans reserve the last request for reporting. If a worker loses a response, it keeps the reservation and does not resend the call.
 
-The confirmation sends `manual.cweVersion` as `cweVersion`, the model preference revision as `cweRevision` and, only for a separate provider, the approved endpoint as `cweDestination`. Older clients and command-line plans that omit `cweVersion` do not authorize extra calls. A stale version requires fresh confirmation. Retrying an accepted run never substitutes a newer catalog or model.
+The reader sends `manual.cweVersion` as `cweVersion`, the model preference revision as `cweRevision` and, only for a separate provider, the configured endpoint as `cweDestination`. Older clients and command-line plans that omit `cweVersion` skip classification. Reload if the version is stale. Retrying an accepted run never substitutes a newer catalog or model.
 
 ### Use a private threat model
 
@@ -248,7 +248,7 @@ If the approved snapshot is missing or changed, the worker stops rather than rea
 
 Each engine produces one report for a [frozen project](../backend/codesec/project_review.py). The API and worker independently check the approved scope. Update both before enabling combined runs. Keep the old permission on the worker until any accepted run using it finishes. The UI sends `confirmedScope` and `projectRevision` from the selected project's `manual` settings. Older clients cannot start an expanded review. Run history and Progress use the saved `projectScope` rather than the current catalog. Open **Evidence** under each repository to follow citations at its own commit.
 
-With local MongoDB and Temporal running, exercise all three engines and the confirmation flow without network credentials:
+With local MongoDB and Temporal running, exercise all three engines and the submission flow without network credentials:
 
 ```sh
 uv run --locked pytest integration/test_hosted.py -k 'combined_project_report or project_confirmation_through_temporal'
@@ -331,7 +331,7 @@ All three publish 15 records, retain the deployment gap and recommend checking t
 
 ### Conversational V3
 
-V3 is a manual project engine, including for a single repository. Install Git on both the API and worker hosts, or rebuild the Compose image. The API at confirmation and the worker on each stage reopen the approved public commits. They use GitHub REST for metadata and anonymous Git protocol v2 for shallow, bare clones. They request trees first and then the blobs selected by the file rules, with no per-file downloads or unfiltered fallback. The worker verifies the inventory before using a clone. The combined source limit is 32 MiB.
+V3 is a manual project engine, including for a single repository. Install Git on both the API and worker hosts, or rebuild the Compose image. The API opens the public commits at submission and the worker reopens them at each stage. They use GitHub REST for metadata and anonymous Git protocol v2 for shallow, bare clones. They request trees first and then the blobs selected by the file rules, with no per-file downloads or unfiltered fallback. The worker verifies the inventory before using a clone. The combined source limit is 32 MiB.
 
 The [Pydantic AI agent](../backend/codesec/reviewer_v3/agent.py) gets the repository IDs, roles, commits, eligible file counts and availability. It picks paths and lines, follows up across repositories, recalls reads and reconsiders gaps. It must supply evidence from every readable primary. Context cannot justify a decision on its own. The agent can stop without reading everything. The report lists unread line ranges. Only direct reads issue evidence IDs. Assessment gets all verified excerpts along with the agent’s summary, chosen IDs and limitations.
 

@@ -223,9 +223,8 @@
   const advanced = find('#run-advanced');
   const summary = advanced.querySelector('summary');
   check(!advanced.open && !model.checkVisibility() && summary.textContent.includes(model.value), 'model controls start collapsed');
-  check(!find('#confirm-run [name="engine"]') && find('#run-details').textContent.includes('Conversational V3') &&
-    find('#run-notice').checkVisibility() && find('#run-provider').textContent.includes('does not cap API spending'),
-    'V3 and spending warning are visible without an engine picker');
+  check(!find('#confirm-run [name="engine"]') && find('#confirm-run').innerText.includes('Conversational V3'),
+    'V3 is visible without an engine picker');
   summary.click();
   check(provider.checkVisibility() && model.checkVisibility(), 'Advanced reveals both controls');
   check(model.options[1].text !== model.options[2].text && provider.options[4].disabled, 'collisions and unsupported providers');
@@ -252,9 +251,8 @@
   await turn();
   check(!model.value && queue.disabled && !model.textContent.includes('old') && model.options[2].disabled, 'refresh replaces stale choices');
   change(model, exact);
-  const disclosure = find('#run-notice').textContent;
-  check(disclosure.includes(exact) && disclosure.includes(dynamic.endpoint) && disclosure.includes('No API charge') && !disclosure.includes('spending'),
-    'free discovery still discloses the source destination');
+  check(find('#run-threat').innerText.includes(exact) && find('#run-threat').innerText.includes(dynamic.endpoint),
+    'private sharing identifies the exact destination');
   summary.click();
   check(!advanced.open && summary.textContent.includes(exact) && consent.checkVisibility(), 'collapsed override keeps consent visible');
   consent.click();
@@ -373,7 +371,7 @@
   summary.click();
   discover(response({ detail: 'Missing credential' }, 503));
   await turn();
-  check(queue.disabled && summary.textContent.includes('Retry') && find('#run-notice').hidden,
+  check(queue.disabled && summary.textContent.includes('Retry') && find('#run-threat').hidden,
     'discovery failure replaces the collapsed selection and hides the stale destination');
   summary.click();
   find('#run-picker .discovery button').click();

@@ -231,15 +231,14 @@
     await navigate(`${root}/progress`);
     check(find('.cost-table tbody th').textContent.includes('previous · old-model'), 'frozen classifier cost attribution');
     await navigate('/projects/billing/runs/new');
-    const disclosure = find('#run-cwe').textContent;
-    check(disclosure.includes(`CWE mapping (catalog ${version}) adds up to two calls per distinct observation`) &&
-      disclosure.includes('No data goes to MITRE.') && disclosure.includes('Use review model'), 'preflight disclosure');
-    check(!find('#run-advanced').open && find('#run-cwe').checkVisibility() && !find('#queue-run').disabled,
-      'CWE disclosure and confirmation do not require opening Advanced');
+    const dialog = find('#confirm-run');
+    check(dialog.innerText.includes('example/billing') && dialog.innerText.includes('Latest commit on the default branch') &&
+      !/CWE|spending|sends repository|threat model/i.test(dialog.innerText), 'compact repository summary');
+    check(!find('#run-advanced').open && !find('#queue-run').disabled, 'queue directly with saved settings');
     find('#queue-run').click();
     await turn();
     check(writes.length === 1 && writes[0].engine === 'conversation-v4-v3' && writes[0].cweVersion === version &&
-      writes[0].model === 'gpt-6.2-sol', 'queue sends V3 with the default model and pinned CWE version consent');
+      writes[0].model === 'gpt-6.2-sol', 'queue sends V3 with the default model and pinned CWE version');
     check(writes[0].cweRevision === 'initial' && !('cweDestination' in writes[0]), 'inherit without preference');
     find('#cancel-run').click();
     await turn();
@@ -254,7 +253,7 @@
     check(find('.model-actions .primary').disabled, 'incomplete dedicated choice cannot be saved');
     change(find('.classification select'), 'lab');
     change(find('.classification label:last-child select'), 'lab-classifier');
-    check(!find('.classification .model-warning').hidden, 'explain cross-provider approval before saving');
+    check(find('.classification').innerText.includes('even when the review model is local'), 'explain dedicated provider in Settings');
     find('.model-actions .primary').click();
     await turn();
     check(!preferences[0].review && JSON.stringify(cwePreference.choice) === JSON.stringify(choice) &&
@@ -264,42 +263,33 @@
     await navigate('/projects/missing/runs');
     await navigate('/projects/billing/runs/new');
     const queue = find('#queue-run');
-    const share = find('#run-cwe input');
-    find('#run-threat input').click();
-    check(!share.checked && queue.disabled && share.parentNode.textContent.includes(providers[1].endpoint), 'independent consent required');
-    share.click();
-    check(!queue.disabled, 'classifier consent enables submission');
+    check(!queue.disabled && !dialog.innerText.includes('CWE') && dialog.querySelectorAll('input').length === 1,
+      'only private threat sharing is opt-in');
     find('#run-advanced summary').click();
-    change(find('#run-picker label:last-child select'), 'mini');
-    check(!share.checked && queue.disabled, 'review change clears consent');
-    share.click();
+    change(find('#run-picker select'), 'home');
+    change(find('#run-picker label:last-child select'), 'local');
     queue.click();
     await turn();
-    check(writes[1].cweRevision === 'pref-1' && writes[1].cweDestination === providers[1].endpoint && !writes[1].threatDestination &&
-      queue.hidden, 'cross-provider disclosure and stale confirmation');
+    check(writes[1].providerId === 'home' && writes[1].cweRevision === 'pref-1' && writes[1].cweDestination === providers[1].endpoint &&
+      !writes[1].threatDestination && queue.hidden, 'local review pins configured hosted classifier without sharing private context');
     find('#cancel-run').click();
     await turn();
     cwePreference = { revision: 'same', choice: { providerId: 'offline', providerRevision: 'rev-1', model: 'mini' } };
     await navigate('/projects/billing/runs/new');
-    check(!queue.disabled && !find('#run-cwe input') && find('#run-cwe').textContent.includes('$2') &&
-      find('#run-provider').textContent.includes('Price unknown'), 'same destination, independent rates');
     find('#run-advanced summary').click();
     change(find('#run-picker select'), 'home');
     change(find('#run-picker label:last-child select'), 'local');
-    check(queue.disabled && !find('#run-cwe input').checked && find('#run-notice').textContent.includes('No API charge') &&
-      find('#run-cwe').textContent.includes('$2') && find('#run-cwe').textContent.includes('separate API charges'),
-      'a free review does not waive a paid classifier or second consent');
     change(find('#run-picker select'), 'offline');
     change(find('#run-picker label:last-child select'), 'gpt-6.2-sol');
     queue.click();
     await turn();
-    check(writes[2].cweRevision === 'same' && !('cweDestination' in writes[2]), 'same provider has no second consent');
+    check(writes[2].cweRevision === 'same' && !('cweDestination' in writes[2]), 'returning to the same provider clears the extra endpoint');
     find('#cancel-run').click();
     await turn();
     cwePreference.problem = 'Classifier unavailable';
     await navigate('/projects/billing/runs/new');
-    check(queue.disabled && find('#run-cwe').textContent.includes('Classifier unavailable'), 'no silent fallback');
-    check(find('#run-cwe').textContent.includes('Global settings → Models'), 'point to the Models tab');
+    check(queue.disabled && dialog.innerText.includes('Classifier unavailable'), 'no silent fallback');
+    check(dialog.innerText.includes('Global settings → Models'), 'point to the Models tab');
     find('#cancel-run').click();
     await turn();
     await navigate('/configuration/cwe');
@@ -327,10 +317,9 @@
     // A project switch reloads manual metadata and the saved report.
     await navigate('/projects/missing/runs');
     await navigate('/projects/billing/runs/new');
-    check(find('#run-cwe').hidden, 'legacy preflight has no mapping disclosure');
     find('#queue-run').click();
     await turn();
-    check(writes.length === 4 && !Object.keys(writes[3]).some(key => key.startsWith('cwe')), 'legacy queue omits consent');
+    check(writes.length === 4 && !Object.keys(writes[3]).some(key => key.startsWith('cwe')), 'legacy queue omits classification');
     find('#cancel-run').click();
     await turn();
     legacy = true;

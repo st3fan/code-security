@@ -22,7 +22,7 @@ Judge success by whether the review helps people make well-supported decisions a
 
 ## Scope and non-goals
 
-Start with public GitHub projects, a minimal Review Engine and a local interface whose anonymous development user has all application permissions. That user can add and review any public GitHub repository without an operator allow-list. Every review still requires explicit confirmation of source scope, remote processing and potential charges. Changing settings and correcting CWE mappings must preserve immutable review history and must never start a review. The MVP excludes accounts, authentication and finding-lifecycle management.
+Start with public GitHub projects, a minimal Review Engine and a local interface whose anonymous development user has all application permissions. That user can add and review any public GitHub repository without an operator allow-list. Maintainers can start a review using the project’s configured scope and model settings without reconfirming them for each run. Changing settings and correcting CWE mappings must preserve immutable review history and must never start a review. The MVP excludes accounts, authentication and finding-lifecycle management.
 
 Reviews assess existing controls without running project code or testing live systems. They do not certify security, accept risk or change the project on a maintainer’s behalf.
 
@@ -30,4 +30,4 @@ Reviews assess existing controls without running project code or testing live sy
 
 - Separate observed facts from deployment assumptions and unknowns. Make missing evidence visible.
 - Distinguish security impact from confidence, engineering value and effort. A missing regression test can merit action without proving the control fails.
-- Keep reports under the operator’s control. Make remote processing an explicit choice and leave decisions to people.
+- Keep reports under the operator’s control. Let operators choose local or hosted processing in settings.
