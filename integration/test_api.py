@@ -97,6 +97,7 @@ async def test_browser_deep_links_are_read_only_and_scoped_to_ui_paths(
     project = "/projects/hello-web"
     run = f"{project}/runs/{uuid4().hex}"
     for path in (
+        "/queue",
         "/configuration/projects",
         "/configuration/providers",
         "/configuration/models",
@@ -1025,6 +1026,77 @@ async def orders(db: Database, client: AsyncClient) -> ObjectId:
         ),
     )
     return (await db.projects.insert_one(project_catalog.record(project))).inserted_id
+
+
+async def test_queue_cancels_only_the_named_active_manual_runs(
+    db: Database, client: AsyncClient, orders: ObjectId
+) -> None:
+    await create_scan(db, ScanRef(run_id="hidden"), REQUEST, START)
+    await create_scan(db, REF, REQUEST, START, project_id=orders)
+    await transition_scan(db, REF, "running", START)
+    source = source_for(REF, REQUEST)
+    assessment = await assess(source, MODELS["assess"])
+    await save_assessment(db, REF, assessment)
+    web = await project_catalog.identity(db, "hello-web")
+    assert web
+    queued = ScanRef(run_id="waiting")
+    await create_scan(db, queued, REQUEST, START + timedelta(seconds=1), project_id=web)
+    for owner, ref in [(orders, REF), (web, queued)]:
+        await db.manual_queue.insert_one(
+            {"_id": owner, "runId": ref.run_id, "engine": "fixed-v4"}
+        )
+    path = "/v1/queue"
+    rows = (await client.get(path)).json()
+    assert [r["runId"] for r in rows] == [REF.run_id, queued.run_id]
+    assert all(r["cancellable"] and r["engine"] == "fixed-v4" for r in rows)
+    running = {"project": "orders", "runId": REF.run_id}
+    waiting = {"project": "hello-web", "runId": queued.run_id}
+    body = {
+        "runs": [
+            waiting,
+            running | {"runId": "hidden"},
+            waiting | {"project": "orders"},
+            running,
+            waiting,
+        ]
+    }
+    cancel = path + "/cancel"
+    assert (await client.post(cancel, json=body)).status_code == 403
+    assert (await client.get(path)).json() == rows
+    response = await client.post(cancel, json=body, headers=ORIGIN)
+    assert [r["outcome"] for r in response.json()] == [
+        "cancelled",
+        "unconfirmed",
+        "unconfirmed",
+        "cancelling",
+    ]
+    assert (await client.get(path)).json() == [
+        rows[0] | {"cancellable": False, "cancelling": True}
+    ]
+    stopped = await load_scan(db, queued)
+    assert (
+        stopped.state == "skipped"
+        and stopped.cancel_requested_at == stopped.finished_at
+    )
+    pending = await load_scan(db, REF)
+    assert (
+        pending.state == "running"
+        and pending.cancel_requested_at
+        and len(pending.documents) == 8
+    )
+    assert (
+        await client.post(cancel, json=body, headers=ORIGIN)
+    ).json() == response.json()
+    assert (
+        await load_scan(db, queued) == stopped and await load_scan(db, REF) == pending
+    )
+    proposal = await propose(assessment)
+    with pytest.raises(ValueError, match="after cancellation"):
+        await publish_review(db, REF, proposal)
+    assert not await db.project_reviews.find_one({})
+    assert await load_scan(db, REF) == pending
+    summaries = {s["id"]: s["state"] for s in (await client.get(SUMMARIES)).json()}
+    assert summaries["orders"] == "cancelling" and summaries["hello-web"] == "cancelled"
 
 
 async def test_anonymous_debug_requires_a_visible_scan(

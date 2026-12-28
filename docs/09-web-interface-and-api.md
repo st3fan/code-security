@@ -159,6 +159,12 @@ Use the run ID to resume after a timeout. The project shows the last complete sc
 | **GET** | `/runs/{r}` | Inspect scope, coverage and gaps | 200 |
 | **GET** | `/projects/{p}/findings` | Filter and page through findings | 200 |
 
+### Local scan queue
+
+The development reader’s `/queue` page lists active scans, separate from the observation queue in Needs Review. `GET /v1/queue` returns visible runs oldest first, with the project slug, run ID, frozen engine and model, request time, state, `cancellable` and `cancelling`.
+
+For one or more manual scans, send a same-origin `POST /v1/queue/cancel` with `{"runs":[{"project":"orders","runId":"R-93"}]}`. Use the full IDs from the confirmation, never a wildcard. Each distinct target returns its own outcome: `cancelled`, `cancelling`, `finished` or `unconfirmed`. Retry uncertain requests with the same targets. An unconfirmed result does not disclose whether a hidden run exists.
+
 ### Request one full check
 
 ```http

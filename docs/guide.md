@@ -84,6 +84,7 @@ Bookmark `/projects/hello-web` to see the latest run each time. Once the review 
 
 | Page | Browser path |
 | --- | --- |
+| Scan queue across projects | `/queue` |
 | Run history | `/projects/hello-web/runs` |
 | New run dialog | `/projects/hello-web/runs/new` |
 | Executive summary | `/projects/hello-web/runs/{id}` |
@@ -215,6 +216,18 @@ New UI runs ignore `LLM_PROVIDER`, `LLM_MODEL_*` and `LLM_BASE_URL_*`.
 If a run stays queued, check Temporal and start or restart the matching manual worker. It checks for pending work every five seconds and reuses `review:<runId>` after an uncertain start. Closing the browser does not cancel an accepted run. Disabling new submissions does not erase queued work. The separate command-line runner still uses the explicit `HOSTED` plans below.
 
 The [project planner](../backend/codesec/project_plan.py) stores the project revision, engine, destination and repository settings in `project_plans` under the run ID. Each repository has its own branch, GitHub ID, commit, tree and inventory digest or an explicit preparation problem. `project_inventories` separates paths by run and repository ID and stores no source text. A retry rechecks public access, identity and inventory at the original commit, even after the branch moves.
+
+### View and cancel scans
+
+Open **Scan queue** in the header to see queued and running scans across projects. The list refreshes while visible, including when empty. Each group shows the oldest request first. That order does not predict which project will start next. Open a scan to see **Progress**.
+
+Choose **Cancel scan** for one manual run or **Cancel all** for all eligible runs. Check the projects and run IDs before confirming. The selection stays fixed while the dialog is open. A queued scan that starts is still included. New arrivals and replacement runs are not. If a request fails, retry only the unconfirmed runs.
+
+- **Cancelled before start** means the scan will never make a model call. This works even with the worker offline.
+- **Cancelling** means the worker still needs to confirm the stop. You can close the browser. If the status persists, check Temporal and the manual worker. The project remains busy until the scan stops.
+- **Cancelled** means a started scan stopped without publishing a report. Run history and Progress keep the saved work and known costs. Requests already sent can still incur charges. If the scan finished first, its result stands.
+
+Upgrade the reader and manual worker together before using cancellation. Older builds do not recognize the cancellation timestamp.
 
 ### Read an observation’s CWE mapping
 

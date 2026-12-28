@@ -4,7 +4,8 @@ import { historyPath, runPath } from './routes.js';
 const levels = { critical: 'Critical', high: 'High', medium: 'Medium', low: 'Low', informational: 'Info' };
 const columns = { name: 'Project', date: 'Last completed scan', ...levels, total: 'Total' };
 const statuses = {
-  running: 'In progress', queued: 'Queued', failed: 'Failed', skipped: 'Skipped',
+  running: 'In progress', queued: 'Queued', cancelling: 'Cancelling', cancelled: 'Cancelled',
+  failed: 'Failed', skipped: 'Skipped',
   complete: 'Completed', never: 'Never scanned', archived: 'Archived',
 };
 const defaults = { search: '', status: '', severity: '', sort: 'name', ascending: true };

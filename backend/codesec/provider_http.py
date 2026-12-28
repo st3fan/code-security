@@ -2,6 +2,7 @@
 
 import re
 from asyncio import sleep
+from collections.abc import Awaitable, Callable
 from time import monotonic
 
 import httpx2
@@ -28,6 +29,7 @@ class ProviderHTTP(httpx2.AsyncBaseTransport):
         self.transport = transport or httpx2.AsyncHTTPTransport(trust_env=False)
         self.retry = retry
         self.secrets = secrets
+        self.before_dispatch: Callable[[], Awaitable[None]] | None = None
         self.attempts: list[HttpAttempt] = []
 
     @property
@@ -55,6 +57,8 @@ class ProviderHTTP(httpx2.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         self.attempts.clear()
         for index in range(3 if self.retry else 1):
+            if self.before_dispatch:
+                await self.before_dispatch()
             start = monotonic()
             self.attempts.append(HttpAttempt(elapsed_ms=0))
             try:

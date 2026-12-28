@@ -281,6 +281,15 @@ class HostedSteps:
             return True
         return await approved(self.db, ref, job)
 
+    async def _check_dispatch(self, ref: ScanRef) -> None:
+        # A cancellation can arrive during provider backoff, before Temporal
+        # delivers it to the Activity. Every outbound attempt needs a fresh check.
+        if not await self.db.runs.find_one(
+            {"_id": ref.run_id, "state": "running", "cancelRequestedAt": None},
+            {"_id": 1},
+        ):
+            raise ProviderFailure("Review is no longer active")
+
     async def _read(
         self,
         ref: ScanRef,
@@ -351,6 +360,7 @@ class HostedSteps:
         slot = review.session.calls
         reserved = False
         async with connection(job, self.provider) as conn:
+            conn.model.http.before_dispatch = partial(self._check_dispatch, ref)
 
             async def reserve() -> None:
                 nonlocal reserved
@@ -807,6 +817,7 @@ class HostedSteps:
                 assumptions=assumptions,
                 calls=calls,
             )
+            model.adapter.http.before_dispatch = partial(self._check_dispatch, ref)
             # Claim this exact slot before I/O, including on Activity redelivery.
             reservation = Attempt(stage=purpose).model_dump()
             if worker is not None and not _stage_attempt(worker, slot, reservation, {}):
@@ -1015,6 +1026,7 @@ class HostedSteps:
         try:
             plan.check_selection()
             adapter = provider_for(job, self.provider, cwe=True)
+            adapter.http.before_dispatch = partial(self._check_dispatch, ref)
         except ProviderFailure:
             # Publication marks missing classifications unavailable.
             return False
