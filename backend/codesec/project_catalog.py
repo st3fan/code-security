@@ -207,6 +207,11 @@ async def visible_scan(db: Database, ref: ScanRef, slug: str | None) -> Scan:
 async def initialize(db: Database, path: Path = DEFAULTS) -> None:
     await db.projects.create_index("slug", unique=True)
     await db.runs.create_index([("projectId", 1), ("requestedAt", -1), ("_id", -1)])
+    # Both the queue viewer and the worker poll active scans, never the full history.
+    await db.runs.create_index(
+        [("state", 1), ("requestedAt", 1), ("_id", 1)],
+        partialFilterExpression={"state": {"$in": ["queued", "running"]}},
+    )
 
     async def seed(session: AsyncClientSession) -> None:
         if await db.projects.find_one({}, {"_id": 1}, session=session):

@@ -1,0 +1,177 @@
+import { button, el, engineName, scanTime } from './content.js';
+import { runPath } from './routes.js';
+
+const eligible = scan => scan.cancellable && !scan.cancelling;
+const key = scan => `${scan.project}:${scan.runId}`;
+
+function runList(scans) {
+  const list = el('ul', 'queue-targets', scans.map(scan =>
+    el('li', '', el('strong', '', scan.name), el('code', '', scan.runId))));
+  list.tabIndex = 0;
+  return list;
+}
+
+export function renderQueue(main, icon, refresh) {
+  let scans;
+  let submitting = false;
+  let unresolved = [];
+  let counts;
+  const all = button('Cancel all', () => confirm(scans.filter(eligible), true));
+  all.disabled = true;
+  all.setAttribute('aria-haspopup', 'dialog');
+  const results = el('section', 'card queue-results');
+  results.tabIndex = -1;
+  results.setAttribute('role', 'status');
+  const message = el('strong', '');
+  const retry = button('Retry', async () => {
+    retry.textContent = 'Refreshing…';
+    await refresh();
+    retry.textContent = 'Retry';
+  });
+  const warning = el('div', 'notice', icon('gap'), message, retry);
+  warning.hidden = results.hidden = true;
+  const list = el('div', 'stack', el('p', 'card', 'Loading scan queue…'));
+  main.replaceChildren(el('div', 'spread queue-heading', el('h1', '', 'Scan queue'), all),
+    el('p', 'queue-note', 'Oldest requests first in each group. Scans may start in a different order.'),
+    el('div', 'stack queue-content', warning, results, list));
+
+  function controls() {
+    const disabled = submitting || !warning.hidden;
+    all.disabled = disabled || !scans?.some(eligible);
+    for (const cancel of list.querySelectorAll('button')) cancel.disabled = disabled;
+  }
+
+  function row(scan) {
+    const progress = el('a', '', 'Progress', icon('arrow'));
+    progress.href = `${runPath(scan.project, scan.runId)}/progress`;
+    progress.setAttribute('aria-label', `Progress for ${scan.name}`);
+    const actions = el('div', 'row', progress);
+    if (eligible(scan)) {
+      const cancel = button('Cancel scan', () => confirm([scan]), `Cancel scan for ${scan.name}`);
+      cancel.setAttribute('aria-haspopup', 'dialog');
+      actions.append(cancel);
+    }
+    const heading = el('div', 'row', el('h3', '', scan.name),
+      scan.cancelling ? el('span', 'chip cancelling', 'Cancelling') : null);
+    const meta = el('div', 'meta', el('span', '', icon('clock'), 'Requested ', scanTime(scan.requestedAt)),
+      el('span', '', icon('engine'), engineName(scan.engine) ?? 'Engine unavailable'),
+      el('span', '', icon('models'), `${scan.provider} · ${scan.model}`));
+    return el('article', 'spread queue-scan', el('div', '', heading, meta), actions);
+  }
+
+  function group(state, title, image) {
+    const items = scans.filter(scan => scan.state === state);
+    if (!items.length) return null;
+    return el('section', 'card queue-group', el('h2', 'row', icon(image), title,
+      el('span', `chip ${state}`, items.length)), items.map(row));
+  }
+
+  function update(next) {
+    if (!Array.isArray(next)) return failed();
+    if (document.activeElement === retry) main.focus({ preventScroll: true });
+    warning.hidden = true;
+    list.hidden = false;
+    // A refresh can confirm a pending stop after a lost POST response.
+    if (!submitting && unresolved.length) {
+      const pending = new Map(next.filter(scan => scan.cancelling).map(scan => [key(scan), 'cancelling']));
+      if (unresolved.some(scan => pending.has(key(scan)))) report(pending);
+    }
+    // Don't interrupt keyboard navigation or announce unchanged rows on every poll.
+    if (JSON.stringify(next) !== JSON.stringify(scans)) {
+      const focused = document.activeElement;
+      const path = focused.closest('.queue-scan')?.querySelector('a').href;
+      scans = next;
+      if (scans.length) list.replaceChildren(...[
+        group('running', 'Running', 'progress'), group('queued', 'Queued', 'clock'),
+      ].filter(Boolean));
+      else list.replaceChildren(el('section', 'card queue-empty', icon('queue'),
+        el('h2', '', 'No active scans'), el('p', '', 'New scans will appear here automatically.')));
+      if (path) {
+        const progress = [...list.querySelectorAll('a')].find(link => link.href === path);
+        const target = progress?.parentElement.querySelector(focused.tagName);
+        (target ?? progress ?? main).focus();
+      }
+    }
+    controls();
+  }
+
+  function failed() {
+    if (warning.hidden) message.textContent = scans ? 'Refresh failed. The queue may be out of date.' : 'Could not load the scan queue.';
+    warning.hidden = false;
+    list.hidden = !scans?.length;
+    if (document.activeElement === all || list.contains(document.activeElement) && document.activeElement.matches('button')) retry.focus();
+    controls();
+  }
+
+  // Polling replaces the visible rows, never the selection captured by this dialog.
+  function confirm(targets, bulk = false) {
+    const title = bulk ? 'Cancel all eligible scans?' : 'Cancel scan?';
+    const queued = targets.filter(scan => scan.state === 'queued').length;
+    const keep = button('Keep scanning', () => dialog.close());
+    keep.autofocus = true;
+    const cancel = button(bulk && targets.length > 1 ? `Cancel all ${targets.length} scans` : 'Cancel scan', () => {
+      dialog.close();
+      counts = { cancelled: 0, cancelling: 0, finished: 0 };
+      unresolved = targets;
+      submit();
+    });
+    cancel.classList.add('danger');
+    const explanation = el('div', '',
+      el('p', '', bulk ? 'Only the listed scans will be stopped, even if they start while this dialog is open.' :
+        queued ? 'This scan will be stopped even if it starts while this dialog is open.' :
+          'The worker will stop this scan. Saved work will remain in Run history.'),
+      el('div', 'notice', icon('gap'), 'Requests already sent may still incur charges.'));
+    explanation.id = 'cancel-explanation';
+    const dialog = el('dialog', 'queue-dialog', el('h2', '', title),
+      bulk ? el('p', '', `${queued} queued · ${targets.length - queued} running`) : null,
+      runList(targets), explanation, el('div', 'row', keep, cancel));
+    dialog.setAttribute('aria-label', title);
+    dialog.setAttribute('aria-describedby', explanation.id);
+    dialog.onclose = () => {
+      dialog.remove();
+      if (list.isConnected && document.activeElement === document.body) main.focus();
+    };
+    main.append(dialog);
+    dialog.showModal();
+  }
+
+  async function submit() {
+    submitting = true;
+    controls();
+    results.hidden = false;
+    results.replaceChildren(el('p', '', 'Requesting cancellation…'));
+    results.focus();
+    const runs = unresolved.map(({ project, runId }) => ({ project, runId }));
+    const outcomes = new Map();
+    try {
+      const response = await fetch('/v1/queue/cancel', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ runs }), signal: AbortSignal.timeout(30000),
+      });
+      if (response.ok) {
+        for (const item of await response.json()) outcomes.set(key(item), item.outcome);
+      }
+    } catch {
+      // A lost response doesn't mean the operation failed. Retry the same IDs.
+    }
+    if (!results.isConnected) return;
+    submitting = false;
+    report(outcomes);
+    refresh();
+  }
+
+  function report(outcomes) {
+    unresolved = unresolved.filter(scan => {
+      const outcome = outcomes.get(key(scan));
+      if (!Object.hasOwn(counts, outcome)) return true;
+      counts[outcome]++;
+      return false;
+    });
+    if (results.contains(document.activeElement)) results.focus();
+    results.replaceChildren(el('h2', '', 'Status at cancellation request'), el('p', '',
+      `${counts.cancelled} cancelled · ${counts.cancelling} cancelling · ${counts.finished} already finished · ${unresolved.length} unconfirmed`));
+    if (unresolved.length) results.append(runList(unresolved), button('Retry unconfirmed', submit));
+  }
+
+  return { update, failed };
+}

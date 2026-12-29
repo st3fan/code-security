@@ -160,6 +160,8 @@ The API assembles the public values below from the scan and its linked records. 
 
 Start `queued`, then enter `running` on the first valid claim. Retries preserve the sequence. A capacity wait consumes no attempt. A superseded scheduled request may go directly to `skipped`. Started runs end `complete` or `failed`. Record coverage separately. A complete scan can have gaps. Keep `partial` only when reading or replaying historical records.
 
+For a manual cancellation, `cancelRequestedAt` records the first accepted request. With `running` it means cancellation is pending. With `skipped` it means cancellation before start, and with `failed` it means a started scan stopped. Never infer user cancellation from the state alone. Earlier records omit this field.
+
 **One writer** · Check the active execution generation and plan revision before accepting a result. A late reply cannot alter a terminal run. A fresh review gets a new ID even if every commit is unchanged.
 
 ## Frozen inputs and the source inventory

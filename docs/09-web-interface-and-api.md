@@ -4,13 +4,15 @@
 
 The [MVP](../TECHNOLOGY.md#local-application) opens each review at its executive summary. FastAPI serves progress, coverage, evidence and [published documents](04-data-model.md#publishing-a-review) from MongoDB. No Temporal connection or report directory is needed to read them. The inbox and write operations below belong to full v1.
 
-## Confirm where CWE evidence goes
+## Use configured providers
+
+**New run** shows the project source, Conversational V3 and the selected review model. Keep provider and model overrides under **Advanced**, collapsed by default. **Queue run** starts the review without a separate confirmation. Sharing a private threat document with the reviewer remains a separate opt-in for each run.
 
 **Global settings → CWE MCP** reads the [worker configuration](guide.md#configure-cwe-mcp) from `GET /v1/cwe/configuration`. The response contains an endpoint or a configuration problem, never the bearer token. It does not test connectivity. Leave the review model picker independent of this setting.
 
-Before queueing a manual review, ask for separate permission to send each distinct observation and its cited public evidence to the displayed endpoint. The deployment may use another provider and incur charges. Exclude the private threat document and review conversation. With no configured destination, omit the prompt and skip mapping.
+At submission, the API reads the worker configuration and freezes `cweMcpEndpoint` in the plan. The browser does not supply a destination. With no valid configuration, skip mapping. Otherwise send each distinct observation and its cited public evidence to the configured service. Exclude the private threat document and review conversation. The deployment may use another provider and incur charges.
 
-Include the approved `cweMcpEndpoint` in the request identity and frozen plan. Check it at acceptance and again before dispatch. Never infer permission from a later configuration change, including for historical plans. A deployment change or service failure leaves the affected mapping unavailable without blocking publication. Record attempts separately and leave unknown MCP usage and cost out of review model estimates.
+Retries keep the original plan. Check the frozen destination against the current worker configuration before dispatch. Never redirect an accepted run or add mapping to a plan without it. A deployment change or service failure leaves the affected mapping unavailable without blocking publication. Record attempts separately and leave unknown MCP usage and cost out of review model estimates.
 
 ## Findings inbox
 
@@ -144,6 +146,12 @@ Use the run ID to resume after a timeout. The project shows the last complete sc
 | **POST** | `/projects/{p}/runs` | Queue a full scan | 202 |
 | **GET** | `/runs/{r}` | Inspect scope, coverage and gaps | 200 |
 | **GET** | `/projects/{p}/findings` | Filter and page through findings | 200 |
+
+### Local scan queue
+
+The development reader’s `/queue` page lists active scans, separate from the observation queue in Needs Review. `GET /v1/queue` returns visible runs oldest first, with the project slug, run ID, frozen engine and model, request time, state, `cancellable` and `cancelling`.
+
+For one or more manual scans, send a same-origin `POST /v1/queue/cancel` with `{"runs":[{"project":"orders","runId":"R-93"}]}`. Use the full IDs from the confirmation, never a wildcard. Each distinct target returns its own outcome: `cancelled`, `cancelling`, `finished` or `unconfirmed`. Retry uncertain requests with the same targets. An unconfirmed result does not disclose whether a hidden run exists.
 
 ### Request one full check
 

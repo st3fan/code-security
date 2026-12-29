@@ -60,6 +60,8 @@ Apply strict first-in, first-out (FIFO) order to scans and reassessments within 
 
 If a Workflow closed without recording a terminal outcome, inspect its status and the committed units. Record cancellation or exhaustion once. Recover other interrupted work only within its remaining budget, under a new generation and explicit recovery ID. Do not restart a healthy workflow because an Activity is slow. A terminal MongoDB run rejects new work even after Temporal history expires.
 
+The [local scan queue](09-web-interface-and-api.md#local-scan-queue) records a cancellation request and revokes the matching manual slot in one transaction. A queued scan closes immediately. For a running scan the worker requests cancellation of the matching Temporal execution and checks again after a restart or lost reply. Keep the project occupied until cleanup or confirmed workflow closure. Check for cancellation before every model dispatch, including HTTP retries, and in the transaction that publishes the report.
+
 ## Retry policy and observable outcomes
 
 Keep orchestration deterministic. Use [durable agent execution](06-agent-led-security-review.md#durable-agent-execution) for model and tool calls. Activities perform I/O. Temporal replays recorded results, but an Activity that did work before losing its acknowledgment may execute again.
@@ -68,8 +70,18 @@ Keep orchestration deterministic. Use [durable agent execution](06-agent-led-sec
 | :---- | :---- |
 | **Transient failure** | Set per-Activity timeouts and at most four attempts including the first. Back off from 30 seconds, cap at 10 minutes and honour longer provider delays within the run deadline. Disable overlapping provider retry loops. Fail invalid input immediately. |
 | **Long operation** | Heartbeat during lengthy reads. Set a heartbeat timeout where progress is observable. Bound a model call with a request timeout and an Activity timeout. Cancellation stops new calls and preserves validated units and gaps. |
-| **Capacity wait** | Wait in the Workflow without occupying an Activity slot. Rotate among ready projects. Reserve [budget](11-decisions-and-delivery-plan.md#g12-scheduling-on-a-single-host) for each actual call, including retries. A lost response may still cost money. |
+| **Capacity wait** | Wait in the Workflow without occupying an Activity slot. Rotate among ready projects for each provider. Reserve [budget](11-decisions-and-delivery-plan.md#g12-scheduling-on-a-single-host) for each actual call, including retries. A lost response may still cost money. |
 | **Database unavailable** | Do not advance a deadline or report completion without a commit. Retry within limits and reconcile the unfinished run when storage returns. |
+
+The hosted runner does not resend an uncertain model request, even when Temporal redelivers the Activity. On redelivery it recovers the previous timeout category from Temporal when available, so the checkpoint guard does not hide an earlier heartbeat or execution timeout. Terminal timeout handling also preserves the category. Only fixed diagnostic categories leave the Activity; provider bodies, exception text and agent transcripts do not.
+
+Development inference for every provider permits one bounded retry loop for an explicit HTTP 5xx response: three total HTTP attempts with 2- and 4-second waits inside the original deadlines. The SDK's automatic retries stay disabled. The runner never retries uncertain transport failures, timeouts, broken streams, cancellation, non-5xx statuses or capped budgets. It counts dispatches separately from returned usage and retains only bounded status/timing metadata and sanitized correlation IDs. A server error can still follow upstream work, so this exception can duplicate work and charges. See the [hosted runner guide](guide.md#save-the-review-directly-or-through-temporal).
+
+### Provider capacity and worker loss
+
+The hosted worker checks the current `maxConcurrentRequests` before reserving a model attempt. MongoDB stores a queue per trusted provider in `provider_capacity`, independent of model IDs and catalog revisions. A full queue returns control to Temporal for five seconds. A waiting run keeps its place and exposes `waitingForProvider` on run detail. Each new call joins behind existing waiters. Calls keep their slot through streaming and any bounded HTTP retries. A worker releases only its own slot.
+
+After a crash, abandoned waiters expire after two minutes. An in-flight reservation expires after 16 minutes, beyond the 15-minute model deadline and the worker’s 15½-minute safety timeout. Reclaiming capacity never authorizes replay of an uncertain attempt. A provider can continue processing after the client disconnects.
 
 ### Translate execution into the API
 

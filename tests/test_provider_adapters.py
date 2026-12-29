@@ -9,6 +9,7 @@ import httpx2
 import pytest
 from jsonschema import Draft202012Validator
 
+from codesec import provider_http
 from codesec.catalog import Provider, SavedProvider
 from codesec.chat import ChatCall
 from codesec.citations import ReadContext
@@ -285,6 +286,52 @@ def stream(*frames: bytes) -> httpx2.Response:
         headers={"content-type": "text/event-stream; charset=utf-8"},
         content=fragmented(),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("development", [False, True])
+async def test_homelab_stream_retries_only_explicit_5xx_within_development_budget(
+    development: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = 0
+
+    async def backoff(seconds: float) -> None:
+        assert seconds in (2, 4)
+
+    monkeypatch.setattr(provider_http, "sleep", backoff)
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            return httpx2.Response(
+                500 if calls == 1 else 503, text="private gateway body"
+            )
+        return stream(START, ANSWER, STOP, USAGE, DONE)
+
+    adapter = ChatCall(
+        "development"
+        if development
+        else Budget(requests=5, input_tokens=32768, output_tokens=1024, seconds=30),
+        httpx2.MockTransport(respond),
+        selection=LOCAL,
+        target=TRUSTED_TARGETS["homelab"],
+    )
+    if development:
+        assert (
+            await adapter.generate(
+                agent, "{}", ["E1"], "Assess", AssessmentDraft, selected=LOCAL
+            )
+            == DRAFT
+        )
+        assert adapter.usage and adapter.usage.prompt_tokens == 17
+        assert [a.status for a in adapter.http.diagnostics] == [500, 503, 200]
+    else:
+        with pytest.raises(ProviderFailure, match="HTTP 500"):
+            await adapter.generate(
+                agent, "{}", ["E1"], "Assess", AssessmentDraft, selected=LOCAL
+            )
+    assert calls == (3 if development else 1)
 
 
 @pytest.mark.asyncio

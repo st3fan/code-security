@@ -20,11 +20,12 @@ from pymongo.errors import DuplicateKeyError, PyMongoError
 from starlette.middleware.base import RequestResponseEndpoint
 from temporalio.service import RPCError
 
-from codesec import catalog, cwe_mcp, discovery, manual, project_catalog
+from codesec import capacity, catalog, cwe_mcp, discovery, manual, project_catalog
 from codesec.debug import Capture, Part, capture_key
 from codesec.discovery import discover
 from codesec.domain import (
     HostedModel,
+    HostedProvider,
     Identifier,
     Outcome,
     ProjectRequest,
@@ -36,9 +37,11 @@ from codesec.domain import (
 )
 from codesec.manual import (
     DEFAULT_ENGINE,
+    CancelOutcome,
     EngineConflict,
     ManualEngine,
     PreparationError,
+    cancel_run,
     checked_model,
     enqueue,
     permission,
@@ -92,7 +95,6 @@ class ManualRun(ScanValue):
 
 class FullReview(ScanValue):
     scope: Literal["full"]
-    cwe_mcp_endpoint: str | None = None
     engine: ManualEngine = DEFAULT_ENGINE
     provider_id: Identifier
     model: HostedModel
@@ -152,7 +154,7 @@ class CompletedReview(ScanValue):
     fixture: bool
 
 
-type ProjectState = Literal["queued", "running"] | Outcome
+type ProjectState = Literal["queued", "running", "cancelling", "cancelled"] | Outcome
 
 
 class ProjectSummary(ScanValue):
@@ -184,6 +186,9 @@ class ThreatContext(ScanValue):
 
 class Review(ScanValue):
     scan: Scan
+    waiting_for_provider: HostedProvider | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     threat_context: ThreatContext | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
@@ -377,13 +382,7 @@ async def edit_model_selection(
 async def edit_provider(
     provider_id: Identifier, body: catalog.Provider, db: DB, version: Revision
 ) -> Record:
-    row = catalog.record(body, provider_id)
-    result = await db.providers.replace_one(
-        {"_id": provider_id, "revision": version}, row
-    )
-    if not result.matched_count:
-        raise catalog.CatalogChanged
-    return catalog.saved(row).view()
+    return (await catalog.replace_provider(db, provider_id, version, body)).view()
 
 
 @app.delete("/v1/providers/{provider_id}", status_code=204)
@@ -573,7 +572,6 @@ async def new_run(
             body.project_revision,
             engine_defaulted="engine" not in body.model_fields_set,
             confirmed_scope=body.confirmed_scope,
-            cwe_mcp_endpoint=body.cwe_mcp_endpoint,
             threat_destination=body.threat_destination,
         )
     except ProjectChanged:
@@ -657,11 +655,19 @@ async def latest_runs(
     published = {"$in": ["13-validation", "$documents.key"]}
     # As in run history, legacy partial scans are complete only when published.
     state = {
-        "$cond": [
-            {"$eq": ["$state", "partial"]},
-            {"$cond": [published, "complete", "failed"]},
-            "$state",
-        ]
+        "$switch": {
+            "branches": [
+                {
+                    "case": "$cancelRequestedAt",
+                    "then": {"$cond": ["$finishedAt", "cancelled", "cancelling"]},
+                },
+                {
+                    "case": {"$eq": ["$state", "partial"]},
+                    "then": {"$cond": [published, "complete", "failed"]},
+                },
+            ],
+            "default": "$state",
+        }
     }
     completed = {"$and": [{"$in": ["$state", ["complete", "partial"]]}, published]}
     runs = db.get_collection("runs", codec_options=_UTC)
@@ -790,6 +796,113 @@ async def project_summaries(db: DB) -> list[ProjectSummary]:
             )
         )
     return sorted(entries, key=lambda p: (p.archived, p.name.casefold(), p.id))
+
+
+class QueueTarget(ScanRef):
+    project: project_catalog.Slug
+
+
+class QueueEntry(QueueTarget):
+    name: str
+    state: Literal["queued", "running"]
+    requested_at: AwareDatetime
+    provider: Identifier
+    model: str
+    engine: Identifier | None
+    cancellable: bool
+    cancelling: bool
+
+
+class CancelRequest(ScanValue):
+    runs: tuple[QueueTarget, ...] = Field(min_length=1)
+
+
+class CancelResult(QueueTarget):
+    outcome: CancelOutcome
+
+
+@app.get("/v1/queue")
+async def scan_queue(db: DB) -> list[QueueEntry]:
+    projects = {
+        row["_id"]: project_catalog.saved(row)
+        async for row in db.projects.find({}, {"threatModel": 0})
+    }
+    if not projects:
+        return []
+    legacy = {
+        CATALOG[p.slug].repository.name: p
+        for p in projects.values()
+        if p.slug in CATALOG
+    }
+    active = {
+        "kind": "scan",
+        "state": {"$in": ["queued", "running"]},
+        "$or": [p.run_filter() for p in projects.values()],
+    }
+    runs = db.get_collection("runs", codec_options=_UTC)
+    rows = [
+        row async for row in runs.find(active).sort([("requestedAt", 1), ("_id", 1)])
+    ]
+    ids = [row["_id"] for row in rows]
+    slots = {
+        slot["runId"]: slot
+        async for slot in db.manual_queue.find(
+            {"runId": {"$in": ids}}, {"runId": 1, "engine": 1}
+        )
+    }
+    engines = {
+        row["_id"]: row.get("engine") or FIXED_ENGINE.pin.id
+        async for row in db.hosted_runs.find(
+            {"_id": {"$in": ids}}, {"engine": "$job.plan.engine.pin.id"}
+        )
+    }
+    entries = []
+    for row in rows:
+        owner = projects.get(row.get("projectId"))
+        scan = _parse_scan(row)
+        if not owner and not isinstance(scan.request, ProjectRequest):
+            owner = legacy.get(scan.request.repository.name)
+        if not owner or scan.state not in ("queued", "running"):
+            continue
+        slot = slots.get(scan.run_id)
+        manual = slot is not None and slot["_id"] in (owner.id, owner.slug)
+        engine = (
+            slot.get("engine", FIXED_ENGINE.pin.id)
+            if slot and manual
+            else engines.get(scan.run_id)
+        )
+        entries.append(
+            QueueEntry.model_validate(
+                {
+                    "project": owner.slug,
+                    "name": owner.name,
+                    "runId": scan.run_id,
+                    "state": scan.state,
+                    "requestedAt": scan.requested_at,
+                    "provider": scan.request.config.provider,
+                    "model": scan.request.config.model,
+                    "engine": engine,
+                    "cancellable": manual and not scan.cancel_requested_at,
+                    "cancelling": bool(scan.cancel_requested_at),
+                }
+            )
+        )
+    return entries
+
+
+@app.post("/v1/queue/cancel")
+async def cancel_scans(body: CancelRequest, db: DB) -> list[CancelResult]:
+    results = []
+    for target in dict.fromkeys(body.runs):
+        try:
+            outcome = await cancel_run(db, target.project, target)
+        except PyMongoError, ValueError, LookupError:
+            # An uncertain write is safe to retry by exact ID. Keep other targets independent.
+            outcome = "unconfirmed"
+        results.append(
+            CancelResult(project=target.project, run_id=target.run_id, outcome=outcome)
+        )
+    return results
 
 
 @app.get("/v1/projects/{project}/runs")
@@ -1034,6 +1147,9 @@ async def review(
         context = threat_context(plan, details)
     return Review(
         scan=scan,
+        waiting_for_provider=await capacity.waiting_for(db, ref)
+        if scan.state == "running"
+        else None,
         project_scope=scope,
         threat_context=context,
         engine=engine,
@@ -1046,6 +1162,7 @@ async def review(
 frontend = Path(__file__).resolve().parents[2] / "frontend"
 if frontend.is_dir():
     # Only browser routes serve the shell. Leave assets and /v1 errors untouched.
+    @app.get("/queue", include_in_schema=False)
     @app.get("/configuration/projects", include_in_schema=False)
     @app.get("/configuration/providers", include_in_schema=False)
     @app.get("/configuration/models", include_in_schema=False)

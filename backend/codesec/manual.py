@@ -12,7 +12,7 @@ from pymongo.errors import DuplicateKeyError
 
 from codesec import catalog, project_catalog
 from codesec.discovery import discover, worker_configuration
-from codesec.domain import ModelSelection, Scan, ScanRef, supported_model
+from codesec.domain import ModelSelection, Scan, ScanRef, supported_model, transition
 from codesec.project_catalog import ProjectRepository
 from codesec.project_plan import ProjectChanged, load_plan, prepare, save_plan
 from codesec.projects import CATALOG, CweModel, Job, ProjectJob, ProviderFailure
@@ -21,12 +21,12 @@ from codesec.reviewer_v2 import assessment as assessment_v2
 from codesec.reviewer_v3.session import ROUTE as V3
 from codesec.snapshot import SnapshotLimit
 from codesec.stages import FIXED_ENGINE
-from codesec.storage import Database, Record, _scan_record
+from codesec.storage import _UTC, Database, Record, _parse_scan, _scan_record
 
 type ManualEngine = Literal[
     "fixed-v4", "conversation-v4", "conversation-v4-v2", "conversation-v4-v3"
 ]
-DEFAULT_ENGINE: ManualEngine = "conversation-v4-v2"
+DEFAULT_ENGINE: ManualEngine = "conversation-v4-v3"
 ENGINES = {
     route.pin.id: route
     for route in (
@@ -47,6 +47,50 @@ class PreparationError(Exception):
 
 class EngineConflict(Exception):
     pass
+
+
+type CancelOutcome = Literal["cancelled", "cancelling", "finished", "unconfirmed"]
+
+
+async def cancel_run(db: Database, project: str, ref: ScanRef) -> CancelOutcome:
+    """Serialize withdrawal with the first claim and final publication of this run."""
+
+    async def cancel(session: AsyncClientSession) -> CancelOutcome:
+        owner = await db.projects.find_one(
+            {"slug": project}, {"threatModel": 0}, session=session
+        )
+        if not owner:
+            return "unconfirmed"
+        settings = project_catalog.saved(owner)
+        runs = db.get_collection("runs", codec_options=_UTC)
+        key = {"_id": ref.run_id, "kind": "scan", **settings.run_filter()}
+        row = await runs.find_one(key, session=session)
+        if not row:
+            return "unconfirmed"
+        scan = _parse_scan(row)
+        if scan.cancel_requested_at:
+            return "cancelled" if scan.finished_at else "cancelling"
+        if scan.finished_at:
+            return "finished"
+
+        # The slot can be replaced after completion. Never target it by project alone.
+        slot = await db.manual_queue.update_one(
+            {"_id": {"$in": [settings.id, project]}, "runId": ref.run_id},
+            {"$set": {"dispatched": True, "cancelled": True}},
+            session=session,
+        )
+        if not slot.matched_count:
+            return "unconfirmed"
+        now = datetime.now(UTC)
+        changes: Record = {"cancelRequestedAt": now}
+        if scan.state == "queued":
+            stopped = transition(scan, "skipped", now)
+            changes.update(state=stopped.state, finishedAt=stopped.finished_at)
+        await runs.update_one(key, {"$set": changes}, session=session)
+        return "cancelled" if scan.state == "queued" else "cancelling"
+
+    async with db.client.start_session() as session:
+        return await session.with_transaction(cancel)
 
 
 def original_scope(slug: str) -> tuple[ProjectRepository, ...]:
@@ -115,7 +159,7 @@ async def approved(db: Database, ref: ScanRef, job: Job | ProjectJob) -> bool:
     owner = await project_catalog.identity(db, job.project)
     slots = [job.project] if owner is None else [job.project, owner]
     record = await db.manual_queue.find_one(
-        {"_id": {"$in": slots}, "runId": ref.run_id}
+        {"_id": {"$in": slots}, "runId": ref.run_id, "cancelled": {"$ne": True}}
     )
     if (
         not record
@@ -174,7 +218,6 @@ async def enqueue(
     *,
     engine_defaulted: bool = False,
     confirmed_scope: str | None = None,
-    cwe_mcp_endpoint: str | None = None,
     threat_destination: str | None = None,
 ) -> ScanRef:
     """Concurrent confirmations share one run, including after a lost response."""
@@ -184,7 +227,6 @@ async def enqueue(
         "providerId": provider_id,
         "revision": revision,
         "model": model,
-        "cweMcpEndpoint": cwe_mcp_endpoint,
         "threatDestination": threat_destination,
     }
 
@@ -213,11 +255,6 @@ async def enqueue(
     existing = await db.manual_requests.find_one(receipt, {"_id": 0})
     if existing:
         return matching_run(existing, retry=True)
-    if (
-        cwe_mcp_endpoint is not None
-        and cwe_mcp_endpoint != (await worker_configuration(db)).endpoint
-    ):
-        raise ProjectChanged
     if (
         settings.archived
         or settings.revision != project_revision
@@ -260,7 +297,7 @@ async def enqueue(
                 provider,
                 model,
                 share_threat=threat_destination is not None,
-                cwe_mcp_endpoint=cwe_mcp_endpoint,
+                cwe_mcp_endpoint=(await worker_configuration(db)).endpoint,
             )
         except SnapshotLimit as exc:
             raise PreparationError(str(exc)) from None
@@ -339,6 +376,7 @@ async def enqueue(
                     **slot,
                     **ref.model_dump(),
                     **choice,
+                    "cweMcpEndpoint": prepared.plan.cwe_mcp_endpoint,
                     "projectRevision": project_revision,
                     "confirmedScope": scope,
                     "job": job.model_dump(),

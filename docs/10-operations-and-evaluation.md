@@ -11,7 +11,7 @@ For the full hosted application, package the API and worker in one image with tw
 | Service | Configuration and health |
 | :---- | :---- |
 | `api` | Publish [only on loopback](https://docs.docker.com/engine/network/port-publishing/) at `127.0.0.1:8080`. Check Host and Origin. Use public metadata to validate repository lists. Require a writable database and the expected schema. |
-| `worker` | Poll the Temporal task queue without a public port. Verify engine and schema compatibility. Set [model concurrency](11-decisions-and-delivery-plan.md#g12-scheduling-on-a-single-host) separately. Start with one request at a time. |
+| `worker` | Poll the Temporal task queue without a public port. Verify engine and schema compatibility. Set [model concurrency](11-decisions-and-delivery-plan.md#g12-scheduling-on-a-single-host) separately. Start with one request at a time per provider. |
 | `mongo` | Use private networking, service credentials and persistent storage. Initialize the replica set and application indexes. Check for a writable primary. |
 | `temporal` | Use a protected, persistent [Temporal deployment](https://docs.temporal.io/production-deployment). Check cluster health and namespace availability. Never expose the development server as a production service. |
 

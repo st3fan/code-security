@@ -79,7 +79,7 @@ def _parse_scan(record: Record) -> Scan:
         project_id
     ):
         raise ValueError("Project request belongs to a different owner")
-    if scan.model_fields_set != Scan.model_fields.keys():
+    if Scan.model_fields.keys() - scan.model_fields_set - {"cancel_requested_at"}:
         raise ValueError("Incomplete scan record")
     return scan
 

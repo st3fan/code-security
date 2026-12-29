@@ -8,7 +8,7 @@ export async function cweConfiguration() {
       return { endpoint: problem ? null : endpoint, problem };
     }
   } catch {
-    // Without a confirmed destination the review must omit CWE mapping.
+    // Use the same message for network failures and unsuccessful responses.
   }
   return { endpoint: null, problem: 'Could not load the worker’s CWE MCP settings.' };
 }
