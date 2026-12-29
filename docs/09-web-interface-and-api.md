@@ -8,24 +8,19 @@ The [MVP](../TECHNOLOGY.md#local-application) opens each review at its executive
 
 The [CWE classification setting](guide.md#choose-a-cwe-classifier) applies to future manual reviews across projects. **Use review model** is the default and reset option. A dedicated model changes only the mapper, including its optional second call. It never changes the review model or reclassifies a saved report.
 
-Use the existing catalog picker. Show the provider, endpoint and exact model ID. Only readers with model editing enabled can save or reset this preference. Save against the displayed preference and provider revisions. If another editor changes either, reload before saving. Saving a preference neither runs inference nor grants permission to send evidence anywhere.
+Use the existing catalog picker in **Global settings → Models**. Show the provider, endpoint and exact model ID. Save against the displayed preference and provider revisions. If another editor changes either, reload before saving. Saving a preference starts no review and cannot authorize a new credential destination.
 
-### Confirm where evidence goes
+### Use configured providers
 
-Show both model selections together before queueing a review. Explain that each distinct observation adds up to two calls, including the optional refinement. The classifier receives the observation, its cited excerpts and source locations, local candidate definitions and any refinement query. It does not receive the review conversation or threat document. Observation text can still reveal project context.
+**New run** shows the project source, Conversational V3 and the selected review model. Keep provider and model overrides under **Advanced**, collapsed by default. **Queue run** starts the review without a separate confirmation. If the saved classifier is unavailable or stale, block submission and direct the operator to Models. Never silently substitute the review model.
 
-| Selection at confirmation | What the reader should do |
-| :---- | :---- |
-| Use review model | Show the inherited target and call allowance. Preserve existing behaviour. |
-| Another model on the same trusted provider and endpoint | Show both model IDs and prices separately. Do not imply the review model's price applies to both. |
-| A different provider or endpoint | Require a separate unchecked consent naming the destination and data. Switching either target clears consent. Approval to share a threat document with the reviewer never covers the classifier. |
-| Removed, untrusted or stale selection | Block submission. Explain which choice needs refreshing or resetting. Never silently switch to the review model. |
+Selecting a dedicated classifier authorizes its provider to receive observations and cited evidence on future runs, including local reviews. Each distinct observation adds up to two calls, including the optional refinement. The classifier receives the observation, cited excerpts and source locations, local candidate definitions and any refinement query. It does not receive the review conversation or threat document. Observation text can still reveal project context.
 
-For example, a local review with a hosted classifier must say **“Send each observation and its cited evidence to [provider, endpoint] for CWE classification using [model ID]”** before submission. Declining leaves the run unqueued. The operator can select **Use review model** in Models to keep both stages local.
+To keep both stages local, select a local review model and **Use review model** in Models. Sharing a private threat document with the reviewer remains a separate opt-in for each run.
 
-### Keep confirmed runs reproducible
+### Keep accepted runs reproducible
 
-Recheck both catalog selections and the preference revision when accepting the run. Include both targets and consent in the request identity. A retry of the accepted request returns the same run. Changed inputs require a new confirmation. Freeze the provider, endpoint, protocol, model ID, revisions and displayed rates for each stage. Never store credential values in the plan.
+Recheck both catalog selections and the preference revision when accepting the run. Include both targets and the private sharing choice in the request identity. A retry of the accepted request returns the same run. Changed inputs require a new request. Freeze the provider, endpoint, protocol, model ID, revisions and rates for each stage. Never store credential values in the plan.
 
 On resume, use the frozen selections, subject to the worker's current destination and credential checks. Keep historical plans without a separate selection on their original model. If the classifier becomes unavailable after acceptance, retain the review and mark the affected mappings unavailable. Never redirect a request to another model.
 
@@ -163,6 +158,12 @@ Use the run ID to resume after a timeout. The project shows the last complete sc
 | **POST** | `/projects/{p}/runs` | Queue a full scan | 202 |
 | **GET** | `/runs/{r}` | Inspect scope, coverage and gaps | 200 |
 | **GET** | `/projects/{p}/findings` | Filter and page through findings | 200 |
+
+### Local scan queue
+
+The development reader’s `/queue` page lists active scans, separate from the observation queue in Needs Review. `GET /v1/queue` returns visible runs oldest first, with the project slug, run ID, frozen engine and model, request time, state, `cancellable` and `cancelling`.
+
+For one or more manual scans, send a same-origin `POST /v1/queue/cancel` with `{"runs":[{"project":"orders","runId":"R-93"}]}`. Use the full IDs from the confirmation, never a wildcard. Each distinct target returns its own outcome: `cancelled`, `cancelling`, `finished` or `unconfirmed`. Retry uncertain requests with the same targets. An unconfirmed result does not disclose whether a hidden run exists.
 
 ### Request one full check
 

@@ -32,6 +32,7 @@ class Provider(ProviderTarget):
     flavour: Literal["openai", "anthropic"]
     source: Literal["static", "dynamic"]
     token_env: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+    max_concurrent_requests: int = Field(default=1, strict=True, gt=0, lt=2**53)
     models: tuple[Model, ...] = Field(default=(), max_length=4096)
 
     @field_validator("endpoint")
@@ -227,3 +228,48 @@ async def current(db: Database, provider_id: str, revision: str) -> SavedProvide
     if not row:
         raise CatalogChanged
     return saved(row)
+
+
+async def replace_provider(
+    db: Database, provider_id: str, revision: str, provider: Provider
+) -> SavedProvider:
+    previous = await current(db, provider_id, revision)
+    row = record(provider, provider_id)
+    # Older clients replace the whole provider even for a single model edit.
+    if "max_concurrent_requests" not in provider.model_fields_set:
+        row["maxConcurrentRequests"] = previous.max_concurrent_requests
+    updated = saved(row.copy())
+
+    async def replace(session: AsyncClientSession) -> None:
+        result = await db.providers.replace_one(
+            {"_id": provider_id, "revision": revision}, row, session=session
+        )
+        if not result.matched_count:
+            raise CatalogChanged
+
+        # A limit edit changes the write revision, not the selected models.
+        limit_edit = {
+            "revision": updated.revision,
+            "max_concurrent_requests": updated.max_concurrent_requests,
+        }
+        if previous.model_copy(update=limit_edit) != updated:
+            return
+        for key in ("review", "cwe"):
+            await db.model_settings.update_one(
+                {
+                    "_id": key,
+                    "choice.providerId": provider_id,
+                    "choice.providerRevision": revision,
+                },
+                {
+                    "$set": {
+                        "choice.providerRevision": updated.revision,
+                        "revision": uuid4().hex,
+                    }
+                },
+                session=session,
+            )
+
+    async with db.client.start_session() as session:
+        await session.with_transaction(replace)
+    return updated

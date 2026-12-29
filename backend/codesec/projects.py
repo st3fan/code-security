@@ -28,6 +28,7 @@ from codesec.domain import (
 from codesec.file_rules import FileRules
 from codesec.fixtures import REQUEST
 from codesec.inventory import Inventory, inventory
+from codesec.provider_http import HttpAttempt
 from codesec.reader import DEFAULT_LIMITS, lines, source_files
 from codesec.review import OutputRule
 from codesec.review_contract import EngineRoute, Stage
@@ -411,6 +412,9 @@ type AttemptStage = Stage | Literal["assumptions", "cwe"]
 class Attempt(ScanValue):
     stage: AttemptStage
     usage: Usage | None = None
+    http_attempts: tuple[HttpAttempt, ...] = Field(
+        default=(), max_length=3, exclude_if=lambda v: not v
+    )
     rejection: OutputRule | None = Field(default=None, exclude_if=lambda v: v is None)
     reading_issue: ReadingIssue | None = Field(
         default=None, exclude_if=lambda v: v is None

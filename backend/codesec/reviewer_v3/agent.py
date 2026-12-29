@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from typing import Literal
 
 from pydantic import NonNegativeInt, PositiveInt
@@ -168,7 +169,7 @@ async def explore(
     *,
     settings: ModelSettings | None = None,
     monty: bool = True,
-    reserve: Callable[[], Awaitable[None]] | None = None,
+    reserve: Callable[[], AbstractAsyncContextManager[None]] | None = None,
     acknowledge: Callable[[Session], Awaitable[bool]] | None = None,
 ) -> Session:
     agent = reviewer(monty=monty)
@@ -196,17 +197,22 @@ async def explore(
     )
     # A turn can contain several calls, but they share scratch and assign E IDs in order.
     with agent.parallel_tool_call_execution_mode("sequential"):
-        async with agent.iter(
-            prompt,
-            deps=review,
-            model=model,
-            model_settings=settings,
-            usage_limits=UsageLimits(
-                request_limit=100 - saved.calls, tool_calls_limit=512
-            ),
-        ) as run:
+        async with (
+            agent.iter(
+                prompt,
+                deps=review,
+                model=model,
+                model_settings=settings,
+                usage_limits=UsageLimits(
+                    request_limit=100 - saved.calls, tool_calls_limit=512
+                ),
+            ) as run,
+            AsyncExitStack() as request,
+        ):
             pending = False
             async for node in run:
+                # The previous model node has returned. Release before executing tools.
+                await request.aclose()
                 if not (agent.is_model_request_node(node) or agent.is_end_node(node)):
                     continue
                 if pending:
@@ -228,6 +234,6 @@ async def explore(
                         ):
                             part.content = "Analysis output exceeded 32 KiB. Return a smaller summary."
                     if reserve:
-                        await reserve()
+                        await request.enter_async_context(reserve())
                     pending = True
     return review.session
