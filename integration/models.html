@@ -43,6 +43,11 @@
     models: [{ id: 'constructor' }, { id: 'kimi-k3.2-flash' }] };
   let providers = [openai, dynamic, restricted, { ...dynamic, id: 'four', name: 'Other', problem: 'Unsupported' }];
   let reviewPreference = { revision: 'initial', choice: null, problem: null };
+  const cweUrl = '/v1/cwe/configuration';
+  const unconfigured = { endpoint: null, problem: null };
+  const configured = { endpoint: 'https://example.invalid/LocalAI/mcp', problem: null };
+  const invalid = { endpoint: null, problem: 'Check the worker configuration.' };
+  let cweConfig = unconfigured;
   let editable = false;
   let discoveryEnabled = false;
   let discover;
@@ -65,6 +70,8 @@
   }
   window.fetch = async (url, options = {}) => {
     if (!options.method || options.method === 'GET') reads.push(url);
+    if (url === cweUrl && !options.method) return response(cweConfig);
+    if (url === '/v1/runs/published/cwe') return response({ editable: false, corrections: {} });
     if (url === '/v1/debug/old/temporal') {
       if (++historyReads === 1) return response({ detail: 'Temporal is unavailable.' }, 503);
       const parent = { workflowId: 'review:old', runId: 'parent', name: 'HostedScan', status: 'completed',
@@ -104,8 +111,10 @@
     if (url === '/v1/providers' && options.method === 'GET') return response({ editable, discoveryEnabled, providers, reviewPreference });
     writes.push({ url, ...options });
     if (url === '/v1/providers/selections' && options.method === 'POST') {
-      const { review, cwe } = JSON.parse(options.body);
-      if (cwe || review.revision !== reviewPreference.revision) return response({ detail: 'Reload models.' }, 412);
+      const changes = JSON.parse(options.body);
+      if (Object.keys(changes).join() !== 'review') return response({ detail: 'Only review is supported.' }, 422);
+      const { review } = changes;
+      if (review.revision !== reviewPreference.revision) return response({ detail: 'Reload models.' }, 412);
       reviewPreference = { revision: `review-${writes.length}`, choice: review.choice, problem: null };
       return response({ review: reviewPreference });
     }
@@ -181,14 +190,24 @@
   find('.settings-tabs a[href="/configuration/models"]').click();
   await turn();
   check(path === '/configuration/models' && find('.settings-tabs [aria-current=page]').textContent === 'Models', 'open Models from Projects');
-  check([...document.querySelectorAll('.settings-tabs a')].map(a => a.textContent).join() === 'Projects,Providers,Models,OIDC', 'settings tabs');
+  check([...document.querySelectorAll('.settings-tabs a')].map(a => a.textContent).join() === 'Projects,Providers,Models,CWE MCP,OIDC', 'settings tabs');
   check(find('nav:empty') && !find('.breadcrumbs') && ['#menu', '.project', '#history', '#new-run', '#active-run'].every(s => find(s).hidden),
     'settings clear the sidebar, picker and run actions');
-  check(find('.review-default code').textContent === 'gpt-6.2-sol' && find('.classification') &&
-    !find('main button, main select, .provider'), 'both roles are read-only without catalog controls');
+  check(find('.review-default code').textContent === 'gpt-6.2-sol' && !find('.model-settings').textContent.includes('CWE') &&
+    !find('main button, main select, .provider') && !reads.includes(cweUrl), 'only the review default is shown in Models');
+  const beforeSettings = reads.length;
+  find('.settings-tabs a[href="/configuration/cwe"]').click();
+  await turn();
+  check(path === '/configuration/cwe' && find('.settings-tabs [aria-current=page]').textContent === 'CWE MCP' &&
+    find('.catalog').textContent.includes('Not configured') && find('.read-only'), 'distinct read-only CWE MCP tab');
+  cweConfig = invalid;
   await navigate('/configuration/cwe');
-  check(find('.classification').textContent.includes('Use review model') && find('.read-only') &&
-    !find('main button, main details, .provider') && !writes.length, 'read-only classifier without discovery or provider actions');
+  check(find('.catalog').textContent.includes(invalid.problem) && !find('.catalog code'), 'configuration problem without an endpoint');
+  cweConfig = configured;
+  await navigate('/configuration/cwe');
+  check(find('.catalog code').textContent === configured.endpoint && find('.catalog').textContent.includes('Configured') &&
+    find('.read-only') && !find('main button, main input, .catalog a, .provider') && !writes.length &&
+    reads.slice(beforeSettings).join() === [cweUrl, cweUrl, cweUrl].join(), 'show worker settings without provider reads or a service probe');
   find('.settings-tabs a[href="/configuration/providers"]').click();
   await turn();
   check(path === '/configuration/providers' && find('.provider') && !find('main button, .model-settings, main details') &&
@@ -214,6 +233,7 @@
   check(!find('details img, details li button') && find('details code').textContent === '<img>', 'literal, read-only ID');
   check(find('details .model-warning').textContent === 'Special access', 'discovered restrictions');
 
+  const beforeRuns = reads.length;
   await navigate('/projects/p/runs');
   find('#new-run').click();
   await turn();
@@ -235,7 +255,7 @@
   check(!consent.checked && find('#run-threat').textContent.includes(openai.endpoint), 'explicit disclosure, off by default');
   consent.click();
   change(model, 'gpt_6.2_sol');
-  check(!consent.checked, 'model change resets consent');
+  check(!consent.checked && !queue.disabled, 'model change resets optional sharing');
   consent.click();
   change(provider, dynamic.id);
   check(!consent.checked && find('#run-threat').hidden, 'provider change resets consent');
@@ -263,6 +283,7 @@
   await turn();
   const run = writes.at(-1);
   const payload = JSON.parse(run.body);
+  check(!Object.keys(payload).some(k => k.startsWith('cwe')), 'worker selects the mapping destination');
   check(payload.threatDestination === dynamic.endpoint && consent.disabled, 'bind consent to the selected destination');
   check(payload.projectRevision === 3 && payload.confirmedScope === 'p@approved', 'confirmation uses the project scope shown');
   check(run.headers['If-Match'] === '"rev-A"' && run.headers['Idempotency-Key'] && payload.model === exact &&
@@ -270,6 +291,7 @@
   find('#cancel-run').click();
   await turn();
 
+  cweConfig = invalid;
   providers = [restricted];
   find('#new-run').click();
   await turn();
@@ -279,6 +301,7 @@
   summary.click();
   change(other, restricted.id);
   change(otherModel, 'constructor');
+  check(!queue.disabled && !reads.slice(beforeRuns).includes(cweUrl), 'New run never requests CWE settings');
   queue.click();
   await turn();
   const defaultRun = writes.at(-1);
@@ -286,6 +309,7 @@
   check(JSON.parse(defaultRun.body).engine === 'conversation-v4-v3', 'a replacement model still uses V3');
   find('#cancel-run').click();
 
+  cweConfig = unconfigured;
   editable = true;
   providers = [openai];
   await navigate('/projects/p/runs');
@@ -366,17 +390,20 @@
 
   find('.model-actions button').click();
   await turn();
-  find('.classifier-mode label:last-child input').click();
-  change(find('.classification select'), openai.id);
-  change(find('.classification label:last-child select'), 'gpt-6.2-sol');
-  find('.model-actions .primary').click();
-  await turn();
-  check(find('.model-actions .error')?.textContent === 'Reload models.', 'CWE save conflict while loading review models');
   discover(response({ models: available }));
   await turn();
-  check(find('.model-actions .error')?.textContent === 'Reload models.' && find('.classification label:last-child select').value === 'gpt-6.2-sol',
-    'late discovery preserves the conflict and the CWE draft');
-  find('.classifier-mode input').click();
+  const draftModel = find('.review-default label:last-child select');
+  change(draftModel, exact.toLowerCase());
+  reviewPreference.revision = 'changed';
+  find('.model-actions .primary').click();
+  await turn();
+  check(find('.model-actions .error')?.textContent === 'Reload models.', 'review model save conflict');
+  find('.review-default .discovery button').click();
+  discover(response({ models: available }));
+  await turn();
+  check(find('.model-actions .error')?.textContent === 'Reload models.' && draftModel.value === exact.toLowerCase(),
+    'discovery preserves the conflict and the review model draft');
+  change(draftModel, exact);
   check(!find('.model-actions .error') && find('.model-actions .primary').disabled, 'editing clears the previous save error');
 
   project.enabled = true;
@@ -446,6 +473,7 @@
   project.enabled = false;
   providers = [];
 
+  const beforeReports = reads.length;
   debug = true;
   runs.push({ runId: 'old', engine: 'conversation-v4', requestedAt: '2026-01-01T00:00:00Z', state: 'running', documents: [], request: { repository: { name: 'a/previous', commit: 'abc' },
     config: { scope: 'full', provider: 'removed', model: exact } } });
@@ -523,6 +551,13 @@
   reading.files.forEach(file => { file.through = file.lines; });
   reading.excerpts = 4;
   reading.assessmentIds = ['E1', 'E3', 'E4'];
+  readingRun.execution.job.plan.cweMcpEndpoint = configured.endpoint;
+  readingRun.execution.attempts.push({ stage: 'cwe', usage: null });
+  const reviewUsage = { reportedAttempts: 1, inputTokens: 12, outputTokens: 4, totalTokens: 16,
+    cost: { attempts: 1, pricedAttempts: 1, estimatedNanodollars: 1000000 } };
+  const mcpUsage = { reportedAttempts: 0, inputTokens: null, outputTokens: null, totalTokens: null,
+    cost: { attempts: 1, pricedAttempts: 0, estimatedNanodollars: null } };
+  readingRun.usage = { totals: { ...reviewUsage, cost: { ...reviewUsage.cost, attempts: 2 } }, stages: { read: reviewUsage, cwe: mcpUsage } };
   readingRun.report = report(readingRun.scan, {
     evidence: [...reading.files, { path: 'context.md' }].map(({ path }, i) => ({ id: `E${i + 1}`, path, line: 1 })),
     missing: reading.gaps,
@@ -532,13 +567,22 @@
       { ...project.repositories[1], supplied: ['E4'], excluded: [], gaps: [] },
     ],
   });
+  readingRun.report.find(doc => doc.ref.key === '11-observation-index').content.items[0].cwe = {
+    status: 'no-candidates', id: null, name: null, rationale: 'No eligible candidates.', version: '5.1',
+  };
   await navigate('/projects/p/runs/published/progress');
   const published = delivery();
+  const mcpRow = find('.cost-table tbody tr:last-child');
+  check(published['CWE MCP'] === configured.endpoint && mcpRow.querySelector('small').textContent === 'CWE MCP' &&
+    mcpRow.lastChild.textContent === '—' && find('.cost-stats').textContent.includes('Known subtotal') &&
+    find('p.cost-note').textContent.includes('unknown'), 'MCP charges are unknown, not free or attributed to the review provider');
   check(published['Primary text'].includes('14 of 14 lines') && published['Reader received'].startsWith('4 excerpts') &&
     published['Assessment received'].startsWith('3 excerpts') && published['Assessment received'].includes('E4') &&
     !published['Assessment received'].includes('E2') && published['Cited in chapters'].startsWith('1 excerpt') &&
     find('main').textContent.includes('3 to reader · 2 to assessment · 1 cited in chapters'),
     'published progress separates primary lines, context, assessment delivery and distinct chapter citations');
+  await navigate('/projects/p/runs/published/observations');
+  check(find('.cwe-mapping').textContent.includes('No CWE candidates') && !find('.cwe-mapping a'), 'no candidates is not a match or service failure');
 
   const base = '/projects/p/runs/saved';
   const list = `${base}/observations`;
@@ -597,6 +641,7 @@
   check(titles() === 'Item 1' && counts() === '4,1,1,1,0,1', 'return to Critical filter');
   await navigate(list);
   check(find('.unrated') && !find('a[href*="severity=critical"]'), 'return to earlier scale');
+  check(!reads.slice(beforeReports).includes(cweUrl), 'history and reports do not read live CWE settings');
 
   await navigate('/configuration/projects');
   check(find('.project-row a').pathname === '/projects/p/runs', 'project history link');

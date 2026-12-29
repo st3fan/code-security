@@ -182,6 +182,7 @@ export function cweLabel(cwe) {
   const labels = {
     'not-applicable': 'No applicable CWE',
     'insufficient-evidence': 'Insufficient evidence for CWE mapping',
+    'no-candidates': 'No CWE candidates found',
     unavailable: 'CWE unavailable',
     cleared: 'CWE cleared manually',
   };

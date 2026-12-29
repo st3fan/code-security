@@ -10,8 +10,8 @@ from bson import ObjectId
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.errors import DuplicateKeyError
 
-from codesec import catalog, cwe_catalog, project_catalog
-from codesec.discovery import discover
+from codesec import catalog, project_catalog
+from codesec.discovery import discover, worker_configuration
 from codesec.domain import ModelSelection, Scan, ScanRef, supported_model, transition
 from codesec.project_catalog import ProjectRepository
 from codesec.project_plan import ProjectChanged, load_plan, prepare, save_plan
@@ -168,7 +168,11 @@ async def approved(db: Database, ref: ScanRef, job: Job | ProjectJob) -> bool:
     ):
         return False
     if "projectRevision" not in record:
-        return isinstance(job, Job) and job.plan.cwe_version is None
+        return (
+            isinstance(job, Job)
+            and job.plan.cwe_version is None
+            and job.plan.cwe_mcp_endpoint is None
+        )
     try:
         frozen = await load_plan(db, ref)
     except LookupError, ValueError:
@@ -183,6 +187,7 @@ async def approved(db: Database, ref: ScanRef, job: Job | ProjectJob) -> bool:
         and frozen.provider_revision == record["revision"]
         and frozen.engine.pin.id == record["engine"]
         and frozen.selection.model == record["model"]
+        and frozen.cwe_mcp_endpoint == record.get("cweMcpEndpoint")
         and frozen.cwe_version == record.get("cweVersion")
         and (
             not frozen.cwe_model
@@ -213,9 +218,6 @@ async def enqueue(
     *,
     engine_defaulted: bool = False,
     confirmed_scope: str | None = None,
-    cwe_version: str | None = None,
-    cwe_revision: str | None = None,
-    cwe_destination: str | None = None,
     threat_destination: str | None = None,
 ) -> ScanRef:
     """Concurrent confirmations share one run, including after a lost response."""
@@ -225,9 +227,6 @@ async def enqueue(
         "providerId": provider_id,
         "revision": revision,
         "model": model,
-        "cweVersion": cwe_version,
-        "cweRevision": cwe_revision,
-        "cweDestination": cwe_destination,
         "threatDestination": threat_destination,
     }
 
@@ -256,8 +255,6 @@ async def enqueue(
     existing = await db.manual_requests.find_one(receipt, {"_id": 0})
     if existing:
         return matching_run(existing, retry=True)
-    if cwe_version is not None and cwe_version != cwe_catalog.VERSION:
-        raise ProjectChanged
     if (
         settings.archived
         or settings.revision != project_revision
@@ -274,28 +271,6 @@ async def enqueue(
     ):
         raise ProjectChanged
     await checked_model(db, provider, model)
-    classifier = None
-    preference = None
-    if cwe_version is not None:
-        preference = await catalog.model_preference(db, "cwe")
-        # Readers predating model settings only confirmed the initial inherited model.
-        if preference.revision != (cwe_revision or "initial"):
-            raise catalog.CatalogChanged
-        if selected := preference.choice:
-            target = await catalog.current(
-                db, selected.provider_id, selected.provider_revision
-            )
-            classifier = CweModel(
-                preference_revision=preference.revision,
-                provider_id=target.id,
-                provider_revision=target.revision,
-                selection=await checked_model(db, target, selected.model),
-                target=target.target,
-            )
-    elif cwe_revision is not None:
-        raise catalog.CatalogChanged
-    if cwe_destination != separate_destination(provider.id, classifier):
-        raise catalog.CatalogChanged
 
     slot = {"_id": settings.id}
     projection = {
@@ -322,8 +297,7 @@ async def enqueue(
                 provider,
                 model,
                 share_threat=threat_destination is not None,
-                cwe_version=cwe_version,
-                cwe_model=classifier,
+                cwe_mcp_endpoint=(await worker_configuration(db)).endpoint,
             )
         except SnapshotLimit as exc:
             raise PreparationError(str(exc)) from None
@@ -368,17 +342,6 @@ async def enqueue(
             {"_id": provider_id, "revision": revision}, {"_id": 1}, session=session
         ):
             raise catalog.CatalogChanged
-        if (
-            preference
-            and await catalog.model_preference(db, "cwe", session) != preference
-        ):
-            raise catalog.CatalogChanged
-        if classifier and not await db.providers.find_one(
-            {"_id": classifier.provider_id, "revision": classifier.provider_revision},
-            {"_id": 1},
-            session=session,
-        ):
-            raise catalog.CatalogChanged
         current = await db.manual_queue.find_one(slot, projection, session=session)
         other = running or await db.runs.find_one(active, {"_id": 1}, session=session)
         if other:
@@ -413,6 +376,7 @@ async def enqueue(
                     **slot,
                     **ref.model_dump(),
                     **choice,
+                    "cweMcpEndpoint": prepared.plan.cwe_mcp_endpoint,
                     "projectRevision": project_revision,
                     "confirmedScope": scope,
                     "job": job.model_dump(),

@@ -100,15 +100,12 @@ class HostedActivities:
         return await self.steps.cwe_ids(ref)
 
     @activity.defn
-    async def cwe_turn(
-        self, ref: ScanRef, observation_id: str, refine: bool
-    ) -> bool | Literal["waiting"]:
-        try:
-            return await self._heartbeat(
-                self.steps.cwe_turn(ref, observation_id, refine)
-            )
-        except CapacityWait:
-            return "waiting"
+    async def cwe_turn(self, ref: ScanRef, observation_id: str, refine: bool) -> bool:
+        # Keep the activity signature and boolean result for existing histories.
+        # Only replay of a recorded True can schedule the old refinement turn.
+        if not refine:
+            await self._heartbeat(self.steps.cwe_turn(ref, observation_id))
+        return False
 
     @activity.defn
     async def interrupt_hosted(
@@ -201,7 +198,9 @@ class HostedScan:
                 ):
                     if result == "waiting":
                         await workflow.sleep(POLL_SECONDS)
-                if stage == "consolidate" and job.plan.cwe_version:
+                if stage == "consolidate" and (
+                    job.plan.cwe_mcp_endpoint or job.plan.cwe_version
+                ):
                     await _map_observations(ref)
         except (ActivityError, asyncio.CancelledError) as exc:
             problem = None

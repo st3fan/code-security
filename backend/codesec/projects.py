@@ -151,24 +151,19 @@ def development_model() -> ModelSelection:
 
 
 class CweModel(ScanValue):
+    """Read historical plans without changing their serialized approval digest."""
+
     preference_revision: Identifier
     provider_id: Identifier
     provider_revision: Identifier
     selection: ModelSelection
     target: ProviderTarget
 
-    def check_target(self) -> None:
-        # Revoking a destination must not make saved reviews unreadable.
-        provider, model, _ = self.selection
-        if self.target != TRUSTED_TARGETS.get(
-            provider
-        ) or self.selection != supported_model(provider, model):
-            raise ProviderFailure("Unapproved CWE provider target or model combination")
-
 
 class HostedPlan(ScanValue):
     pin: Pin
     severity_scale: SeverityScale = "four-level"
+    cwe_mcp_endpoint: str | None = Field(default=None, exclude_if=lambda v: v is None)
     cwe_version: str | None = Field(default=None, exclude_if=lambda v: v is None)
     cwe_model: CweModel | None = Field(default=None, exclude_if=lambda v: v is None)
     # Missing only on the original five-stage wire format.
@@ -224,6 +219,10 @@ class HostedPlan(ScanValue):
 
     @model_validator(mode="after")
     def check_approval(self) -> Self:
+        if self.cwe_mcp_endpoint is not None and (
+            self.cwe_version or self.target is None or self.budget != "development"
+        ):
+            raise ValueError("CWE MCP requires a manual development plan")
         if self.cwe_model is not None and (
             not self.cwe_version or self.target is None or self.budget != "development"
         ):
@@ -287,6 +286,7 @@ def whole_repository_plan(
     selection: ModelSelection | None = None,
     target: ProviderTarget | None = None,
     severity_scale: SeverityScale = CURRENT_SEVERITY_SCALE,
+    cwe_mcp_endpoint: str | None = None,
     cwe_version: str | None = None,
     cwe_model: CweModel | None = None,
 ) -> HostedPlan:
@@ -300,6 +300,7 @@ def whole_repository_plan(
     return HostedPlan(
         pin=source.pin,
         severity_scale=severity_scale,
+        cwe_mcp_endpoint=cwe_mcp_endpoint,
         cwe_version=cwe_version,
         cwe_model=cwe_model,
         engine=engine,
@@ -329,6 +330,7 @@ class Job(ScanValue):
 
 
 class CombinedPlan(ScanValue):
+    cwe_mcp_endpoint: str | None = Field(default=None, exclude_if=lambda v: v is None)
     cwe_version: str | None = Field(default=None, exclude_if=lambda v: v is None)
     cwe_model: CweModel | None = Field(default=None, exclude_if=lambda v: v is None)
     request: ProjectRequest
@@ -341,6 +343,8 @@ class CombinedPlan(ScanValue):
 
     @model_validator(mode="after")
     def check_cwe(self) -> Self:
+        if self.cwe_mcp_endpoint is not None and self.cwe_version is not None:
+            raise ValueError("Cannot combine legacy CWE classification with MCP")
         if self.cwe_model is not None and not self.cwe_version:
             raise ValueError("Dedicated CWE classification requires a catalog version")
         return self

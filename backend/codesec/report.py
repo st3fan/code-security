@@ -260,7 +260,7 @@ def reconcile(
             raise ValueError(
                 "CWE results must match the exact canonical observation IDs"
             )
-        if len({result.version for result in cwe.values()}) > 1:
+        if len({result.version for result in cwe.values() if result.version}) > 1:
             raise ValueError("CWE results must use a consistent catalog version")
     groups = tuple(
         Group(id=f"GRP-{i:03}", **g.model_dump())
@@ -393,7 +393,7 @@ def validate_documents(
     mapped = [item.cwe for item in index.items if item.cwe is not None]
     if mapped and (
         len(mapped) != len(index.items)
-        or len({result.version for result in mapped}) != 1
+        or len({result.version for result in mapped if result.version}) > 1
     ):
         errors.append("Incomplete or inconsistent CWE results")
     if (

@@ -109,7 +109,7 @@ class CatalogChanged(Exception):
     pass
 
 
-type PreferenceKey = Literal["review", "cwe"]
+type PreferenceKey = Literal["review"]
 
 
 class ModelChoice(ScanValue):
@@ -254,21 +254,20 @@ async def replace_provider(
         }
         if previous.model_copy(update=limit_edit) != updated:
             return
-        for key in ("review", "cwe"):
-            await db.model_settings.update_one(
-                {
-                    "_id": key,
-                    "choice.providerId": provider_id,
-                    "choice.providerRevision": revision,
-                },
-                {
-                    "$set": {
-                        "choice.providerRevision": updated.revision,
-                        "revision": uuid4().hex,
-                    }
-                },
-                session=session,
-            )
+        await db.model_settings.update_one(
+            {
+                "_id": "review",
+                "choice.providerId": provider_id,
+                "choice.providerRevision": revision,
+            },
+            {
+                "$set": {
+                    "choice.providerRevision": updated.revision,
+                    "revision": uuid4().hex,
+                }
+            },
+            session=session,
+        )
 
     async with db.client.start_session() as session:
         await session.with_transaction(replace)

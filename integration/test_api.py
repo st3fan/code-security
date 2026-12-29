@@ -18,6 +18,7 @@ from pymongo.errors import DuplicateKeyError
 from codesec import (
     catalog,
     cwe_catalog,
+    cwe_mcp,
     manual,
     project_catalog,
     project_plan,
@@ -559,15 +560,14 @@ async def test_provider_limit_preserves_only_current_model_choices(
     item = next(p for p in info["providers"] if p["name"] == "DeepSeek")
     url = f"{path}/{item['id']}"
     changes = {
-        key: {
+        "review": {
             "revision": "initial",
             "choice": {
                 "providerId": item["id"],
                 "providerRevision": item["revision"],
-                "model": model["id"],
+                "model": item["models"][0]["id"],
             },
         }
-        for key, model in zip(("review", "cwe"), item["models"], strict=True)
     }
     saved = (
         await client.post(f"{path}/selections", headers=ORIGIN, json=changes)
@@ -581,23 +581,22 @@ async def test_provider_limit_preserves_only_current_model_choices(
     row = await db.providers.find_one({"_id": item["id"]})
     assert row and row["maxConcurrentRequests"] == 4
     current = (await client.get(path)).json()
-    for key in changes:
-        preference = current[f"{key}Preference"]
-        assert (
-            not preference["problem"]
-            and preference["revision"] != saved[key]["revision"]
-        )
-        assert preference["choice"] == saved[key]["choice"] | {
-            "providerRevision": updated["revision"]
-        }
-        stale_reset = await client.put(
-            f"{path}/{key}/selection",
-            headers=ORIGIN | {"If-Match": f'"{saved[key]["revision"]}"'},
-            json={"choice": None},
-        )
-        assert stale_reset.status_code == 412
+    preference = current["reviewPreference"]
+    assert (
+        not preference["problem"]
+        and preference["revision"] != saved["review"]["revision"]
+    )
+    assert preference["choice"] == saved["review"]["choice"] | {
+        "providerRevision": updated["revision"]
+    }
+    stale_reset = await client.put(
+        f"{path}/review/selection",
+        headers=ORIGIN | {"If-Match": f'"{saved["review"]["revision"]}"'},
+        json={"choice": None},
+    )
+    assert stale_reset.status_code == 412
 
-    # Adding a model invalidates both pins, even if the selected models remain.
+    # Adding a model invalidates the pin, even if the selected model remains.
     # Older editors omit the limit; changing it later must not revive stale pins.
     headers["If-Match"] = f'"{updated["revision"]}"'
     del body["maxConcurrentRequests"]
@@ -608,22 +607,16 @@ async def test_provider_limit_preserves_only_current_model_choices(
     body["maxConcurrentRequests"] = 2
     assert (await client.put(url, headers=headers, json=body)).status_code == 200
     stale = (await client.get(path)).json()
-    for key in changes:
-        field = f"{key}Preference"
-        assert (
-            stale[field]["problem"]
-            and stale[field]["choice"] == current[field]["choice"]
-        )
+    assert stale["reviewPreference"]["problem"]
+    assert stale["reviewPreference"]["choice"] == preference["choice"]
 
 
-@pytest.mark.parametrize("key", ["review", "cwe"])
 async def test_model_preference_permissions_and_revisions(
-    db: Database, client: AsyncClient, monkeypatch: pytest.MonkeyPatch, key: str
+    db: Database, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await catalog.initialize(db)
-    path = f"/v1/providers/{key}/selection"
-    field = f"{key}Preference"
-    other = "cwePreference" if key == "review" else "reviewPreference"
+    path = "/v1/providers/review/selection"
+    field = "reviewPreference"
     monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "hello-web")
     monkeypatch.delenv("CODESEC_EDIT_MODELS", raising=False)
     info = (await client.get("/v1/providers")).json()
@@ -661,7 +654,7 @@ async def test_model_preference_permissions_and_revisions(
     await catalog.initialize(db)
     reloaded = (await client.get("/v1/providers")).json()
     assert reloaded[field] == saved
-    assert reloaded[other] == info[other]
+    assert "cwePreference" not in reloaded
     await db.providers.delete_one({"_id": provider["id"]})
     assert (await client.get("/v1/providers")).json()[field]["problem"]
     assert (
@@ -676,7 +669,7 @@ async def test_model_preference_permissions_and_revisions(
     assert not await db.runs.find_one({})
 
 
-async def test_inline_model_edits_commit_together(
+async def test_inline_model_edit_only_accepts_review_default(
     db: Database, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await catalog.initialize(db)
@@ -690,11 +683,10 @@ async def test_inline_model_edits_commit_together(
     }
     changes = {
         "review": {"revision": "initial", "choice": choice},
-        "cwe": {"revision": "initial", "choice": choice | {"model": "deepseek-flash"}},
     }
     monkeypatch.delenv("CODESEC_EDIT_MODELS", raising=False)
     assert (await client.post(path, json=changes)).status_code == 403
-    for invalid in ({}, {"other": changes["review"]}):
+    for invalid in ({}, {"cwe": changes["review"]}):
         assert (
             await client.post(path, headers=ORIGIN, json=invalid)
         ).status_code == 422
@@ -702,22 +694,19 @@ async def test_inline_model_edits_commit_together(
     for key, change in changes.items():
         assert saved[key]["choice"] == change["choice"]
     reset = {"revision": saved["review"]["revision"], "choice": None}
-    conflict = {"review": reset, "cwe": changes["cwe"]}
-    assert (await client.post(path, headers=ORIGIN, json=conflict)).status_code == 412
+    assert (await client.post(path, headers=ORIGIN, json=changes)).status_code == 412
     current = (await client.get("/v1/providers")).json()
     assert current["reviewPreference"] == saved["review"]
-    assert current["cwePreference"] == saved["cwe"]
     result = await client.post(path, headers=ORIGIN, json={"review": reset})
     assert result.json()["review"]["choice"] is None
-    assert (await client.get("/v1/providers")).json()["cwePreference"] == saved["cwe"]
 
 
-@pytest.mark.parametrize("cross_provider", [True, False])
-async def test_cwe_confirmation_and_frozen_consent(
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_manual_review_freezes_worker_cwe_configuration(
     db: Database,
     client: AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
-    cross_provider: bool,
+    enabled: bool,
 ) -> None:
     await catalog.initialize(db)
     monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "hello-web")
@@ -729,18 +718,14 @@ async def test_cwe_confirmation_and_frozen_consent(
     providers = {
         p["name"]: p for p in (await client.get("/v1/providers")).json()["providers"]
     }
-    reviewer = providers["OpenAI" if cross_provider else "DeepSeek"]
-    mapper = providers["DeepSeek"]
-    choice = {
-        "providerId": mapper["id"],
-        "providerRevision": mapper["revision"],
-        "model": "deepseek-v4-pro",
+    reviewer = providers["OpenAI"]
+    endpoint = "https://cwe.example/mcp" if enabled else None
+    worker = AsyncMock(return_value=cwe_mcp.Configuration(endpoint=endpoint))
+    monkeypatch.setattr(manual, "worker_configuration", worker)
+    assert (await client.get("/v1/cwe/configuration")).json() == {
+        "endpoint": endpoint,
+        "problem": None,
     }
-    path = "/v1/providers/cwe/selection"
-    saved = await client.put(
-        path, headers=ORIGIN | {"If-Match": '"initial"'}, json={"choice": choice}
-    )
-    revision = saved.json()["revision"]
     url = "/v1/projects/hello-web/runs"
     headers = ORIGIN | {
         "Idempotency-Key": str(uuid4()),
@@ -750,19 +735,17 @@ async def test_cwe_confirmation_and_frozen_consent(
         "scope": "full",
         "providerId": reviewer["id"],
         "model": reviewer["models"][0]["id"],
-        "cweVersion": cwe_catalog.VERSION,
-        "cweRevision": revision,
-        "cweDestination": mapper["endpoint"] if cross_provider else None,
     }
-    for invalid in (
-        {"cweDestination": None if cross_provider else mapper["endpoint"]},
-        {"cweDestination": "https://other.test"},
-        {"cweRevision": "initial"},
-        {"cweRevision": None},
-    ):
-        assert (
-            await client.post(url, headers=headers, json=body | invalid)
-        ).status_code == 412
+    assert (
+        await client.post(
+            url,
+            headers=headers,
+            json=body | {"cweMcpEndpoint": "https://other.test/mcp"},
+        )
+    ).status_code == 422
+    assert (
+        await client.post(url, headers=headers, json=body | {"cweVersion": "5.0"})
+    ).status_code == 422
     read.assert_not_called()
     accepted = await client.post(url, headers=headers, json=body)
     assert accepted.status_code == 202, accepted.text
@@ -771,95 +754,24 @@ async def test_cwe_confirmation_and_frozen_consent(
     row = await db.manual_queue.find_one({"runId": ref.run_id})
     assert row
     job = ProjectJob.model_validate(row["job"])
-    assert plan.engine.pin.id == "conversation-v4-v3"
-    assert job == plan.combined_job()
-    assert plan.cwe_model
     assert (
-        plan.cwe_model.selection.model == choice["model"]
-        and plan.selection.model == body["model"]
+        plan.cwe_mcp_endpoint
+        == job.plan.cwe_mcp_endpoint
+        == plan.combined_job().plan.cwe_mcp_endpoint
+        == endpoint
     )
-    assert plan.cwe_model.target.endpoint == mapper["endpoint"]
-    assert plan.quoted_rates == {
-        "review": reviewer["rates"][body["model"]],
-        "cwe": mapper["rates"][choice["model"]],
-    }
-    reset = await client.put(
-        path, headers=ORIGIN | {"If-Match": f'"{revision}"'}, json={"choice": None}
-    )
-    assert reset.status_code == 200
+    assert plan.quoted_rates == {"review": reviewer["rates"][body["model"]]}
+    worker.return_value = cwe_mcp.Configuration(endpoint="https://changed.example/mcp")
     assert await manual.approved(db, ref, job)
     assert (
         await client.post(url, headers=headers, json=body)
     ).json() == accepted.json()
-    assert (
-        await client.post(
-            url, headers=headers, json=body | {"cweRevision": reset.json()["revision"]}
-        )
-    ).status_code == 409
+    assert (await project_plan.load_plan(db, ref)).cwe_mcp_endpoint == endpoint
     read.assert_awaited_once()
     await db.manual_queue.update_one(
-        {"runId": ref.run_id}, {"$set": {"cweDestination": "https://other.test"}}
+        {"runId": ref.run_id}, {"$set": {"cweMcpEndpoint": "https://other.test/mcp"}}
     )
     assert not await manual.approved(db, ref, job)
-
-
-async def test_classifier_rechecked_at_confirmation_and_after_source_reads(
-    db: Database, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    await catalog.initialize(db)
-    monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "hello-web")
-    providers = {
-        p["name"]: p for p in (await client.get("/v1/providers")).json()["providers"]
-    }
-    reviewer, mapper = providers["OpenAI"], providers["Homelab"]
-    available = (catalog.Model(id="local-model"),)
-    discovery = AsyncMock(side_effect=[available, (), available])
-    monkeypatch.setattr(manual, "discover", discovery)
-    choice = {
-        "providerId": mapper["id"],
-        "providerRevision": mapper["revision"],
-        "model": "local-model",
-    }
-    saved = await client.put(
-        "/v1/providers/cwe/selection",
-        headers=ORIGIN | {"If-Match": '"initial"'},
-        json={"choice": choice},
-    )
-    revision = saved.json()["revision"]
-
-    async def reset_during_preparation(
-        *args: object, **kwargs: object
-    ) -> snapshot.Snapshot:
-        await catalog.save_preferences(
-            db, {"cwe": catalog.ModelPreference(choice=None, revision=revision)}
-        )
-        return snapshot.Snapshot(
-            HELLO_WEB, (regular("readme.txt", b"synthetic"),), branch="main"
-        )
-
-    monkeypatch.setattr(project_plan, "snapshot", reset_during_preparation)
-    for _ in range(2):
-        response = await client.post(
-            "/v1/projects/hello-web/runs",
-            headers=ORIGIN
-            | {
-                "Idempotency-Key": str(uuid4()),
-                "If-Match": f'"{reviewer["revision"]}"',
-            },
-            json={
-                "scope": "full",
-                "providerId": reviewer["id"],
-                "model": "gpt-6.2-sol",
-                "cweVersion": cwe_catalog.VERSION,
-                "cweRevision": revision,
-                "cweDestination": mapper["endpoint"],
-            },
-        )
-        assert response.status_code == 412
-    assert discovery.await_count == 3
-    assert (await catalog.model_preference(db, "cwe")).choice is None
-    assert not await db.runs.find_one({})
-    assert not await db.manual_requests.find_one({})
 
 
 @pytest.mark.usefixtures("project_editor")

@@ -11,7 +11,7 @@ from time import monotonic
 
 import httpx2
 from bson import BSON
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 from pydantic_ai.exceptions import (
     ModelRequestTimeout,
     ModelTimeoutError,
@@ -22,11 +22,12 @@ from pydantic_ai.exceptions import (
 )
 from pymongo.common import MAX_BSON_SIZE
 
-from codesec import capacity, cwe, cwe_catalog, project_catalog
+from codesec import capacity, cwe_mcp, project_catalog
 from codesec.citations import ReadContext
+from codesec.cwe_result import CweResult
 from codesec.debug import save_captures
 from codesec.domain import Scan, ScanRef, ScanValue
-from codesec.inference import HostedCall, provider_for
+from codesec.inference import HostedCall
 from codesec.inventory import inventory
 from codesec.manual import approved, permission, sharing_allowed
 from codesec.project_plan import approved_markdown
@@ -47,6 +48,7 @@ from codesec.projects import (
     reading_policy,
     whole_repository_plan,
 )
+from codesec.provider import secrets
 from codesec.publication import (
     load_report,
     publish_review,
@@ -94,6 +96,39 @@ from codesec.storage import (
 )
 
 _WORKER_LIMIT = "Review checkpoint exceeds the BSON storage limit"
+_mappings = TypeAdapter(
+    dict[str, CweResult | str]
+)  # Old checkpoints can contain search queries.
+_unavailable = CweResult(
+    status="unavailable",
+    id=None,
+    name=None,
+    version=None,
+    rationale="CWE classification did not finish.",
+)
+
+
+def _cwe_results(
+    stage: Consolidated, plan: HostedPlan | CombinedPlan, saved: object
+) -> dict[str, CweResult] | None:
+    if not plan.cwe_mcp_endpoint and not plan.cwe_version:
+        return None
+    progress = _mappings.validate_python(saved)
+    version = plan.cwe_version
+    results: dict[str, CweResult] = {}
+    for item in canonical_set(stage).items:
+        result = progress.get(item.id)
+        # A server upgrade mid-run must not mix catalog releases or stop publication.
+        if (
+            isinstance(result, CweResult)
+            and result.version
+            and (version is None or version == result.version)
+        ):
+            version = result.version
+            results[item.id] = result
+        else:
+            results[item.id] = _unavailable
+    return results
 
 
 def _fits_worker(row: Record) -> bool:
@@ -169,6 +204,7 @@ async def read_approved(
             selection=plan.selection,
             target=plan.target,
             severity_scale=plan.severity_scale,
+            cwe_mcp_endpoint=plan.cwe_mcp_endpoint,
             cwe_version=plan.cwe_version,
             cwe_model=plan.cwe_model,
         )
@@ -278,6 +314,7 @@ class HostedSteps:
         if (
             isinstance(job, Job)
             and job.plan.cwe_model is None
+            and job.plan.cwe_mcp_endpoint is None
             and HOSTED.get(job.project) == job.plan
         ):
             return True
@@ -689,9 +726,7 @@ class HostedSteps:
                         ref,
                         proposal,
                         context=context,
-                        cwe=cwe.results(
-                            proposal.consolidated, plan.cwe_version, mappings
-                        ),
+                        cwe=_cwe_results(proposal.consolidated, plan, mappings),
                     )
         except (ProviderFailure, v2.LimitReached, SnapshotLimit, StorageLimit) as exc:
             problem = str(exc)
@@ -981,7 +1016,7 @@ class HostedSteps:
         stage = Consolidated.model_validate(row["checkpoint"])
         return [item.id for item in canonical_set(stage).items]
 
-    async def cwe_turn(self, ref: ScanRef, observation_id: str, refine: bool) -> bool:
+    async def cwe_turn(self, ref: ScanRef, observation_id: str) -> None:
         runs = self.db.hosted_runs
         row = await runs.find_one({"_id": ref.run_id})
         if row is None:
@@ -989,7 +1024,6 @@ class HostedSteps:
         state = _payload(row.copy())
         state.pop("session", None)
         mappings = state.pop("cwe", {})
-        saved = cwe.checkpoints.validate_python(mappings).get(observation_id)
         checkpoint = state.pop("checkpoint")
         current = Execution.model_validate(state)
         job = current.job
@@ -998,13 +1032,11 @@ class HostedSteps:
             current.interrupted
             or current.simulated != (self.provider is not None)
             or current.completed != plan.stages.index("report")
-            or plan.cwe_version != cwe_catalog.VERSION
+            or not plan.cwe_mcp_endpoint
+            or plan.cwe_mcp_endpoint != cwe_mcp.configuration().endpoint
+            or observation_id in _mappings.validate_python(mappings)
         ):
-            return False
-        if saved is not None and not refine:
-            return isinstance(saved, str)
-        if refine and not isinstance(saved, str):
-            return False
+            return
         scan = await load_scan(self.db, ref)
         file_backed = plan.engine == v3.ROUTE or (
             plan.policy is not None and plan.policy.file_backed
@@ -1015,18 +1047,8 @@ class HostedSteps:
         canonical = canonical_set(Consolidated.model_validate(checkpoint))
         item = next((i for i in canonical.items if i.id == observation_id), None)
         if not item:
-            return False
+            return
         slot = len(current.attempts)
-        timeout = 300.0
-        if plan.budget != "development":
-            # Leave a request and at least half the remaining time for reporting.
-            remaining = (
-                plan.budget.seconds
-                - (datetime.now(UTC) - scan.requested_at).total_seconds()
-            )
-            if slot + 1 >= plan.budget.requests or remaining <= 1:
-                return False
-            timeout = min(timeout, remaining / 2)
         assessment = canonical.assessment
         if (
             scan.state != "running"
@@ -1035,75 +1057,62 @@ class HostedSteps:
             or assessment.source.request != scan.request
             or not await self._approved(ref, job)
         ):
-            return False
+            return
         if not file_backed:
             register = await read_record(self.db, scan.documents[-1])
             if register.content != Register(
                 source=assessment.source, entries=assessment.register_entries
             ):
-                return False
-        try:
-            plan.check_selection()
-            adapter = provider_for(job, self.provider, cwe=True)
-            adapter.http.before_dispatch = partial(self._check_dispatch, ref)
-        except ProviderFailure:
-            # Publication marks missing classifications unavailable.
-            return False
+                return
+        refs = {
+            eid
+            for entry in assessment.register_entries
+            if entry.id in item.register_ids
+            for eid in entry.evidence_ids
+        }
+        context = "\n".join(
+            f"{e.path}:{e.line}: {e.excerpt}"
+            for e in assessment.source.evidence
+            if e.id in refs
+        )
+        description = f"{item.title}\n{item.current}"
+        if any(s in description or s in context for s in secrets()):
+            return
         key = {
             "_id": ref.run_id,
             "completed": current.completed,
             "interrupted": {"$ne": True},
         }
         path = f"cwe.{item.id}"
-        # A lost acknowledgement must not dispatch another paid request. Reserve
-        # the slot and its fallback together, then replace both on completion.
-        fallback = cwe.unavailable(cwe_catalog.VERSION)
+        # Reserve before dispatch. MCP does not report model usage, and an
+        # uncertain response must never trigger another classification.
         reservation = Attempt(stage="cwe").model_dump()
         available = {
             **key,
             f"attempts.{slot}": {"$exists": False},
-            path: saved if refine else {"$exists": False},
+            path: {"$exists": False},
         }
-        pending: Record = {path: fallback.model_dump()}
-        if file_backed and not _stage_attempt(row, slot, reservation, pending):
-            await runs.update_one(
-                available, {"$set": {"interrupted": True, "problem": _WORKER_LIMIT}}
-            )
-            return False
-        async with capacity.request_slot(self.db, ref, adapter.selection.provider):
-            reserved = await runs.update_one(
-                available,
-                {"$push": {"attempts": reservation}, "$set": pending},
-            )
-            if not reserved.matched_count:
-                return False
-            try:
-                async with asyncio.timeout(timeout):
-                    result = await cwe.classify(
-                        adapter,
-                        item,
-                        assessment,
-                        saved if isinstance(saved, str) else None,
-                    )
-            except ProviderFailure, ValueError, OSError:
-                result = fallback
-        attempt = Attempt(
-            stage="cwe", usage=adapter.usage, http_attempts=adapter.http.diagnostics
-        ).model_dump()
-        changes: Record = {
-            path: result if isinstance(result, str) else result.model_dump()
-        }
-        if file_backed and not _stage_attempt(row, slot, attempt, changes):
-            changes = {"interrupted": True, "problem": _WORKER_LIMIT}
-            result = fallback
-        changes[f"attempts.{slot}"] = attempt
-        updated = await runs.update_one(
-            {**key, f"attempts.{slot + 1}": {"$exists": False}},
-            {"$set": changes},
+        pending: Record = {path: _unavailable.model_dump()}
+        if not _stage_attempt(row, slot, reservation, pending):
+            return
+        reserved = await runs.update_one(
+            available,
+            {"$push": {"attempts": reservation}, "$set": pending},
         )
-        if updated.matched_count and adapter.captures:
-            await save_captures(self.db, ref, slot, adapter.captures)
-        return bool(updated.matched_count) and isinstance(result, str)
+        if not reserved.matched_count:
+            return
+        await self._check_dispatch(ref)
+        try:
+            client = cwe_mcp.CweClient(plan.cwe_mcp_endpoint, self.provider)
+            result = await client.classify(description, context)
+        except cwe_mcp.Unavailable, ValueError:
+            return
+        changes: Record = {path: result.model_dump()}
+        if _stage_attempt(row, slot, reservation, changes):
+            await runs.update_one(
+                {**key, f"attempts.{slot + 1}": {"$exists": False}},
+                {"$set": changes},
+            )
 
     async def interrupt(
         self, ref: ScanRef, job: Job | ProjectJob, problem: str | None = None
@@ -1140,13 +1149,9 @@ class HostedSteps:
         try:
             for stage in job.plan.stages:
                 await direct(partial(self.run_stage, ref, job, stage))
-                if stage == "consolidate" and job.plan.cwe_version:
+                if stage == "consolidate" and job.plan.cwe_mcp_endpoint:
                     for observation_id in await self.cwe_ids(ref):
-                        for refine in (False, True):
-                            if not await direct(
-                                partial(self.cwe_turn, ref, observation_id, refine)
-                            ):
-                                break
+                        await self.cwe_turn(ref, observation_id)
         except BaseException:
             await self.interrupt(ref, job)
             raise
