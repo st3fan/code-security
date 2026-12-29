@@ -386,7 +386,7 @@ Store `findingId` alongside an `Event`. Each event has its own ID, UTC time, sou
 
 ## Verification and resolution are separate
 
-A recheck answers whether the original claim still holds. A resolution records a human decision. An independent second reading evaluates one proposed claim. These records have different owners and lifetimes.
+A recheck answers whether the original claim still holds. A resolution records why the finding closed, either automatically on verified evidence or through a separate human decision. An independent second reading evaluates one proposed claim. These records have different owners and lifetimes.
 
 ### Compact FixVerification example for R-92
 
@@ -409,14 +409,14 @@ The `VerificationRecord` adds project, run, finding and version, unit, input dig
 
 | Reason | Additional conditions |
 | :---- | :---- |
-| `fixed` | `verifiedRunId` must identify the latest eligible `fix_confirmed` recheck on a later comparable full run. Revalidate coverage and evidence at commit. Require human confirmation. An optional pull request link is context. |
+| `fixed` or `no-longer-present` | Link the later comparable full run that verified the repair or removal. Revalidate coverage and evidence at publication and resolve automatically. A pull request link alone is insufficient. |
 | `accepted_risk` | Require a future UTC date in `reviewOn`. A due reminder changes neither finding status nor version. |
 | `duplicate` | Require `duplicateOf` to identify a different finding in the same project. Preserve the original identity and history. |
 | `false_positive` **or** `other` | Require a nonblank explanation. Omit fields specific to other reasons. |
 
-A `still_present` result records current evidence. An `inconclusive` result names the blocker. Neither permits resolution as fixed. A positive recheck leaves the finding Open until a reviewer acts.
+A `still_present` result records current evidence. An `inconclusive` result names the blocker. Neither permits resolution as fixed. A confirmed recurrence reopens a previously repaired or removed finding under its original ID.
 
-**Keep proof stable** · A resolution points to the exact verified run the reviewer accepted. Later rechecks can change the latest verification pointer without changing that historical decision.
+**Keep proof stable** · A resolution points to the exact run that verified it. Later rechecks can change the latest verification pointer without changing that historical decision.
 
 ## Standalone files and hosted projections
 
@@ -600,7 +600,7 @@ A reviewer chooses Medium and supplies a note. The backend compares item version
 
 | Case path | Version 8 | Version 9 |
 | :---- | :---- | :---- |
-| **Confirm a repair** | [R-94](09-web-interface-and-api.md#confirming-a-verified-fix) rechecks E6 and E7 in a later comparable full scan. The verified result leaves F-104 Open. | A human confirms the repair with a note. Store the fixed resolution and its link to R-94. |
+| **Confirm a repair** | [R-94](09-web-interface-and-api.md#confirming-a-verified-fix) rechecks E6 and E7 in a later comparable full scan. | Resolve F-104 automatically and link the resolution to R-94. Keep the last sighting unchanged. |
 | **Accept risk** | A human accepts the risk and sets 15 January 2027 as the review date. The finding becomes Resolved. | A later explicit reopen clears the active resolution. Preserve the exception in history. |
 
 **Regression test** · Run each timeline from its own copy of version 7. An identical request replay adds no event. A conflicting edit against an older version returns 409. O-28 belongs to a separate project with independent verification off.

@@ -34,7 +34,7 @@ The service keeps review results local. G10 defines the [shared contract tests](
 | Topic | Decision for v1 | Acceptance case |
 | :---- | :---- | :---- |
 | **G5 · Unrated observations** | **Decided for v1.** Queue supported concerns with unknown severity in [Needs Review](09-web-interface-and-api.md#needs-review). | **Verification pending.** Retry O-27 and race two decisions. Require one outcome. |
-| **G6 · Comparable coverage** | **Decided for v1.** Require [explicit verification](06-agent-led-security-review.md#how-the-agent-verifies-a-fix) in a later comparable full scan and [human confirmation](09-web-interface-and-api.md#confirming-a-verified-fix). | **Verification pending.** Reject R-92 and silence. R-94 enables human confirmation. |
+| **G6 · Comparable coverage** | [#223](https://github.com/st3fan/code-security/issues/223) makes project findings authoritative. Automatically resolve a fix or removal on [explicit verification](06-agent-led-security-review.md#how-the-agent-verifies-a-fix) in a later comparable full scan. Reopen on confirmed recurrence. | **Integration pending.** R-92 and silence leave status unchanged. R-94 resolves F-104 without changing the earlier report. |
 | **G7 · Supporting evidence** | **Decided for v1.** Link [each factual claim](02-projects-evidence-and-findings.md#code-evidence-for-every-claim) to current project code at a line, function, section or file. | **Verification pending.** Swap citations. Reject unsupported delivery. Keep only C1 current on R-92. |
 | **G8 · Review completion** | **Decided for v1.** The backend counts [required units](06-agent-led-security-review.md#how-the-backend-determines-completion) once. Produce the [standard documents](12-standard-review-documents.md) independently of finding count. Pending human decisions do not delay completion. | **Verification pending.** Replay a result. Check [3 of 4 on R-92](09-web-interface-and-api.md#reading-coverage-from-the-api), full success, total failure and a legitimate skip. Test report completeness separately. |
 | **G9 · Public repositories** | **Decided for v1.** Require [public access](02-projects-evidence-and-findings.md#from-a-public-repository-to-a-citation) for both repository modes, even with a host token for REST quota. | **Verification pending.** Reject a mixed list. Change visibility before retry. Verify a gap and unchanged history. |
@@ -59,7 +59,7 @@ The service keeps review results local. G10 defines the [shared contract tests](
 | :---- | :---- |
 | **O-27 and O-28 · Queue** | Orders opts in for O-27. A separate project leaves verification off for O-28. Both require current evidence, known confidence, null severity and both explanations. |
 | **R-92 · Inconclusive** | The recheck of F-104 carries current E1 and one missing input. Preserve the explanation and blocker. Historical E2 cannot support a current claim. |
-| **R-94 · Verified** | The alternative timeline returns `fix_confirmed` and current E6 and E7. F-104 remains Open until the reviewer confirms. |
+| **R-94 · Verified** | The alternative timeline returns `fix_confirmed` and current E6 and E7. F-104 leaves open totals and remains visible as Resolved. |
 | **Storage round trip** | Write the record and its service context. Read it back by identity. Compare typed values and UTC timestamps at storage precision. |
 | **API response** | Expand each evidence ID to a location from this run. Check the full JSON against `expected`. Never expose `_id`, input digests, raw checks or routing fields. |
 | **Negative cases** | Reject a malformed project ID, a missing required check, stale evidence, a mismatched run and duplicate claims. Verify that rejection leaves no partial write. |
@@ -268,7 +268,7 @@ Keep project reports and dismissed observations in the project history. Defer de
 
 **Data.** All four [contract fixtures](#g10-canonical-models-and-shared-fixtures) passed the offline Pydantic and BSON round trip and matched their expected API JSON. The checks rejected 54 invalid variants. Verification defaults and file selection also passed their offline tests.
 
-**Workflow.** R-92 finishes three of four units. The incomplete recheck leaves F-104 Open. Separately, O-27 enters the queue for a rating. After [R-94 verifies the repair](09-web-interface-and-api.md#confirming-a-verified-fix), a human can resolve F-104 as fixed. A replay preserves the original counts and history.
+**Workflow.** R-92 finishes three of four units. The incomplete recheck leaves F-104 Open. Separately, O-27 enters the queue for a rating. When [R-94 verifies the repair](09-web-interface-and-api.md#confirming-a-verified-fix), the service resolves F-104 as fixed. A replay preserves the original counts and history.
 
 ### What still needs a live test
 
