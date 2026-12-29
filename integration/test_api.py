@@ -28,6 +28,7 @@ from codesec import (
 from codesec.api import Review, app, database
 from codesec.cwe_result import CweResult
 from codesec.domain import Repository, Scan, ScanConfig, ScanRef, ScanRequest
+from codesec.findings import VerifiedResolution
 from codesec.fixtures import REQUEST
 from codesec.project_catalog import Project, ProjectRepository
 from codesec.projects import (
@@ -45,6 +46,7 @@ from codesec.scripted import MODELS, source_for
 from codesec.stages import assess, propose
 from codesec.storage import Database, create_scan, load_scan, transition_scan
 from examples.inventory import regular
+from integration.test_storage import prepared
 
 pytestmark = pytest.mark.asyncio
 START = datetime(2026, 12, 20, tzinfo=UTC)
@@ -1191,6 +1193,76 @@ async def scripted_report(db: Database, orders: ObjectId) -> None:
 async def test_empty_project_summaries(db: Database, client: AsyncClient) -> None:
     await db.projects.delete_many({})
     assert (await client.get(SUMMARIES)).json() == []
+
+
+async def test_project_findings_outlive_reports(
+    db: Database, client: AsyncClient, orders: ObjectId
+) -> None:
+    path = "/v1/projects/orders/findings"
+    assert (await client.get(path)).json() is None
+    first, proposal, ctx = await prepared(db, orders, 1)
+    data = proposal.model_dump()
+    data["consolidated"]["classified"]["ratings"][0]["severity"] = "high"
+    await publish_review(db, first, proposal.model_validate(data), context=ctx)
+    original = (await client.get("/v1/runs/scan-1")).json()
+    view = (await client.get(path)).json()
+    [item] = view["items"]
+    key = item["id"]
+    detail = f"{path}?finding={key}"
+    assert item["title"] == "Check the export columns"
+    assert item["firstSeen"] == item["lastSeen"]
+    assert item["firstSeen"]["at"] == original["scan"]["finishedAt"]
+    assert (await client.get(f"/projects/orders/findings/{key}")).status_code == 200
+    assert (await client.get(detail.replace("orders", "hello-web"))).status_code == 404
+    missed, blank, ctx = await prepared(db, orders, 2, empty=True, hosted=True)
+    await publish_review(db, missed, blank, context=ctx)
+    row = next(p for p in (await client.get(SUMMARIES)).json() if p["id"] == "orders")
+    assert row["openCounts"]["high"] == 1 and row["review"]["counts"]["high"] == 0
+    view = (await client.get(detail)).json()
+    assert view["items"] == (await client.get(path)).json()["items"]
+    assert view["items"][0]["inconclusive"]["scan-2"]["blocker"] == "missing-plan"
+    assert view["items"][0]["lastSeen"] == item["lastSeen"]
+    assert view["openCounts"] == row["openCounts"]
+    assert view["startRunId"] == "scan-1" and view["runId"] == "scan-2"
+    assert view["unassessed"] is not None
+
+    fixed, blank, ctx = await prepared(db, orders, 3, empty=True)
+    proof = VerifiedResolution(
+        finding_id=key,
+        last_seen_run_id=first.run_id,
+        run_id=fixed.run_id,
+        reason="fixed",
+        explanation="Verified both files.",
+        evidence_ids=("E1", "E2"),
+    )
+    await publish_review(db, fixed, blank, context=ctx, verified=(proof,))
+    await db.projects.update_one({"_id": orders}, {"$set": {"archived": True}})
+    view = (await client.get(detail)).json()
+    assert sum(view["openCounts"].values()) == 0
+    assert (await client.get(SUMMARIES)).json()[-1]["openCounts"] == view["openCounts"]
+    assert view["items"][0]["resolution"]["reason"] == "fixed"
+    assert view["events"] == [item["firstSeen"], view["items"][0]["resolution"]]
+    assert (await client.get("/v1/runs/scan-1")).json() == original
+    assert (await client.get("/v1/runs/scan-1?project=orders")).json()[
+        "findingIds"
+    ] == {"OBS-001": key}
+    assert (
+        "findingIds" not in (await client.get("/v1/runs/scan-3?project=orders")).json()
+    )
+
+    back, proposal, ctx = await prepared(db, orders, 4)
+    await publish_review(db, back, proposal, context=ctx)
+    reopened = (await client.get(detail)).json()
+    assert reopened["items"][0]["resolution"] is None
+    assert reopened["events"][:-1] == view["events"]
+    assert (
+        reopened["openCounts"]["informational"]
+        == sum(reopened["openCounts"].values())
+        == 1
+    )
+    await db.findings.delete_one({"_id": key})
+    assert "openCounts" not in (await client.get(SUMMARIES)).json()[-1]
+    assert (await client.get(path)).status_code == 409
 
 
 @pytest.mark.usefixtures("scripted_report")

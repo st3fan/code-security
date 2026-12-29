@@ -4,7 +4,7 @@ import { modelPicker, renderCatalog } from './models.js';
 import { cweConfiguration, editableMapping, effectiveCwe } from './cwe.js';
 import { renderProjects, repositoryList } from './projects.js';
 import { renderQueue } from './queue.js';
-import { historyPath, parsePath, projectPath, runPath } from './routes.js';
+import { findingPath, historyPath, parsePath, projectPath, runPath } from './routes.js';
 
 const main = document.querySelector('main');
 const nav = document.querySelector('nav');
@@ -128,7 +128,7 @@ function reviewLink(section, ...children) {
 
 function breadcrumbs(currentPage, ...parents) {
   const links = [link('/', 'Projects')];
-  if (page.run) links.push(link(historyPath(page.slug), projects.selectedOptions[0].text));
+  if (page.run || page.history || page.finding) links.push(link(projectPath(page.slug), projects.selectedOptions[0].text));
   const here = el('span', '', currentPage);
   here.setAttribute('aria-current', 'page');
   const items = [...links, ...parents, here].map(item => el('li', '', item));
@@ -141,8 +141,8 @@ function breadcrumbs(currentPage, ...parents) {
 function historyNav() {
   if (!selected) return;
   const history = link(historyPath(selected), icon('history'), 'Run history');
-  history.setAttribute('aria-current', 'page');
-  nav.append(title('Review'), history);
+  if (page.history) history.setAttribute('aria-current', 'page');
+  nav.append(title('Project'), link(projectPath(selected), icon('observations'), 'Observations'), history);
   if (current) nav.append(link(runPath(selected, current.scan.runId), icon('summary'), 'Selected review'));
 }
 
@@ -398,7 +398,7 @@ function threatCard(scan, context, assumptions, observationId) {
       `Section ${item.section} · ${effects[item.effect]}`)));
 }
 
-function renderReport({ report, scan, usage, engine, projectScope, threatContext, execution, local }) {
+function renderReport({ report, scan, usage, engine, projectScope, threatContext, execution, local, findingIds }) {
   const assumptions = execution?.assumptions;
   const docs = Object.fromEntries(report.map(doc => [doc.ref.key, doc.content]));
   const { '09-executive-summary': summary, '00-progress': progress, '08-recommendations': backlog,
@@ -515,7 +515,10 @@ function renderReport({ report, scan, usage, engine, projectScope, threatContext
 
   function observationDetail({ observation: o, rating: r, rec, groupId, related, dependsOn, cwe }) {
     const entries = register.entries.filter(entry => o.registerIds.includes(entry.id));
-    return [card(chip(r.severity),
+    const finding = findingIds?.[o.id];
+    return [card(el('div', 'row', chip(r.severity),
+      scan.finishedAt ? reviewLink('summary', 'Seen ', scanTime(scan.finishedAt)) : null,
+      finding ? link(findingPath(page.slug, finding), 'View project finding', icon('arrow')) : null),
       title(inline(o.title)), cweLabel(cwe), prose(r.rationale), fields({
         'CWE mapping': editableMapping(cwe, scan.runId, o.id, local, () => {
           if (current?.local !== local) return;
@@ -911,6 +914,7 @@ function renderReview(review) {
   const workflows = main.querySelector('.temporal');
   const debugTitle = temporal ? 'Temporal' : 'Raw scan details';
   const details = metadata(scan, engine, projectScope);
+  if (report && scan.finishedAt) details.append(el('span', '', 'Scan completed ', scanTime(scan.finishedAt)));
   if (execution) {
     const { budget } = execution.job.plan;
     const count = execution.attempts.length;
@@ -958,6 +962,152 @@ function renderReview(review) {
       } else rawDetails(review, previous);
     }
   }
+}
+
+function eventLink(event) {
+  const path = runPath(page.slug, event.runId);
+  const a = link(event.observationId ? `${path}/observations/${event.observationId}` : path, scanTime(event.at));
+  a.title = [event.runId, event.observationId].filter(Boolean).join(' · ');
+  return a;
+}
+
+function findingStatus(item, runId) {
+  const { resolution, lastSeen, possibleMatches } = item;
+  return el('div', 'row', chip(lastSeen.severity),
+    resolution ? el('span', 'chip complete', icon('tick'), `Resolved · ${label(resolution.reason)}`) :
+      Object.hasOwn(item.inconclusive, runId) ? el('span', 'chip cancelling', 'Inconclusive recheck') :
+      lastSeen.runId !== runId ? el('span', 'chip cancelling', 'Not rechecked') : null,
+    possibleMatches.length ? el('span', 'chip cancelling', 'Possible match') : null);
+}
+
+function findingDates({ firstSeen, lastSeen, resolution }) {
+  return el('div', 'finding-dates', el('span', '', 'First seen ', eventLink(firstSeen)),
+    el('span', '', 'Last seen ', eventLink(lastSeen)),
+    resolution ? el('span', '', 'Resolved ', eventLink(resolution)) : null);
+}
+
+function renderFindings(view, runs) {
+  const { slug, severity, finding } = page;
+  const base = projectPath(slug);
+  const latest = runs[0];
+  const completed = runs.filter(s => scanStatus(s) === 'complete' && s.finishedAt)
+    .sort((a, b) => Date.parse(b.finishedAt) - Date.parse(a.finishedAt))[0];
+  const tracked = runs.find(s => s.runId === view?.runId);
+  fixture.hidden = (tracked ?? completed)?.request.config.provider !== 'fixture';
+  const name = projects.selectedOptions[0].text;
+  const counts = view?.openCounts;
+  const total = counts && Object.values(counts).reduce((sum, count) => sum + count, 0);
+  const all = link(base, icon('observations'), 'Observations', counts ? el('b', '', `${total} open`) : null);
+  nav.replaceChildren(title('Project'), all);
+  if (!severity && !finding) all.setAttribute('aria-current', 'page');
+  if (counts) {
+    nav.append(el('div', 'severities', Object.entries(counts).map(([level, count]) => {
+      const a = link(`${base}?severity=${level}`, el('span', `dot ${level}`), label(level), el('b', '', count));
+      if (severity === level) a.setAttribute('aria-current', 'page');
+      return a;
+    })));
+  }
+  nav.append(link(historyPath(slug), icon('history'), 'Run history'));
+  if (finding) {
+    const [item] = view.items;
+    main.replaceChildren(el('h1', '', inline(item.title ?? 'Observation unavailable')), findingDetail(view, item, runs));
+    breadcrumbs('Finding', ...(severity && Object.hasOwn(counts, severity) ? [link(`${base}?severity=${severity}`, label(severity))] : []));
+    return;
+  }
+  const heading = el('div', 'heading', el('div', 'row', el('h1', '', 'Observations'), counts ? el('span', 'chip', `${total} open`) : null));
+  const list = el('div', 'stack');
+  const activity = card(title('Scan activity'));
+  function scanDate(id, date) {
+    return link(runPath(slug, id), date ? scanTime(date) : id, icon('arrow'));
+  }
+  if (latest) activity.append(fields({
+    'Last attempt': el('div', 'row', scanDate(latest.runId, latest.requestedAt), chip(scanStatus(latest))),
+    'Last completed': completed ? scanDate(completed.runId, completed.finishedAt) : 'No completed scan',
+  }));
+  if (view) {
+    const start = runs.find(s => s.runId === view.startRunId);
+    const coverage = view.unassessed == null ? 'Coverage unavailable' :
+      `${chapters.length - view.unassessed} of ${chapters.length} chapters assessed` +
+      (view.gaps ? ` · ${view.gaps} recorded gap${view.gaps === 1 ? '' : 's'}` : '');
+    activity.append(fields({
+      'Tracking started': scanDate(view.startRunId, start?.finishedAt),
+      'Findings updated': view.runId !== completed?.runId ? scanDate(view.runId, tracked?.finishedAt) : null,
+      'Coverage at last update': link(`${runPath(slug, view.runId)}/progress`, coverage, icon('arrow')),
+    }));
+    if (view.scopeChanged) activity.append(text('Project scope changed since this scan.'));
+    const levels = Object.keys(counts);
+    const open = view.items.filter(i => !i.resolution && (!severity || i.lastSeen.severity === severity));
+    const resolved = view.items.filter(i => i.resolution);
+    const row = item => el('article', 'action', findingStatus(item, view.runId),
+      el('h3', '', link(findingPath(slug, item.id) + (severity ? `?severity=${severity}` : ''),
+        inline(item.title ?? `${item.lastSeen.observationId} · Title unavailable`), icon('arrow'))), findingDates(item));
+    open.sort((a, b) => levels.indexOf(a.lastSeen.severity) - levels.indexOf(b.lastSeen.severity) ||
+      Date.parse(b.lastSeen.at) - Date.parse(a.lastSeen.at));
+    resolved.sort((a, b) => Date.parse(b.resolution.at) - Date.parse(a.resolution.at));
+    const caption = severity && levels.includes(severity) ? `Open · ${label(severity)}` : 'Open';
+    list.append(card(title(`${caption} (${open.length})`), open.length ? open.map(row) :
+      text(severity ? 'No open findings match this filter.' : 'No open findings. Check what the scan covered.'),
+      severity ? link(base, 'View all observations') : null));
+    if (!severity && resolved.length) list.append(card(title(`Resolved (${resolved.length})`), resolved.map(row)));
+  } else {
+    list.append(card(title(latest ? 'Findings unavailable' : 'Awaiting first scan'),
+      text('Tracking starts with a completed review that has usable pinned evidence.')));
+  }
+  activity.append(link(historyPath(slug), 'Run history', icon('arrow')));
+  main.replaceChildren(heading, el('div', 'layout findings', list, el('aside', '', activity)));
+  breadcrumbs(name);
+}
+
+function findingDetail(view, item, runs) {
+  const { slug } = page;
+  const assessment = el('div', '', 'Loading last observation…');
+  const overview = card(findingStatus(item, view.runId), findingDates(item), assessment);
+  if (!item.resolution) overview.firstChild.prepend(chip('open'));
+  if (item.possibleMatches.length) overview.append(fields({ 'Possible matches': item.possibleMatches.map(id =>
+    link(findingPath(slug, id), id.slice(0, 10))) }));
+  // Only fetch source for the last sighting and verified resolutions. Older
+  // sightings link straight to the original observation and its evidence.
+  async function showEvidence(target, event) {
+    try {
+      const { scan, report } = await get(`runs/${encodeURIComponent(event.runId)}?project=${slug}`);
+      const source = report.find(d => d.ref.key === 'observation-register').content.source;
+      const references = evidenceReferences(scan, source);
+      const evidence = evidenceList(references, event.evidenceIds);
+      const observation = report.find(d => d.ref.key === '11-observation-index').content.items
+        .find(i => i.observation.id === event.observationId)?.observation;
+      const commit = scan.request.repository?.commit;
+      const pin = commit ? el('code', '', `Commit ${commit.slice(0, 8)}`) : null;
+      if (pin) pin.title = commit;
+      target.replaceChildren(el('div', 'stack', observation ? fields({
+        'Last observed': prose(observation.current), Expected: prose(observation.expected),
+        Recommendation: prose(observation.recommendation),
+      }) : null, pin, evidence ?? text('Evidence unavailable.')));
+    } catch {
+      target.replaceChildren(text('Original report unavailable.'));
+    }
+  }
+  showEvidence(assessment, item.lastSeen);
+  const history = card(title('Finding history'));
+  const events = new Map(view.events.map((e, i) => [e.runId, { ...e, reopened: !!view.events[i - 1]?.reason }]));
+  const checks = new Map(Object.entries(item.inconclusive));
+  for (const scan of runs) {
+    const event = events.get(scan.runId);
+    const check = checks.get(scan.runId);
+    if (!event && !check) continue;
+    const entry = el('article', 'action', el('div', 'row', eventLink(event ?? { runId: scan.runId, at: scan.finishedAt }),
+      event?.observationId ? link(`${runPath(slug, scan.runId)}/observations/${event.observationId}`, event.observationId, icon('arrow')) : null));
+    if (event?.reason) {
+      const proof = el('div', '', 'Loading evidence…');
+      entry.append(el('h3', '', `Resolved · ${label(event.reason)}`), prose(event.explanation, 4), proof);
+      showEvidence(proof, event);
+    } else if (event) {
+      const status = event.reopened ? 'Reopened' : event.runId === item.firstSeen.runId ? 'First seen' : 'Still present';
+      entry.append(el('h3', '', `${status} · ${label(event.severity)}`));
+    }
+    if (check) entry.append(text(`Inconclusive recheck: ${label(check.blocker)}.`));
+    history.append(entry);
+  }
+  return el('div', 'layout findings', overview, el('aside', '', history));
 }
 
 async function get(path, options) {
@@ -1039,7 +1189,7 @@ async function load() {
       if (request !== generation) return;
       runControls(runs.find(active));
       retry = 5000;
-      if (page.history || (!page.run && !runs.length)) {
+      if (page.history) {
         polling = runs.some(active);
         nav.replaceChildren();
         historyNav();
@@ -1054,7 +1204,7 @@ async function load() {
           a.className = 'run';
           return a;
         }) : text('Awaiting first scan.')));
-        breadcrumbs(projects.selectedOptions[0].text);
+        breadcrumbs('Run history');
         if (page.confirm) {
           if (pendingRun) navigate(`${runPath(selected, pendingRun)}/progress`, true);
           else if (manual) confirmRun();
@@ -1063,8 +1213,12 @@ async function load() {
         return;
       }
       if (!page.run) {
-        polling = active(runs[0]);
-        replacePath(runPath(selected, runs[0].runId));
+        polling = runs.some(active);
+        const query = page.finding ? `?finding=${encodeURIComponent(page.finding)}` : '';
+        const view = await get(`projects/${selected}/findings${query}`);
+        if (request !== generation) return;
+        renderFindings(view, runs);
+        return;
       }
     }
     const run = page.run;

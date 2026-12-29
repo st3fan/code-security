@@ -396,6 +396,17 @@ dd, .inline { min-width: 0; }
 .action .row { gap: 10px; }
 .action .row a { font-size: 12px; letter-spacing: .025em; font-weight: 650; }
 .action dl { margin-top: 16px; }
+.findings { align-items: start; }
+.findings aside { min-width: 0; }
+.finding-dates { display: flex; flex-wrap: wrap; gap: 4px 18px; color: var(--muted); font-size: 13px; }
+.finding-dates span { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.finding-dates a { font-weight: 500; }
+.finding-dates + div .evidence { margin: 0; }
+.findings .stack > code { font-size: 12px; color: var(--muted); }
+.findings .action .stack { gap: 0; margin-top: 14px; }
+.findings aside dl { grid-template-columns: 1fr; gap: 4px; }
+.findings aside dt:not(:first-child) { margin-top: 12px; }
+.findings aside dd a { margin: 0; }
 .coverage { display: flex; align-items: center; justify-content: space-evenly; gap: 16px; margin: 24px 0; }
 .donut { flex: 0 1 112px; display: grid; place-items: center; }
 .donut > * { grid-area: 1/1; }
