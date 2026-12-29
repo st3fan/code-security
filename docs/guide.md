@@ -103,7 +103,11 @@ The API and hosted worker seed an empty MongoDB `projects` collection from [proj
 
 **Back up `finding_tracking`, `findings`, `finding_events`, `fix_verifications` and `project_plans` with those runs.** At startup the hosted worker initializes each untracked project from its latest valid completed report with pinned evidence. Earlier reports and their CWE corrections stay untouched. A valid report with no observations starts tracking at zero. Without a usable report, the project has no baseline. The first tracked sighting may be later than the first occurrence in the code.
 
-When a hosted scan starts, the worker records which findings are open. At publication it checks them locally against the new observations and evidence. It records **Still present** for a clear match within comparable scope, or **Inconclusive** with a reason. For example, a report that omits yesterday’s finding cannot establish a fix, even if the scan read the same file. These checks send no history to a model, add no model calls and cannot close findings.
+When a hosted scan starts, the worker records which findings are open. It reviews the current code independently. A clear repeat within comparable scope records **Still present**. If the scan omits yesterday’s finding, it stays open unless the worker verifies a repair or removal.
+
+**An eligible project scan can add one paid request** to the selected review model after discovery. The worker sends up to eight prior public-code concerns and their expected behavior with current evidence from the affected files. It skips scans that shared private threat context, cases with gaps in the affected repositories and cases that exceed the 32 KiB batch limit. The response limit is 2,048 tokens. See [what stays local](07-public-repositories-and-local-review-data.md#what-stays-local).
+
+For **Fixed** or **No longer present**, the model must explain the change and quote current evidence, including a changed line in a primary repository. The worker checks the quotes, scope, commit history and finding version. The model still judges what the code means. A missing file, failed request or uncertain result leaves the finding open as **Inconclusive**. A confirmed recurrence reopens the same finding and preserves the earlier resolution.
 
 The current Projects list and report pages still show scan results. They do not yet read the stored project totals or rechecks.
 

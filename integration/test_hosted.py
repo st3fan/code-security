@@ -2793,6 +2793,232 @@ async def test_local_rechecks_preserve_fresh_discovery_and_replay(
         assert await db.findings.find_one({"_id": key, "lastSeen.runId": second.run_id})
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "fixed",
+        "no-longer-present",
+        "quote",
+        "duplicate",
+        "stale",
+        "diverged",
+        "private",
+        "prior-gap",
+        "embedded-source",
+        "503",
+        "oversized",
+    ],
+)
+async def test_recheck_requires_new_primary_evidence_and_survives_replay(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    clones: dict[str, Remote],
+    clone_transport: httpx2.MockTransport,
+) -> None:
+    repo = clones["api"].source
+    line = (
+        "Replaced all exports with aggregate totals."
+        if case == "no-longer-present"
+        else "Export checks: column order and absence of email addresses."
+    )
+    if case == "prior-gap":
+        (repo / "policy.txt").write_text(f"Export checks: column order only.\n{line}")
+        git(repo, "commit", "-qam", "Unread second line")
+        clones["api"] = Remote(repo, "example/api", 12, GITHUB_SECRET)
+    old = clones["api"].pin
+    first, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v3",
+        names=tuple(clones),
+        github_transport=clone_transport,
+        share=case == "private",
+    )
+    agent = AgentDouble(
+        [
+            [v3_read(11), v3_read(12)],
+            [("reconsider", {"gaps": "No test results."})],
+            [
+                (
+                    "final_result",
+                    {
+                        "summary": "Check exports.",
+                        "limitations": "No test results.",
+                        "evidenceIds": ["E1", "E2"],
+                    },
+                )
+            ],
+        ]
+    )
+    if case == "embedded-source":
+        agent.outputs[-4] = {
+            "decisions": [
+                {
+                    **CHECK.model_dump(),
+                    "current": "The checklist says Export checks: column order only.",
+                }
+            ],
+            "exclusions": [],
+        }
+    if case == "private":
+        agent.outputs.insert(-3, {"links": []})
+    await HostedSteps(
+        db, github=clone_transport, provider=httpx2.MockTransport(agent.respond)
+    ).run(first, job)
+    plan = await load_plan(db, first)
+    original = await db.findings.find_one({"projectId": plan.project_id})
+    assert original and isinstance(original["_id"], str)
+    key = original["_id"]
+    previous = await load_report(db, first)
+    (repo / "policy.txt").write_text(
+        line + ("x" * 32600 if case == "oversized" else "")
+    )
+    git(repo, "commit", "-qam", "Update export checks")
+    clones["api"] = Remote(repo, "example/api", 12, GITHUB_SECRET)
+    new = clones["api"].pin
+
+    def github_after(request: httpx2.Request) -> httpx2.Response:
+        path = request.url.path.removeprefix("/repos/")
+        if path == f"example/api/compare/{old}...{new}":
+            return httpx2.Response(
+                200,
+                json={
+                    "status": "ahead",
+                    "base_commit": {"sha": old},
+                    "merge_base_commit": {
+                        "sha": "c" * 40 if case == "diverged" else old
+                    },
+                    "commits": [{"sha": new}],
+                },
+            )
+        return clone_transport.handle_request(request)
+
+    transport = httpx2.MockTransport(github_after)
+    monkeypatch.setattr("codesec.manual.prepare", partial(prepare, transport=transport))
+    settings = await project_catalog.find(db, plan.project)
+    assert settings
+    second = await enqueue(
+        db,
+        settings.slug,
+        uuid4(),
+        "conversation-v4-v3",
+        plan.provider_id,
+        plan.provider_revision,
+        plan.selection.model,
+        settings.revision,
+        confirmed_scope=permission(settings.slug, settings.id, settings.repositories),
+    )
+    next_job = (await load_plan(db, second)).combined_job()
+    decision = {
+        "slot": 1,
+        "reason": "no-longer-present" if case == "no-longer-present" else "fixed",
+        "explanation": line,
+        "citations": [
+            {"evidenceId": "E1", "quote": "Exports omit email addresses."},
+            {
+                "evidenceId": "E2",
+                "quote": "Invented proof" if case == "quote" else line,
+            },
+        ],
+    }
+    agent.requests.clear()
+    agent.outputs[len(agent.calls) :] = [
+        {**DRAFT.model_dump(mode="json"), "concerns": []},
+        {"decisions": [], "exclusions": []},
+        {"ratings": {}},
+        EMPTY_CONSOLIDATION,
+        {"summary": "No actions proposed.", "recommendations": {}},
+        {"confirmations": [decision, decision] if case == "duplicate" else [decision]},
+    ]
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if len(agent.requests) >= 8 and case == "503":
+            agent.failure = "http"
+        return await agent.respond(request)
+
+    steps = HostedSteps(db, github=transport, provider=httpx2.MockTransport(respond))
+    for stage in next_job.plan.stages[:-1]:
+        await steps.run_stage(second, next_job, stage)
+    # Lose the worker after the final provider acknowledgment, before publication.
+    with monkeypatch.context() as fault:
+
+        async def crash(*args: object, **kwargs: object) -> None:
+            raise ConnectionError
+
+        fault.setattr("codesec.hosted.publish_review", crash)
+        with pytest.raises(ConnectionError):
+            await steps.run_stage(second, next_job, "report")
+    assert await db.findings.find_one({"_id": key}) == original
+    if case == "stale":
+        await db.findings.update_one({"_id": key}, {"$inc": {"version": 1}})
+    for _ in range(2):
+        await steps.run_stage(second, next_job, "report")
+    sent = case not in (
+        "private",
+        "diverged",
+        "oversized",
+        "prior-gap",
+        "embedded-source",
+    )
+    assert len(agent.requests) == 8 + int(sent)
+    if sent:
+        request = agent.requests[-1]
+        body = json.loads(request.content)
+        assert (
+            str(request.url) == SolCall.endpoint
+            and body["model"] == plan.selection.model
+        )
+        assert body["max_output_tokens"] == 2048
+        [payload] = json.loads(body["input"][-1]["content"])
+        assert (
+            payload["concern"] == CHECK.current
+            and payload["expected"] == CHECK.expected
+        )
+        assert [e["repository"] for e in payload["evidence"]] == [
+            "example/web",
+            "example/api",
+        ]
+        for excluded in (
+            first.run_id,
+            key,
+            "Private threat text",
+            "column order only",
+            "example/docs",
+            CHECK.title,
+        ):
+            assert excluded.encode() not in request.content
+        details = await execution(db, second)
+        assert details and summarize(details).stages["recheck"].cost.attempts == 1
+    assert await load_report(db, first) == previous
+    assert not any(
+        d.content.items
+        for d in await load_report(db, second)
+        if isinstance(d.content, Index)
+    )
+    assert (await load_scan(db, second)).state == "complete"
+    if case in ("fixed", "no-longer-present"):
+        assert await db.findings.find_one(
+            {
+                "_id": key,
+                "version": 2,
+                "lastSeen.runId": first.run_id,
+                "resolution.runId": second.run_id,
+                "resolution.reason": case,
+                "resolution.evidenceIds": ["E1", "E2"],
+            }
+        )
+        assert await db.fix_verifications.find_one(
+            {"result.outcome": "fix_confirmed", "result.proof.reason": case}
+        )
+        assert await db.finding_events.count_documents({}) == 2
+    else:
+        assert await db.findings.find_one({"_id": key, "resolution": None})
+        assert await db.fix_verifications.find_one({"result.outcome": "inconclusive"})
+        assert await db.finding_events.count_documents({}) == 1
+
+
 async def test_project_decision_needs_its_own_primary_support(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
 ) -> None:

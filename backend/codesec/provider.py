@@ -207,6 +207,7 @@ class ProviderCall(ABC):
         *,
         selected: ModelSelection,
         private: bool = False,
+        output_limit: int | None = None,
     ) -> T:
         if private and logging.getLogger("openai._base_client").isEnabledFor(
             logging.DEBUG
@@ -315,6 +316,9 @@ class ProviderCall(ABC):
                     settings["max_tokens"] = budget.output_tokens
                     limits.input_tokens_limit = budget.input_tokens
                     limits.output_tokens_limit = budget.output_tokens
+                elif output_limit is not None:
+                    settings["max_tokens"] = output_limit
+                    limits.output_tokens_limit = output_limit
                 result = await agent.run(
                     data,
                     model=model,

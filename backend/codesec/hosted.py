@@ -22,15 +22,15 @@ from pydantic_ai.exceptions import (
 )
 from pymongo.common import MAX_BSON_SIZE
 
-from codesec import capacity, cwe_mcp, project_catalog
+from codesec import capacity, cwe_mcp, project_catalog, verification
 from codesec.citations import ReadContext
 from codesec.cwe_result import CweResult
 from codesec.debug import save_captures
 from codesec.domain import Scan, ScanRef, ScanValue
-from codesec.inference import HostedCall
+from codesec.inference import HostedCall, provider_for
 from codesec.inventory import inventory
 from codesec.manual import approved, permission, sharing_allowed
-from codesec.project_plan import approved_markdown
+from codesec.project_plan import approved_markdown, load_plan
 from codesec.project_review import ProjectContext, read_project
 from codesec.projects import (
     HOSTED,
@@ -84,7 +84,7 @@ from codesec.reviewer_v3.agent import explore
 from codesec.reviewer_v3.provider import connection
 from codesec.reviewer_v3.workspace import Scratch, workspace
 from codesec.snapshot import MAX_BYTES, RepositoryUnavailable, SnapshotLimit, snapshot
-from codesec.stages import FIXED_ENGINE
+from codesec.stages import FIXED_ENGINE, agent
 from codesec.storage import (
     _VERSION,
     Database,
@@ -564,6 +564,7 @@ class HostedSteps:
         state = _payload(row.copy())
         checkpoint = state.pop("checkpoint", None)
         saved_session = state.pop("session", None)
+        state.pop("verification", None)
         mappings = state.pop("cwe", {})
         current = Execution.model_validate(state)
         if current.job != job or current.simulated != simulated:
@@ -721,6 +722,12 @@ class HostedSteps:
                     )
                 elif stage == "report":
                     proposal = ReportProposal.model_validate(checkpoint)
+                    await self._verify_repairs(
+                        scan,
+                        job,
+                        proposal.consolidated.classified.observations.assessment,
+                        context,
+                    )
                     await publish_review(
                         self.db,
                         ref,
@@ -751,6 +758,100 @@ class HostedSteps:
             {"$set": {"problem": problem}},
         )
         raise ProviderFailure(problem)
+
+    async def _verify_repairs(
+        self,
+        scan: Scan,
+        job: Job | ProjectJob,
+        assessment: Assessment,
+        context: ReadContext | ProjectContext,
+    ) -> None:
+        # Leave explicit CLI budgets alone. Only a catalog-approved project
+        # has both a frozen destination and a comparable history.
+        ref = scan.ref
+        if (
+            job.plan.target is None
+            or job.plan.budget != "development"
+            or not await self.db.fix_verifications.find_one(
+                {"_id.runId": ref.run_id, "result": {"$exists": False}}, {"_id": 1}
+            )
+        ):
+            return
+        runs = self.db.hosted_runs
+        key: Record = {
+            "_id": ref.run_id,
+            "completed": len(job.plan.stages),
+            "interrupted": {"$ne": True},
+            "attempts.stage": {"$ne": "recheck"},
+        }
+        row = await runs.find_one(key)
+        if not row or not isinstance(row["attempts"], list):
+            return
+        try:
+            async with asyncio.timeout(20):
+                plan = await load_plan(self.db, ref)
+                if isinstance(job, Job) and not plan.matches(job):
+                    return
+                batch = await verification.candidates(
+                    self.db, scan, assessment, context, plan, self.github
+                )
+        except TimeoutError, LookupError, ValueError:
+            return
+        if not batch:
+            return
+        slot = len(row["attempts"])
+        reservation = Attempt(stage="recheck").model_dump()
+        if not _stage_attempt(row, slot, reservation, {}):
+            return
+        async with capacity.request_slot(self.db, ref, job.plan.selection.provider):
+            if not await self._approved(ref, job):
+                return
+            # Even a lost acknowledgment consumes the single verification call.
+            reserved = await runs.update_one(
+                {**key, f"attempts.{slot}": {"$exists": False}},
+                {"$push": {"attempts": reservation}},
+            )
+            if not reserved.matched_count:
+                return
+            adapter = provider_for(job, self.provider)
+            adapter.http.retry = False
+            adapter.http.before_dispatch = partial(self._check_dispatch, ref)
+            confirmed = []
+            try:
+                async with asyncio.timeout(60):
+                    answers = await adapter.generate(
+                        agent,
+                        "[" + ",".join(c.case.model_dump_json() for c in batch) + "]",
+                        sorted({e.id for c in batch for e in c.case.evidence}),
+                        verification.TASK,
+                        verification.Verdicts,
+                        selected=job.plan.selection,
+                        private=True,
+                        output_limit=2048,
+                    )
+                confirmed = verification.confirmations(
+                    batch, answers, assessment.source, plan
+                )
+            except ProviderFailure, ValueError, TimeoutError:
+                # A failed optional call must not invalidate fresh discovery.
+                pass
+            attempt = Attempt(
+                stage="recheck",
+                usage=adapter.usage,
+                http_attempts=adapter.http.diagnostics,
+            )
+            changes: Record = {"verification": [c.model_dump() for c in confirmed]}
+            if not _stage_attempt(row, slot, attempt.model_dump(), changes):
+                changes.clear()
+            changes[f"attempts.{slot}"] = attempt.model_dump()
+            await runs.update_one(
+                {
+                    "_id": ref.run_id,
+                    "interrupted": {"$ne": True},
+                    f"attempts.{slot}.stage": "recheck",
+                },
+                {"$set": changes},
+            )
 
     async def _private_input(
         self,
@@ -1023,6 +1124,7 @@ class HostedSteps:
             raise LookupError("Missing hosted run")
         state = _payload(row.copy())
         state.pop("session", None)
+        state.pop("verification", None)
         mappings = state.pop("cwe", {})
         checkpoint = state.pop("checkpoint")
         current = Execution.model_validate(state)
