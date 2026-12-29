@@ -96,14 +96,17 @@ The agent reads relevant earlier findings while reviewing current source. It com
 
 ### Link the observation to an identity
 
-Match within project and numeric repository ID. Compare the enclosing symbol, source path, kind of concern and normalized supporting text. Version the matching procedure. Exclude line offsets, severity, prose and commit IDs from the stable key. Keep ambiguous matches separate for review.
+Match within project and numeric repository ID. A finding keeps the ID assigned at its first sighting. Never match by run-local observation number, title, line offset, severity or commit ID. Keep ambiguous matches separate for review.
+
+The [offline matcher](../backend/codesec/findings.py) accepts a one-to-one match when the concern type, cited repository roles, paths, excerpt digests and descriptions of current and expected behavior agree. A whole-file citation alone could refer to several concerns. Changed wording or excerpts can therefore leave separate candidates on the same path. This conservative rule can overcount until the relationship is settled.
 
 | Previous state | What the next review should do |
 | :---- | :---- |
 | **Open and unchanged** | Record the current observation once. Preserve the first-seen date, human decisions and finding ID. |
 | **Open with changed assumptions** | Reassess the impact using the new revision. Explain the difference. Preserve any human rating until an explicit decision. |
-| **Absent from a scan** | Keep the finding open. Require a later full scan to recheck the original claim and a reviewer to [confirm the fix](09-web-interface-and-api.md#confirming-a-verified-fix). |
-| **Resolved as fixed** | If the behaviour returns, flag a possible regression against the same identity. Keep the original verification. A human decides whether to reopen. |
+| **Absent from a scan** | Leave status unchanged unless an explicit recheck verifies a fix or removal. Show any gap without advancing the last sighting. |
+| **Verified fix or removal** | Resolve automatically. Keep the finding visible outside open counts, with a separate resolution date, reason, scan and evidence. |
+| **Confirmed recurrence** | Reopen the same finding automatically. Keep its first sighting and prior resolution. |
 | **Dismissed or duplicate** | Preserve the decision and rationale. Surface materially changed evidence or an ambiguous identity for reconsideration. |
 | **Accepted risk** | Revisit on the recorded review date or when assumptions change. The review reminder leaves the resolution intact. |
 
@@ -130,7 +133,7 @@ A rated proposal can open a [local finding](04-data-model.md#the-current-finding
 | `id`**,** `projectId`**,** `version` | Keep the finding ID stable. Every visible change increments its version once and appends the corresponding event. The project configuration has a different counter. |
 | `severity`**,** `reviewState` | Effective severity is Critical, High, Medium or Low. An initial model rating is `provisional`. A pending change sets `proposed` and preserves the effective rating. A human rating, including at promotion, sets `reviewed` and clears the pending change. |
 | `assessment`**,** `primary` | Include the narrative, confidence, unknowns and [claims with code references](#code-evidence-for-every-claim). Link the primary location to a current claim when publishing. Preserve prior assessments and human decisions. |
-| `status`**,** `resolution` | Open requires a null resolution. Resolving as fixed requires a verified run and a human note. Reopening clears the active resolution and keeps its history. |
+| `status`**,** `resolution` | Open requires a null resolution. Link a verified fix or removal to its run. Reopening clears the active resolution and keeps its history. |
 | `stale`**, observation dates** | A new observation refreshes `lastSeenAt`. A stale supporting reference can coexist with a current primary observation. Preserve `firstSeenAt`. |
 
 ### If the model cannot finish
@@ -139,6 +142,6 @@ Retry within budget. The backend [counts finished review units](06-agent-led-sec
 
 ### Verification and resolution are separate
 
-Finding detail shows the latest [explicit recheck](06-agent-led-security-review.md#how-the-agent-verifies-a-fix) under `verification`. A confirmed fix leaves the finding Open until a human confirms it. A missing report, merged pull request or empty scan cannot change its status.
+Finding detail shows the latest [explicit recheck](06-agent-led-security-review.md#how-the-agent-verifies-a-fix) under `verification`. The service applies a verified fix or removal when publishing the scan. A missing report, merged pull request or empty observation list alone cannot change status.
 
 [Previous 01](01-product-scope-and-decisions.md) / [Design index](README.md) / [Next 03](03-architecture-and-standalone-review.md)

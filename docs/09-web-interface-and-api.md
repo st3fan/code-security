@@ -2,7 +2,9 @@
 
 [Design index](README.md) / Code Security v1.20
 
-The [MVP](../TECHNOLOGY.md#local-application) opens each review at its executive summary. FastAPI serves progress, coverage, evidence and [published documents](04-data-model.md#publishing-a-review) from MongoDB. No Temporal connection or report directory is needed to read them. The inbox and write operations below belong to full v1.
+Under the [MVP objective](../OBJECTIVE.md), open each project on its observations and each historical review at its executive summary. Show open findings first and resolved findings below them, even when none remain open. Count only open findings by severity. Link each sighting and resolution to its date, scan and evidence.
+
+FastAPI serves progress, coverage, evidence and [published documents](04-data-model.md#publishing-a-review) from MongoDB. No Temporal connection or report directory is needed to read them. The additional triage operations below belong to full v1.
 
 ## Use configured providers
 
@@ -32,11 +34,11 @@ Keep filters, project and cursor in the page URL. For `/projects/orders/findings
 
 Open `/findings/F-104` to see the current decision, evidence, history and latest recheck. R-92 could not verify the fix. The reviewer can still record another resolution reason.
 
-**Screen example** · F-104 · Open · High · Medium confidence · threat revision 4. C1 links to E1 for the current local write. E2 is historical. Support access and delivery remain conditional. The supporting source could not be refreshed. R-92 is inconclusive and Fixed is disabled.
+**Screen example** · F-104 · Open · High · Medium confidence · threat revision 4. C1 links to E1 for the current local write. E2 is historical. Support access and delivery remain conditional. The supporting source could not be refreshed. R-92 is inconclusive, so F-104 stays open.
 
 ### What the actions mean
 
-Show source links per claim. C1 opens E1. Label E2 historical. Offer [fixed confirmation](#confirming-a-verified-fix) only for an Open, non-stale finding with a `fix_confirmed` result. The API rechecks eligibility. Severity changes use the API.
+Show source links per claim. C1 opens E1. Label E2 historical. Show the [verified fix](#confirming-a-verified-fix) with its evidence when a recheck resolves a finding. Severity changes use the API.
 
 Copy fix brief returns the finding ID, affected commits, goal, tests and stale-evidence warning. Offer selectable text if the clipboard fails. A developer can use the brief with a coding tool. The service has no patch or push action.
 
@@ -63,7 +65,7 @@ The full v1 hosted browser uses only [the 19 API operations](11-decisions-and-de
 
 ## Resolve and reopen
 
-On the finding detail page, show one inline form at a time beside the evidence. Require a note to resolve or reopen. Preserve the original resolution in history. Unrated observations have [their own actions](#needs-review).
+For manual decisions in full v1, show one inline form at a time beside the evidence. Require a note to resolve or reopen manually. Preserve the original resolution in history. Unrated observations have [their own actions](#needs-review).
 
 **Screen example** · Resolve F-104 as accepted risk with a temporary exception note and review date 15 January 2027. Show Reopen after success. A version conflict preserves the draft.
 
@@ -71,7 +73,7 @@ On the finding detail page, show one inline form at a time beside the evidence. 
 
 | Reason | Additional requirements |
 | :---- | :---- |
-| `fixed` | Require a current `fix_confirmed` result from a later comparable full scan. Show its evidence. A reviewer [confirms with a note](#confirming-a-verified-fix) and `verifiedRunId`. A PR link is optional. |
+| `fixed` or `no-longer-present` | The service records these automatically after a verified recheck. Neither is a manual choice. |
 | `accepted_risk` | Supply a future UTC date in `reviewOn`. In the detail view, show a reminder when `resolution.reason` is `accepted_risk` and the date is today or earlier in UTC. Keep the finding Resolved. |
 | `duplicate` | Supply `duplicateOf` pointing to a different finding in the same project. |
 | `false_positive` **or** `other` | A nonblank note suffices. Omit fields that belong to a different reason. |
@@ -234,7 +236,7 @@ Use `POST /v1/findings/F-104/resolve` with a fresh key and the body below. Repea
 }
 ```
 
-A severity PATCH requires `assessmentId`, `severity`, `expectedVersion` and `note`. Only one action at version 7 can commit. To resolve as fixed, use the [verified run and human confirmation](#confirming-a-verified-fix). Reopen with the latest version and a new note.
+A severity PATCH requires `assessmentId`, `severity`, `expectedVersion` and `note`. Only one action at version 7 can commit. A [verified repair](#confirming-a-verified-fix) needs no manual request.
 
 ### Recover from failure
 
@@ -248,26 +250,9 @@ Use `application/problem+json` with stable code and request ID. Include the curr
 
 ## Confirming a verified fix
 
-In this alternative to [accepting risk](#resolve-and-reopen), F-104 stays Open after R-92. Later, full scan R-94 rechecks the repair and supporting code. The new verification advances the finding to version 8. A reviewer reads the evidence before choosing **Confirm fix**.
+In this alternative to [accepting risk](#resolve-and-reopen), F-104 stays Open after the inconclusive R-92. Later, full scan R-94 rechecks the repair and supporting code. E6 at orders-api b6c82df shows only the order ID and outcome. E7 at platform 60a2b5e confirms the access rule was reread.
 
-**Screen example** · F-104 is Open at version 8. Run R-94 confirms a fix. E6 at orders-api b6c82df shows only the order ID and outcome. E7 at platform 60a2b5e confirms the access rule was reread. Review both citations and submit a note to confirm. Cancel leaves the finding Open.
-
-### Record the decision
-
-Read `GET /v1/findings/F-104`. A null `verification` means no explicit recheck is available. For a current `fix_confirmed` result, send the following body to `POST /v1/findings/F-104/resolve` with an `Idempotency-Key`.
-
-```json
-{
-  "expectedVersion": 8,
-  "reason": "fixed",
-  "verifiedRunId": "R-94",
-  "note": "Verified that the order log no longer records customer notes."
-}
-```
-
-In one transaction, check the version, latest result, project, finding, scan eligibility and freshness. Reject superseded decisions with 409 and missing or ineligible proof with 422. On success, record version 9, the run, note, time and one resolution event. A retry with the same key replays that decision.
-
-**Trusted installation** · The UI requires deliberate confirmation. The agent and scheduler have no resolution action. The API records a request and a note. Without authentication it cannot verify who sent the request or distinguish a person from a script.
+At publication the service checks ownership, version, eligibility and evidence before recording the verified result and automatically resolving F-104. A retry adds no second event. Show **Resolved · Fixed**, the resolution date and a link to R-94. Keep the previous last-seen date. If a later scan confirms recurrence, show F-104 as Open again and keep the R-94 resolution in history.
 
 ## Review queue API
 

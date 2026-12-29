@@ -163,7 +163,7 @@ The [runtime](03-architecture-and-standalone-review.md#one-runtime-for-two-hosts
 
 **Check each fact.** A valid line number alone cannot establish meaning. Remove unsupported statements and recheck any revised claim that requires verification. Keep a contradiction separate from an evidence gap.
 
-**Always required** · Validate current [evidence per claim](02-projects-evidence-and-findings.md#code-evidence-for-every-claim) in both modes. The optional second reading cannot replace [fix verification](#how-the-agent-verifies-a-fix) or human confirmation. Never run project code or contact a live target.
+**Always required** · Validate current [evidence per claim](02-projects-evidence-and-findings.md#code-evidence-for-every-claim) in both modes. The optional second reading cannot replace [fix verification](#how-the-agent-verifies-a-fix). Never run project code or contact a live target.
 
 ## The structured proposal
 
@@ -235,7 +235,7 @@ Build `ReviewRecord` 1.7 from a valid proposal and the frozen context. The servi
 
 A severity edit requires `expectedVersion`, `assessmentId`, severity and a note. Acceptance or override sets `reviewState` to `reviewed`. A stale change returns 409.
 
-[Promotion](09-web-interface-and-api.md#review-queue-api) gives a queued observation its first finding ID and a human rating. Resolution and reopening remain separate, explicit actions.
+[Promotion](09-web-interface-and-api.md#review-queue-api) gives a queued observation its first finding ID and a human rating. A rating alone cannot resolve or reopen a finding.
 
 ## When an observation needs a severity
 
@@ -343,14 +343,14 @@ Link the summary and [standard documents](12-standard-review-documents.md#exampl
 
 ## How the agent verifies a fix
 
-A full scan explicitly revisits each open finding. This recheck remains mandatory even when [independent verification](11-decisions-and-delivery-plan.md#g14-optional-independent-verification) is off. The service checks current evidence and coverage. A human must confirm the fix before resolution.
+A full scan explicitly revisits each open finding. This recheck remains mandatory even when [independent verification](11-decisions-and-delivery-plan.md#g14-optional-independent-verification) is off. The service checks current evidence and coverage before applying any transition.
 
 ### Three outcomes for the original claim
 
 | Result | Meaning and effect |
 | :---- | :---- |
-| `still_present` | Current citations establish that the relevant behaviour persists. Keep the finding open and record the observation. |
-| `fix_confirmed` | Current citations demonstrate the repair. A complete, comparable full scan has rechecked the required code. Offer [human confirmation](09-web-interface-and-api.md#confirming-a-verified-fix). The finding stays open. |
+| `still_present` | Current citations establish that the relevant behaviour persists. Record the observation. Reopen the same finding if the behaviour has returned after a verified fix or removal. |
+| `fix_confirmed` | A comparable full scan has rechecked the required code. Resolve automatically and distinguish a repair from verified removal. Preserve the [evidence and run](09-web-interface-and-api.md#confirming-a-verified-fix). |
 | `inconclusive` | State which part could not be verified and list the missing evidence. Keep the finding open. Do not reuse a superseded confirmation. |
 
 ### When is a scan comparable?

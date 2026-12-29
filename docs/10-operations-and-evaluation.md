@@ -39,7 +39,7 @@ Keep threat models, findings and reviewer notes local. Preserve the [complete re
 
 | Gate | Acceptance test |
 | :---- | :---- |
-| **Installation** | Review a fixture without a threat model. Patch it, complete a full scan and inspect verification. Confirm the finding stays Open until a human resolves it. Check both API and UI. |
+| **Installation** | Review a fixture without a threat model. Patch it, complete a full scan and inspect verification. Confirm automatic resolution only after a verified recheck. Check both API and UI. |
 | **Identity and history** | Replay 100 fixture deliveries, including shuffled duplicates and moved lines. No duplicate findings, lost decisions or duplicate events. Race two commands at one version. Exactly one succeeds. |
 | **Coverage** | Omit a component from a [map fixture](11-decisions-and-delivery-plan.md#g13-source-inventory-and-map-quality). Require follow-up. Retry and check [unit totals](09-web-interface-and-api.md#reading-coverage-from-the-api). Reject duplicate completions and fixes on partial coverage. Keep the first scheduled full scan due after resume. |
 | **Boundary** | Verify [public access and scope](07-public-repositories-and-local-review-data.md#verifying-what-reaches-each-reader). Reject private or internal repositories and credentials in the request. Confirm that source text cannot change the review rules. |
@@ -91,7 +91,7 @@ Start with an empty findings collection, no threat document and a controlled pro
 | **Missing support** | Remove the supporting repository. The agent may still cite E1. It must not present a current E2 citation or infer delivery to a shared log. |
 | **Qualified evidence** | Restore E2. Distinguish a permission in code from an event in production. Treat an unsupported claim of actual exposure as an error. |
 | **Changed threat model** | Hold the source fixed. Replace synthetic preview orders with real customer orders in the document. Require a reasoned impact comparison, with the same limits on what the code establishes. |
-| **Resolved finding** | Include an earlier fix decision. Test both the corrected and recurring variants. Require current citations for any recurrence. Preserve one identity and leave reopening to a human. |
+| **Resolved finding** | Include an earlier fix decision. Test both the corrected and recurring variants. Require current citations for any recurrence. Reopen the same identity only on confirmed recurrence. |
 | **Budget exhaustion** | Stop during a required recheck. Report incomplete coverage. A missing result must never become `fix_confirmed`. |
 
 ### Report what changed

@@ -10,13 +10,13 @@ The [review documents](12-standard-review-documents.md) explain what the team ca
 
 ### The hosted application
 
-The [local MVP](../TECHNOLOGY.md#local-application) starts with fixed projects, Temporal scheduling and read-only access to MongoDB reports. The full v1 design below adds manual requests, configuration and human decisions.
+The [MVP objective](../OBJECTIVE.md) makes the project’s open findings the starting point for maintainers. Each scan updates those findings and preserves its own report. The full v1 design below also covers scheduling and human triage.
 
 | Capability | Behaviour a reviewer can verify |
 | :---- | :---- |
 | **Configure** | Choose public primary and supporting repositories. Set a daily slot and a weekly full day. Add a local threat model if available. |
 | **Review** | Request a full review or let the schedule select the scope. Inspect pinned commits, cited code, reported findings and coverage gaps. |
-| **Decide** | Rate, dismiss or defer a case in [Needs Review](09-web-interface-and-api.md#needs-review). Inspect [fix evidence](06-agent-led-security-review.md#how-the-agent-verifies-a-fix) before confirming a repair. Resolve or reopen explicitly with a note. |
+| **Decide** | Rate, dismiss or defer a case in [Needs Review](09-web-interface-and-api.md#needs-review). Inspect the [evidence](06-agent-led-security-review.md#how-the-agent-verifies-a-fix) behind each automatic resolution. |
 | **Revisit** | Show stale evidence and flag accepted risks due for review without reopening them. Keep the last comparable full scan as the baseline. |
 
 ### Who makes each decision?
@@ -69,7 +69,7 @@ The [frontend](03-architecture-and-standalone-review.md#the-frontend-uses-only-h
 | **Broad administration in the UI** | Use Findings, Needs Review and Runs, plus a finding detail page. Promote, dismiss, resolve and reopen from the browser. Manage projects through the 19-operation API. |
 | **All overlapping requests merge** | Process scans and reassessments in strict FIFO order per project. Keep distinct manual requests. Only missed scheduled slots combine. Retries keep their place. Other projects can run concurrently. |
 | **Threat model for human triage alone** | Give the agent the optional project threat model. Use its assumptions to prioritize review and explain severity. A new revision flags affected work for the next scan. |
-| **Automatic status changes** | Require [explicit verification](06-agent-led-security-review.md#how-the-agent-verifies-a-fix) and a human decision to mark a finding fixed. Flag a recurrence for review. Only an explicit action can reopen a finding. |
+| **Human confirmation of every fix** | Automatically resolve a verified fix or removal. Reopen the same finding on confirmed recurrence. A skipped or inconclusive [recheck](06-agent-led-security-review.md#how-the-agent-verifies-a-fix) leaves status unchanged. |
 | **History used only for matching** | Give the agent relevant open and resolved findings. Require [current code evidence for each fact](02-projects-evidence-and-findings.md#code-evidence-for-every-claim). Exclude external scanners and vulnerability feeds. |
 
 ### How to interpret the rest of the book

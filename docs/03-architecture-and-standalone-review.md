@@ -87,7 +87,7 @@ Load the project selector from `GET /v1/projects`. Use the selected project's de
 
 ### One write from the browser
 
-The detail page reads version 8 and displays [R-94](09-web-interface-and-api.md#confirming-a-verified-fix). When the reviewer confirms, send `expectedVersion: 8`, the verified run ID, reason and note. Reuse the key after a timeout. On a version conflict, preserve the note, reload the finding and obtain a new confirmation before sending a changed request with a new key.
+For a manual decision such as [accepting risk](09-web-interface-and-api.md#resolve-and-reopen), send the displayed version, reason, review date and note. Reuse the key after a timeout. On a version conflict, preserve the note, reload the finding and obtain a new confirmation before sending a changed request with a new key. Verified repairs require no browser write.
 
 ### Build and serve independently
 
@@ -118,7 +118,7 @@ Requests are immutable Pydantic values. Each host supplies a pinned source manif
 | :---- | :---- | :---- |
 | **Project map** | Proposed components, links and source references. | Reconcile the [inventory](11-decisions-and-delivery-plan.md#g13-source-inventory-and-map-quality) and save a plan. Mapping adds no coverage unit. |
 | **Component** | A component answer with zero or more `ReviewProposal` values. | Validate reads and claims. Determine identity, required checks and routing. |
-| **Finding recheck** | A proposed outcome with current evidence or a missing input. | Check [fix eligibility](06-agent-led-security-review.md#how-the-agent-verifies-a-fix) and coverage. A human confirms any resolution. |
+| **Finding recheck** | A proposed outcome with current evidence or a missing input. | Check [fix eligibility](06-agent-led-security-review.md#how-the-agent-verifies-a-fix) and coverage. Apply verified fixes, removals and recurrences at publication. |
 | **Independent check** | An `EvidenceCheck` for the exact claim and cited code. | Validate the verdict. Count the unit once, even if the checker disagrees. |
 
 `UnitRequest` and `UnitResult` are tagged unions for the three unit kinds. Match the kind, unit ID and input digest to the active request. Reject mismatches before recording a result.
