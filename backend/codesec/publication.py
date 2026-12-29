@@ -1,11 +1,14 @@
 """Save the assessment before inference continues. Seal only reconciled reports."""
 
+import logging
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from hashlib import sha256
 
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.errors import DuplicateKeyError
 
+from codesec import finding_store, project_catalog
 from codesec.citations import ReadContext, verify_citations
 from codesec.cwe_result import CweResult
 from codesec.domain import (
@@ -16,6 +19,7 @@ from codesec.domain import (
     link_document,
     transition,
 )
+from codesec.findings import ProjectFindings, VerifiedResolution
 from codesec.project_review import ProjectContext
 from codesec.report import (
     Progress,
@@ -28,12 +32,15 @@ from codesec.report import (
 from codesec.review import Assessment, ReportProposal, ReviewInput, Section
 from codesec.review_inputs import InputRef, input_records, load_input
 from codesec.storage import (
+    _UTC,
     _VERSION,
     Database,
     Record,
     _document_key,
+    _parse_scan,
     _payload,
     _save_scan,
+    _scan_row,
     create_scan,
     interrupt_scan,
     load_scan,
@@ -213,12 +220,14 @@ def _manifest(ref: ScanRef, docs: tuple[ReportDocument, ...]) -> Record:
     }
 
 
-async def load_report(db: Database, ref: ScanRef) -> tuple[ReportDocument, ...]:
-    manifest = await db.project_reviews.find_one({"_id": ref.run_id})
+async def load_report(
+    db: Database, ref: ScanRef, session: AsyncClientSession | None = None
+) -> tuple[ReportDocument, ...]:
+    manifest = await db.project_reviews.find_one({"_id": ref.run_id}, session=session)
     if manifest is None:
         raise LookupError("No published report")
-    scan = await load_scan(db, ref)
-    docs = tuple([await read_record(db, link) for link in scan.documents])
+    scan = await load_scan(db, ref, session=session)
+    docs = tuple([await read_record(db, link, session) for link in scan.documents])
     if manifest != _manifest(ref, docs):
         raise ValueError("Published report differs from its manifest")
     checks = validate_documents(_assessment(scan, docs), docs[:-1])
@@ -233,6 +242,66 @@ async def load_report(db: Database, ref: ScanRef) -> tuple[ReportDocument, ...]:
     return docs
 
 
+async def _transaction(
+    db: Database, change: Callable[[AsyncClientSession], Awaitable[None]]
+) -> None:
+    async with db.client.start_session() as session:
+        try:
+            await session.with_transaction(change)
+        except DuplicateKeyError:
+            # Two workers can both see no tracking document or no manifest.
+            # Re-read the winner once. Persistent conflicts must still fail.
+            await session.with_transaction(change)
+
+
+async def _baseline(
+    db: Database, project: project_catalog.SavedProject, session: AsyncClientSession
+) -> finding_store.Tracking | None:
+    marker = await finding_store.tracking(db, project.id, session)
+    if marker:
+        return marker
+    runs = db.get_collection("runs", codec_options=_UTC)
+    candidates = runs.find(
+        {
+            **project.run_filter(),
+            "kind": "scan",
+            "state": {"$in": ["complete", "partial"]},
+            "documents.key": "13-validation",
+        },
+        session=session,
+    ).sort([("finishedAt", -1), ("_id", -1)])
+    async for row in candidates:
+        try:
+            scan = _parse_scan(row.copy())
+            docs = await load_report(db, scan.ref, session)
+            state = ProjectFindings.reconcile(
+                None, scan, docs, project_id=str(project.id)
+            )
+        except ValueError, LookupError:
+            logging.getLogger(__name__).warning(
+                "Unavailable finding baseline for project %s, run %s",
+                project.id,
+                row.get("_id"),
+            )
+            continue
+        return await finding_store.save(db, project.id, None, {}, state, session)
+    return None
+
+
+async def initialize_findings(db: Database) -> None:
+    await db.findings.create_index("projectId")
+    await db.finding_events.create_index(
+        [("_id.findingId", 1), ("version", 1)], unique=True
+    )
+
+    async def seed(session: AsyncClientSession) -> None:
+        await _baseline(db, project, session)
+
+    async for row in db.projects.find({}):
+        project = project_catalog.saved(row)
+        await _transaction(db, seed)
+
+
 async def publish_review(
     db: Database,
     ref: ScanRef,
@@ -240,12 +309,14 @@ async def publish_review(
     *,
     context: ReadContext | ProjectContext | None = None,
     cwe: dict[str, CweResult] | None = None,
+    verified: tuple[VerifiedResolution, ...] = (),
 ) -> ScanRef:
     assessment = proposal.consolidated.classified.observations.assessment
     _check_source(assessment.source, context)
 
     async def publish(session: AsyncClientSession) -> None:
-        scan = await load_scan(db, ref, session=session)
+        row = await _scan_row(db, ref, session=session)
+        scan = _parse_scan(row.copy())
         saved = tuple([await read_record(db, link, session) for link in scan.documents])
         docs = reconcile(
             _assessment(scan, saved), proposal, legacy=scan.state == "partial", cwe=cwe
@@ -265,11 +336,20 @@ async def publish_review(
         updated = await _insert(db, scan, docs[len(saved) :], session)
         assert progress.outcome != "partial"
         terminal = transition(updated, progress.outcome, datetime.now(UTC))
+        query = project_catalog.owner_filter(row, scan)
+        owner = await db.projects.find_one(query, session=session) if query else None
+        if owner and terminal.state == "complete" and context is not None:
+            project = project_catalog.saved(owner)
+            marker = await _baseline(db, project, session)
+            await finding_store.advance(
+                db, project.id, marker, terminal, docs, verified, session
+            )
+        elif verified:
+            raise ValueError("Resolution requires a completed, pinned project scan")
         await db.project_reviews.insert_one(manifest, session=session)
         await _save_scan(db, terminal, session)
 
-    async with db.client.start_session() as session:
-        await session.with_transaction(publish)
+    await _transaction(db, publish)
     return ref
 
 

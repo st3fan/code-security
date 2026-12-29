@@ -174,14 +174,11 @@ async def identity(db: Database, slug: str) -> ObjectId | None:
     return row["_id"]
 
 
-async def visible_scan(db: Database, ref: ScanRef, slug: str | None) -> Scan:
-    row = await _scan_row(db, ref)
-    legacy = "projectId" not in row
+def owner_filter(row: Record, scan: Scan, slug: str | None = None) -> Record | None:
     owner = row.get("projectId")
-    scan = _parse_scan(row)
-    if legacy:
+    if "projectId" not in row:
         if not isinstance(scan.request, ScanRequest):
-            raise LookupError("Missing project owner")
+            return None
         original = next(
             (
                 key
@@ -191,15 +188,22 @@ async def visible_scan(db: Database, ref: ScanRef, slug: str | None) -> Scan:
             None,
         )
         if original is None or (slug is not None and original != slug):
-            raise LookupError("Unknown legacy project")
+            return None
         query: Record = {"slug": original}
     else:
         if owner is None:
-            raise LookupError("Standalone scan")
+            return None
         query = {"_id": owner}
         if slug is not None:
             query["slug"] = slug
-    if not await db.projects.find_one(query, {"_id": 1}):
+    return query
+
+
+async def visible_scan(db: Database, ref: ScanRef, slug: str | None) -> Scan:
+    row = await _scan_row(db, ref)
+    scan = _parse_scan(row.copy())
+    query = owner_filter(row, scan, slug)
+    if not query or not await db.projects.find_one(query, {"_id": 1}):
         raise LookupError("Unknown project")
     return scan
 

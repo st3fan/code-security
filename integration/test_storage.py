@@ -8,9 +8,11 @@ from datetime import UTC, datetime, timedelta, timezone
 from hashlib import sha256
 
 import pytest
+from bson import ObjectId
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.errors import DuplicateKeyError, OperationFailure
 
+from codesec import project_catalog
 from codesec.citations import ReadContext, verify_citations
 from codesec.cwe_result import CweResult
 from codesec.domain import (
@@ -21,9 +23,11 @@ from codesec.domain import (
     ScanRef,
     ScanRequest,
 )
+from codesec.findings import VerifiedResolution
 from codesec.fixtures import REQUEST, inventory, register
 from codesec.inventory import inventory as source_inventory
 from codesec.publication import (
+    initialize_findings,
     load_report,
     publish_review,
     read_record,
@@ -32,13 +36,23 @@ from codesec.publication import (
 )
 from codesec.reader import Limits, SourceReader
 from codesec.report import Progress, Register, ReportDocument, reconcile
-from codesec.review import Citation, ReportProposal, assemble_assessment
+from codesec.review import (
+    Citation,
+    Classified,
+    Consolidated,
+    ConsolidationProposal,
+    Observations,
+    ReportProposal,
+    assemble_assessment,
+)
 from codesec.review_inputs import InputRef
 from codesec.scripted import DRAFT, MODELS, source_for
 from codesec.snapshot import MAX_BYTES, Snapshot
 from codesec.stages import assess, propose
 from codesec.storage import (
+    _UTC,
     Database,
+    Record,
     create_scan,
     load_document,
     load_scan,
@@ -59,6 +73,248 @@ END = START + timedelta(seconds=10)
 async def start(db: Database, ref: ScanRef = REF) -> None:
     await create_scan(db, ref, REQUEST, START)
     await transition_scan(db, ref, "running", START)
+
+
+async def orders(db: Database, slug: str = "orders") -> ObjectId:
+    project = project_catalog.Project(
+        slug=slug,
+        name="Orders",
+        repositories=(
+            project_catalog.ProjectRepository(
+                repository=REQUEST.repository.name, repository_id=7
+            ),
+        ),
+    )
+    return (await db.projects.insert_one(project_catalog.record(project))).inserted_id
+
+
+async def prepared(
+    db: Database, owner: ObjectId | None, day: int, *, empty: bool = False
+) -> tuple[ScanRef, ReportProposal, ReadContext]:
+    ref = ScanRef(run_id=f"scan-{day}")
+    at = START + timedelta(minutes=day)
+    await create_scan(db, ref, REQUEST, at, project_id=owner)
+    await transition_scan(db, ref, "running", at)
+    scope = (await read_example(ref)).expected
+    tree = Snapshot(
+        scope.pin,
+        (
+            regular("policy.txt", b"Export policy"),
+            regular("checks.txt", b"Column order"),
+        ),
+    )
+    files = source_inventory(tree)
+    reader = SourceReader(tree, files, scope)
+    await reader.read_lines("policy.txt", 1, 1)
+    await reader.read_lines("checks.txt", 1, 1)
+    ctx = ReadContext(tree, files, scope, reader.log)
+    source = verify_citations(
+        ctx,
+        REQUEST,
+        tuple(
+            Citation(id=f"E{i}", span_id=s.id) for i, s in enumerate(ctx.log.spans, 1)
+        ),
+    )
+    assessment = assemble_assessment(
+        source, DRAFT.model_copy(update={"concerns": ()}) if empty else DRAFT
+    )
+    await save_assessment(db, ref, assessment, context=ctx)
+    if not empty:
+        return ref, await propose(assessment), ctx
+    observations = Observations(assessment=assessment, items=(), exclusions=())
+    return (
+        ref,
+        ReportProposal(
+            consolidated=Consolidated(
+                classified=Classified(observations=observations, ratings=()),
+                proposal=ConsolidationProposal(groups=(), relationships=()),
+            ),
+            summary="No actions.",
+            recommendations=(),
+        ),
+        ctx,
+    )
+
+
+@pytest.mark.parametrize("empty,startup", [(True, True), (False, True), (False, False)])
+async def test_tracking_starts_at_latest_valid_completion(
+    db: Database, empty: bool, startup: bool
+) -> None:
+    owner = await orders(db)
+    # Create historical reports without running the new project publisher.
+    for day in (1, 2, 3):
+        ref, proposal, ctx = await prepared(db, None, day, empty=day == 2 and empty)
+        await publish_review(db, ref, proposal, context=ctx)
+    await db.runs.update_many(
+        {"_id": {"$in": ["scan-1", "scan-2"]}}, {"$set": {"projectId": owner}}
+    )
+    # The latest completion was requested first. Only finish order selects the seed.
+    await db.runs.update_one({"_id": "scan-2"}, {"$set": {"requestedAt": START}})
+    failed, _, _ = await prepared(db, owner, 4)
+    await transition_scan(db, failed, "failed", END + timedelta(days=1))
+    first = ScanRef(run_id="scan-1")
+    historical = await load_report(db, first)
+    correction: Record = {
+        "_id": "scan-1:OBS-001",
+        "storageVersion": "1",
+        "revision": 1,
+        "action": "clear",
+        "id": None,
+        "name": None,
+        "version": None,
+    }
+    await db.cwe_corrections.insert_one(correction)
+    if startup:
+        await asyncio.gather(initialize_findings(db), initialize_findings(db))
+        assert await db.finding_tracking.find_one(
+            {
+                "_id": owner,
+                "startRunId": "scan-2",
+                "runId": "scan-2",
+                "size": int(not empty),
+            }
+        )
+    ref, proposal, ctx = await prepared(db, owner, 5, empty=True)
+    await publish_review(db, ref, proposal, context=ctx)
+    await initialize_findings(db)
+    assert await db.finding_events.distinct("event.runId") == (
+        [] if empty else ["scan-2"]
+    )
+    assert await db.finding_tracking.find_one(
+        {
+            "_id": owner,
+            "startRunId": "scan-2",
+            "runId": "scan-5",
+            "size": int(not empty),
+        }
+    )
+    assert await db.findings.count_documents(
+        {"resolution": None, "firstSeen.runId": "scan-2"}
+    ) == int(not empty)
+    assert await load_report(db, first) == historical
+    assert await db.cwe_corrections.find_one({}) == correction
+
+
+async def test_legacy_baseline_needs_a_sealed_report_and_catalog_owner(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = await orders(db)
+    other = await orders(db, "same-repository")
+    ref, proposal, ctx = await prepared(db, None, 1)
+    monkeypatch.setitem(project_catalog.CATALOG, "orders", ctx.snapshot.pin)
+    await publish_review(db, ref, proposal, context=ctx)
+    await initialize_findings(db)
+    assert not await db.finding_tracking.find_one({})  # explicit null owner
+    await db.runs.update_one({"_id": ref.run_id}, {"$unset": {"projectId": ""}})
+    damaged, proposal, ctx = await prepared(db, None, 2)
+    await publish_review(db, damaged, proposal, context=ctx)
+    await db.runs.update_one({"_id": damaged.run_id}, {"$set": {"projectId": other}})
+    await db.report_entries.delete_one(
+        {"ref.runId": damaged.run_id, "ref.key": "observation-register"}
+    )
+    await initialize_findings(db)
+    assert await db.finding_tracking.distinct("_id") == [original]
+    assert await db.findings.find_one(
+        {"projectId": original, "lastSeen.runId": ref.run_id}
+    )
+    assert "projectId" not in (await db.runs.find_one({"_id": ref.run_id}) or {})
+
+
+async def test_overlapping_publications_advance_only_in_request_order(
+    db: Database,
+) -> None:
+    owner = await orders(db)
+    await initialize_findings(db)
+    first, proposal, ctx = await prepared(db, owner, 1)
+    await publish_review(db, first, proposal, context=ctx)
+    earlier, later = await asyncio.gather(
+        prepared(db, owner, 2), prepared(db, owner, 3)
+    )
+    await asyncio.gather(
+        *(
+            publish_review(db, ref, result, context=reads)
+            for ref, result, reads in (earlier, later)
+        )
+    )
+    assert await db.project_reviews.count_documents({}) == 3
+    assert await db.findings.count_documents({}) == 1
+    assert await db.finding_tracking.find_one(
+        {"_id": owner, "startRunId": "scan-1", "runId": "scan-3"}
+    )
+    runs = await db.finding_events.distinct("event.runId")
+    assert {"scan-1", "scan-3"} <= set(runs)
+    assert await db.findings.find_one(
+        {"firstSeen.runId": "scan-1", "lastSeen.runId": "scan-3", "version": len(runs)}
+    )
+
+
+async def test_publication_and_dated_finding_history_commit_together(
+    db: Database,
+) -> None:
+    owner = await orders(db)
+    await initialize_findings(db)
+    ref, proposal, ctx = await prepared(db, owner, 1)
+    await db.command("collMod", "runs", validator={"state": "running"})
+    with pytest.raises(OperationFailure):
+        await publish_review(db, ref, proposal, context=ctx)
+    for collection in (
+        db.finding_tracking,
+        db.findings,
+        db.finding_events,
+        db.project_reviews,
+    ):
+        assert not await collection.find_one({})
+    await db.command("collMod", "runs", validator={})
+    await asyncio.gather(
+        *(publish_review(db, ref, proposal, context=ctx) for _ in range(2))
+    )
+    heads = db.get_collection("findings", codec_options=_UTC)
+    old = await heads.find_one({"firstSeen.at": (await load_scan(db, ref)).finished_at})
+    assert old and old["version"] == 1 and isinstance(old["_id"], str)
+    late, late_proposal, late_ctx = await prepared(db, owner, 2)
+    again, repeated, reads = await prepared(db, owner, 3)
+    await publish_review(db, again, repeated, context=reads)
+    fixed, blank, recheck = await prepared(db, owner, 4, empty=True)
+    proof = VerifiedResolution(
+        finding_id=old["_id"],
+        last_seen_run_id=ref.run_id,
+        run_id=fixed.run_id,
+        reason="fixed",
+        explanation="Verified both files.",
+        evidence_ids=("E1", "E2"),
+    )
+    with pytest.raises(ValueError, match="Stale"):
+        await publish_review(db, fixed, blank, context=recheck, verified=(proof,))
+    assert (await load_scan(db, fixed)).state == "running"
+    proof = proof.model_copy(update={"last_seen_run_id": again.run_id})
+    await publish_review(db, fixed, blank, context=recheck, verified=(proof,))
+    await publish_review(db, late, late_proposal, context=late_ctx)
+    await load_report(db, late)
+    assert await heads.find_one(
+        {
+            "_id": old["_id"],
+            "version": 3,
+            "lastSeen.runId": again.run_id,
+            "resolution.runId": fixed.run_id,
+            "resolution.at": (await load_scan(db, fixed)).finished_at,
+        }
+    )
+    back, recurrence, reads = await prepared(db, owner, 5)
+    await publish_review(db, back, recurrence, context=reads)
+    await publish_review(db, fixed, blank, context=recheck, verified=(proof,))
+    assert await heads.find_one(
+        {
+            "_id": old["_id"],
+            "version": 4,
+            "firstSeen": old["firstSeen"],
+            "lastSeen.runId": back.run_id,
+            "resolution": None,
+        }
+    )
+    assert [row["_id"] async for row in db.finding_events.find().sort("version")] == [
+        {"findingId": old["_id"], "runId": run.run_id}
+        for run in (ref, again, fixed, back)
+    ]
 
 
 async def test_check_citations_before_save_and_publish(db: Database) -> None:

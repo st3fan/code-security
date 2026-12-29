@@ -2488,9 +2488,21 @@ async def test_combined_project_report(
         with pytest.raises(ConnectionError):
             await project_steps(db, provider).run_stage(ref, job, "report")
     assert not await db.project_reviews.find_one({})
+    assert not await db.finding_tracking.find_one({})
     assert len((await load_scan(db, ref)).documents) == 8
     for _ in range(2):
         assert await project_steps(db, provider).run(ref, job) == ref
+    assert await db.finding_events.count_documents({}) == 1
+    assert await db.findings.count_documents({}) == 1
+    assert await db.findings.find_one(
+        {
+            "projectId": ObjectId(job.plan.request.project_id),
+            "lastSeen.runId": ref.run_id,
+            "lastSeen.severity": "critical",
+            "lastSeen.observationId": "OBS-001",
+            "version": 1,
+        }
+    )
     assert len(provider.requests) == len(provider.outputs)
     state = await execution(db, ref)
     assert state and state.job == job and state.completed == len(job.plan.stages)
@@ -3114,6 +3126,13 @@ async def test_project_confirmation_through_temporal(
                 f"review:{scan.run_id}", result_type=ScanRef
             )
             assert await handle.result() == scan.ref
+        assert await db.finding_events.find_one(
+            {
+                "projectId": await project_catalog.identity(db, "exports"),
+                "event.runId": scan.run_id,
+                "event.observationId": "OBS-001",
+            }
+        )
         result = await http.get(url + "?project=exports")
         history = await http.get(path)
         assert "Private threat text" not in result.text + history.text

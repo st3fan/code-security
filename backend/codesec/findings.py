@@ -7,8 +7,9 @@ from typing import Literal, Self
 from pydantic import AwareDatetime, Field, PositiveInt
 
 from codesec.domain import Identifier, ProjectRequest, Scan, ScanValue
+from codesec.reader import span_for
 from codesec.report import Index, Register, ReportDocument
-from codesec.review import Role, Severity, Text
+from codesec.review import ReviewInput, Role, Severity, Text
 
 
 class Sighting(ScanValue):
@@ -39,6 +40,50 @@ class Anchor(ScanValue):
     mode: Role
     path: Text
     digest: str
+
+    @classmethod
+    def from_source(cls, source: ReviewInput) -> dict[str, Self]:
+        proof = source.provenance
+        if not proof:
+            return {
+                e.id: cls(
+                    repository_id=e.origin.pin.repository_id,
+                    mode=e.origin.mode,
+                    path=e.path,
+                    digest=e.origin.digest,
+                )
+                for e in source.evidence
+                if e.origin
+            }
+
+        # Single-repository reports keep the pin and receipts on the read log.
+        # Citations can select a subset of reads in any order.
+        scope = proof.reads.scope
+        spans = {s.id: (i, s) for i, s in enumerate(proof.reads.spans, 1)}
+        citations = {c.id: c.span_id for c in proof.citations}
+        if (
+            scope.scan != source.scan
+            or len(spans) != len(proof.reads.spans)
+            or len(citations) != len(proof.citations)
+            or set(citations) != {e.id for e in source.evidence}
+            or not set(citations.values()) <= spans.keys()
+        ):
+            raise ValueError("Mismatched finding citations")
+        result: dict[str, Self] = {}
+        for e in source.evidence:
+            ordinal, span = spans[citations[e.id]]
+            end = e.line + e.excerpt.count("\n")
+            if span != span_for(
+                scope, ordinal, e.path, e.line, end, e.excerpt.encode()
+            ):
+                raise ValueError("Finding differs from its supplied span")
+            result[e.id] = cls(
+                repository_id=scope.pin.repository_id,
+                mode="scan",
+                path=e.path,
+                digest=span.digest,
+            )
+        return result
 
 
 class Match(ScanValue):
@@ -96,13 +141,18 @@ class ProjectFindings(ScanValue):
         scan: Scan,
         report: tuple[ReportDocument, ...],
         *,
+        project_id: str | None = None,
         verified: tuple[VerifiedResolution, ...] = (),
     ) -> Self:
         """Apply a complete report from reconcile/load_report and any verified fixes."""
         request = scan.request
+        if isinstance(request, ProjectRequest):
+            if project_id is not None and request.project_id != project_id:
+                raise ValueError("Project request belongs to a different owner")
+            project_id = request.project_id
         if (
-            not isinstance(request, ProjectRequest)
-            or scan.state != "complete"
+            not project_id
+            or scan.state not in ("complete", "partial")
             or scan.finished_at is None
             or tuple(d.ref for d in report) != scan.documents
         ):
@@ -110,27 +160,25 @@ class ProjectFindings(ScanValue):
         [register] = [d.content for d in report if isinstance(d.content, Register)]
         [index] = [d.content for d in report if isinstance(d.content, Index)]
         source = register.source
-        if source.scan != scan.ref or source.request != request:
+        if (
+            source.scan != scan.ref
+            or source.request != request
+            or not (source.provenance or source.coverage)
+        ):
             raise ValueError("Mismatched project report")
         if previous:
-            if previous.project_id != request.project_id:
+            if previous.project_id != project_id:
                 raise ValueError("Findings belong to a different project")
             if previous.run_id == scan.run_id:
                 return previous
-            if scan.requested_at <= previous.requested_at:
+            if (scan.requested_at, scan.run_id) <= (
+                previous.requested_at,
+                previous.run_id,
+            ):
                 raise ValueError("Expected a newer project scan")
 
         entries = {r.id: r.evidence_ids for r in register.entries}
-        anchors = {
-            e.id: Anchor(
-                repository_id=e.origin.pin.repository_id,
-                mode=e.origin.mode,
-                path=e.path,
-                digest=e.origin.digest,
-            )
-            for e in source.evidence
-            if e.origin
-        }
+        anchors = Anchor.from_source(source)
         prior = {f.id: f for f in previous.items} if previous else {}
         candidates = defaultdict[Match, list[str]](list)
         by_path = defaultdict[tuple[int, str], set[str]](set)
@@ -191,7 +239,7 @@ class ProjectFindings(ScanValue):
             for seen in observations:
                 # Only the first sighting seeds the ID. Subsequent run-local
                 # observation numbers have no bearing on a match.
-                seed = f"{request.project_id}:{scan.run_id}:{seen.observation_id}"
+                seed = f"{project_id}:{scan.run_id}:{seen.observation_id}"
                 key = "F-" + sha256(seed.encode()).hexdigest()
                 updated[key] = Finding(
                     id=key,
@@ -201,6 +249,8 @@ class ProjectFindings(ScanValue):
                 )
 
         gaps = {c.repository_id for c in source.coverage if c.gaps}
+        if source.provenance and source.missing:
+            gaps.add(source.provenance.reads.scope.pin.repository_id)
         for proof in verified:
             old = prior.get(proof.finding_id)
             if (
@@ -211,6 +261,7 @@ class ProjectFindings(ScanValue):
                 or proof.run_id != scan.run_id
                 or proof.last_seen_run_id != old.last_seen.run_id
                 or request.config.scope != "full"
+                or scan.state != "complete"
             ):
                 raise ValueError("Stale or conflicting resolution")
             old.match.check_evidence(proof, anchors, gaps)
@@ -218,7 +269,7 @@ class ProjectFindings(ScanValue):
             updated[old.id] = old.model_copy(update={"history": (*old.history, event)})
 
         return cls(
-            project_id=request.project_id,
+            project_id=project_id,
             run_id=scan.run_id,
             requested_at=scan.requested_at,
             items=tuple(updated.values()),

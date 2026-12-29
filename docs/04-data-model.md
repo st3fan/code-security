@@ -488,6 +488,14 @@ Validate the frozen set of records against the [13-document catalogue](12-standa
 
 The read-only API loads that manifest and its referenced records, rebuilds the Pydantic report and returns JSON. It needs no files, workflow history or inference. Before publication, show progress and known gaps. Missing records are an integrity error, never an empty findings list.
 
+### Project finding storage in the current worker
+
+The hosted worker initializes `finding_tracking` once per project, including archived projects. It selects the latest valid published completion by finish time, breaking ties by run ID. A sealed legacy `partial` report qualifies. Validate the manifest and pinned evidence before writing anything. Keep `startRunId` even when that scan found nothing. A missing tracking record means the project has no usable baseline yet.
+
+After initialization, publication commits the report, run, tracking record, changed `findings` and new `finding_events` in one transaction. Order updates by request time and then run ID, as in run history. A late older request still publishes its report but cannot replace a later decision. Every advancing publication writes the tracking record, even when no finding changes, so concurrent writers must reconcile against the winning state.
+
+Each finding stores its version, matching evidence, first and last sightings and any active resolution. Each event is unique by finding and run, and by finding and version. A sighting after resolution reopens the same finding without erasing the earlier resolution event. The run and evidence IDs point back to the sealed register for commits and excerpts. No model receives this history during publication.
+
 ### Collection ownership
 
 | Collection | Required invariant or query |
