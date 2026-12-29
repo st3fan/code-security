@@ -3,7 +3,14 @@
 import os
 from typing import ClassVar, Literal, Self
 
-from pydantic import BaseModel, Field, NonNegativeInt, PositiveInt, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    Field,
+    NonNegativeInt,
+    PositiveInt,
+    model_validator,
+)
 
 from codesec.domain import (
     CURRENT_SEVERITY_SCALE,
@@ -41,7 +48,7 @@ from codesec.reviewer_v2.conversation import (
     policy_for,
 )
 from codesec.snapshot import MAX_READS, MAX_TREE_ENTRIES, Pin, Snapshot
-from codesec.storage import Database, _payload
+from codesec.storage import _UTC, Database, _payload
 
 HELLO_WEB = Pin(
     repository=Repository(
@@ -430,8 +437,16 @@ class AttemptLog(ScanValue):
     attempts: tuple[Attempt, ...] = ()
 
 
+class StageTiming(ScanValue):
+    started_at: AwareDatetime
+    finished_at: AwareDatetime | None = None
+
+
 class Execution(AttemptLog):
     job: Job | ProjectJob
+    stage_timings: dict[AttemptStage, StageTiming] = Field(
+        default_factory=dict, exclude_if=lambda v: not v
+    )
     reading: ReadingProgress | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
@@ -444,7 +459,7 @@ class Execution(AttemptLog):
 
 
 async def execution(db: Database, ref: ScanRef) -> Execution | None:
-    state = await db.hosted_runs.find_one(
+    state = await db.hosted_runs.with_options(codec_options=_UTC).find_one(
         {"_id": ref.run_id},
         {"checkpoint": 0, "session": 0, "cwe": 0, "verification": 0},
     )

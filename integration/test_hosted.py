@@ -1804,6 +1804,8 @@ async def test_v3_worker_reopens_pins_and_keeps_scratch_out_of_history(
         assert not agent.requests
     assert await steps.run_stage(ref, job, "read", pause_at=0)
     assert len(agent.requests) == 1
+    paused = await execution(db, ref)
+    assert paused and paused.stage_timings["read"].finished_at is None
     saved = await db.hosted_runs.find_one({"_id": ref.run_id})
     assert saved
     session = v3.Session.model_validate(saved["session"])
@@ -1825,6 +1827,12 @@ async def test_v3_worker_reopens_pins_and_keeps_scratch_out_of_history(
         )
     state = await execution(db, ref)
     assert state and len(state.attempts) == len(agent.requests) == len(agent.outputs)
+    reading = state.stage_timings["read"]
+    assert reading.started_at == paused.stage_timings["read"].started_at
+    assert (
+        reading.finished_at
+        and reading.finished_at <= state.stage_timings["assess"].started_at
+    )
     assert not agent.cwe_calls  # No canonical observations to classify.
     assert summarize(state).totals.total_tokens == 444 * len(agent.requests)
     assert b"resumingWithEmptyScratch" in agent.requests[1].content
@@ -4289,6 +4297,13 @@ async def test_offline_provider_and_api(
     assert review.execution.job == job and review.scan.request == job.plan.request
     assert review.execution.completed == 5
     assert [a.stage for a in review.execution.attempts] == list(STAGES)
+    previous = review.scan.started_at
+    for stage in STAGES:
+        timing = review.execution.stage_timings[stage]
+        assert previous and previous <= timing.started_at
+        assert timing.finished_at and timing.started_at <= timing.finished_at
+        previous = timing.finished_at
+    assert review.scan.finished_at and previous and previous <= review.scan.finished_at
     for attempt in review.execution.attempts:
         usage = attempt.usage
         assert usage and (usage.prompt_tokens, usage.completion_tokens) == (321, 123)
@@ -4315,7 +4330,10 @@ async def test_history_and_export_use_saved_estimates(
         await db.hosted_runs.update_one({"_id": name}, {"$set": {"simulated": False}})
     await db.hosted_runs.update_one(
         {"_id": "older"},
-        {"$set": {"attempts.0.usage": {"prompt_tokens": 41, "completion_tokens": 8}}},
+        {
+            "$set": {"attempts.0.usage": {"prompt_tokens": 41, "completion_tokens": 8}},
+            "$unset": {"stageTimings": ""},
+        },
     )
     await db.hosted_runs.update_one(
         {"_id": "interrupted"},
@@ -4341,6 +4359,7 @@ async def test_history_and_export_use_saved_estimates(
         for name, cost in costs.items():
             result = (await client.get(f"/v1/runs/{name}")).json()
             assert result["report"] is None
+            assert ("stageTimings" in result["execution"]) == (name != "older")
             totals = result["usage"]["totals"]
             assert totals["cost"] == cost and totals["reportedAttempts"] == 1
             assert totals["totalTokens"] == (49 if name == "older" else 444)
@@ -5846,6 +5865,8 @@ async def test_worker_replay_after_checkpoint(
             await first.saved.wait()
         ref = ScanRef(run_id=handle.id.removeprefix("review:"))
         assert len((await load_scan(db, ref)).documents) == 8
+        saved = await execution(db, ref)
+        assert saved and saved.stage_timings["assess"].finished_at
         async with worker(client, provider.steps(db), db.name):
             assert await handle.result() == ref
     assert await provider.steps(db).run(ref, job) == ref
@@ -5865,6 +5886,7 @@ async def test_worker_replay_after_checkpoint(
         and state.job.plan.budget.max_microusd is None
     )
     assert [a.stage for a in state.attempts] == ["assess", *STAGES]
+    assert state.stage_timings["assess"] == saved.stage_timings["assess"]
     assert state.attempts[0].rejection is OutputRule.UNKNOWN_EVIDENCE
     assert all(a.usage and a.usage.estimate for a in state.attempts)
     summary = summarize(state)
@@ -6364,6 +6386,7 @@ async def test_cwe_child_classifies_once_and_survives_lost_ack(
     assert state and state.job == job
     (attempt,) = [a for a in state.attempts if a.stage == "cwe"]
     assert attempt.usage is None
+    assert state.stage_timings["cwe"].finished_at
     assert summarize(state).totals.total_tokens == 444 * len(provider.requests)
 
 

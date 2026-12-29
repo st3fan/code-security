@@ -44,6 +44,7 @@ from codesec.projects import (
     ProjectJob,
     ProviderFailure,
     Stage,
+    StageTiming,
     execution,
     reading_policy,
     whole_repository_plan,
@@ -86,6 +87,7 @@ from codesec.reviewer_v3.workspace import Scratch, workspace
 from codesec.snapshot import MAX_BYTES, RepositoryUnavailable, SnapshotLimit, snapshot
 from codesec.stages import FIXED_ENGINE, agent
 from codesec.storage import (
+    _UTC,
     _VERSION,
     Database,
     Record,
@@ -386,14 +388,20 @@ class HostedSteps:
                 Scratch(root / "scratch") if reading else None,
             )
             if reading:
-                await self._explore(ref, job, review, pause_at)
+                await self._explore(ref, current, review, pause_at)
             project.reads = review.reads
             project.session = review.session
             return project
 
     async def _explore(
-        self, ref: ScanRef, job: ProjectJob, review: v3.Review, pause_at: float | None
+        self,
+        ref: ScanRef,
+        current: Execution,
+        review: v3.Review,
+        pause_at: float | None,
     ) -> None:
+        job = current.job
+        assert isinstance(job, ProjectJob)
         runs = self.db.hosted_runs
         key = {"_id": ref.run_id, "completed": 0, "interrupted": {"$ne": True}}
         slot = review.session.calls
@@ -431,19 +439,20 @@ class HostedSteps:
                     usage=conn.usage,
                     http_attempts=conn.model.http.diagnostics,
                 )
+                changes: Record = {
+                    f"attempts.{slot}": attempt.model_dump(),
+                    "completed": int(saved.finished),
+                    "session": saved.model_dump(),
+                }
+                if saved.finished and "read" in current.stage_timings:
+                    changes["stageTimings.read.finishedAt"] = datetime.now(UTC)
                 result = await runs.update_one(
                     {
                         **key,
                         f"attempts.{slot}.usage": None,
                         f"attempts.{slot + 1}": {"$exists": False},
                     },
-                    {
-                        "$set": {
-                            f"attempts.{slot}": attempt.model_dump(),
-                            "completed": int(saved.finished),
-                            "session": saved.model_dump(),
-                        }
-                    },
+                    {"$set": changes},
                 )
                 if not result.matched_count:
                     raise ProviderFailure("Stale or interrupted V3 request")
@@ -545,7 +554,7 @@ class HostedSteps:
         _check_policy(plan.policy, reading_policy(route, plan.selection, plan.budget))
         index = route.stages.index(stage)
         simulated = self.provider is not None
-        runs = self.db.hosted_runs
+        runs = self.db.hosted_runs.with_options(codec_options=_UTC)
         key = {"_id": ref.run_id}
         file_backed = route == v3.ROUTE or (
             plan.policy is not None and plan.policy.file_backed
@@ -596,6 +605,24 @@ class HostedSteps:
             stage not in ("read", "assess") and not scan.documents
         ):
             raise ValueError("Missing prior stage")
+        # Keep the original start across capacity waits, continuations and retries.
+        # A legacy stage already in flight has no reliable start to backfill.
+        if (
+            current.completed == index
+            and stage not in current.stage_timings
+            and not any(a.stage == stage for a in current.attempts)
+        ):
+            timing = StageTiming(started_at=datetime.now(UTC))
+            await runs.update_one(
+                {
+                    **key,
+                    "completed": index,
+                    "interrupted": {"$ne": True},
+                    f"stageTimings.{stage}": {"$exists": False},
+                },
+                {"$set": {f"stageTimings.{stage}": timing.model_dump()}},
+            )
+            current.stage_timings[stage] = timing
         remaining = None
         if plan.budget != "development":
             deadline = scan.requested_at + timedelta(seconds=plan.budget.seconds)
@@ -809,7 +836,10 @@ class HostedSteps:
             # Even a lost acknowledgment consumes the single verification call.
             reserved = await runs.update_one(
                 {**key, f"attempts.{slot}": {"$exists": False}},
-                {"$push": {"attempts": reservation}},
+                {
+                    "$push": {"attempts": reservation},
+                    "$set": {"stageTimings.recheck.startedAt": datetime.now(UTC)},
+                },
             )
             if not reserved.matched_count:
                 return
@@ -844,6 +874,7 @@ class HostedSteps:
             if not _stage_attempt(row, slot, attempt.model_dump(), changes):
                 changes.clear()
             changes[f"attempts.{slot}"] = attempt.model_dump()
+            changes["stageTimings.recheck.finishedAt"] = datetime.now(UTC)
             await runs.update_one(
                 {
                     "_id": ref.run_id,
@@ -974,9 +1005,14 @@ class HostedSteps:
             await request.enter_async_context(
                 capacity.request_slot(self.db, ref, plan.selection.provider)
             )
+            claim: Record = {"$push": {"attempts": reservation}}
+            if private:
+                claim["$set"] = {
+                    "stageTimings.assumptions.startedAt": datetime.now(UTC)
+                }
             reserved = await runs.update_one(
                 {**key, f"attempts.{slot}": {"$exists": False}},
-                {"$push": {"attempts": reservation}},
+                claim,
             )
             if not reserved.matched_count:
                 raise ProviderFailure("Attempt already reserved or stage advanced")
@@ -1074,6 +1110,16 @@ class HostedSteps:
                     worker, slot, acknowledged, changes
                 ):
                     changes = {"interrupted": True, "problem": _WORKER_LIMIT}
+                if "assumptions" in changes and private:
+                    # Private interpretation precedes classification in this Activity.
+                    finished = datetime.now(UTC)
+                    changes["stageTimings.assumptions.finishedAt"] = finished
+                    changes["stageTimings.classify.startedAt"] = finished
+                elif (
+                    changes.get("completed") == index + 1
+                    and stage in current.stage_timings
+                ):
+                    changes[f"stageTimings.{stage}.finishedAt"] = datetime.now(UTC)
                 changes[f"attempts.{slot}"] = acknowledged
                 # Only the latest reservation may acknowledge work. Save its usage
                 # and checkpoint together, even if the worker dies before publication.
@@ -1118,7 +1164,7 @@ class HostedSteps:
         return [item.id for item in canonical_set(stage).items]
 
     async def cwe_turn(self, ref: ScanRef, observation_id: str) -> None:
-        runs = self.db.hosted_runs
+        runs = self.db.hosted_runs.with_options(codec_options=_UTC)
         row = await runs.find_one({"_id": ref.run_id})
         if row is None:
             raise LookupError("Missing hosted run")
@@ -1197,6 +1243,12 @@ class HostedSteps:
         pending: Record = {path: _unavailable.model_dump()}
         if not _stage_attempt(row, slot, reservation, pending):
             return
+        # All serialized mapping turns share one row, from first to last.
+        timing = current.stage_timings.get("cwe")
+        if timing or not any(a.stage == "cwe" for a in current.attempts):
+            pending["stageTimings.cwe"] = StageTiming(
+                started_at=timing.started_at if timing else datetime.now(UTC)
+            ).model_dump()
         reserved = await runs.update_one(
             available,
             {"$push": {"attempts": reservation}, "$set": pending},
@@ -1208,9 +1260,13 @@ class HostedSteps:
             client = cwe_mcp.CweClient(plan.cwe_mcp_endpoint, self.provider)
             result = await client.classify(description, context)
         except cwe_mcp.Unavailable, ValueError:
-            return
+            result = _unavailable
         changes: Record = {path: result.model_dump()}
-        if _stage_attempt(row, slot, reservation, changes):
+        if not _stage_attempt(row, slot, reservation, changes):
+            changes.clear()
+        if "stageTimings.cwe" in pending:
+            changes["stageTimings.cwe.finishedAt"] = datetime.now(UTC)
+        if changes:
             await runs.update_one(
                 {**key, f"attempts.{slot + 1}": {"$exists": False}},
                 {"$set": changes},
