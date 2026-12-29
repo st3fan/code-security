@@ -93,10 +93,10 @@ class ChatCall(ProviderCall):
 
     @property
     def read_timeout(self) -> float:
-        # K3.1-Pro can spend more than five minutes on a non-streamed assessment.
-        if (
-            self.selection.provider == "kimi"
-            and self.selection.model == "kimi-k3.1-pro"
+        # Pro and Flash can take more than five minutes on a non-streamed assessment.
+        if self.selection.provider == "kimi" and self.selection.model in (
+            "kimi-k3.1-pro",
+            "kimi-k3.2-flash",
         ):
             return 900
         return 300

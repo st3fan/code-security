@@ -340,6 +340,7 @@ async def test_homelab_stream_retries_only_explicit_5xx_within_development_budge
     [
         (KIMI, 300, 300),
         (KIMI._replace(model="kimi-k3.1-pro"), 900, 900),
+        (KIMI._replace(model="kimi-k3.2-flash"), 900, 900),
         (LOCAL._replace(model="kimi-k3.1-pro"), 300, 900),
     ],
 )
