@@ -78,13 +78,16 @@ uv run --locked uvicorn codesec.api:app --host 127.0.0.1 --port 8080
 
 Open [Code Security](http://127.0.0.1:8080/) to compare projects. Search by project or repository name and filter by status or severity. Select a column header to sort, then select it again to reverse the order. On narrow screens use **Sort by**. The Code Security logo returns to the list with your filters and sort order intact.
 
-Each row opens the completed review behind its date and counts, even if a newer scan failed or is still running. A dash means the review did not use that severity. **None found** matches completed reviews with zero observations. Projects without a report open **Run history** instead. Opening the reader never starts a scan.
+Each row opens the project’s **Observations** page. Counts and severity filters include only open findings across scans. **None open** matches tracked projects with zero open findings, including projects where every finding was resolved. A project without a usable baseline has no counts. Opening the reader never starts a scan.
 
-Bookmark `/projects/hello-web` to see the latest run each time. Once the review opens, the address bar identifies that specific run. Copy it to return to the same review and section later. For example:
+Bookmark the project to follow its current status or a finding to follow one concern across scans. **Scan activity** separates the latest attempt, the last completed scan and what the scan that updated the findings covered. Open **Run history** to review individual reports.
 
 | Page | Browser path |
 | --- | --- |
 | Scan queue across projects | `/queue` |
+| Project observations | `/projects/hello-web` |
+| Open High findings | `/projects/hello-web?severity=high` |
+| Finding and history | `/projects/hello-web/findings/{finding-id}` |
 | Run history | `/projects/hello-web/runs` |
 | New run dialog | `/projects/hello-web/runs/new` |
 | Executive summary | `/projects/hello-web/runs/{id}` |
@@ -109,7 +112,9 @@ When a hosted scan starts, the worker records which findings are open. It review
 
 For **Fixed** or **No longer present**, the model must explain the change and quote current evidence, including a changed line in a primary repository. The worker checks the quotes, scope, commit history and finding version. The model still judges what the code means. A missing file, failed request or uncertain result leaves the finding open as **Inconclusive**. A confirmed recurrence reopens the same finding and preserves the earlier resolution.
 
-The current Projects list and report pages still show scan results. They do not yet read the stored project totals or rechecks.
+The project lists **Resolved** findings below open ones, even at zero open. Select a title for its history. **Not rechecked** means the latest update recorded neither a sighting nor a recheck. An **Inconclusive recheck** has a reason in the history. A **Possible match** links to other findings the scanner could not confidently merge.
+
+First and last seen dates link to the original scan observations and their evidence. The resolution date links to the scan that verified the change. Dates record scan completion, not when someone introduced or fixed a problem. Use **View project finding** on a tracked observation to return to the current status. Individual reports and JSON exports keep their original counts.
 
 **Executive summary** shows the first three recommendations. Open **All observations** to see each distinct observation once, in the order the report recommends addressing them. Expand a row to see what the review found and the recommended next step. Follow the evidence link for the reasoning, expected benefit and verification steps. **Records → Groups** lists observations that share a goal.
 

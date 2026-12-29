@@ -2,6 +2,7 @@
 
 import os
 import re
+from collections import Counter, defaultdict
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -14,7 +15,7 @@ from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, Resp
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import AwareDatetime, Field, InstanceOf, ValidationError
+from pydantic import AwareDatetime, Field, InstanceOf, TypeAdapter, ValidationError
 from pymongo import AsyncMongoClient
 from pymongo.errors import DuplicateKeyError, PyMongoError
 from starlette.middleware.base import RequestResponseEndpoint
@@ -35,6 +36,8 @@ from codesec.domain import (
     ScanValue,
     SeverityScale,
 )
+from codesec.finding_store import Head, Tracking, heads_for, tracking
+from codesec.findings import Resolution, Sighting
 from codesec.manual import (
     DEFAULT_ENGINE,
     CancelOutcome,
@@ -56,7 +59,8 @@ from codesec.projects import (
     execution,
 )
 from codesec.publication import _manifest, load_report, read_record
-from codesec.report import Index, ReportDocument, Summary
+from codesec.rechecks import Inconclusive
+from codesec.report import Index, Progress, ReportDocument, Summary
 from codesec.stages import FIXED_ENGINE
 from codesec.storage import (
     _UTC,
@@ -127,6 +131,11 @@ class SeverityCounts(ScanValue):
     informational: int = 0
 
     @classmethod
+    def from_heads(cls, heads: list[Head]) -> SeverityCounts:
+        counts = Counter(h.last_seen.severity for h in heads if not h.resolution)
+        return cls.model_validate({"critical": 0, **counts})
+
+    @classmethod
     def from_summary(cls, summary: Summary, scale: SeverityScale) -> SeverityCounts:
         # Publication reconciles these buckets against the canonical index, not
         # register entries, duplicates, groups or recommendations.
@@ -164,6 +173,9 @@ class ProjectSummary(ScanValue):
     archived: bool
     state: ProjectState | None
     review: CompletedReview | None
+    open_counts: SeverityCounts | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
 
 class HistoryEntry(Scan):
@@ -186,6 +198,9 @@ class ThreatContext(ScanValue):
 
 class Review(ScanValue):
     scan: Scan
+    finding_ids: dict[Identifier, Identifier] = Field(
+        default_factory=dict, exclude_if=lambda v: not v
+    )
     waiting_for_provider: HostedProvider | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -702,13 +717,13 @@ async def latest_runs(
     return result
 
 
-async def review_counts(db: Database, scans: list[Scan]) -> dict[str, SeverityCounts]:
+async def sealed_entries(
+    db: Database, scans: list[Scan], key: str
+) -> dict[str, ReportDocument]:
     if not scans:
         return {}
-    key = "09-executive-summary"
     selected = {doc: scan for scan in scans for doc in scan.documents if doc.key == key}
-    # Verify only the selected executive summaries here. The reader checks the
-    # entire publication when opened, including the underlying observation index.
+    # Check only the requested entries. Opening a report verifies the full publication.
     manifests = {
         row["_id"]: row
         async for row in db.project_reviews.find(
@@ -716,7 +731,7 @@ async def review_counts(db: Database, scans: list[Scan]) -> dict[str, SeverityCo
             {"storageVersion": 1, "documents": {"$elemMatch": {"key": key}}},
         )
     }
-    counts: dict[str, SeverityCounts] = {}
+    entries: dict[str, ReportDocument] = {}
     async for row in db.report_entries.find(
         {"_id": {"$in": [_document_key(ref) for ref in selected]}}
     ):
@@ -727,18 +742,62 @@ async def review_counts(db: Database, scans: list[Scan]) -> dict[str, SeverityCo
             if (
                 not scan
                 or identity != _document_key(doc.ref)
-                or not isinstance(doc.content, Summary)
                 or manifests.get(scan.run_id) != _manifest(scan.ref, (doc,))
             ):
                 continue
-            counts[scan.run_id] = SeverityCounts.from_summary(
-                doc.content, scan.request.config.severity_scale
-            )
+            entries[scan.run_id] = doc
         except ValueError:
-            # Never coerce an inconsistent report into a measured zero or hide
-            # healthy projects because another publication is damaged.
             continue
+    return entries
+
+
+async def review_counts(db: Database, scans: list[Scan]) -> dict[str, SeverityCounts]:
+    summaries = await sealed_entries(db, scans, "09-executive-summary")
+    counts: dict[str, SeverityCounts] = {}
+    for scan in scans:
+        doc = summaries.get(scan.run_id)
+        if doc and isinstance(doc.content, Summary):
+            try:
+                counts[scan.run_id] = SeverityCounts.from_summary(
+                    doc.content, scan.request.config.severity_scale
+                )
+            except ValueError:
+                continue
     return counts
+
+
+async def project_counts(
+    db: Database, owners: list[ObjectId]
+) -> dict[ObjectId, SeverityCounts]:
+    # Read both collections at the same publication boundary. A missing or
+    # damaged set must not become a measured zero, or hide another project.
+    sizes: dict[ObjectId, int] = {}
+    heads: dict[ObjectId, list[Head]] = {}
+    async with db.client.start_session(snapshot=True) as session:
+        markers = db.get_collection("finding_tracking", codec_options=_UTC)
+        async for row in markers.find({"_id": {"$in": owners}}, session=session):
+            owner = row["_id"]
+            if isinstance(owner, ObjectId):
+                try:
+                    sizes[owner] = Tracking.model_validate(_payload(row)).size
+                    heads[owner] = []
+                except ValueError:
+                    continue
+        findings = db.get_collection("findings", codec_options=_UTC)
+        async for row in findings.find(
+            {"projectId": {"$in": list(sizes)}}, session=session
+        ):
+            owner = row.pop("projectId")
+            if isinstance(owner, ObjectId) and owner in sizes:
+                try:
+                    heads[owner].append(Head.model_validate(_payload(row)))
+                except ValueError:
+                    del sizes[owner]
+    return {
+        owner: SeverityCounts.from_heads(heads[owner])
+        for owner, size in sizes.items()
+        if len(heads[owner]) == size
+    }
 
 
 def scope_changed(
@@ -772,6 +831,7 @@ async def project_summaries(db: DB) -> list[ProjectSummary]:
     scans = list(completed.values())
     scopes = await project_scopes(db, scans)
     counts = await review_counts(db, scans)
+    open_counts = await project_counts(db, [p.id for p in projects])
     entries = []
     for project in projects:
         attempt = latest.get(project.id)
@@ -793,9 +853,134 @@ async def project_summaries(db: DB) -> list[ProjectSummary]:
                 archived=project.archived,
                 state=attempt.state if attempt else None,
                 review=review,
+                open_counts=open_counts.get(project.id),
             )
         )
     return sorted(entries, key=lambda p: (p.archived, p.name.casefold(), p.id))
+
+
+class FindingRow(ScanValue):
+    id: Identifier
+    title: str | None
+    first_seen: Sighting
+    last_seen: Sighting
+    resolution: Resolution | None
+    possible_matches: tuple[Identifier, ...]
+    inconclusive: dict[Identifier, Inconclusive]
+
+
+class FindingsView(ScanValue):
+    start_run_id: Identifier
+    run_id: Identifier
+    scope_changed: bool
+    unassessed: int | None
+    gaps: int | None
+    open_counts: SeverityCounts
+    items: list[FindingRow]
+    events: list[Sighting | Resolution]
+
+
+@app.get("/v1/projects/{slug}/findings")
+async def project_findings(
+    project: Annotated[project_catalog.SavedProject, Depends(project_by_slug)],
+    db: DB,
+    finding: Identifier | None = None,
+) -> FindingsView | None:
+    events: list[Sighting | Resolution] = []
+    inconclusive = defaultdict[str, dict[str, Inconclusive]](dict)
+    async with db.client.start_session(snapshot=True) as session:
+        marker = await tracking(db, project.id, session)
+        heads = await heads_for(db, project.id, marker, session)
+        if finding and finding not in heads:
+            raise HTTPException(404, "Finding not found in this project.")
+        if not marker:
+            return None
+        # The list needs only the last update; detail shows every attempt.
+        match = (
+            {"projectId": project.id, "_id.findingId": finding}
+            if finding
+            else {"projectId": project.id, "_id.runId": marker.run_id}
+        )
+        async for row in db.fix_verifications.find(
+            {**match, "result.outcome": "inconclusive"}, {"result": 1}, session=session
+        ):
+            identity = row["_id"]
+            if isinstance(identity, dict):
+                inconclusive[identity["findingId"]][identity["runId"]] = (
+                    Inconclusive.model_validate(row["result"])
+                )
+        if finding:
+            history = db.get_collection("finding_events", codec_options=_UTC)
+            adapter = TypeAdapter(Sighting | Resolution)
+            async for row in history.find(match, session=session).sort("version"):
+                identity = row["_id"]
+                event = adapter.validate_python(_payload(row).get("event"))
+                if (
+                    identity != {"findingId": finding, "runId": event.run_id}
+                    or row.get("version") != len(events) + 1
+                    or (isinstance(event, Resolution) and event.finding_id != finding)
+                ):
+                    raise ValueError("Mismatched finding event")
+                events.append(event)
+            head = heads[finding]
+            if (
+                len(events) != head.version
+                or events[0] != head.first_seen
+                or events[-1] != (head.resolution or head.last_seen)
+            ):
+                raise ValueError("Incomplete finding history")
+
+    # Reports are immutable. Read only the relevant, project-owned indexes
+    # rather than loading every review (including source and execution logs).
+    selected = {finding: heads[finding]} if finding else heads
+    seen = {h.last_seen.run_id for h in selected.values()}
+    runs = db.get_collection("runs", codec_options=_UTC)
+    scans = {
+        str(row["_id"]): _parse_scan(row)
+        async for row in runs.find(
+            {**project.run_filter(), "_id": {"$in": list(seen | {marker.run_id})}}
+        )
+    }
+    scan = scans.get(marker.run_id)
+    if not scan:
+        raise ValueError("Missing tracking scan")
+    scopes = await project_scopes(db, [scan])
+    progress = (await sealed_entries(db, [scan], "00-progress")).get(scan.run_id)
+    coverage = (
+        progress.content
+        if progress and isinstance(progress.content, Progress)
+        else None
+    )
+    indexes = await sealed_entries(
+        db, [s for key, s in scans.items() if key in seen], "11-observation-index"
+    )
+    titles = {
+        (run, item.observation.id): item.observation.title
+        for run, doc in indexes.items()
+        if isinstance(doc.content, Index)
+        for item in doc.content.items
+    }
+    return FindingsView(
+        start_run_id=marker.start_run_id,
+        run_id=marker.run_id,
+        scope_changed=scope_changed(project, scan, scopes.get(scan.run_id)),
+        unassessed=len(coverage.unassessed) if coverage else None,
+        gaps=len(coverage.missing) if coverage else None,
+        open_counts=SeverityCounts.from_heads(list(heads.values())),
+        items=[
+            FindingRow(
+                id=key,
+                title=titles.get((h.last_seen.run_id, h.last_seen.observation_id)),
+                first_seen=h.first_seen,
+                last_seen=h.last_seen,
+                resolution=h.resolution,
+                possible_matches=h.possible_matches,
+                inconclusive=inconclusive[key],
+            )
+            for key, h in selected.items()
+        ],
+        events=events,
+    )
 
 
 class QueueTarget(ScanRef):
@@ -1145,8 +1330,20 @@ async def review(
                 raise ValueError("Project plan differs from the accepted request")
             scope = ProjectScope(name=plan.name, repositories=plan.repositories)
         context = threat_context(plan, details)
+    finding_ids = {}
+    if project and report and (owner := await project_catalog.find(db, project)):
+        async for row in db.finding_events.find(
+            {
+                "projectId": owner.id,
+                "_id.runId": run_id,
+                "event.observationId": {"$exists": True},
+            },
+            {"finding": "$_id.findingId", "observation": "$event.observationId"},
+        ):
+            finding_ids[str(row["observation"])] = str(row["finding"])
     return Review(
         scan=scan,
+        finding_ids=finding_ids,
         waiting_for_provider=await capacity.waiting_for(db, ref)
         if scan.state == "running"
         else None,
@@ -1169,6 +1366,7 @@ if frontend.is_dir():
     @app.get("/configuration/cwe", include_in_schema=False)
     @app.get("/configuration/oidc", include_in_schema=False)
     @app.get("/projects/{slug}", include_in_schema=False)
+    @app.get("/projects/{slug}/findings/{finding}", include_in_schema=False)
     @app.get("/projects/{slug}/runs", include_in_schema=False)
     @app.get("/projects/{slug}/runs/{run_id}", include_in_schema=False)
     @app.get("/projects/{slug}/runs/{run_id}/{section:path}", include_in_schema=False)
@@ -1176,12 +1374,21 @@ if frontend.is_dir():
         params = request.path_params
         section = params.get("section")
         if (
-            "slug" in params
-            and not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", params["slug"])
-        ) or (
-            "run_id" in params
-            and not re.fullmatch(
-                r"[a-zA-Z0-9][\w.-]*|~(?:new|[0-9a-f]{32})", params["run_id"], re.ASCII
+            (
+                "slug" in params
+                and not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", params["slug"])
+            )
+            or (
+                "finding" in params
+                and not re.fullmatch(r"F-[0-9a-f]{64}", params["finding"])
+            )
+            or (
+                "run_id" in params
+                and not re.fullmatch(
+                    r"[a-zA-Z0-9][\w.-]*|~(?:new|[0-9a-f]{32})",
+                    params["run_id"],
+                    re.ASCII,
+                )
             )
         ):
             raise HTTPException(404)

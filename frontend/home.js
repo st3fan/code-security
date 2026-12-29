@@ -1,8 +1,8 @@
 import { button, el } from './content.js';
-import { historyPath, runPath } from './routes.js';
+import { projectPath } from './routes.js';
 
 const levels = { critical: 'Critical', high: 'High', medium: 'Medium', low: 'Low', informational: 'Info' };
-const columns = { name: 'Project', date: 'Last completed scan', ...levels, total: 'Total' };
+const columns = { name: 'Project', date: 'Last completed scan', ...levels, total: 'Open' };
 const statuses = {
   running: 'In progress', queued: 'Queued', cancelling: 'Cancelling', cancelled: 'Cancelled',
   failed: 'Failed', skipped: 'Skipped',
@@ -18,7 +18,7 @@ function select(options) {
 
 function summary(project) {
   const { review, name, repositories } = project;
-  const counts = review?.counts;
+  const counts = project.openCounts;
   return {
     ...project, ...counts,
     date: review ? new Date(review.finishedAt) : null,
@@ -40,7 +40,7 @@ function compare(a, b) {
 function projectRow(project) {
   const { id, name, archived, date, state, review } = project;
   const link = el('a', '', name);
-  link.href = review ? runPath(id, review.runId) : historyPath(id);
+  link.href = projectPath(id);
   const notes = [];
   if (archived) notes.push('Archived');
   if (state && state !== 'complete') {
@@ -59,8 +59,8 @@ function projectRow(project) {
     when.textContent = state ? 'No completed review' : 'Never scanned';
   }
   const row = el('tr', '', heading, when);
-  if (!review) {
-    const empty = el('td', 'no-report', !state ? 'Awaiting first scan' : state === 'complete' ? 'Report unavailable' : 'View run history');
+  if (!project.openCounts) {
+    const empty = el('td', 'no-report', !state ? 'Awaiting first scan' : 'Findings unavailable');
     empty.colSpan = 6;
     row.append(empty);
     return row;
@@ -84,8 +84,8 @@ export function renderHome(main, summaries) {
   search.type = 'search';
   search.placeholder = 'Project or repository';
   const status = select({ '': 'All statuses', ...statuses });
-  const severity = select({ '': 'Any severity', ...levels, none: 'None found' });
-  const sort = select({ ...columns, total: 'Total observations' });
+  const severity = select({ '': 'Any severity', ...levels, none: 'None open' });
+  const sort = select({ ...columns, total: 'Open findings' });
   const direction = button('', () => sortBy(view.sort));
   const matchCount = el('output', '');
   const reset = button('Reset view', () => {
@@ -101,13 +101,13 @@ export function renderHome(main, summaries) {
   });
   const body = el('tbody', '');
   const table = el('table', '', el('thead', '', el('tr', '', headers.map(h => h.cell))), body);
-  table.setAttribute('aria-label', 'Project observations by severity');
+  table.setAttribute('aria-label', 'Open project findings by severity');
   const results = el('div', 'project-results', table,
-    el('p', '', '0 means no observations at that severity. A dash means the review didn’t use that level.'));
+    el('p', '', 'Zero means no open findings at that severity. Check scan coverage before drawing conclusions.'));
   const empty = el('p', 'card', 'No matching projects. Try another name or reset the filters.');
-  main.append(el('p', '', 'Open a project to see its latest completed review. Counts show observations by severity.'),
+  main.append(el('p', '', 'Counts include open findings across scans. Open a project to see its observations and resolved findings.'),
     el('div', 'editor-fields project-filters', el('label', '', 'Search', search),
-      el('label', '', 'Status', status), el('label', '', 'Observations', severity),
+      el('label', '', 'Status', status), el('label', '', 'Open findings', severity),
       el('div', 'mobile-sort', el('label', '', 'Sort by', sort), direction)),
     el('div', 'spread match-count', matchCount, reset), results, empty);
 

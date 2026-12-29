@@ -53,6 +53,9 @@
   let discover;
   const writes = [];
   const runs = [];
+  const findingId = `F-${'a'.repeat(64)}`;
+  const zero = { critical: 0, high: 0, medium: 0, low: 0, informational: 0 };
+  let findings = null;
   const project = { name: 'Project P', slug: 'p', revision: 3, archived: false, repositories: [
     { repository: 'a/b', repositoryId: 10, branch: 'stable', mode: 'scan', include: ['src/**'], exclude: [] },
     { repository: 'a/docs', repositoryId: 11, branch: null, mode: 'context', include: [], exclude: ['private/**'] },
@@ -83,10 +86,10 @@
       const counts = { critical: null, high: 0, medium: 0, low: 0, informational: 0 };
       const review = { runId: 'empty', finishedAt: '2026-12-12T00:00:00Z', counts };
       return response([
-        { id: 'z', name: 'Zero', repositories: [], archived: false, state: 'complete', review },
+        { id: 'z', name: 'Zero', repositories: [], archived: false, state: 'complete', review, openCounts: zero },
         { id: 'a', name: 'Alpha', repositories: [], archived: false, state: null, review: null },
         { id: 'p', name: 'Project P', repositories: ['a/b', 'a/docs'], archived: true, state: 'failed',
-          review: { ...review, runId: 'critical', scopeChanged: true, counts: { ...counts, critical: 1, high: 1, medium: 1, informational: 1 } } },
+          review: { ...review, scopeChanged: true }, openCounts: { ...zero, critical: 1 } },
       ]);
     }
     if (url === '/v1/projects' && project.archived) return response([{ id: 'p', name: project.name, archived: true }]);
@@ -97,6 +100,7 @@
       return response({ ...project, threatModel: '**Local** ![Image](https://example.invalid/test.png)' });
     }
     if (url === '/v1/projects/p/runs' && !options.method) return response(runs);
+    if (url === '/v1/projects/p/findings' || url === `/v1/projects/p/findings?finding=${findingId}`) return response(findings);
     if (url === '/v1/runs/old?project=p') return response({ scan: runs[0], engine: runs[0].engine, report: null, execution: {
       job: { plan: { budget: 'development' } }, ...failureDetails,
     } });
@@ -105,7 +109,7 @@
       if (url === `/v1/runs/${runId}?project=p`) {
         const scan = structuredClone({ ...runs[0], runId, state: 'complete' });
         if (runId === 'critical' || runId === 'zero') scan.request.config.severityScale = 'five-level';
-        return response({ scan, engine: 'conversation-v4-v2', report: report(scan) });
+        return response({ scan, engine: 'conversation-v4-v2', report: report(scan), findingIds: runId === 'critical' ? { 'OBS-001': findingId } : {} });
       }
     }
     if (url === '/v1/providers' && options.method === 'GET') return response({ editable, discoveryEnabled, providers, reviewPreference });
@@ -179,7 +183,7 @@
     !/issuer|client ID|secret|callback/i.test(find('main').textContent), 'no OIDC configuration or editor in development');
   check(reads.join(',') === '/v1/project-summaries,/v1/project-settings', 'global pages need no selected project or run');
   await navigate('/projects/p');
-  check(find('.breadcrumbs [aria-current]').textContent === 'Project P', 'history identifies the project');
+  check(find('.breadcrumbs [aria-current]').textContent === 'Project P' && !find('nav b'), 'no counts before tracking');
   check(!gear.hidden && !find('nav a[href^="/configuration/"]') && find('main').textContent.includes('Awaiting first scan'), 'empty history');
   check(find('#debug-mode').hidden, 'debug is opt-in');
   check(modelLabel('kimi-k3') === 'Kimi K3' && modelLabel('gpt-6.2-sol') === 'GPT 6.2 Sol', 'labels');
@@ -609,7 +613,7 @@
   check(['Repeatability', 'Prerequisite', 'Verify the export', 'example.txt:12'].every(s => find('main').textContent.includes(s)), 'detail and evidence');
   check(find('.breadcrumbs [aria-current]').textContent === 'OBS-003' &&
     [...document.querySelectorAll('.breadcrumbs a')].map(a => a.getAttribute('href')).join(' ') ===
-      `/ /projects/p/runs ${base} ${list}?severity=medium`, 'trail retains the project, exact run and filter');
+      `/ /projects/p ${base} ${list}?severity=medium`, 'trail retains the project, exact run and filter');
   find('.breadcrumbs a[href$="severity=medium"]').click();
   await turn();
   check(path === `${list}?severity=medium` && titles() === 'Item 3,Item 1', 'return to filter');
@@ -686,11 +690,11 @@
   await navigate('/');
   const names = () => [...document.querySelectorAll('tbody a')].map(a => a.textContent).join(',');
   check(names() === 'Alpha,Zero,Project P' && find('.project').hidden && find('#history').hidden, 'home has no selected project');
-  check(find('tbody a').pathname === '/projects/a/runs' && find('tbody').textContent.includes('Scope changed'), 'history fallback and scope warning');
+  check(find('tbody a').pathname === '/projects/a' && find('tbody').textContent.includes('Scope changed'), 'project link and scope warning');
   const total = find('thead th:last-child button');
   total.focus();
   total.click();
-  check(names() === 'Project P,Zero,Alpha' && find('.sum span').textContent === '4', 'sort canonical totals, missing last');
+  check(names() === 'Project P,Zero,Alpha' && find('.sum span').textContent === '1', 'sort open totals, missing last');
   total.click();
   check(names() === 'Zero,Project P,Alpha' && document.activeElement === total && find('[aria-sort=ascending]') === total.parentNode, 'reverse and retain focus');
   const [statusFilter, severityFilter, sort] = document.querySelectorAll('.project-filters select');
@@ -706,9 +710,35 @@
   search.value = 'DOCS';
   search.dispatchEvent(new Event('input'));
   check(names() === 'Project P', 'combine secondary repository, archive and severity');
+  const seen = { runId: 'critical', observationId: 'OBS-001', severity: 'critical', at: '2026-12-11T00:00:00Z', evidenceIds: ['E1'] };
+  const fixed = { runId: 'empty', reason: 'fixed', at: '2026-12-12T00:00:00Z', explanation: 'Checked again.', evidenceIds: ['E1'] };
+  runs.splice(0, runs.length, ...[fixed, seen].map(e => ({ ...runs[0], runId: e.runId, state: 'complete', finishedAt: e.at })));
+  const item = { id: findingId, firstSeen: seen, lastSeen: seen, title: 'Item 1', possibleMatches: [], inconclusive: {} };
+  findings = { openCounts: { ...zero, critical: 1 }, startRunId: 'critical', runId: 'empty', unassessed: 1, gaps: 2,
+    items: [item], events: [seen] };
   find('tbody a').click();
   await turn();
-  check(path === '/projects/p/runs/critical' && find('.heading'), 'open matching report');
+  check(path === '/projects/p' && counts() === '1 open,1,0,0,0,0' && find('main').textContent.includes('Not rechecked') &&
+    find('#new-run').hidden && find('aside').textContent.includes('6 of 7'), 'archived project retains earlier unchecked findings');
+  item.resolution = fixed;
+  findings.openCounts = zero;
+  findings.events.push(fixed);
+  await navigate('/projects/p');
+  check(counts() === '0 open,0,0,0,0,0' && find('main').textContent.includes('0 open') &&
+    find('.action').textContent.includes('Resolved · Fixed'), 'all resolved is distinct from no data');
+  find('nav a[href$="severity=critical"]').click();
+  await turn();
+  check(!find('.action') && find('main').textContent.includes('No open findings'), 'severity excludes resolutions');
+  find('nav a[href="/projects/p"]').click();
+  await turn();
+  find('.action h3 a').click();
+  await turn();
+  check(path === `/projects/p/findings/${findingId}` && find('aside').textContent.includes('Checked again.') &&
+    find('aside .evidence') && find('.finding-dates a[href$="/empty"]'), 'resolution evidence and scan links');
+  find('.finding-dates a').click();
+  await turn();
+  check(path === '/projects/p/runs/critical/observations/OBS-001' && counts() === '4,1,1,1,0,1' &&
+    find(`main a[href$="/findings/${findingId}"]`), 'historical observation retains counts and links back');
   find('.breadcrumbs a[href="/"]').click();
   await turn();
   check(names() === 'Project P' && find('input[type=search]').value === 'DOCS', 'keep the view on return');

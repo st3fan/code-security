@@ -291,6 +291,8 @@ async def _baseline(
 async def initialize_findings(db: Database) -> None:
     await db.findings.create_index("projectId")
     await db.fix_verifications.create_index("_id.runId")
+    await db.fix_verifications.create_index("_id.findingId")
+    await db.finding_events.create_index("_id.runId")
     await db.finding_events.create_index(
         [("_id.findingId", 1), ("version", 1)], unique=True
     )
