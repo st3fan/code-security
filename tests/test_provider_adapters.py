@@ -383,7 +383,13 @@ async def test_chat_deadlines_apply_to_one_dispatch(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "selection", [KIMI, KIMI._replace(model="kimi-k3.1-pro"), LOCAL]
+    "selection",
+    [
+        KIMI,
+        KIMI._replace(model="kimi-k3.1-pro"),
+        KIMI._replace(model="kimi-k3.2-flash"),
+        LOCAL,
+    ],
 )
 async def test_catalog_chat_uses_exact_model_native_schema_and_only_its_key(
     selection: ModelSelection,
@@ -1006,7 +1012,7 @@ def test_only_trusted_target_and_model_pairs_are_accepted() -> None:
         ChatCall(
             "development",
             None,
-            selection=KIMI._replace(model="kimi-k3.2-flash"),
+            selection=KIMI._replace(model="kimi-unknown"),
             target=TRUSTED_TARGETS["kimi"],
         )
 

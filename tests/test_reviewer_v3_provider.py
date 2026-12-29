@@ -252,6 +252,7 @@ def reply(
         (DEEPSEEK_PRO, "/beta/chat/completions", 3982),
         (KIMI, "/chat/completions", 24300),
         (KIMI._replace(model="kimi-k3.1-pro"), "/chat/completions", 16200),
+        (KIMI._replace(model="kimi-k3.2-flash"), "/chat/completions", 2106),
         (LOCAL, "/chat/completions", 0),
     ],
 )
