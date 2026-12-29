@@ -290,6 +290,7 @@ async def _baseline(
 
 async def initialize_findings(db: Database) -> None:
     await db.findings.create_index("projectId")
+    await db.fix_verifications.create_index("_id.runId")
     await db.finding_events.create_index(
         [("_id.findingId", 1), ("version", 1)], unique=True
     )
@@ -300,6 +301,27 @@ async def initialize_findings(db: Database) -> None:
     async for row in db.projects.find({}):
         project = project_catalog.saved(row)
         await _transaction(db, seed)
+
+
+async def start_review(db: Database, ref: ScanRef) -> None:
+    """Freeze prior versions exactly once, before the first hosted read."""
+
+    async def start(session: AsyncClientSession) -> None:
+        row = await _scan_row(db, ref, session=session)
+        scan = _parse_scan(row.copy())
+        if scan.state == "running":
+            return
+        started = transition(scan, "running", datetime.now(UTC))
+        query = project_catalog.owner_filter(row, scan)
+        owner = await db.projects.find_one(query, session=session) if query else None
+        if owner:
+            project = project_catalog.saved(owner)
+            marker = await _baseline(db, project, session)
+            if marker:
+                await finding_store.freeze(db, project.id, marker, ref, session)
+        await _save_scan(db, started, session)
+
+    await _transaction(db, start)
 
 
 async def publish_review(

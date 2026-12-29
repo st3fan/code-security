@@ -101,9 +101,11 @@ The read-only **OIDC** tab shows a development mode banner instead of configurat
 
 The API and hosted worker seed an empty MongoDB `projects` collection from [projects.json](../backend/codesec/projects.json) without contacting GitHub. Restarting preserves edits and archived projects. The project selector shows display names. Links and the API’s `id` use permanent slugs such as `hello-web`. Archived projects remain accessible through existing links. Back up `projects` with the runs: the generated MongoDB IDs tie each review to its project, even when two projects share a repository.
 
-**Back up `finding_tracking`, `findings` and `finding_events` with those runs.** At startup the hosted worker initializes each untracked project from its latest valid completed report with pinned evidence. Earlier reports and their CWE corrections stay untouched. A valid report with no observations starts tracking at zero. Without a usable report, the project has no baseline. The first tracked sighting may be later than the first occurrence in the code.
+**Back up `finding_tracking`, `findings`, `finding_events`, `fix_verifications` and `project_plans` with those runs.** At startup the hosted worker initializes each untracked project from its latest valid completed report with pinned evidence. Earlier reports and their CWE corrections stay untouched. A valid report with no observations starts tracking at zero. Without a usable report, the project has no baseline. The first tracked sighting may be later than the first occurrence in the code.
 
-Subsequent scans update project findings when they publish. An empty report alone never closes an existing finding. The current Projects list and report pages still show scan results. They do not yet read the stored project totals.
+When a hosted scan starts, the worker records which findings are open. At publication it checks them locally against the new observations and evidence. It records **Still present** for a clear match within comparable scope, or **Inconclusive** with a reason. For example, a report that omits yesterday’s finding cannot establish a fix, even if the scan read the same file. These checks send no history to a model, add no model calls and cannot close findings.
+
+The current Projects list and report pages still show scan results. They do not yet read the stored project totals or rechecks.
 
 **Executive summary** shows the first three recommendations. Open **All observations** to see each distinct observation once, in the order the report recommends addressing them. Expand a row to see what the review found and the recommended next step. Follow the evidence link for the reasoning, expected benefit and verification steps. **Records → Groups** lists observations that share a goal.
 
