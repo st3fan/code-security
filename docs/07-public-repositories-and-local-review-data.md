@@ -19,6 +19,10 @@ The table below applies to the full v1 design, including its standalone CLI. The
 
 ### What stays local
 
+In the current hosted worker, discovery receives no previous findings. A [separate repair check](../backend/codesec/verification.py) can send the earlier public-code observation’s current and expected behavior to the selected review provider with current pinned excerpts from the same files. The worker skips deployment-dependent observations and cases where either scan used private threat context. It excludes historical evidence fields, corrections, transcripts, internal finding and run IDs, and unrelated files. It skips prose containing backticks or recognizable copied source lines. This filter cannot reliably identify every fragment of code in free text.
+
+The worker sends at most one batch, without automatic retries or DEBUG captures. It compares the relevant public commit IDs through GitHub’s comparison API. An unavailable comparison, divergent history or incomplete coverage leaves the finding open.
+
 Keep GitHub reads anonymous by default. Only the reader may use `CODESEC_GITHUB_TOKEN`, a host secret limited to public read access, for repository, commit and tree requests to `api.github.com`. Do not follow redirects, fall back to another credential or include this token in raw downloads, model requests, logs, workflow history or stored records. Verify public visibility even when authenticated.
 
 Send GitHub no threat model, review results or notes. Store evidence as [commit links and line ranges](02-projects-evidence-and-findings.md#code-evidence-for-every-claim). The worker can discard the checkout after use. No separate source archive or configurable source retention policy is needed.

@@ -410,7 +410,7 @@ class Assumptions(ScanValue):
         return type(self)(links=tuple(merged.values()))
 
 
-type AttemptStage = Stage | Literal["assumptions", "cwe"]
+type AttemptStage = Stage | Literal["assumptions", "cwe", "recheck"]
 
 
 class Attempt(ScanValue):
@@ -445,7 +445,8 @@ class Execution(AttemptLog):
 
 async def execution(db: Database, ref: ScanRef) -> Execution | None:
     state = await db.hosted_runs.find_one(
-        {"_id": ref.run_id}, {"checkpoint": 0, "session": 0, "cwe": 0}
+        {"_id": ref.run_id},
+        {"checkpoint": 0, "session": 0, "cwe": 0, "verification": 0},
     )
     return Execution.model_validate(_payload(state)) if state else None
 

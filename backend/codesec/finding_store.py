@@ -18,8 +18,9 @@ from codesec.findings import (
     VerifiedResolution,
 )
 from codesec.project_plan import ProjectPlan
-from codesec.rechecks import Inconclusive, check
+from codesec.rechecks import Confirmation, Inconclusive, check
 from codesec.report import Register, ReportDocument
+from codesec.review_inputs import InputRef
 from codesec.storage import _UTC, _VERSION, Database, Record, _payload
 
 
@@ -37,6 +38,16 @@ class Head(ScanValue):
     first_seen: Sighting
     last_seen: Sighting
     resolution: Resolution | None
+
+    def finding(self, key: str) -> Finding:
+        return Finding(
+            id=key,
+            match=self.match,
+            possible_matches=self.possible_matches,
+            history=(self.last_seen, self.resolution)
+            if self.resolution
+            else (self.last_seen,),
+        )
 
 
 class Target(ScanValue):
@@ -56,7 +67,7 @@ class Target(ScanValue):
 
 
 async def tracking(
-    db: Database, owner: ObjectId, session: AsyncClientSession
+    db: Database, owner: ObjectId, session: AsyncClientSession | None = None
 ) -> Tracking | None:
     row = await db.get_collection("finding_tracking", codec_options=_UTC).find_one(
         {"_id": owner}, session=session
@@ -64,8 +75,11 @@ async def tracking(
     return Tracking.model_validate(_payload(row)) if row else None
 
 
-async def _heads(
-    db: Database, owner: ObjectId, marker: Tracking | None, session: AsyncClientSession
+async def heads_for(
+    db: Database,
+    owner: ObjectId,
+    marker: Tracking | None,
+    session: AsyncClientSession | None = None,
 ) -> dict[str, Head]:
     heads: dict[str, Head] = {}
     rows = db.get_collection("findings", codec_options=_UTC).find(
@@ -89,7 +103,7 @@ async def freeze(
     ref: ScanRef,
     session: AsyncClientSession,
 ) -> None:
-    heads = await _heads(db, owner, marker, session)
+    heads = await heads_for(db, owner, marker, session)
     targets: list[Record] = [
         {
             "_id": {"runId": ref.run_id, "findingId": key},
@@ -102,6 +116,48 @@ async def freeze(
     ]
     if targets:
         await db.fix_verifications.insert_many(targets, session=session)
+
+
+async def targets_for(
+    db: Database,
+    owner: ObjectId,
+    run_id: str,
+    heads: dict[str, Head],
+    session: AsyncClientSession | None = None,
+) -> tuple[dict[str, str | None], dict[str, ProjectPlan]]:
+    pending: Record = {
+        "_id.runId": run_id,
+        "projectId": owner,
+        "result": {"$exists": False},
+    }
+    prior_runs: dict[str, str | None] = {}
+    async for row in db.fix_verifications.find(pending, session=session):
+        identity = row["_id"]
+        row.pop("projectId")
+        target = Target.model_validate(_payload(row))
+        key = target.finding_id
+        if identity != {"runId": run_id, "findingId": key}:
+            raise ValueError("Mismatched finding recheck")
+        head = heads.get(key)
+        prior_runs[key] = (
+            target.last_seen_run_id
+            if head and Target.capture(key, head) == target
+            else None
+        )
+    plans: dict[str, ProjectPlan] = {}
+    if prior_runs:
+        runs = {run_id, *(run for run in prior_runs.values() if run)}
+        async for row in db.project_plans.find(
+            {"projectId": owner, "_id": {"$in": list(runs)}}, session=session
+        ):
+            run = str(row["_id"])
+            try:
+                plans[run] = ProjectPlan.model_validate(_payload(row))
+            except ValueError:
+                # Unusable historical scope cannot invalidate fresh discovery.
+                if run == run_id:
+                    raise
+    return prior_runs, plans
 
 
 async def advance(
@@ -132,64 +188,67 @@ async def advance(
 
     # Matching only needs the latest sighting and any active resolution. Never
     # read every historical event or reconstruct past reports on each scan.
-    heads = await _heads(db, owner, marker, session)
+    heads = await heads_for(db, owner, marker, session)
     previous = None
     if marker:
         previous = ProjectFindings(
             project_id=str(owner),
             run_id=marker.run_id,
             requested_at=marker.requested_at,
-            items=tuple(
-                Finding(
-                    id=key,
-                    match=head.match,
-                    possible_matches=head.possible_matches,
-                    history=(head.last_seen, head.resolution)
-                    if head.resolution
-                    else (head.last_seen,),
-                )
-                for key, head in heads.items()
-            ),
+            items=tuple(head.finding(key) for key, head in heads.items()),
         )
     state = ProjectFindings.reconcile(
         previous, scan, docs, project_id=str(owner), verified=verified
     )
-    prior_runs: dict[str, str | None] = {}
-    async for row in db.fix_verifications.find(pending, session=session):
-        identity = row["_id"]
-        row.pop("projectId")
-        target = Target.model_validate(_payload(row))
-        key = target.finding_id
-        if identity != {"runId": scan.run_id, "findingId": key}:
-            raise ValueError("Mismatched finding recheck")
-        head = heads.get(key)
-        prior_runs[key] = (
-            target.last_seen_run_id
-            if head and Target.capture(key, head) == target
-            else None
-        )
+    prior_runs, plans = await targets_for(db, owner, scan.run_id, heads, session)
     if prior_runs:
         if any(proof.finding_id in prior_runs for proof in verified):
             raise ValueError("Local rechecks cannot verify a resolution")
-        runs = {scan.run_id, *(run for run in prior_runs.values() if run)}
-        plans: dict[str, ProjectPlan] = {}
-        async for row in db.project_plans.find(
-            {"projectId": owner, "_id": {"$in": list(runs)}}, session=session
-        ):
-            run = str(row["_id"])
-            try:
-                plans[run] = ProjectPlan.model_validate(_payload(row))
-            except ValueError:
-                # Unusable historical scope cannot invalidate fresh discovery.
-                if run == scan.run_id:
-                    raise
         [source] = [d.content.source for d in docs if isinstance(d.content, Register)]
-        results = check(state, source, plans, prior_runs)
+        results = check(state.items, source, plans, prior_runs)
+        saved = await db.hosted_runs.find_one(
+            {"_id": scan.run_id, "verification": {"$exists": True}},
+            {"verification": 1},
+            session=session,
+        )
+        confirmed: dict[str, Confirmation] = {}
+        if saved and isinstance(saved["verification"], list):
+            link = InputRef.for_source(source)
+            for record in saved["verification"]:
+                try:
+                    confirmation = Confirmation.model_validate(record)
+                except ValueError:
+                    continue
+                proof = confirmation.proof
+                key = proof.finding_id
+                # Recheck against the transaction snapshot. Discovery, a new
+                # version or a changed scope always beats an earlier proposal.
+                if (
+                    results.get(key) == Inconclusive(blocker="unverified-behavior")
+                    and prior_runs[key] == proof.last_seen_run_id
+                    and confirmation.source == link
+                    and proof.run_id == scan.run_id
+                    and confirmation.prior_plan
+                    == plans[proof.last_seen_run_id]
+                    .combined_job()
+                    .plan.request.plan_digest
+                    and confirmation.current_plan
+                    == plans[scan.run_id].combined_job().plan.request.plan_digest
+                ):
+                    confirmed[key] = confirmation
+        if confirmed:
+            state = ProjectFindings.reconcile(
+                previous,
+                scan,
+                docs,
+                project_id=str(owner),
+                verified=(*verified, *(c.proof for c in confirmed.values())),
+            )
         await db.fix_verifications.bulk_write(
             [
                 UpdateOne(
                     {"_id": {"runId": scan.run_id, "findingId": key}},
-                    {"$set": {"result": result.model_dump()}},
+                    {"$set": {"result": confirmed.get(key, result).model_dump()}},
                 )
                 for key, result in results.items()
             ],

@@ -494,7 +494,11 @@ The hosted worker initializes `finding_tracking` once per project, including arc
 
 The transition from queued to running freezes one `fix_verifications` record per open finding, keyed by run and finding. It stores the project, finding version, last sighting’s run ID and a digest of the finding state. A retry uses the original records. A record without a result means the scan has not published a recheck. Failed or interrupted runs cannot change findings through these records.
 
-Publication records `still_present` with the current observation and evidence IDs only for an unambiguous repeat with comparable repository roles, branches, filters and supporting reads. Otherwise it records `inconclusive` with a blocker, including stale versions, missing plans and superseded scans. These local checks cannot verify a repair or removal. Fresh observations still count as sightings independently of whether the old scope was comparable.
+Publication records `still_present` with the current observation and evidence IDs only for an unambiguous repeat with comparable repository roles, branches, filters and supporting reads. Fresh observations still count as sightings independently of whether the old scope was comparable.
+
+After independent discovery, the worker can [recheck a change](guide.md) in a primary file against a prior concern. It reserves a single `recheck` attempt in `hosted_runs` before dispatch. A replacement worker never resends a reserved request. The worker checkpoints only validated confirmations with the input and plan digests, separately from the report. A lost response leaves the check inconclusive.
+
+Publication checks the frozen version, last sighting, both plans and current evidence again. An accepted `fix_confirmed` records the reason, explanation and current evidence IDs. It adds a resolution event without moving the last sighting. Other unmatched targets record `inconclusive` with a blocker, including stale versions, missing plans and superseded scans.
 
 Publication commits the report, run, recheck results, tracking record, changed `findings` and new `finding_events` in one transaction. Order updates by request time and then run ID, as in run history. A late older request still publishes its report but cannot replace a later decision. Every advancing publication writes the tracking record, even when no finding changes, so concurrent writers must reconcile against the winning state.
 

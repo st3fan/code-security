@@ -74,6 +74,39 @@ class _Commit(_Object):
     commit: _CommitData
 
 
+class _Comparison(BaseModel):
+    status: Literal["ahead"]
+    base_commit: _Object
+    merge_base_commit: _Object
+    commits: list[_Object]
+
+
+async def descendant(
+    prior: Pin, current: Pin, transport: httpx2.AsyncBaseTransport | None
+) -> bool:
+    """Require the original commit as merge base, not just the same branch name."""
+    if prior.repository_id != current.repository_id:
+        return False
+    if prior == current:
+        return True
+    name = current.repository.name
+    base = f"https://api.github.com/repos/{name}"
+    old, new = prior.repository.commit, current.repository.commit
+    try:
+        async with _client(transport) as client:
+            if (await _metadata(client, base, name)).id != current.repository_id:
+                return False
+            data = await _get(client, f"{base}/compare/{old}...{new}", MAX_BYTES)
+            comparison = _Comparison.model_validate_json(data, strict=True)
+    except httpx2.HTTPError, ValueError:
+        return False
+    return (
+        comparison.base_commit.sha == comparison.merge_base_commit.sha == old
+        and bool(comparison.commits)
+        and comparison.commits[-1].sha == new
+    )
+
+
 class Entry(_Object, frozen=True):
     path: str
     mode: Literal["040000", "100644", "100755", "120000", "160000"]
