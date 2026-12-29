@@ -84,8 +84,9 @@ Bookmark `/projects/hello-web` to see the latest run each time. Once the review 
 
 | Page | Browser path |
 | --- | --- |
+| Scan queue across projects | `/queue` |
 | Run history | `/projects/hello-web/runs` |
-| New run confirmation | `/projects/hello-web/runs/new` |
+| New run dialog | `/projects/hello-web/runs/new` |
 | Executive summary | `/projects/hello-web/runs/{id}` |
 | Progress | `/projects/hello-web/runs/{id}/progress` |
 | Medium observations | `/projects/hello-web/runs/{id}/observations?severity=medium` |
@@ -96,7 +97,7 @@ The browser omits the project prefix from generated run IDs. The API and JSON ex
 
 Use the **Global settings** gear in the top right to open **Projects** (`/configuration/projects`). Switch to **Providers** (`/configuration/providers`), **Models** (`/configuration/models`), **CWE MCP** (`/configuration/cwe`) or **OIDC** (`/configuration/oidc`) without selecting a project, even when all projects are archived. Select the Code Security logo to return to the filtered Projects list.
 
-The read-only **OIDC** tab shows a development mode banner instead of configuration values. This local version has no sign-in. Anyone who can reach it has all application permissions, including editing Projects, Providers, Models and eligible observations' CWE mappings, and reading saved DEBUG data. Keep the service on trusted loopback only. Repository approvals, credential-destination checks and per-run cost/sharing confirmation still apply. OIDC configuration and secrets remain server-managed.
+The read-only **OIDC** tab shows a development mode banner instead of configuration values. This local version has no sign-in. Anyone who can reach it has all application permissions, including editing Projects, Providers, Models and eligible observations' CWE mappings, and reading saved DEBUG data. Keep the service on trusted loopback only. The server still checks public access and credential destinations. OIDC configuration and secrets remain server-managed.
 
 The API and hosted worker seed an empty MongoDB `projects` collection from [projects.json](../backend/codesec/projects.json) without contacting GitHub. Restarting preserves edits and archived projects. The project selector shows display names. Links and the API’s `id` use permanent slugs such as `hello-web`. Archived projects remain accessible through existing links. Back up `projects` with the runs: the generated MongoDB IDs tie each review to its project, even when two projects share a repository.
 
@@ -144,11 +145,15 @@ Saving checks repository and branch metadata with GitHub, without downloading so
 
 The anonymous developer can add and review any public GitHub repository, including Scan and Context repositories from different owners. `CODESEC_MANUAL_PROJECTS` is no longer used: leaving it unset, empty or set to an old restrictive list does not block reviews. Expand a project to check its sources, then choose **New run**. Saving or opening a project never starts a review.
 
-Every run confirms the current project revision and exact source scope and verifies public access and repository identity. A `slug@fingerprint` scope binds the MongoDB project identity, repository names and IDs, branches, roles and filters. It is a confirmation value, not an allow-list or secret. Changing those inputs requires fresh confirmation. Reordering repositories or renaming the project does not change the fingerprint. Private-threat sharing remains [separately approved](#use-a-private-threat-model).
+The server checks the current project revision, source scope, public access and repository identity on submission. A `slug@fingerprint` scope binds the MongoDB project identity, repository names and IDs, branches, roles and filters. If those inputs change, reload the settings before queueing. Reordering repositories or renaming the project does not change the fingerprint. Private-threat sharing remains [separately approved](#use-a-private-threat-model).
 
 ### Configure providers and models
 
 Open **Global settings → Providers**. At startup the API initializes the `providers` collection from [models.json](../backend/codesec/models.json) only if there are no provider records. It does not contact providers. Removing the last model from a provider leaves it empty. Removing the last provider restores the initial catalog on the next startup.
+
+Choose **Edit** and set **Max concurrent requests** to a positive whole number. New providers and older records without a limit default to **1**. For example, set OpenAI to **3** and leave Homelab at **1** to allow three OpenAI calls alongside one Homelab call. All projects, models and hosted workers using the same database share each provider’s limit, including the direct runner. CWE MCP calls, discovery and repository reads do not use a model slot.
+
+Saving changes the next admission, even during a review. A lower limit lets active calls finish. **Progress** names the provider when a review is waiting. Waiting uses no attempt, but the review deadline still applies. A limit-only edit preserves the selected models. Higher concurrency can increase the rate of spending. This setting does not limit tokens, requests per minute, total charges or traffic from other applications.
 
 The anonymous developer can edit the catalog without enabling DEBUG capture or starting manual runs. The old `CODESEC_EDIT_PROJECTS`, `CODESEC_EDIT_MODELS` and `CODESEC_EDIT_CWE` switches are no longer used, including when set to `0`; they cannot make the anonymous development service read-only. Save a static provider, then add individual model IDs. MongoDB stores a list of objects such as `[{"id":"kimi-k3"}]`. Labels are for display only. Enter only the **name** of a token variable. Set its value in the manual worker’s environment.
 
@@ -159,7 +164,7 @@ The anonymous developer can edit the catalog without enabling DEBUG capture or s
 | Kimi | `LLM_API_KEY_KIMI` | `kimi-k3`, `kimi-k3.1-pro`, `kimi-k3.2-flash` (special access, disabled) |
 | Homelab | `LLM_API_KEY_HOMELAB` | Discovered from `https://omlx.sateh.cloud/v1/models` |
 
-For dynamic providers, open **Discover models** or select the provider in **New run**. Discovery needs Temporal and the manual worker below, but does not require manual reviews to be enabled. The worker sends no repository data. **Refresh** replaces the list. The server rechecks availability on confirmation. Discovery does not guarantee strict JSON output support. Kimi and Homelab use Chat Completions with a strict JSON schema. Kimi estimates need cache read and write counts.
+For dynamic providers, open **Discover models** or select the provider in **New run → Advanced**. Discovery needs Temporal and the manual worker below, but does not require manual reviews to be enabled. The worker sends no repository data. **Refresh** replaces the list. The server rechecks availability on submission. Discovery does not guarantee strict JSON output support. Kimi and Homelab use Chat Completions with a strict JSON schema. Kimi estimates need cache read and write counts.
 
 **No API charge** applies to the trusted Homelab provider, including newly discovered models, with any review engine. The worker still records attempts, tokens and elapsed time. This excludes the cost of running your hardware and any separate CWE MCP processing. Unknown prices stay unknown and earlier runs keep their original estimates.
 
@@ -181,19 +186,19 @@ Open **Global settings → Models**. Under **Default review model**, choose a pr
 
 Use **Save changes** to apply your review default. **Discard** reloads the current settings. Dynamic providers may refresh their model lists, but saving sends no source and starts no review.
 
-**New run** preselects the default after checking availability. Choose another model for just that run or select **Use default** to undo the override. If the provider configuration changed or the model is unavailable, choose a model explicitly. The app never substitutes another provider or model. Editing the default does not change an open confirmation, an accepted run, a schedule or a command-line plan.
+**New run** preselects the default after checking availability. Expand **Advanced** to choose another provider or model for just that run or select **Use default** to undo the override. If the provider configuration changed or the model is unavailable, choose a model explicitly. The app never substitutes another provider or model. Editing the default does not change an open dialog, an accepted run, a schedule or a command-line plan.
 
 ### Configure CWE MCP
 
 Leave both variables unset to skip CWE generation. To enable it, supply `CWE_MCP_ENDPOINT` (the full [Streamable HTTP URL](https://github.com/st3fan/cwe-mcp#streamable-http), for example `https://cwe.example.org/mcp`) and `CWE_MCP_BEARER_TOKEN` (a separate secret, without the `Bearer ` prefix) to the manual worker. Use HTTPS except for loopback. In Compose, loopback refers to the worker container. Restart the worker after changes, or recreate it with `docker compose up -d --force-recreate worker`.
 
-**Global settings → CWE MCP** shows the worker configuration without testing connectivity or exposing the token. Missing or invalid configuration skips classification. Check where the deployment processes data before confirming a run. It may use a local model or send data to a paid provider. This is independent of the review model.
+**Global settings → CWE MCP** shows the worker configuration without testing connectivity or exposing the token. Missing or invalid configuration skips classification. Check where the deployment processes data before enabling it. It may use a local model or send data to a paid provider. This is independent of the review model.
 
-**New run** requests separate approval to send each distinct observation’s title, current behavior and cited public evidence to the displayed endpoint. The worker limits each submission to 4,096 UTF-8 bytes. The review conversation and private threat document stay out of the request. Observation text can still reveal project context.
+When configured, new manual reviews automatically send each distinct observation’s title, current behavior and cited public evidence to the service. The worker limits each submission to 4,096 UTF-8 bytes. The review conversation and private threat document stay out of the request. Observation text can still reveal project context.
 
 ### Queue a one-off review during development
 
-**Run this only on a trusted machine.** Anyone who can reach the anonymous UI can request a review of any public GitHub repository, send its source to the configured provider and incur API charges without an application spending cap. Each run requires confirmation. No repository allow-list or DEBUG switch enables or disables anonymous reviews. Stop the API to prevent new submissions; stopping the worker only pauses execution of accepted work.
+**Run this only on a trusted machine.** Anyone who can reach the anonymous UI can request a review of any public GitHub repository, send its source to the configured provider and incur API charges without an application spending cap. No repository allow-list or DEBUG switch enables or disables anonymous reviews. Stop the API to prevent new submissions; stopping the worker only pauses execution of accepted work.
 
 **With Compose**, load the [selected provider’s API key](#configure-providers-and-models) into your shell environment from a secret manager. For example, use `LLM_API_KEY_OPENAI` for OpenAI. Run this from the checkout:
 
@@ -208,13 +213,25 @@ Compose passes provider keys only to the worker. Keep keys out of the checkout a
 New UI runs ignore `LLM_PROVIDER`, `LLM_MODEL_*` and `LLM_BASE_URL_*`.
 
 1. Open [Code Security](http://127.0.0.1:8080/) and select an enabled project.
-2. Select **New run** in the project row or beside **Run history**. Each new run starts with **Conversational V2**. It sends every line of every eligible, nonblank primary text file in batches. V2 has no engine call ceiling, so a [full reading pass](#how-the-optional-reading-phase-works) can take longer and cost more on paid models. Choose [Conversational V3](#conversational-v3) for agent-directed reading of local clones with optional Python analysis. **Conversational V1** offers up to 16 reading turns. **Fixed V4** uses the same evidence in all five stages. Changing the [review model](#choose-a-default-review-model) keeps your engine choice.
-3. Check the project revision, repository roles, branches, filters, destination, exact model ID and cost warning. **Queue run** selects the latest commit on each named or default branch. The server verifies each repository identity and applies the snapshot limits separately. Unavailable repositories appear as gaps. It never substitutes an older commit and refuses to queue without readable primary source.
-4. Follow **Progress**. The API saves the queued scan, exact plan and request receipt together in MongoDB. **Retry** reuses the same request after a lost response. A second tab with the same project revision, provider revision, model, engine and sharing choice opens the outstanding run. A different choice cannot replace it or start a second run. Reload if settings changed before confirmation. Later edits do not change accepted runs.
+2. Select **New run** in the project row or beside **Run history**. The dialog always uses [Conversational V3](#conversational-v3), which chooses what to read from local clones and reports unread lines. **Advanced** starts collapsed. Expand it to override the [review model](#choose-a-default-review-model) for this run.
+3. Select **Queue run** to review the latest commit on each named or default branch. The server verifies each repository identity and applies the snapshot limits separately. Unavailable repositories appear as gaps. It never substitutes an older commit and refuses to queue without readable primary source.
+4. Follow **Progress**. The API saves the queued scan, exact plan and request receipt together in MongoDB. **Retry** reuses the same request after a lost response. A second tab with the same project revision, provider revision, model, engine and sharing choice opens the outstanding run. A different choice cannot replace it or start a second run. Reload if settings changed before submission. Later edits do not change accepted runs.
 
 If a run stays queued, check Temporal and start or restart the matching manual worker. It checks for pending work every five seconds and reuses `review:<runId>` after an uncertain start. Closing the browser does not cancel an accepted run. Disabling new submissions does not erase queued work. The separate command-line runner still uses the explicit `HOSTED` plans below.
 
 The [project planner](../backend/codesec/project_plan.py) stores the project revision, engine, destination and repository settings in `project_plans` under the run ID. Each repository has its own branch, GitHub ID, commit, tree and inventory digest or an explicit preparation problem. `project_inventories` separates paths by run and repository ID and stores no source text. A retry rechecks public access, identity and inventory at the original commit, even after the branch moves.
+
+### View and cancel scans
+
+Open **Scan queue** in the header to see queued and running scans across projects. The list refreshes while visible, including when empty. Each group shows the oldest request first. That order does not predict which project will start next. Open a scan to see **Progress**.
+
+Choose **Cancel scan** for one manual run or **Cancel all** for all eligible runs. Check the projects and run IDs before confirming. The selection stays fixed while the dialog is open. A queued scan that starts is still included. New arrivals and replacement runs are not. If a request fails, retry only the unconfirmed runs.
+
+- **Cancelled before start** means the scan will never make a model call. This works even with the worker offline.
+- **Cancelling** means the worker still needs to confirm the stop. You can close the browser. If the status persists, check Temporal and the manual worker. The project remains busy until the scan stops.
+- **Cancelled** means a started scan stopped without publishing a report. Run history and Progress keep the saved work and known costs. Requests already sent can still incur charges. If the scan finished first, its result stands.
+
+Upgrade the reader and manual worker together before using cancellation. Older builds do not recognize the cancellation timestamp.
 
 ### Read an observation’s CWE mapping
 
@@ -230,7 +247,7 @@ The service can abstain for lack of evidence or find no eligible candidates. **C
 
 After consolidation, the worker calls `classify_vulnerability` once per distinct observation, in sequence. Each call has a two-minute timeout. The worker records the attempt but the service does not report token usage or prices. If a worker loses a response, it keeps the reservation and does not resend the call.
 
-The confirmation sends `cweMcpEndpoint`. The worker checks that exact destination before dispatch. Plans that omit it, including earlier plans and command-line reviews, never authorize MCP calls.
+The server saves the worker’s endpoint when it queues the run. The worker checks that exact destination before dispatch. Plans that omit it, including earlier plans and command-line reviews, never authorize MCP calls.
 
 ### Use a private threat model
 
@@ -248,7 +265,7 @@ If the approved snapshot is missing or changed, the worker stops rather than rea
 
 Each engine produces one report for a [frozen project](../backend/codesec/project_review.py). The API and worker independently check the approved scope. Update both before enabling combined runs. Keep the old permission on the worker until any accepted run using it finishes. The UI sends `confirmedScope` and `projectRevision` from the selected project's `manual` settings. Older clients cannot start an expanded review. Run history and Progress use the saved `projectScope` rather than the current catalog. Open **Evidence** under each repository to follow citations at its own commit.
 
-With local MongoDB and Temporal running, exercise all three engines and the confirmation flow without network credentials:
+With local MongoDB and Temporal running, exercise all three engines and the submission flow without network credentials:
 
 ```sh
 uv run --locked pytest integration/test_hosted.py -k 'combined_project_report or project_confirmation_through_temporal'
@@ -331,7 +348,7 @@ All three publish 15 records, retain the deployment gap and recommend checking t
 
 ### Conversational V3
 
-V3 is a manual project engine, including for a single repository. Install Git on both the API and worker hosts, or rebuild the Compose image. The API at confirmation and the worker on each stage reopen the approved public commits. They use GitHub REST for metadata and anonymous Git protocol v2 for shallow, bare clones. They request trees first and then the blobs selected by the file rules, with no per-file downloads or unfiltered fallback. The worker verifies the inventory before using a clone. The combined source limit is 32 MiB.
+V3 is a manual project engine, including for a single repository. Install Git on both the API and worker hosts, or rebuild the Compose image. The API opens the public commits at submission and the worker reopens them at each stage. They use GitHub REST for metadata and anonymous Git protocol v2 for shallow, bare clones. They request trees first and then the blobs selected by the file rules, with no per-file downloads or unfiltered fallback. The worker verifies the inventory before using a clone. The combined source limit is 32 MiB.
 
 The [Pydantic AI agent](../backend/codesec/reviewer_v3/agent.py) gets the repository IDs, roles, commits, eligible file counts and availability. It picks paths and lines, follows up across repositories, recalls reads and reconsiders gaps. It must supply evidence from every readable primary. Context cannot justify a decision on its own. The agent can stop without reading everything. The report lists unread line ranges. Only direct reads issue evidence IDs. Assessment gets all verified excerpts along with the agent’s summary, chosen IDs and limitations.
 
@@ -342,6 +359,8 @@ The worker records usage and saves one checkpoint per accepted turn, regardless 
 The model can explain what it’s doing alongside tool calls. That text stays in the conversation and cannot replace evidence or the structured handoff. Text alone, refusals, duplicate call IDs, unknown tools, malformed JSON or more than 128 KiB of combined arguments stop the turn before any tool executes.
 
 If reading stops, check **Progress** or expand the last reading attempt under **DEBUG → Raw scan details → Model calls**. For example, `0 tool calls (finish_reason=stop)` means the provider ended its reply without calling a tool. A model listed by Homelab may still lack compatible tool support. V3 keeps validated token counts even for rejected calls, but never saves the reading prompt, response or tool arguments in DEBUG. Older failures retain their original diagnostic.
+
+New V3 failures distinguish exhausted handoff corrections, exhausted tool corrections, framework limits and unexpected tool/framework failures. These categories omit exception text and tool inputs. If Temporal redelivers an activity after a timeout, the worker preserves its timeout category when available and explains that an uncertain model request was not resent. An execution-environment interruption does not establish a model failure.
 
 The agent can ask Monty to compute over approved text. The sandbox has no mounts, shell, network, project execution or private threat model. It can call only the analysis and scratch tools. A script gets up to 32 tool calls, 5 seconds, 32 MiB of memory and 32 KiB of result text. Script output and search results are leads, not evidence. Direct reads allow up to 500 lines or 32 KiB per excerpt and 128 KiB in total.
 
@@ -647,7 +666,7 @@ uv run --locked pytest integration/test_hosted.py -k 'conversational_grouping or
 
 These tests use every supported static model in the default catalog and one simulated Homelab model. They check single-repository and repository-qualified turns, evidence from two repositories, restart, grouping and publication. A first-pass reply and a reply that needs correction must produce the same groups with different request counts. Refusals, missing usage and timeouts must stop without resending the request. This checks how the worker handles replies, not how often a live model will produce a valid one.
 
-New manual API requests that omit `engine` use **Conversational V2** (`conversation-v4-v2`). Send `conversation-v4-v3` for V3, `conversation-v4` for V1 or `fixed-v4` for Fixed V4. A retry with the same `Idempotency-Key` uses the default that applied when the server accepted the request. A saved plan without an engine still means the original five-stage Fixed V4 sequence.
+New manual API requests that omit `engine` use [Conversational V3](#conversational-v3) (`conversation-v4-v3`). Send `conversation-v4-v2` for a full V2 reading pass, `conversation-v4` for V1 or `fixed-v4` for Fixed V4. A retry with the same `Idempotency-Key` uses the default that applied when the server accepted the request. A saved plan without an engine still means the original five-stage Fixed V4 sequence.
 
 `whole_repository_plan` freezes the selected engine's ID, build, contract revision and ordered steps independently of the model. The server supplies the full route and the V2 reading policy. Workers check both against installed code before inference. The two-step fixture is installed only by the tests.
 
@@ -732,6 +751,10 @@ Only after outbound approval, supply the selected provider's secret to the worke
 - Temporal: start `uv run --locked python -m examples.hosted worker`, then run `uv run --locked python -m examples.hosted submit PROJECT` in another terminal.
 
 Both return a scan reference. The [hosted runner](../backend/codesec/hosted.py) records attempts in MongoDB before inference. A lost response leaves usage unknown. Development runs stop rather than repeat an unconfirmed call. A worker restart preserves the correction count, and a saved checkpoint can finish publication without another model call. Temporal Activities keep source text and model results out of workflow history.
+
+Development calls for every provider have one exception: an explicit HTTP 5xx response permits up to three total HTTP attempts with the same request, waiting 2 and then 4 seconds. The existing request and stage deadlines still apply. Timeouts, connection failures, interrupted streams, cancellation and non-5xx status codes never trigger this retry. Capped budgets keep their single-dispatch policy. A server error does not prove that inference never started upstream, so retrying can duplicate upstream work and charges.
+
+After a failure or retry, each saved attempt can include `httpAttempts`: at most three status codes, elapsed milliseconds through response headers, and sanitized Cloudflare Ray/request IDs. Unknown status and usage stay unknown. Cost attempt totals count these HTTP dispatches; token totals include only validated usage returned by the provider. No gateway bodies or arbitrary response headers are retained.
 
 Sol allows five minutes per request, with 60 seconds each for connecting, writing and waiting for a connection. Temporal allows 30 minutes per Sol Activity, including source checks and corrections. DeepSeek keeps its 60-second HTTP timeouts and three-minute Activity limit. A shorter review deadline always wins. If a provider request times out, the runner reports `Provider request timed out`, keeps the last checkpoint and stops without requesting a correction.
 

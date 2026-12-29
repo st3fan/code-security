@@ -19,34 +19,17 @@
     <a hidden id="history" class="button" aria-label="Run history"><span>Run history</span></a>
     <a hidden id="new-run" class="button primary" aria-haspopup="dialog">New run</a>
     <a hidden id="active-run" class="button">Progress</a>
+    <a id="queue" class="button" href="/queue" aria-label="Scan queue" title="Scan queue"><span>Scan queue</span></a>
     <a id="settings" class="button" href="/configuration/projects" aria-label="Global settings" title="Global settings"></a>
   </header>
   <dialog id="confirm-run" aria-labelledby="run-title">
-    <h2 id="run-title">Start a full review?</h2>
+    <div class="spread"><h2 id="run-title">New run</h2><span id="run-engine" class="model-status"></span></div>
     <div id="run-details"></div>
-    <fieldset id="run-picker" aria-label="Review model"></fieldset>
-    <fieldset id="run-engine">
-      <legend>Review engine</legend>
-      <label>
-        <input type="radio" name="engine" value="fixed-v4">
-        <span>Fixed V4<small>Reviews the same set of files in all five stages.</small></span>
-      </label>
-      <label>
-        <input type="radio" name="engine" value="conversation-v4">
-        <span>Conversational V1<small>Chooses what to read in up to 16 turns and passes all excerpts to assessment.</small></span>
-      </label>
-      <label>
-        <input type="radio" name="engine" value="conversation-v4-v2" checked>
-        <span>Conversational V2<small>Sends every line of each eligible, nonblank primary text file in batches. Context is optional. V2 doesn’t cap model calls, so scans may take longer and cost more with paid models.</small></span>
-      </label>
-      <label>
-        <input type="radio" name="engine" value="conversation-v4-v3">
-        <span>Conversational V3<small>Chooses lines from local clones and can analyze text with sandboxed Python. Reports unread lines. Allows up to 100 model calls before assessment.</small></span>
-      </label>
-    </fieldset>
+    <details id="run-advanced">
+      <summary>Advanced <span class="model-status" role="status"></span></summary>
+      <fieldset id="run-picker" aria-label="Review model"></fieldset>
+    </details>
     <div id="run-threat" hidden></div>
-    <p id="run-notice" class="notice"><span>This sends repository names, commits, file names and selected source, including context, to <span id="run-provider"></span></span></p>
-    <section id="run-cwe" aria-live="polite" hidden></section>
     <p id="run-status" role="status" hidden></p>
     <div class="row">
       <button class="button" id="cancel-run" autofocus>Cancel</button>

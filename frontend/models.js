@@ -46,7 +46,7 @@ function discovery(root, provider, show) {
   async function load() {
     refresh.disabled = true;
     message.textContent = `Loading models from ${provider.name}…`;
-    show([], {}, true);
+    show([], {}, message.textContent);
     try {
       const { models, unavailable: reasons } = await request('POST', provider, {}, '/discover');
       // The provider changed, the dialog closed or the group collapsed.
@@ -59,7 +59,9 @@ function discovery(root, provider, show) {
         'The provider returned no models.';
       refresh.textContent = 'Refresh';
     } catch (error) {
+      if (!message.isConnected) return;
       message.textContent = `Could not load models. ${error.message}`;
+      show([], {}, 'Could not load models. Retry or choose another provider.');
       refresh.textContent = 'Retry';
     }
     refresh.disabled = false;
@@ -74,6 +76,7 @@ function option(label, value, reason) {
 }
 
 const builtInModel = 'gpt-6.2-sol';
+const noProviders = 'No providers configured. See Global settings → Providers.';
 
 function reviewDefault({ providers, reviewPreference }) {
   if (reviewPreference?.choice) return resolvePreference(providers, reviewPreference);
@@ -85,8 +88,9 @@ function reviewDefault({ providers, reviewPreference }) {
   };
 }
 
-export async function modelPicker(root, select) {
+export async function modelPicker(root, summary, select) {
   const message = status('Loading providers…');
+  summary.textContent = message.textContent;
   root.replaceChildren(message);
   let catalog;
   try {
@@ -94,14 +98,18 @@ export async function modelPicker(root, select) {
   } catch (error) {
     if (!message.isConnected) return;
     message.textContent = `Could not load providers. ${error.message}`;
-    root.append(button('Retry', () => modelPicker(root, select)));
+    summary.textContent = 'Could not load providers. Expand to retry.';
+    root.append(button('Retry', () => modelPicker(root, summary, select)));
     return;
   }
   if (!message.isConnected) return;
+  if (!catalog.providers.length) summary.textContent = noProviders;
   const { choice, provider, problem } = reviewDefault(catalog);
   const hint = status();
   function start() {
-    populatePicker(root, catalog, (record, model) => {
+    populatePicker(root, catalog, (record, model, message) => {
+      summary.textContent = model ? `${record.name} · ${model}` : message ||
+        (problem ? 'Default unavailable. Choose a model.' : 'Choose a model.');
       select(record, model);
       hint.replaceChildren();
       if (!model || problem) return;
@@ -115,7 +123,7 @@ export async function modelPicker(root, select) {
         revert.className = 'model-link';
         hint.append(`This run only. Default: ${provider.name} · ${choice.model}. `, revert);
       }
-    }, problem ? null : choice);
+    }, problem ? null : choice, true);
     if (problem && catalog.providers.length) {
       const reason = choice ? `The default model ${choice.model} is unavailable or its provider changed.` : problem;
       root.prepend(el('p', 'notice', `${reason} Choose a model for this run.`));
@@ -125,10 +133,10 @@ export async function modelPicker(root, select) {
   start();
 }
 
-function populatePicker(root, catalog, select, initial) {
+function populatePicker(root, catalog, select, initial, compact = false) {
   const { providers, discoveryEnabled } = catalog;
   if (!providers.length) {
-    root.replaceChildren(status('No providers configured. See Global settings → Providers.'));
+    root.replaceChildren(status(noProviders));
     return;
   }
   const provider = el('select', '', new Option('Choose a provider', ''),
@@ -147,23 +155,25 @@ function populatePicker(root, catalog, select, initial) {
       preselect = model.selectedOptions[0]?.disabled ? '' : model.value;
       select(record, preselect);
     };
-    function show(models, reasons, loading = false) {
+    function show(models, reasons, message) {
       warnings.replaceChildren();
+      const uniqueLabels = compact && new Set(models.map(m => modelLabel(m.id))).size === models.length;
       model.replaceChildren(new Option('Choose a model', ''), ...models.map(({ id }) => {
         const reason = unavailable(reasons, id);
-        const label = `${modelLabel(id)} · ${id}`;
+        const label = uniqueLabels ? modelLabel(id) : `${modelLabel(id)} · ${id}`;
         if (reason) warnings.append(status(`${label}: ${reason}`));
         return option(label, id, reason);
       }));
       model.disabled = !models.length;
-      if (preselect && !loading) {
+      if (preselect && !message) {
         if (models.some(m => m.id === preselect) && !unavailable(reasons, preselect)) model.value = preselect;
         else {
           warnings.append(el('p', 'notice', `${preselect} is unavailable. Choose another model.`));
+          message = 'Model unavailable. Choose another model.';
           preselect = null;
         }
       }
-      select(record, model.value);
+      select(record, model.value, message);
     }
     if (!record) {
       show([]);
@@ -193,7 +203,7 @@ function resolvePreference(providers, preference) {
   return { ...preference, provider, problem: problem || reason };
 }
 
-export function rate(provider, model) {
+function rate(provider, model) {
   if (provider.noApiCharge) return 'No API charge';
   return Object.hasOwn(provider.rates ?? {}, model) ? provider.rates[model] : 'Price unknown';
 }
@@ -308,8 +318,8 @@ function input(value = '') {
   return node;
 }
 
-function settings({ name, endpoint, flavour, tokenEnv, source, models }) {
-  return { name, endpoint, flavour, tokenEnv, source, ...(source === 'static' && { models }) };
+function settings({ name, endpoint, flavour, tokenEnv, maxConcurrentRequests, source, models }) {
+  return { name, endpoint, flavour, tokenEnv, maxConcurrentRequests, source, ...(source === 'static' && { models }) };
 }
 
 export function renderCatalog(catalog, icon, setAction, tab) {
@@ -352,6 +362,12 @@ export function renderCatalog(catalog, icon, setAction, tab) {
     const tokenEnv = input(provider?.tokenEnv);
     tokenEnv.pattern = '[A-Za-z_][A-Za-z0-9_]*';
     tokenEnv.title = 'Enter an environment variable name, not a token.';
+    const limit = input(provider?.maxConcurrentRequests ?? 1);
+    limit.name = 'maxConcurrentRequests';
+    limit.type = 'number';
+    limit.min = '1';
+    limit.max = String(Number.MAX_SAFE_INTEGER);
+    limit.step = '1';
     const source = el('select', '', new Option('Static', 'static'), new Option('Dynamic', 'dynamic'));
     source.value = provider?.source ?? 'static';
     const note = status();
@@ -365,11 +381,13 @@ export function renderCatalog(catalog, icon, setAction, tab) {
       el('label', '', 'Provider name', name), el('label', '', 'Base URL', endpoint),
       el('label', '', 'API flavour', flavour), el('label', '', 'Token environment variable', tokenEnv,
         el('small', '', 'Variable name only. Never enter a token.')),
+      el('label', '', 'Max concurrent requests', limit),
       el('label', '', 'Model source', source), note,
     ], () => {
       if (!name.value.trim()) throw new Error('Enter a provider name.');
       const data = settings({ name: name.value, endpoint: endpoint.value, flavour: flavour.value,
-        tokenEnv: tokenEnv.value, source: source.value, models: provider?.models ?? [] });
+        tokenEnv: tokenEnv.value, maxConcurrentRequests: limit.valueAsNumber,
+        source: source.value, models: provider?.models ?? [] });
       return request(provider ? 'PUT' : 'POST', provider, data);
     });
   }
@@ -419,7 +437,8 @@ export function renderCatalog(catalog, icon, setAction, tab) {
       editable ? el('div', 'row', button('Edit', () => editProvider(provider), `Edit provider ${name}`),
         button('Delete', deleteProvider, `Delete provider ${name}`)) : null),
     el('dl', 'provider-details', el('dt', '', 'Base URL'), el('dd', '', endpoint),
-      el('dt', '', 'API flavour'), el('dd', '', flavour), el('dt', '', 'Token variable'), el('dd', '', el('code', '', tokenEnv))),
+      el('dt', '', 'API flavour'), el('dd', '', flavour), el('dt', '', 'Token variable'), el('dd', '', el('code', '', tokenEnv)),
+      el('dt', '', 'Max concurrent requests'), el('dd', '', provider.maxConcurrentRequests)),
     problem ? el('p', 'notice', `Unavailable for runs: ${problem}`) : null);
     if (dynamic) {
       if (problem) return card;

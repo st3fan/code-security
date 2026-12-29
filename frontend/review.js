@@ -1,14 +1,16 @@
-import { coverageGaps, cweLabel, cweMapping, el, evidenceList, evidenceReferences, inline, prose, repositoryProblems, scanStatus } from './content.js';
+import { coverageGaps, cweLabel, cweMapping, el, engineName, evidenceList, evidenceReferences, inline, prose, repositoryProblems, scanStatus, scanTime } from './content.js';
 import { renderHome } from './home.js';
-import { modelLabel, modelPicker, rate, renderCatalog } from './models.js';
+import { modelPicker, renderCatalog } from './models.js';
 import { editableMapping, effectiveCwe } from './cwe.js';
 import { renderProjects, repositoryList } from './projects.js';
+import { renderQueue } from './queue.js';
 import { historyPath, parsePath, projectPath, runPath } from './routes.js';
 
 const main = document.querySelector('main');
 const nav = document.querySelector('nav');
 const menu = document.querySelector('#menu');
 const settings = document.querySelector('#settings');
+const queueLink = document.querySelector('#queue');
 const projects = document.querySelector('#projects');
 const fixture = document.querySelector('#fixture');
 const debugMode = document.querySelector('#debug-mode');
@@ -16,8 +18,8 @@ const newRun = document.querySelector('#new-run');
 const activeRun = document.querySelector('#active-run');
 const dialog = document.querySelector('#confirm-run');
 const picker = document.querySelector('#run-picker');
-const engines = document.querySelector('#run-engine');
-const runNotice = document.querySelector('#run-notice');
+const advanced = document.querySelector('#run-advanced');
+const engine = 'conversation-v4-v3';
 const cancelRun = document.querySelector('#cancel-run');
 const queueRun = document.querySelector('#queue-run');
 const runStatus = document.querySelector('#run-status');
@@ -41,6 +43,7 @@ const paths = {
   down: 'm7 10 5 5 5-5',
   flask: 'M9 3h6M10 3v7L4 20q0 1 1 1h14q1 0 1-1l-6-10V3M8 14h8',
   history: 'M3 5v5h5M3 10a9 9 0 1 1 1 7M12 7v5l3 2',
+  queue: 'M3 5h18M3 12h8M3 19h6M22 16a5 5 0 1 1-10 0 5 5 0 1 1 10 0M17 13v3l2 1',
   models: 'm12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10',
   plus: 'M12 5v14M5 12h14',
   summary: 'M4 3h6v7H4zM14 3h6v4h-6zM4 14h6v7H4zM14 11h6v10h-6z',
@@ -77,11 +80,13 @@ document.querySelector('.project').prepend(icon('repo'));
 document.querySelector('.project').append(icon('down'));
 historyLink.prepend(icon('history'));
 newRun.prepend(icon('plus'));
-runNotice.prepend(icon('gap'));
+advanced.querySelector('summary').prepend(icon('down'));
+document.querySelector('#run-engine').append(icon('engine'), engineName(engine));
 activeRun.prepend(icon('progress'));
 fixture.prepend(icon('flask'));
 debugMode.prepend(icon('debug'));
 menu.append(icon('menu'));
+queueLink.prepend(icon('queue'));
 settings.append(icon('settings'));
 
 function toggleMenu(open) {
@@ -149,7 +154,7 @@ async function cweConfiguration() {
       return { endpoint: problem ? null : endpoint, problem };
     }
   } catch {
-    // Without a confirmed destination the review must omit CWE mapping.
+    // Use the same message for network failures and unsuccessful responses.
   }
   return { endpoint: null, problem: 'Could not load the worker’s CWE MCP settings.' };
 }
@@ -189,7 +194,7 @@ async function renderSettings() {
       Status: problem ? 'Configuration problem' : endpoint ? 'Configured' : 'Not configured',
       Endpoint: endpoint && el('code', '', endpoint),
     }), problem ? el('p', 'notice', problem) : null,
-    text(endpoint ? 'Each review asks for your approval before sending observations and cited evidence. This page does not check the service’s availability.' :
+    text(endpoint ? 'New manual reviews automatically send observations and cited public evidence here, even with a local review model. This page does not check service availability.' :
       'Reviews will skip CWE mapping. The worker manages this connection.')));
   }
   if (tab === 'oidc') {
@@ -208,18 +213,7 @@ function fields(values) {
   return list;
 }
 
-function engineName(id) {
-  if (id === 'fixed-v4') return 'Fixed V4';
-  if (id === 'conversation-v4') return 'Conversational V1';
-  if (id === 'conversation-v4-v2') return 'Conversational V2';
-  if (id === 'conversation-v4-v3') return 'Conversational V3';
-  return id;
-}
-
 function metadata(scan, engine, projectScope) {
-  const date = new Date(scan.requestedAt).toLocaleString('en-US', {
-    dateStyle: 'medium', timeStyle: 'short',
-  });
   const { repository, config, version, project, projectRevision } = scan.request;
   let revision;
   let scope = `${label(config.scope)} scan`;
@@ -235,7 +229,8 @@ function metadata(scan, engine, projectScope) {
     commit.title = repository.commit;
     revision = el('span', '', icon('commit'), commit);
   }
-  return el('div', 'meta', el('span', '', icon('clock'), date),
+  return el('div', 'meta', el('span', '', icon('clock'), scanTime(scan.requestedAt)),
+    scan.cancelRequestedAt && scan.finishedAt ? el('span', '', 'Finished ', scanTime(scan.finishedAt)) : null,
     revision, el('span', '', icon('scope'), scope),
     engine ? el('span', '', icon('engine'), engineName(engine)) : null,
     el('span', '', icon('models'), `${config.provider} · ${config.model}`));
@@ -284,7 +279,7 @@ function costCard(scan, usage, execution) {
   const heading = el('div', 'row spread', title('Cost'), el('span', 'cost-note',
     plan?.cweMcpEndpoint ? `Review: ${review} / CWE MCP` : cwe ? `Review: ${review} / CWE: ${mapping}` : review));
   if (!cost?.attempts) return card(heading, text(status === 'Simulated' ? 'Simulated scan.' :
-    active(scan) ? 'Waiting for the first model request.' : 'No model usage recorded.'));
+    active(scan) && !scan.cancelRequestedAt ? 'Waiting for the first model request.' : 'No model usage recorded.'));
 
   const { attempts, pricedAttempts, simulated } = cost;
   const { reportedAttempts, cachedTokens, cacheWriteTokens, reasoningTokens } = totals;
@@ -627,31 +622,32 @@ dialog.onclose = () => {
   if (history.state?.project) history.back();
   else navigate(historyPath(page.slug), true);
 };
-async function confirmRun() {
+function confirmRun() {
   toggleMenu(false);
   const confirmation = page;
   const slug = confirmation.slug;
   const { projectRevision, repositories, confirmedScope, threatModel } = manual;
   const threat = document.querySelector('#run-threat');
-  const mapping = document.querySelector('#run-cwe');
-  mapping.hidden = threat.hidden = true;
+  threat.hidden = true;
   const consent = el('input', '');
   consent.type = 'checkbox';
   consent.autocomplete = 'off';
-  const share = consent.cloneNode();
   const enabled = manual.enabled && !!repositories?.length;
-  const name = projects.selectedOptions[0].text;
-  document.querySelector('#run-title').textContent = enabled ? 'Start a full review?' : 'Manual runs unavailable';
+  document.querySelector('#run-title').textContent = enabled ? 'New run' : 'Manual runs unavailable';
   const details = document.querySelector('#run-details');
-  engines.hidden = picker.hidden = !enabled;
-  runNotice.hidden = true;
+  document.querySelector('#run-engine').hidden = advanced.hidden = !enabled;
+  advanced.open = false;
   if (enabled) {
-    engines.disabled = picker.disabled = false;
-    engines.querySelector('[checked]').checked = true;
-    details.replaceChildren(el('div', 'spread', el('strong', '', name), el('span', 'model-status', `Revision ${projectRevision}`)),
-      repositoryList(repositories), el('p', 'model-status', 'Use the latest commit on each branch. Context provides background only.'));
+    picker.disabled = false;
+    const [repo] = repositories;
+    if (repositories.length === 1 && !repo.include.length && !repo.exclude.length) {
+      details.replaceChildren(el('div', 'run-repo', icon('repo'), el('div', '', el('strong', '', repo.repository),
+        el('p', 'model-status', `Latest commit on ${repo.branch || 'the default branch'}`))));
+    } else {
+      details.replaceChildren(el('strong', '', projects.selectedOptions[0].text), repositoryList(repositories));
+    }
   } else {
-    details.replaceChildren(text(manual.enabled ? 'Restart the API and worker with the project update before confirming this run.' :
+    details.replaceChildren(text(manual.enabled ? 'Restart the API and worker with the project update before starting this run.' :
       manual.problem ?? `This project is unavailable. Reload and check its current settings before starting a review.`));
   }
   cancelRun.textContent = enabled ? 'Cancel' : 'Close';
@@ -664,60 +660,31 @@ async function confirmRun() {
   dialog.scrollTop = 0;
   if (!enabled) return;
   let selection;
-  let cwe;
-  function updateQueue() {
-    mapping.hidden = !selection || !mapping.hasChildNodes();
-    queueRun.disabled = !selection || !cwe || (!!cwe.endpoint && !share.checked);
-  }
-  mapping.replaceChildren(el('p', 'model-status', 'Loading CWE MCP settings…'));
-  modelPicker(picker, (provider, model) => {
-    share.checked = consent.checked = false;
-    selection = model && { providerId: provider.id, revision: provider.revision, model, endpoint: provider.endpoint };
-    threat.hidden = runNotice.hidden = !model;
-    updateQueue();
+  modelPicker(picker, advanced.querySelector('summary span'), (provider, model) => {
+    consent.checked = false;
+    threat.hidden = !model || threatModel !== 'optional';
+    runStatus.hidden = true;
+    queueRun.disabled = !model;
     if (!model) return;
+    selection = { providerId: provider.id, revision: provider.revision, model, endpoint: provider.endpoint };
     if (threatModel === 'optional') {
       threat.replaceChildren(el('label', '', consent, el('span', '', 'Share the private threat model for this run',
         el('small', '', `Send the full text from project revision ${projectRevision} to ${provider.name} (${provider.endpoint}) using `,
           el('code', '', model), '. Adds one request if there are observations to assess.'))));
-    } else {
-      threat.replaceChildren(el('p', 'model-status', threatModel === 'absent' ? 'No threat model configured.' : 'The threat model stays local.'));
     }
-    const disclosure = document.querySelector('#run-provider');
-    disclosure.replaceChildren(el('strong', '', provider.name),
-      ` (${provider.endpoint}) using ${modelLabel(model)} (`, el('code', '', model), `). ${rate(provider, model)}.`);
-    if (!provider.noApiCharge) disclosure.append(' Conversational reviews add model calls. ',
-      el('strong', '', 'This app does not cap API spending.'));
   });
-  cwe = await cweConfiguration();
-  if (page !== confirmation || !dialog.open) return;
-  mapping.replaceChildren();
-  if (cwe.endpoint) {
-    share.required = true;
-    share.onchange = updateQueue;
-    mapping.append(el('h3', '', 'CWE MCP · Required for this run'),
-      el('label', '', share, el('span', '', 'Send each observation and its cited evidence to ', el('code', '', cwe.endpoint),
-        ' for CWE mapping.', el('small', '', 'This excludes the review conversation and private threat model.'),
-        el('small', '', 'Depending on the deployment, the service may send this data to another model and incur charges.'))));
-  } else if (cwe.problem) {
-    mapping.append(el('p', 'notice', `This review will skip CWE mapping. ${cwe.problem}`));
-  }
-  updateQueue();
   const key = crypto.randomUUID();
   queueRun.onclick = async () => {
-    if (!selection || (cwe.endpoint && !share.checked)) return;
     const { providerId, revision, model, endpoint } = selection;
-    share.disabled = consent.disabled = engines.disabled = picker.disabled = cancelRun.disabled = queueRun.disabled = true;
+    consent.disabled = picker.disabled = cancelRun.disabled = queueRun.disabled = true;
     const threatDestination = threatModel === 'optional' && consent.checked ? endpoint : undefined;
-    const engine = engines.querySelector(':checked').value;
     queueRun.textContent = 'Preparing…';
     runStatus.hidden = false;
     runStatus.textContent = 'Preparing the selected repositories from GitHub…';
     try {
       const response = await fetch(`/v1/projects/${slug}/runs`, {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key, 'If-Match': `"${revision}"` },
-        body: JSON.stringify({ scope: 'full', engine, providerId, model, projectRevision, confirmedScope, threatDestination,
-          ...(share.checked && { cweMcpEndpoint: cwe.endpoint }) }),
+        body: JSON.stringify({ scope: 'full', engine, providerId, model, projectRevision, confirmedScope, threatDestination }),
         signal: AbortSignal.timeout(15000 + 60000 * repositories.length),
       });
       const body = await response.json();
@@ -898,7 +865,17 @@ function readingRejections(execution) {
     el('div', 'rejection', text(reason), el('p', 'row', calls.map(call => el('span', '', call))))));
 }
 
-function progressMessage(scan, execution, status) {
+function progressMessage({ scan, execution, waitingForProvider }, status) {
+  const names = { homelab: 'Homelab', openai: 'OpenAI', deepseek: 'DeepSeek', kimi: 'Kimi' };
+  if (status === 'running' && waitingForProvider) {
+    return [title(`Waiting for ${names[waitingForProvider] ?? waitingForProvider} capacity`),
+      text('This review will resume automatically when a request slot opens. Waiting does not use a model attempt.')];
+  }
+  if (status === 'cancelling') return [title('Waiting for the scan to stop'),
+    text('Cancellation requested. You can start another scan for this project once the worker confirms it has stopped.')];
+  if (status === 'cancelled-before-start') return [title('Cancelled before start'), text('The worker did not start this scan.')];
+  if (status === 'cancelled') return [title('Scan cancelled'),
+    text('No report was published. Saved work and any recorded usage are shown below.')];
   if (execution?.problem === 'Reading attempt has no checkpoint') {
     const last = execution.attempts.at(-1);
     if (last?.stage === 'read' && last.rejection && last.usage && !last.readingIssue) {
@@ -925,7 +902,7 @@ function progressMessage(scan, execution, status) {
     }
     const provider = last === 'cwe' && execution.job.plan.cweModel
       ? execution.job.plan.cweModel.selection[0] : scan.request.config.provider;
-    const name = { homelab: 'Homelab', openai: 'OpenAI', deepseek: 'DeepSeek', kimi: 'Kimi' }[provider] ?? provider;
+    const name = names[provider] ?? provider;
     return [heading,
       text(`The gateway timed out waiting for ${name} to respond. The model may still be processing the request.`),
       text('Check the inference server’s load and the gateway timeout settings, or choose a faster model for a new run.')];
@@ -968,7 +945,7 @@ function renderReview(review) {
     if (review.local === null) main.append(text('Local CWE changes could not be loaded. Showing the original report. Reload to retry.'));
     renderReport(review);
   } else if (!debug) {
-    main.append(el('div', 'stack', card(progressMessage(scan, execution, status),
+    main.append(el('div', 'stack', card(progressMessage(review, status),
       scan.state === 'queued' && manual ? text('If the run stays queued, check Temporal and the review worker.') : null,
       text(`Run ${scan.runId} · ${scan.documents.length} saved records`),
       active(scan) ? text('Checking for updates every 5 seconds.') : link(historyPath(page.slug), 'Run history', icon('arrow'))),
@@ -996,8 +973,8 @@ function renderReview(review) {
   }
 }
 
-async function get(path) {
-  const response = await fetch(`/v1/${path}`);
+async function get(path, options) {
+  const response = await fetch(`/v1/${path}`, options);
   development = response.headers.get('X-Codesec-Development') === '1';
   debugMode.hidden = !development;
   if (!response.ok) {
@@ -1012,6 +989,7 @@ let polling = false;
 let retry = 5000;
 let current;
 let selected;
+let queue;
 let generation = 0;
 
 async function load() {
@@ -1019,6 +997,8 @@ async function load() {
   clearTimeout(timer);
   main.classList.toggle('home', !!page.home);
   document.querySelector('.project').hidden = !page.slug;
+  if (page.queue) queueLink.setAttribute('aria-current', 'page');
+  else queueLink.removeAttribute('aria-current');
   if (page.configuration) settings.setAttribute('aria-current', 'true');
   else settings.removeAttribute('aria-current');
   try {
@@ -1030,6 +1010,16 @@ async function load() {
       runControls();
       nav.replaceChildren();
       projects.replaceChildren();
+      if (page.queue) {
+        polling = true;
+        queue ??= renderQueue(main, icon, load);
+        const scans = await get('queue', { signal: AbortSignal.timeout(15000) });
+        if (request !== generation) return;
+        queue.update(scans);
+        retry = 5000;
+        return;
+      }
+      queue = null;
       if (page.configuration) {
         await renderSettings();
         return;
@@ -1108,6 +1098,7 @@ async function load() {
   } catch (error) {
     if (request !== generation) return;
     retry = Math.min(60000, retry * 2);
+    if (queue) return queue.failed();
     nav.replaceChildren();
     historyNav();
     const retryLink = link(location.href, 'Retry');
@@ -1148,7 +1139,7 @@ document.addEventListener('click', event => {
   if (event.defaultPrevented || event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
   const a = event.target.closest('a[href]');
   if (!a || a.target || a.hasAttribute('download') || a.origin !== location.origin) return;
-  if (a.pathname !== '/' && !a.pathname.startsWith('/projects/') && !a.pathname.startsWith('/configuration/')) return;
+  if (!['/', '/queue'].includes(a.pathname) && !a.pathname.startsWith('/projects/') && !a.pathname.startsWith('/configuration/')) return;
   event.preventDefault();
   navigate(a.pathname + a.search);
 });

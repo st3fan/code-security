@@ -207,7 +207,27 @@ export function cweMapping(cwe) {
     cwe.original && el('div', 'cwe-original', el('strong', '', 'Original assessment'), cweMapping(cwe.original)));
 }
 
+export function engineName(id) {
+  if (id === 'fixed-v4') return 'Fixed V4';
+  if (id === 'conversation-v4') return 'Conversational V1';
+  if (id === 'conversation-v4-v2') return 'Conversational V2';
+  if (id === 'conversation-v4-v3') return 'Conversational V3';
+  return id;
+}
+
+export function scanTime(iso) {
+  const date = new Date(iso).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' });
+  const time = el('time', '', date);
+  time.dateTime = iso;
+  return time;
+}
+
 export function scanStatus(scan, report) {
+  if (scan.cancelRequestedAt) {
+    if (scan.state === 'running') return 'cancelling';
+    if (scan.state === 'skipped') return 'cancelled-before-start';
+    if (scan.state === 'failed') return 'cancelled';
+  }
   if (scan.state !== 'partial') return scan.state;
   // History has only links. The final validation link commits with the manifest.
   const published = report === undefined ? scan.documents.some(d => d.key === '13-validation') : report !== null;

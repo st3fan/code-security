@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+from collections.abc import AsyncIterator, Awaitable
+from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from hashlib import sha256
@@ -19,7 +21,7 @@ from temporalio import activity
 from temporalio.client import Client, WorkflowFailureError
 from temporalio.worker import Replayer
 
-from codesec import catalog, cwe_mcp, project_catalog
+from codesec import capacity, catalog, cwe_mcp, project_catalog, provider_http
 from codesec.api import Review, app, database
 from codesec.discovery import manual_queue
 from codesec.domain import (
@@ -35,8 +37,9 @@ from codesec.domain import (
 )
 from codesec.file_rules import FileRules
 from codesec.hosted import HostedSteps
-from codesec.hosted_workflow import HostedScan, MapCwe
-from codesec.manual import ManualEngine, approved, enqueue, permission
+from codesec.hosted_workflow import HostedActivities, HostedScan, MapCwe
+from codesec.inference import provider_for
+from codesec.manual import ManualEngine, approved, cancel_run, enqueue, permission
 from codesec.project_plan import ProjectChanged, load_inventory, load_plan, prepare
 from codesec.project_review import read_project
 from codesec.projects import (
@@ -55,17 +58,18 @@ from codesec.projects import (
 )
 from codesec.publication import load_report
 from codesec.report import Backlog, Groups, Index, Progress, Register, Summary
-from codesec.review import Observations, OutputRule, ReviewInput
+from codesec.review import AssessmentDraft, Observations, OutputRule, ReviewInput
 from codesec.review_contract import ReviewEngine
 from codesec.reviewer_v1.project import ProjectSession
 from codesec.reviewer_v1.reading import AGENT_ENGINE, MAX_TURNS, ReadingIssue, Session
 from codesec.reviewer_v2 import assessment as assessment_v2
 from codesec.reviewer_v2 import conversation as v2
 from codesec.reviewer_v3 import session as v3
+from codesec.reviewer_v3.workspace import Scratch
 from codesec.scripted import ACTION, CHECK, DRAFT, MODELS, RATING
 from codesec.snapshot import Pin, Snapshot
 from codesec.sol import SolCall
-from codesec.stages import FIXED_ENGINE
+from codesec.stages import FIXED_ENGINE, agent
 from codesec.storage import Database, create_scan, load_scan
 from codesec.usage import summarize
 from examples import provider_contracts
@@ -1221,6 +1225,158 @@ async def handbook(db: Database) -> ObjectId:
     return (await db.projects.insert_one(project_catalog.record(project))).inserted_id
 
 
+async def test_busy_provider_applies_live_limits_to_new_requests(db: Database) -> None:
+    await catalog.initialize(db)
+    second = ScanRef(run_id="second")
+    third = ScanRef(run_id="third")
+    async with capacity.request_slot(db, REF, "openai"):
+        with pytest.raises(capacity.CapacityWait):
+            async with capacity.request_slot(db, second, "openai"):
+                pytest.fail("The default limit is one")
+        await db.providers.update_one(
+            {"name": "OpenAI"}, {"$set": {"maxConcurrentRequests": 2}}
+        )
+        async with capacity.request_slot(db, second, "openai"):
+            assert await capacity.waiting_for(db, second) is None
+            await db.providers.update_one(
+                {"name": "OpenAI"}, {"$set": {"maxConcurrentRequests": 1}}
+            )
+            with pytest.raises(capacity.CapacityWait):
+                async with capacity.request_slot(db, third, "openai"):
+                    pytest.fail("Both existing calls must drain")
+        with pytest.raises(capacity.CapacityWait):
+            await capacity.check_wait(db, third, "openai")
+    async with capacity.request_slot(db, third, "openai"):
+        assert await capacity.waiting_for(db, third) is None
+
+
+async def test_late_release_cannot_free_a_recovered_slot(db: Database) -> None:
+    other = ScanRef(run_id="other")
+    async with AsyncExitStack() as replacement:
+        async with capacity.request_slot(db, REF, "homelab"):
+            # Simulate an expired lease and a replacement worker for the same run.
+            await db.provider_capacity.update_one(
+                {"_id": "homelab"}, {"$set": {"tickets.0.expires": datetime.now(UTC)}}
+            )
+            await replacement.enter_async_context(
+                capacity.request_slot(db, REF, "homelab")
+            )
+        with pytest.raises(capacity.CapacityWait):
+            async with capacity.request_slot(db, other, "homelab"):
+                pytest.fail("The replacement is still running")
+    async with capacity.request_slot(db, other, "homelab"):
+        assert await capacity.waiting_for(db, other) is None
+
+
+@pytest.mark.usefixtures("provider")
+async def test_workers_share_provider_capacity_through_end_of_stream(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await catalog.initialize(db)
+    await db.providers.update_one(
+        {"name": "OpenAI"}, {"$set": {"maxConcurrentRequests": 3}}
+    )
+    monkeypatch.setitem(app.dependency_overrides, database, lambda: db)
+    client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
+    remote = asyncio.Event()
+    local = {"homelab-0": asyncio.Event(), "homelab-1": asyncio.Event()}
+    started: set[str] = set()
+    doubles: dict[str, Double] = {}
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        run = str(activity.info().workflow_id).removeprefix(f"review:{db.name}-")
+        double = doubles[run]
+        response = await double.respond(request)
+        if len(double.requests) > 1:
+            return response
+        if request.url.host == "api.openai.com":
+            started.add(run)
+            await remote.wait()
+            return response
+
+        class Stream(httpx2.AsyncByteStream):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                yield b": keepalive\n\n"
+                started.add(run)
+                await local[run].wait()
+                yield response.content
+
+        return httpx2.Response(
+            200, headers={"content-type": "text/event-stream"}, stream=Stream()
+        )
+
+    async def start(index: int, selection: ModelSelection) -> None:
+        run = f"{selection.provider}-{index}"
+        doubles[run] = Double()
+        project = project_catalog.Project(
+            slug=run,
+            name=run,
+            repositories=(
+                project_catalog.ProjectRepository(
+                    repository=PIN.repository.name, repository_id=PIN.repository_id
+                ),
+            ),
+        )
+        await db.projects.insert_one(project_catalog.record(project))
+        plan = HostedPlan(
+            pin=PIN,
+            provider=selection.provider,
+            model=selection.model,
+            protocol=selection.protocol,
+            target=TRUSTED_TARGETS[selection.provider],
+            excerpts=PLAN.excerpts,
+            budget="development",
+        )
+        monkeypatch.setitem(HOSTED, run, plan)
+        ref = ScanRef(run_id=f"{db.name}-{run}")
+        handle = await submit(
+            client,
+            Job(project=run, plan=plan),
+            f"{db.name}-{index % 2}",
+            run_id=ref.run_id,
+        )
+        assert await handle.result() == ref
+
+    def steps() -> HostedSteps:
+        return HostedSteps(
+            db,
+            github=httpx2.MockTransport(github),
+            provider=httpx2.MockTransport(respond),
+        )
+
+    async with (
+        asyncio.timeout(90),
+        worker(client, steps(), f"{db.name}-0"),
+        worker(client, steps(), f"{db.name}-1"),
+        httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app), base_url="http://127.0.0.1:8080"
+        ) as api,
+        asyncio.TaskGroup() as group,
+    ):
+        for i in range(3):
+            group.create_task(start(i, OPENAI_SOL))
+        group.create_task(start(0, ModelSelection("homelab", "Local/A", "chat-strict")))
+        while len(started) < 4:
+            await asyncio.sleep(0.05)
+        group.create_task(start(3, OPENAI_SOL))
+        group.create_task(start(1, ModelSelection("homelab", "Local/B", "chat-strict")))
+        for run in ("openai-3", "homelab-1"):
+            ref = ScanRef(run_id=f"{db.name}-{run}")
+            while not await capacity.waiting_for(db, ref):
+                await asyncio.sleep(0.05)
+            data = (await api.get(f"/v1/runs/{ref.run_id}")).json()
+            assert data["waitingForProvider"] == run.split("-")[0]
+            assert not data["execution"]["attempts"] and not doubles[run].requests
+        local["homelab-0"].set()
+        while "homelab-1" not in started:
+            await asyncio.sleep(0.05)
+        assert len(doubles["homelab-0"].requests) == 1  # Waiting run goes first.
+        assert "openai-3" not in started
+        local["homelab-1"].set()
+        remote.set()
+    assert all(len(d.requests) == len(STAGES) for d in doubles.values())
+
+
 @pytest.mark.usefixtures("handbook")
 @pytest.mark.parametrize(
     "scenario", ["fixed", "interrupted", "timeout", "private", "correction"]
@@ -1457,7 +1613,6 @@ async def queued_project(
     share: bool = False,
     selection: ModelSelection = OPENAI_SOL,
     names: tuple[str, ...] = ("web", "api", "docs", "empty", "unavailable"),
-    cwe_mcp_endpoint: str | None = None,
     github_transport: httpx2.AsyncBaseTransport | None = None,
 ) -> tuple[ScanRef, ProjectJob]:
     await catalog.initialize(db)
@@ -1513,7 +1668,6 @@ async def queued_project(
         1,
         confirmed_scope=grant,
         threat_destination=selected.endpoint if share else None,
-        cwe_mcp_endpoint=cwe_mcp_endpoint,
     )
     return ref, (await load_plan(db, ref)).combined_job()
 
@@ -1611,7 +1765,6 @@ async def test_v3_worker_reopens_pins_and_keeps_scratch_out_of_history(
         monkeypatch,
         "conversation-v4-v3",
         names=tuple(clones),
-        cwe_mcp_endpoint=CWE_ENDPOINT,
         github_transport=clone_transport,
     )
     final = {
@@ -1645,6 +1798,10 @@ async def test_v3_worker_reopens_pins_and_keeps_scratch_out_of_history(
     steps = HostedSteps(
         db, github=clone_transport, provider=httpx2.MockTransport(agent.respond)
     )
+    async with capacity.request_slot(db, REF, "openai"):
+        with pytest.raises(capacity.CapacityWait):
+            await steps.run_stage(ref, job, "read")
+        assert not agent.requests
     assert await steps.run_stage(ref, job, "read", pause_at=0)
     assert len(agent.requests) == 1
     saved = await db.hosted_runs.find_one({"_id": ref.run_id})
@@ -1788,6 +1945,271 @@ async def test_v3_single_repository_refuses_uncertain_request(
     with pytest.raises(ProviderFailure, match="no matching V3 checkpoint"):
         await steps.run_stage(ref, job, "read")
     assert len(provider.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        ModelSelection("homelab", "MacStudio/Local", "chat-strict"),
+        ModelSelection("kimi", "kimi-k3", "chat-strict"),
+        OPENAI_SOL,
+        DEEPSEEK_FLASH,
+    ],
+)
+@pytest.mark.parametrize("development", [False, True])
+async def test_report_adapters_retry_5xx_for_every_provider_without_exceeding_budgets(
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    selection: ModelSelection,
+    development: bool,
+) -> None:
+    requests: list[httpx2.Request] = []
+
+    async def backoff(seconds: float) -> None:
+        assert seconds in (2, 4)
+
+    monkeypatch.setattr(provider_http, "sleep", backoff)
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        if len(requests) <= 2:
+            return httpx2.Response(500 if len(requests) == 1 else 504, text=SECRET)
+        return await provider.respond(request)
+
+    plan = HostedPlan(
+        pin=PLAN.pin,
+        provider=selection.provider,
+        model=selection.model,
+        protocol=selection.protocol,
+        target=TRUSTED_TARGETS[selection.provider],
+        excerpts=PLAN.excerpts,
+        budget="development" if development else BUDGET,
+    )
+    adapter = provider_for(
+        Job(project=JOB.project, plan=plan), httpx2.MockTransport(respond)
+    )
+    if development:
+        result = await adapter.generate(
+            agent, "{}", ["E1", "E2"], "Assess", AssessmentDraft, selected=selection
+        )
+        assert result == DRAFT and adapter.usage is not None
+        assert [a.status for a in adapter.http.diagnostics] == [500, 504, 200]
+    else:
+        with pytest.raises(ProviderFailure, match="HTTP 500"):
+            await adapter.generate(
+                agent, "{}", ["E1", "E2"], "Assess", AssessmentDraft, selected=selection
+            )
+        assert adapter.usage is None
+    assert len(requests) == (3 if development else 1)
+    assert all(r.content == requests[0].content for r in requests)
+    assert SECRET not in str(adapter.http.diagnostics)
+
+
+@pytest.mark.parametrize("outcome", ["recovered", "exhausted", "cancelled", "deadline"])
+async def test_v3_persists_5xx_dispatches_without_replaying_uncertain_calls(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    outcome: str,
+) -> None:
+    local = ModelSelection("homelab", "MacStudio/Local", "chat-strict")
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v3",
+        selection=local,
+        names=("web",),
+        github_transport=clone_transport,
+    )
+
+    async def backoff(seconds: float) -> None:
+        if outcome == "cancelled":
+            raise asyncio.CancelledError
+        if outcome == "deadline":
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(provider_http, "sleep", backoff)
+    if outcome == "deadline":
+        monkeypatch.setattr(
+            "codesec.reviewer_v3.provider.HOMELAB_REQUEST_TIMEOUT", 0.05
+        )
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        provider.requests.append(request)
+        if outcome != "recovered" or len(provider.requests) < 3:
+            return httpx2.Response(
+                502 if len(provider.requests) == 1 else 503,
+                headers={"cf-ray": "123abc-AMS", "x-request-id": SECRET},
+                text="Private upstream body",
+            )
+        data = provider.chat_api(local.model, "", stream=False).json()
+        data["choices"][0].update(
+            finish_reason="tool_calls",
+            message={
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "list_web",
+                        "type": "function",
+                        "function": {
+                            "name": "list_files",
+                            "arguments": '{"repository_id":11}',
+                        },
+                    }
+                ],
+            },
+        )
+        return httpx2.Response(200, json=data)
+
+    steps = HostedSteps(
+        db, github=clone_transport, provider=httpx2.MockTransport(respond)
+    )
+    if outcome == "recovered":
+        assert await steps.run_stage(ref, job, "read", pause_at=0)
+    else:
+        with pytest.raises(
+            asyncio.CancelledError if outcome == "cancelled" else ProviderFailure
+        ) as error:
+            await steps.run_stage(ref, job, "read")
+        if outcome == "deadline":
+            assert str(error.value) == "Provider request timed out"
+        with pytest.raises(ProviderFailure, match="no matching V3 checkpoint"):
+            await steps.run_stage(ref, job, "read")
+    state = await execution(db, ref)
+    assert state
+    (attempt,) = state.attempts
+    statuses = (
+        [502, 503, 200]
+        if outcome == "recovered"
+        else [502]
+        if outcome in ("cancelled", "deadline")
+        else [502, 503, 503]
+    )
+    assert [a.status for a in attempt.http_attempts] == statuses
+    assert all(a.request_id is None for a in attempt.http_attempts)
+    assert attempt.http_attempts[0].cf_ray == "123abc-AMS"
+    assert (
+        len(provider.requests) == summarize(state).totals.cost.attempts == len(statuses)
+    )
+    assert summarize(state).totals.total_tokens == (
+        444 if outcome == "recovered" else None
+    )
+    saved = str(await db.hosted_runs.find_one({"_id": ref.run_id}))
+    assert all(
+        private not in saved
+        for private in (
+            SECRET,
+            "Private upstream body",
+            "Exports omit email",
+            "list_web",
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("fault", "problem", "count"),
+    [
+        ("tool", "tool argument or execution corrections exhausted", 4),
+        ("handoff", "handoff validation corrections exhausted", 4),
+        ("limit", "request, token or tool-call limit reached", 100),
+        ("unexpected", "unexpected tool or framework failure", 1),
+    ],
+)
+async def test_v3_agent_failures_keep_safe_categories_and_usage(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    fault: str,
+    problem: str,
+    count: int,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v3",
+        names=("web",),
+        github_transport=clone_transport,
+    )
+    call: V3Call = ("list_files", {"repository_id": 11})
+    if fault == "tool":
+        call = ("read_lines", {"repository_id": 11, "path": "Private tool input"})
+    elif fault == "handoff":
+        call = ("final_result", {"summary": "Private handoff"})
+    elif fault == "unexpected":
+        call = ("scratch", {"action": "list"})
+
+        def fail(self: Scratch) -> list[str]:
+            raise RuntimeError("Private exception text " + SECRET)
+
+        monkeypatch.setattr(Scratch, "names", fail)
+    agent = AgentDouble([[call]] * count)
+    steps = HostedSteps(
+        db, github=clone_transport, provider=httpx2.MockTransport(agent.respond)
+    )
+    with pytest.raises(ProviderFailure, match=problem):
+        await steps.run(ref, job)
+    state = await execution(db, ref)
+    assert state and state.problem == "V3 " + problem
+    assert len(agent.requests) == summarize(state).totals.reported_attempts == count
+    assert summarize(state).totals.total_tokens == 444 * count
+    assert (await load_scan(db, ref)).state == "failed"
+    saved = str(await db.hosted_runs.find_one({"_id": ref.run_id}))
+    assert "Private " not in saved and SECRET not in saved
+    with pytest.raises(ProviderFailure, match=problem):
+        await steps.run(ref, job)
+    assert len(agent.requests) == count
+
+
+async def test_v3_temporal_redelivery_preserves_heartbeat_timeout_without_resend(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v3",
+        names=("web",),
+        github_transport=clone_transport,
+    )
+    heartbeat = HostedActivities._heartbeat
+
+    async def omit_first_heartbeat[T](self: HostedActivities, work: Awaitable[T]) -> T:
+        if activity.info().attempt == 1:
+            return await work
+        return await heartbeat(self, work)
+
+    monkeypatch.setattr(HostedActivities, "_heartbeat", omit_first_heartbeat)
+    provider.failure = "block"
+    steps = HostedSteps(
+        db, github=clone_transport, provider=httpx2.MockTransport(provider.respond)
+    )
+    client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
+    async with asyncio.timeout(40), worker(client, steps, db.name):
+        handle = await submit(client, job, db.name, run_id=ref.run_id)
+        with pytest.raises(WorkflowFailureError):
+            await handle.result()
+        history = await handle.fetch_history()
+    state = await execution(db, ref)
+    assert state and state.problem and "heartbeat timed out" in state.problem
+    assert "no matching V3 checkpoint" in state.problem
+    assert "Uncertain requests were not resent" in state.problem
+    assert len(provider.requests) == len(state.attempts) == 1
+    assert state.attempts[0].usage is None
+    assert (await load_scan(db, ref)).state == "failed"
+    replay = Replayer(
+        workflows=[HostedScan, MapCwe], data_converter=client.data_converter
+    )
+    await replay.replay_workflow(history)
+    payload = b"".join(e.SerializeToString() for e in history.events)
+    assert all(
+        private not in payload
+        for private in (SECRET.encode(), SOL_SECRET.encode(), b"Exports omit email")
+    )
 
 
 def project_read(key: int, path: str = "policy.txt") -> dict[str, object]:
@@ -2169,6 +2591,84 @@ async def test_combined_project_report(
         )
 
 
+async def test_cancel_dispatched_scan_before_worker_claim(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ref, job = await queued_project(db, monkeypatch, "fixed-v4")
+    client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
+    await dispatch(client, db, db.name)
+    assert await cancel_run(db, job.project, ref) == "cancelled"
+    slot = await db.manual_queue.find_one({"runId": ref.run_id})
+    assert slot
+    replacement = await enqueue(
+        db,
+        job.project,
+        uuid4(),
+        "fixed-v4",
+        str(slot["providerId"]),
+        str(slot["revision"]),
+        OPENAI_SOL.model,
+        1,
+        confirmed_scope=str(slot["confirmedScope"]),
+    )
+    assert replacement != ref
+    assert await cancel_run(db, job.project, ref) == "cancelled"
+    async with (
+        asyncio.timeout(30),
+        worker(client, project_steps(db, provider), db.name),
+    ):
+        with pytest.raises(WorkflowFailureError):
+            await client.get_workflow_handle(f"review:{ref.run_id}").result()
+    assert not provider.requests
+    assert (await load_scan(db, ref)).state == "skipped"
+    assert await approved(
+        db, replacement, (await load_plan(db, replacement)).combined_job()
+    )
+
+
+async def test_cancel_running_scan_through_manual_dispatch(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ref, job = await queued_project(db, monkeypatch, "fixed-v4")
+    client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
+    provider.failure = "block"
+    async with (
+        asyncio.timeout(30),
+        worker(client, project_steps(db, provider), db.name),
+    ):
+        await dispatch(client, db, db.name)
+        await provider.blocked.wait()
+        assert await cancel_run(db, job.project, ref) == "cancelling"
+        pending = await load_scan(db, ref)
+        assert pending.cancel_requested_at and not pending.finished_at
+        await dispatch(client, db, db.name)
+        with pytest.raises(WorkflowFailureError):
+            await client.get_workflow_handle(f"review:{ref.run_id}").result()
+    stopped = await load_scan(db, ref)
+    assert (
+        stopped.state == "failed"
+        and stopped.cancel_requested_at == pending.cancel_requested_at
+    )
+    assert await cancel_run(db, job.project, ref) == "cancelled"
+    assert len(provider.requests) == 1 and not await db.project_reviews.find_one({})
+
+
+async def test_cancel_during_provider_backoff_blocks_retry(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ref, job = await queued_project(db, monkeypatch, "fixed-v4")
+    provider.failure = "http"
+
+    async def stop(delay: float) -> None:
+        assert await cancel_run(db, job.project, ref) == "cancelling"
+
+    monkeypatch.setattr(provider_http, "sleep", stop)
+    with pytest.raises(ProviderFailure):
+        await project_steps(db, provider).run(ref, job)
+    assert len(provider.requests) == 1
+    assert await cancel_run(db, job.project, ref) == "cancelled"
+
+
 async def test_project_receipt_changed_between_dispatch_and_first_activity(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2447,11 +2947,11 @@ async def test_pinned_assumptions_survive_worker_replacement(
 
 @pytest.mark.usefixtures("mcp")
 @pytest.mark.parametrize(
-    "share,cwe,policy",
+    "share,with_cwe,policy",
     [
-        (False, "disabled", None),
-        (True, "unconfirmed", ""),
-        (True, "confirmed", "st3fan/*"),
+        (False, True, None),
+        (True, False, ""),
+        (True, True, "st3fan/*"),
     ],
 )
 async def test_project_confirmation_through_temporal(
@@ -2459,11 +2959,10 @@ async def test_project_confirmation_through_temporal(
     provider: Double,
     monkeypatch: pytest.MonkeyPatch,
     share: bool,
-    cwe: str,
+    with_cwe: bool,
     policy: str | None,
 ) -> None:
-    with_cwe = cwe == "confirmed"
-    if cwe == "disabled":
+    if not with_cwe:
         monkeypatch.delenv("CWE_MCP_ENDPOINT")
         monkeypatch.delenv("CWE_MCP_BEARER_TOKEN")
     if policy is None:
@@ -2514,9 +3013,7 @@ async def test_project_confirmation_through_temporal(
         assert manual["enabled"] and manual["confirmedScope"] == grant
         assert "cweVersion" not in manual
         config = await http.get("/v1/cwe/configuration")
-        assert config.json()["endpoint"] == (
-            None if cwe == "disabled" else CWE_ENDPOINT
-        )
+        assert config.json()["endpoint"] == (CWE_ENDPOINT if with_cwe else None)
         assert CWE_SECRET not in config.text and not provider.cwe_calls
         assert manual["threatModel"] == "local"
         assert [r["repository"] for r in manual["repositories"]] == names
@@ -2546,7 +3043,7 @@ async def test_project_confirmation_through_temporal(
                 json=body | {"cweMcpEndpoint": "https://stale.example/mcp"},
                 headers=headers,
             )
-        ).status_code == 412
+        ).status_code == 422
         consent = {"threatDestination": selected["endpoint"]}
         assert (
             await http.post(path, json=body | consent, headers=headers)
@@ -2568,17 +3065,12 @@ async def test_project_confirmation_through_temporal(
         if share:
             body.update(consent)
             provider.outputs.insert(2, {"links": [link]})
-        if with_cwe:
-            body["cweMcpEndpoint"] = config.json()["endpoint"]
         first = await http.post(path, json=body, headers=headers)
         assert first.status_code == 202
-        for conflict in (
-            {"threatDestination": None if share else selected["endpoint"]},
-            {"cweMcpEndpoint": None if with_cwe else CWE_ENDPOINT},
-        ):
-            assert (
-                await http.post(path, json=body | conflict, headers=headers)
-            ).status_code == 409
+        conflict = {"threatDestination": None if share else selected["endpoint"]}
+        assert (
+            await http.post(path, json=body | conflict, headers=headers)
+        ).status_code == 409
         assert (
             await http.post(path, json=body, headers=headers)
         ).json() == first.json()
@@ -2983,11 +3475,14 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
         before = lookups
         assert (await start(str(uuid4()))).json()["runId"] == scan.run_id
         for key in (first, str(uuid4())):
-            implicit = await start(key, None)
-            if engine == assessment_v2.ENGINE:
-                assert implicit.json()["runId"] == scan.run_id
-            else:
-                assert implicit.status_code == 409
+            assert (await start(key, None)).status_code == 409
+        if engine == assessment_v2.ENGINE:
+            # A retry of a request accepted when V2 was the default still matches.
+            await db.manual_requests.update_many(
+                {}, {"$set": {"defaultEngine": "conversation-v4-v2"}}
+            )
+            assert (await start(first, None)).json()["runId"] == scan.run_id
+            assert (await start(str(uuid4()), None)).status_code == 409
         for other in (FIXED_ENGINE, AGENT_ENGINE, assessment_v2.ENGINE):
             if other != engine:
                 assert (await start(str(uuid4()), other)).status_code == 409
@@ -3089,7 +3584,7 @@ async def test_manual_run_freezes_latest_and_recovers_dispatch(
             f"{__name__}.PIN", PIN.model_copy(update={"repository": new_repo})
         )
         next_scan = Scan.model_validate_json(
-            (await start(str(uuid4()), None, revision=2)).content
+            (await start(str(uuid4()), assessment_v2.ENGINE, revision=2)).content
         )
         assert (await load_plan(db, next_scan.ref)).project_revision == 2
         assert isinstance(next_scan.request, ScanRequest)
@@ -4885,8 +5380,11 @@ class LostAcknowledgement(HostedSteps):
         stage: Stage,
         *,
         pause_at: float | None = None,
+        prior_timeout: str | None = None,
     ) -> None:
-        await super().run_stage(ref, job, stage, pause_at=pause_at)
+        await super().run_stage(
+            ref, job, stage, pause_at=pause_at, prior_timeout=prior_timeout
+        )
         self.saved.set()
         activity.raise_complete_async()
 
@@ -5446,9 +5944,7 @@ async def test_cwe_child_classifies_once_and_survives_lost_ack(
     monkeypatch: pytest.MonkeyPatch,
     engine: ManualEngine,
 ) -> None:
-    ref, job = await queued_project(
-        db, monkeypatch, engine, names=("web", "api"), cwe_mcp_endpoint=CWE_ENDPOINT
-    )
+    ref, job = await queued_project(db, monkeypatch, engine, names=("web", "api"))
     decision = CHECK.model_dump()
     provider.outputs[1] = {"decisions": [decision, decision], "exclusions": []}
     provider.outputs[2] = {
@@ -5540,9 +6036,7 @@ async def test_cwe_child_classifies_once_and_survives_lost_ack(
 async def test_cwe_cannot_block_report_or_resend_lost_attempt(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    ref, job = await queued_project(
-        db, monkeypatch, "fixed-v4", cwe_mcp_endpoint=CWE_ENDPOINT
-    )
+    ref, job = await queued_project(db, monkeypatch, "fixed-v4")
     steps = project_steps(db, provider)
     for stage in STAGES[:-1]:
         await steps.run_stage(ref, job, stage)
@@ -5587,9 +6081,7 @@ async def test_cwe_cannot_block_report_or_resend_lost_attempt(
 async def test_cancel_during_cwe_stops_publication(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    ref, job = await queued_project(
-        db, monkeypatch, "fixed-v4", cwe_mcp_endpoint=CWE_ENDPOINT
-    )
+    ref, job = await queued_project(db, monkeypatch, "fixed-v4")
     provider.cwe_failure = "block"
     client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
     async with (
@@ -5604,6 +6096,28 @@ async def test_cancel_during_cwe_stops_publication(
     assert (await load_scan(db, ref)).state == "failed"
     assert not await db.project_reviews.find_one({})
     assert len(provider.requests) == 4 and len(provider.cwe_calls) == 1
+
+
+async def test_cancel_while_waiting_for_capacity(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(HOSTED, JOB.project, JOB.plan)
+    client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
+    async with (
+        asyncio.timeout(30),
+        worker(client, provider.steps(db), db.name),
+        capacity.request_slot(db, REF, JOB.plan.provider),
+    ):
+        handle = await submit(client, JOB, db.name)
+        ref = ScanRef(run_id=handle.id.removeprefix("review:"))
+        while not await capacity.waiting_for(db, ref):
+            await asyncio.sleep(0.05)
+        await handle.cancel()
+        with pytest.raises(WorkflowFailureError):
+            await handle.result()
+        assert await capacity.waiting_for(db, ref) is None
+        assert (await load_scan(db, ref)).state == "failed"
+        assert not provider.requests
 
 
 @pytest.mark.parametrize("job", [JOB, DEV, SOL_DEV])
@@ -5651,4 +6165,4 @@ async def test_temporal_history_and_cancellation(
             await blocked.result()
         stopped = ScanRef(run_id=blocked.id.removeprefix("review:"))
         assert (await load_scan(db, stopped)).state == "failed"
-        assert len(provider.requests) == 7
+        assert len(provider.requests) == (9 if job.plan.budget == "development" else 7)

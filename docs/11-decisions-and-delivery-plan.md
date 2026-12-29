@@ -6,6 +6,10 @@
 
 All 16 design questions are settled. G3 excludes external scan results from v1. The acceptance checks below describe what the implementation must demonstrate before release.
 
+**Manual reviews ([#232](https://github.com/st3fan/code-security/issues/232), [#224](https://github.com/st3fan/code-security/issues/224)).** Default to Conversational V3 and [trust the configured review provider and optional CWE MCP service](09-web-interface-and-api.md#use-configured-providers) without per-run confirmation. Verify that a local review can use CWE MCP, missing configuration skips mapping, stale review model selections block submission and private threat sharing stays off by default.
+
+**Local scan queue ([#221](https://github.com/st3fan/code-security/issues/221)).** The [development reader](09-web-interface-and-api.md#local-scan-queue) can cancel one or more manual scans by exact ID. Verify that cancellation survives worker downtime, prevents publication if it commits first and never targets a replacement run.
+
 ### P0 / Prove the work survives a failure
 
 | ID and boundary | Decision for v1 | Acceptance check |
@@ -112,7 +116,7 @@ The operator protects [MongoDB backups](https://www.mongodb.com/docs/manual/core
 
 ## G12. Scheduling on a single host
 
-**Decided for v1.** Deploy on one host. Start with one Temporal worker and one model request at a time. Make the model limit configurable across the installation. All reviews share it. Each review has its own resource budget.
+**Decided for v1.** Deploy on one host. Start with one Temporal worker and one simultaneous request **per provider**. All reviews and workers sharing the installation database share each [provider’s configurable limit](guide.md#configure-providers-and-models). A busy provider does not block a different one. Each review has its own resource budget.
 
 ### How the worker shares capacity
 

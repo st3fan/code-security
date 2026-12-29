@@ -18,6 +18,7 @@ export function runPath(slug, runId) {
 export function parsePath(path) {
   const url = new URL(path, location.href);
   const [, root, slug, collection, id, ...parts] = decodeURI(url.pathname).split('/');
+  if (root === 'queue') return { queue: true };
   if (root === 'configuration') return { configuration: slug };
   if (root !== 'projects') return { home: true };
   if (!collection) return { slug };

@@ -36,7 +36,7 @@ from codesec.projects import (
     JUICE_SHOP,
     SOLOID,
     WEBGOAT,
-    Job,
+    ProjectJob,
 )
 from codesec.publication import load_report, publish_review, run_direct, save_assessment
 from codesec.report import Progress
@@ -98,6 +98,7 @@ async def test_browser_deep_links_are_read_only_and_scoped_to_ui_paths(
     project = "/projects/hello-web"
     run = f"{project}/runs/{uuid4().hex}"
     for path in (
+        "/queue",
         "/configuration/projects",
         "/configuration/providers",
         "/configuration/models",
@@ -451,6 +452,7 @@ async def test_seed_only_an_empty_catalog(db: Database, tmp_path: Path) -> None:
     await asyncio.gather(*(catalog.initialize(db) for _ in range(3)))
     rows = {p["name"]: p async for p in db.providers.find()}
     assert len(rows) == 4
+    assert all(p["maxConcurrentRequests"] == 1 for p in rows.values())
     assert rows["DeepSeek"]["models"] == [
         {"id": "deepseek-flash"},
         {"id": "deepseek-v4-pro"},
@@ -489,6 +491,13 @@ async def test_provider_crud(
         {"models": [{}]},
         {"models": [{"id": "X"}, {"id": "X"}]},
         {"source": "dynamic"},
+        {"maxConcurrentRequests": 0},
+        {"maxConcurrentRequests": -1},
+        {"maxConcurrentRequests": 2**53},
+        {"maxConcurrentRequests": True},
+        {"maxConcurrentRequests": "2"},
+        {"maxConcurrentRequests": 1.5},
+        {"maxConcurrentRequests": None},
         {"endpoint": "https://user:do-not-echo@example.org"},
         {"token": "do-not-echo"},
     ):
@@ -496,6 +505,7 @@ async def test_provider_crud(
         assert result.status_code == 422 and "do-not-echo" not in result.text
     added = await client.post(path, headers=headers, json=record)
     assert added.status_code == 201 and added.json()["problem"]
+    assert added.json()["maxConcurrentRequests"] == 1
     assert (
         await client.post(path, headers=headers, json=record | {"name": "another"})
     ).status_code == 409
@@ -514,6 +524,91 @@ async def test_provider_crud(
     match["If-Match"] = f'"{updated.json()["revision"]}"'
     assert (await client.delete(url, headers=match)).status_code == 204
     assert await db.providers.count_documents({}) == 4
+
+
+async def test_provider_limit_on_existing_dynamic_provider(
+    db: Database, client: AsyncClient
+) -> None:
+    await catalog.initialize(db)
+    await db.providers.update_one(
+        {"source": "dynamic"}, {"$unset": {"maxConcurrentRequests": ""}}
+    )
+    path = "/v1/providers"
+    info = (await client.get(path)).json()
+    item = next(p for p in info["providers"] if p["source"] == "dynamic")
+    assert item["maxConcurrentRequests"] == 1
+    body = next(
+        p for p in catalog.load_defaults() if p.source == "dynamic"
+    ).model_dump()
+    body["maxConcurrentRequests"] = 2**53 - 1
+    result = await client.put(
+        f"{path}/{item['id']}",
+        headers=ORIGIN | {"If-Match": f'"{item["revision"]}"'},
+        json=body,
+    )
+    assert result.status_code == 200 and not result.json()["problem"]
+    assert result.json()["maxConcurrentRequests"] == 2**53 - 1
+    assert result.json() in (await client.get(path)).json()["providers"]
+
+
+async def test_provider_limit_preserves_only_current_model_choices(
+    db: Database, client: AsyncClient
+) -> None:
+    await catalog.initialize(db)
+    path = "/v1/providers"
+    info = (await client.get(path)).json()
+    item = next(p for p in info["providers"] if p["name"] == "DeepSeek")
+    url = f"{path}/{item['id']}"
+    changes = {
+        "review": {
+            "revision": "initial",
+            "choice": {
+                "providerId": item["id"],
+                "providerRevision": item["revision"],
+                "model": item["models"][0]["id"],
+            },
+        }
+    }
+    saved = (
+        await client.post(f"{path}/selections", headers=ORIGIN, json=changes)
+    ).json()
+    headers = ORIGIN | {"If-Match": f'"{item["revision"]}"'}
+    body = next(p for p in catalog.load_defaults() if p.name == "DeepSeek").model_dump()
+    body["maxConcurrentRequests"] = 4
+    updated = (await client.put(url, headers=headers, json=body)).json()
+    assert updated["revision"] != item["revision"]
+    assert (await client.put(url, headers=headers, json=body)).status_code == 412
+    row = await db.providers.find_one({"_id": item["id"]})
+    assert row and row["maxConcurrentRequests"] == 4
+    current = (await client.get(path)).json()
+    preference = current["reviewPreference"]
+    assert (
+        not preference["problem"]
+        and preference["revision"] != saved["review"]["revision"]
+    )
+    assert preference["choice"] == saved["review"]["choice"] | {
+        "providerRevision": updated["revision"]
+    }
+    stale_reset = await client.put(
+        f"{path}/review/selection",
+        headers=ORIGIN | {"If-Match": f'"{saved["review"]["revision"]}"'},
+        json={"choice": None},
+    )
+    assert stale_reset.status_code == 412
+
+    # Adding a model invalidates the pin, even if the selected model remains.
+    # Older editors omit the limit; changing it later must not revive stale pins.
+    headers["If-Match"] = f'"{updated["revision"]}"'
+    del body["maxConcurrentRequests"]
+    body["models"] = [*item["models"], {"id": "another"}]
+    changed = (await client.put(url, headers=headers, json=body)).json()
+    assert changed["maxConcurrentRequests"] == 4
+    headers["If-Match"] = f'"{changed["revision"]}"'
+    body["maxConcurrentRequests"] = 2
+    assert (await client.put(url, headers=headers, json=body)).status_code == 200
+    stale = (await client.get(path)).json()
+    assert stale["reviewPreference"]["problem"]
+    assert stale["reviewPreference"]["choice"] == preference["choice"]
 
 
 async def test_model_preference_permissions_and_revisions(
@@ -607,7 +702,7 @@ async def test_inline_model_edit_only_accepts_review_default(
 
 
 @pytest.mark.parametrize("enabled", [True, False])
-async def test_cwe_confirmation_and_frozen_consent(
+async def test_manual_review_freezes_worker_cwe_configuration(
     db: Database,
     client: AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -641,15 +736,13 @@ async def test_cwe_confirmation_and_frozen_consent(
         "providerId": reviewer["id"],
         "model": reviewer["models"][0]["id"],
     }
-    if enabled:
-        body["cweMcpEndpoint"] = endpoint
     assert (
         await client.post(
             url,
             headers=headers,
             json=body | {"cweMcpEndpoint": "https://other.test/mcp"},
         )
-    ).status_code == 412
+    ).status_code == 422
     assert (
         await client.post(url, headers=headers, json=body | {"cweVersion": "5.0"})
     ).status_code == 422
@@ -660,7 +753,7 @@ async def test_cwe_confirmation_and_frozen_consent(
     plan = await project_plan.load_plan(db, ref)
     row = await db.manual_queue.find_one({"runId": ref.run_id})
     assert row
-    job = Job.model_validate(row["job"])
+    job = ProjectJob.model_validate(row["job"])
     assert (
         plan.cwe_mcp_endpoint
         == job.plan.cwe_mcp_endpoint
@@ -673,13 +766,7 @@ async def test_cwe_confirmation_and_frozen_consent(
     assert (
         await client.post(url, headers=headers, json=body)
     ).json() == accepted.json()
-    assert (
-        await client.post(
-            url,
-            headers=headers,
-            json=body | {"cweMcpEndpoint": "https://changed.example/mcp"},
-        )
-    ).status_code == 409
+    assert (await project_plan.load_plan(db, ref)).cwe_mcp_endpoint == endpoint
     read.assert_awaited_once()
     await db.manual_queue.update_one(
         {"runId": ref.run_id}, {"$set": {"cweMcpEndpoint": "https://other.test/mcp"}}
@@ -951,6 +1038,77 @@ async def orders(db: Database, client: AsyncClient) -> ObjectId:
         ),
     )
     return (await db.projects.insert_one(project_catalog.record(project))).inserted_id
+
+
+async def test_queue_cancels_only_the_named_active_manual_runs(
+    db: Database, client: AsyncClient, orders: ObjectId
+) -> None:
+    await create_scan(db, ScanRef(run_id="hidden"), REQUEST, START)
+    await create_scan(db, REF, REQUEST, START, project_id=orders)
+    await transition_scan(db, REF, "running", START)
+    source = source_for(REF, REQUEST)
+    assessment = await assess(source, MODELS["assess"])
+    await save_assessment(db, REF, assessment)
+    web = await project_catalog.identity(db, "hello-web")
+    assert web
+    queued = ScanRef(run_id="waiting")
+    await create_scan(db, queued, REQUEST, START + timedelta(seconds=1), project_id=web)
+    for owner, ref in [(orders, REF), (web, queued)]:
+        await db.manual_queue.insert_one(
+            {"_id": owner, "runId": ref.run_id, "engine": "fixed-v4"}
+        )
+    path = "/v1/queue"
+    rows = (await client.get(path)).json()
+    assert [r["runId"] for r in rows] == [REF.run_id, queued.run_id]
+    assert all(r["cancellable"] and r["engine"] == "fixed-v4" for r in rows)
+    running = {"project": "orders", "runId": REF.run_id}
+    waiting = {"project": "hello-web", "runId": queued.run_id}
+    body = {
+        "runs": [
+            waiting,
+            running | {"runId": "hidden"},
+            waiting | {"project": "orders"},
+            running,
+            waiting,
+        ]
+    }
+    cancel = path + "/cancel"
+    assert (await client.post(cancel, json=body)).status_code == 403
+    assert (await client.get(path)).json() == rows
+    response = await client.post(cancel, json=body, headers=ORIGIN)
+    assert [r["outcome"] for r in response.json()] == [
+        "cancelled",
+        "unconfirmed",
+        "unconfirmed",
+        "cancelling",
+    ]
+    assert (await client.get(path)).json() == [
+        rows[0] | {"cancellable": False, "cancelling": True}
+    ]
+    stopped = await load_scan(db, queued)
+    assert (
+        stopped.state == "skipped"
+        and stopped.cancel_requested_at == stopped.finished_at
+    )
+    pending = await load_scan(db, REF)
+    assert (
+        pending.state == "running"
+        and pending.cancel_requested_at
+        and len(pending.documents) == 8
+    )
+    assert (
+        await client.post(cancel, json=body, headers=ORIGIN)
+    ).json() == response.json()
+    assert (
+        await load_scan(db, queued) == stopped and await load_scan(db, REF) == pending
+    )
+    proposal = await propose(assessment)
+    with pytest.raises(ValueError, match="after cancellation"):
+        await publish_review(db, REF, proposal)
+    assert not await db.project_reviews.find_one({})
+    assert await load_scan(db, REF) == pending
+    summaries = {s["id"]: s["state"] for s in (await client.get(SUMMARIES)).json()}
+    assert summaries["orders"] == "cancelling" and summaries["hello-web"] == "cancelled"
 
 
 async def test_anonymous_debug_requires_a_visible_scan(
