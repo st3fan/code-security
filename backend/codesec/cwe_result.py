@@ -8,11 +8,17 @@ from codesec.domain import ScanValue
 
 
 class CweResult(ScanValue):
-    status: Literal["matched", "not-applicable", "insufficient-evidence", "unavailable"]
+    status: Literal[
+        "matched",
+        "not-applicable",
+        "insufficient-evidence",
+        "no-candidates",
+        "unavailable",
+    ]
     id: int | None = Field(strict=True, gt=0)
     name: str | None
     rationale: str
-    version: str
+    version: str | None
 
     @field_validator("name", "rationale", "version")
     @classmethod
@@ -23,6 +29,8 @@ class CweResult(ScanValue):
 
     @model_validator(mode="after")
     def check_match(self) -> Self:
+        if self.version is None and self.status != "unavailable":
+            raise ValueError("A completed classification requires a catalog version")
         if self.status == "matched":
             if self.id is None or self.name is None:
                 raise ValueError("A matched CWE requires an ID and name")

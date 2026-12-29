@@ -60,7 +60,7 @@ async def _drain(
 def secrets() -> tuple[str, ...]:
     return tuple(
         value
-        for field in (*_TOKEN_NAMES, "CODESEC_GITHUB_TOKEN")
+        for field in (*_TOKEN_NAMES, "CODESEC_GITHUB_TOKEN", "CWE_MCP_BEARER_TOKEN")
         if (value := os.getenv(field)) and value.strip()
     )
 
