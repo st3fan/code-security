@@ -54,6 +54,7 @@ from codesec.publication import (
     publish_review,
     read_record,
     save_assessment,
+    start_review,
 )
 from codesec.reader import DEFAULT_LIMITS, Limits, ReadLog, Scope, SourceReader
 from codesec.report import Register
@@ -92,7 +93,6 @@ from codesec.storage import (
     create_scan,
     interrupt_scan,
     load_scan,
-    transition_scan,
 )
 
 _WORKER_LIMIT = "Review checkpoint exceeds the BSON storage limit"
@@ -587,7 +587,7 @@ class HostedSteps:
             await load_report(self.db, ref)
             return
         if scan.state == "queued":
-            await transition_scan(self.db, ref, "running", datetime.now(UTC))
+            await start_review(self.db, ref)
         pending_write = stage == "report" or (stage == "assess" and not scan.documents)
         if current.completed > index and not pending_write:
             return

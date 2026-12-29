@@ -2691,6 +2691,108 @@ async def test_project_receipt_changed_between_dispatch_and_first_activity(
     assert not provider.requests and (await load_scan(db, ref)).state == "skipped"
 
 
+@pytest.mark.parametrize(
+    "case", ["repeat", "silent", "scope", "stale", "gap", "invalid-plan"]
+)
+async def test_local_rechecks_preserve_fresh_discovery_and_replay(
+    db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    first, job = await queued_project(db, monkeypatch, "fixed-v4")
+    plan = await load_plan(db, first)
+    await project_steps(db, provider).run(first, job)
+    original = await db.findings.find_one({"projectId": plan.project_id})
+    assert original and isinstance(original["_id"], str)
+    key = original["_id"]
+    assert not await db.fix_verifications.find_one({})
+
+    if case == "scope":
+        await db.projects.update_one(
+            {"_id": plan.project_id},
+            {
+                "$set": {"repositories.0.exclude": ["private.txt", "generated/**"]},
+                "$inc": {"revision": 1},
+            },
+        )
+    if case == "gap":
+
+        def unavailable(request: httpx2.Request) -> httpx2.Response:
+            if request.url.path == "/repos/example/api":
+                return httpx2.Response(404)
+            return project_github(request)
+
+        monkeypatch.setattr(
+            "codesec.manual.prepare",
+            partial(prepare, transport=httpx2.MockTransport(unavailable)),
+        )
+    if case in ("silent", "gap"):
+        provider.outputs = [
+            {**DRAFT.model_dump(mode="json"), "concerns": []},
+            {"decisions": [], "exclusions": []},
+            {"ratings": {}},
+            EMPTY_CONSOLIDATION,
+            {"summary": "No actions proposed.", "recommendations": {}},
+        ]
+    settings = await project_catalog.find(db, plan.project)
+    assert settings
+    second = await enqueue(
+        db,
+        settings.slug,
+        uuid4(),
+        "fixed-v4",
+        plan.provider_id,
+        plan.provider_revision,
+        plan.selection.model,
+        settings.revision,
+        confirmed_scope=permission(settings.slug, settings.id, settings.repositories),
+    )
+    next_job = (await load_plan(db, second)).combined_job()
+    await project_steps(db, provider).run_stage(second, next_job, "assess")
+    frozen = await db.fix_verifications.find_one(
+        {"_id": {"runId": second.run_id, "findingId": key}}
+    )
+    assert frozen and frozen["version"] == 1 and frozen["lastSeenRunId"] == first.run_id
+    assert "result" not in frozen
+    if case == "stale":
+        await db.findings.update_one({"_id": key}, {"$inc": {"version": 1}})
+    if case == "invalid-plan":
+        await db.project_plans.update_one(
+            {"_id": first.run_id}, {"$unset": {"repositories": ""}}
+        )
+    for _ in range(2):
+        await project_steps(db, provider).run(second, next_job)
+    assert len(provider.requests) == 10
+    for request in provider.requests[5:]:
+        assert key.encode() not in request.content
+        assert first.run_id.encode() not in request.content
+        assert b"Private threat text" not in request.content
+    if case == "repeat":
+        assert [r.content for r in provider.requests[:5]] == [
+            r.content for r in provider.requests[5:]
+        ]
+        expected = {
+            "outcome": "still_present",
+            "observationId": "OBS-001",
+            "evidenceIds": ["E1", "E2"],
+        }
+    else:
+        reason = {
+            "silent": "unverified-behavior",
+            "scope": "changed-scope",
+            "stale": "stale-version",
+            "gap": "coverage-gap",
+            "invalid-plan": "missing-plan",
+        }[case]
+        expected = {"outcome": "inconclusive", "blocker": reason}
+    assert await db.fix_verifications.find().to_list() == [
+        frozen | {"result": expected}
+    ]
+    assert await db.findings.count_documents({"resolution": None}) == 1
+    if case in ("silent", "gap"):
+        assert await db.findings.find_one({"_id": key}) == original
+    else:
+        assert await db.findings.find_one({"_id": key, "lastSeen.runId": second.run_id})
+
+
 async def test_project_decision_needs_its_own_primary_support(
     db: Database, provider: Double, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -33,6 +33,7 @@ from codesec.publication import (
     read_record,
     run_direct,
     save_assessment,
+    start_review,
 )
 from codesec.reader import Limits, SourceReader
 from codesec.report import Progress, Register, ReportDocument, reconcile
@@ -89,12 +90,20 @@ async def orders(db: Database, slug: str = "orders") -> ObjectId:
 
 
 async def prepared(
-    db: Database, owner: ObjectId | None, day: int, *, empty: bool = False
+    db: Database,
+    owner: ObjectId | None,
+    day: int,
+    *,
+    empty: bool = False,
+    hosted: bool = False,
 ) -> tuple[ScanRef, ReportProposal, ReadContext]:
     ref = ScanRef(run_id=f"scan-{day}")
     at = START + timedelta(minutes=day)
     await create_scan(db, ref, REQUEST, at, project_id=owner)
-    await transition_scan(db, ref, "running", at)
+    if hosted:
+        await start_review(db, ref)
+    else:
+        await transition_scan(db, ref, "running", at)
     scope = (await read_example(ref)).expected
     tree = Snapshot(
         scope.pin,
@@ -228,7 +237,7 @@ async def test_overlapping_publications_advance_only_in_request_order(
     first, proposal, ctx = await prepared(db, owner, 1)
     await publish_review(db, first, proposal, context=ctx)
     earlier, later = await asyncio.gather(
-        prepared(db, owner, 2), prepared(db, owner, 3)
+        prepared(db, owner, 2, hosted=True), prepared(db, owner, 3, hosted=True)
     )
     await asyncio.gather(
         *(
@@ -243,6 +252,17 @@ async def test_overlapping_publications_advance_only_in_request_order(
     )
     runs = await db.finding_events.distinct("event.runId")
     assert {"scan-1", "scan-3"} <= set(runs)
+    # Both started at version 1. Whichever published first had no stored plan.
+    # The second either lost its place in request order or saw a newer version.
+    blockers = (
+        {"scan-2": "missing-plan", "scan-3": "stale-version"}
+        if "scan-2" in runs
+        else {"scan-2": "superseded", "scan-3": "missing-plan"}
+    )
+    for run, blocker in blockers.items():
+        assert await db.fix_verifications.find_one(
+            {"_id.runId": run, "version": 1, "result.blocker": blocker}
+        )
     assert await db.findings.find_one(
         {"firstSeen.runId": "scan-1", "lastSeen.runId": "scan-3", "version": len(runs)}
     )
