@@ -240,6 +240,17 @@ function coverage(unassessed) {
 const tokens = count => count == null ? '—' : count.toLocaleString('en-US');
 const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 4 });
 
+function duration(startedAt, finishedAt) {
+  if (!startedAt) return '—';
+  const end = finishedAt ? Date.parse(finishedAt) : Date.now();
+  const seconds = Math.max(0, Math.floor((end - Date.parse(startedAt)) / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ${seconds % 60}s`;
+  const pad = n => String(n).padStart(2, '0');
+  return `${Math.floor(minutes / 60)}h ${pad(minutes % 60)}m ${pad(seconds % 60)}s`;
+}
+
 function price(cost) {
   const amount = cost.estimatedNanodollars;
   if (amount == null) return '—';
@@ -271,6 +282,10 @@ function costCard(scan, usage, execution) {
   const { attempts, pricedAttempts, simulated } = cost;
   const { reportedAttempts, cachedTokens, cacheWriteTokens, reasoningTokens } = totals;
   const notes = [];
+  const timings = execution?.stageTimings;
+  if (Object.keys(usage.stages).some(stage => !timings?.[stage])) {
+    notes.push('A dash in Duration means the stage timing was not recorded.');
+  }
   if (plan?.cweMcpEndpoint && usage.stages.cwe) notes.push('CWE MCP token usage and costs are unknown and excluded from the totals.');
   if (reportedAttempts < attempts) {
     notes.push(reportedAttempts ? `Token subtotals cover ${reportedAttempts} of ${attempts} attempts.` :
@@ -291,8 +306,13 @@ function costCard(scan, usage, execution) {
     const count = group.cost.attempts;
     const partial = group.reportedAttempts < count;
     const subtotal = group.cost.pricedAttempts > 0 && group.cost.pricedAttempts < count;
+    const timing = timings?.[stage];
+    const last = execution?.attempts.at(-1)?.stage === stage;
+    const elapsed = timing && !timing.finishedAt && last && scan.state === 'running';
+    const end = timing?.finishedAt ?? (last ? scan.finishedAt : null);
     return el('tr', '', el('th', '', label(stage), mapping ? el('small', '', stage === 'cwe' ? mapping : review) : null,
       count > 1 ? el('small', '', `${count} attempts`) : null),
+      el('td', 'duration', end || elapsed ? duration(timing?.startedAt, end) : '—', elapsed ? el('small', '', 'Elapsed') : null),
       el('td', '', tokens(group.inputTokens), partial && group.reportedAttempts ? el('small', '', 'Subtotal') : null),
       el('td', '', tokens(group.outputTokens), partial && group.reportedAttempts ? el('small', '', 'Subtotal') : null),
       el('td', '', price(group.cost), subtotal ? el('small', '', 'Subtotal') : null));
@@ -306,7 +326,7 @@ function costCard(scan, usage, execution) {
     el('div', 'spread', el('h3', '', 'By stage'), el('span', 'cost-note',
       `${attempts} ${attempts === 1 ? 'attempt' : 'attempts'}`)),
     el('div', 'table-scroll', el('table', 'cost-table',
-      el('thead', '', el('tr', '', ['Stage', 'Input', 'Output', 'Est. cost'].map(key => el('th', '', key)))),
+      el('thead', '', el('tr', '', ['Stage', 'Duration', 'Input', 'Output', 'Est. cost'].map(key => el('th', '', key)))),
       el('tbody', '', rows))),
     notes.length ? el('p', 'cost-note', notes.join(' ')) : null);
 }
@@ -1199,8 +1219,10 @@ async function load() {
           const status = costLabel(scan, cost);
           const amount = el('span', 'run-cost', cost?.estimatedNanodollars == null ?
             `Cost: ${status.toLowerCase()}` : [el('small', '', status), price(cost)]);
+          const time = el('span', 'run-duration', el('small', '', scan.state === 'running' ? 'Elapsed' : 'Duration'),
+            duration(scan.startedAt, scan.finishedAt));
           const a = link(runPath(selected, scan.runId), el('div', '', scan.runId, metadata(scan, scan.engine, scan.projectScope)),
-            amount, chip(scanStatus(scan)), icon('arrow'));
+            time, amount, chip(scanStatus(scan)), icon('arrow'));
           a.className = 'run';
           return a;
         }) : text('Awaiting first scan.')));

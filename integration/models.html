@@ -482,10 +482,12 @@
   debug = true;
   runs.push({ runId: 'old', engine: 'conversation-v4', requestedAt: '2026-01-01T00:00:00Z', state: 'running', documents: [], request: { repository: { name: 'a/previous', commit: 'abc' },
     config: { scope: 'full', provider: 'removed', model: exact } } });
-  runs.push({ ...runs[0], runId: 'saved', state: 'complete', engine: 'conversation-v4-v2' });
+  runs.push({ ...runs[0], runId: 'saved', state: 'complete', engine: 'conversation-v4-v2',
+    startedAt: '2026-01-01T00:03:00Z', finishedAt: '2026-01-01T01:05:03Z' });
   await navigate('/projects/p/runs');
   check(!find('#debug-mode').hidden && find('#debug-mode svg.debug'), 'debug badge in history');
   check(find('.run').pathname === '/projects/p/runs/old' && find('.run').textContent.includes(`removed · ${exact}`), 'pinned history');
+  check(find('.run[href$="/saved"]').textContent.includes('1h 02m 03s'), 'history excludes queue time');
   check(find('.run').textContent.includes('Conversational V1') && find('.run[href$="/saved"]').textContent.includes('Conversational V2'),
     'history distinguishes the original and new engines without the catalog');
   find('#active-run').click();
@@ -557,6 +559,7 @@
   reading.excerpts = 4;
   reading.assessmentIds = ['E1', 'E3', 'E4'];
   readingRun.execution.job.plan.cweMcpEndpoint = configured.endpoint;
+  readingRun.execution.stageTimings = { cwe: { startedAt: '2026-01-01T00:04:15Z', finishedAt: '2026-01-01T00:05:23Z' } };
   readingRun.execution.attempts.push({ stage: 'cwe', usage: null });
   const reviewUsage = { reportedAttempts: 1, inputTokens: 12, outputTokens: 4, totalTokens: 16,
     cost: { attempts: 1, pricedAttempts: 1, estimatedNanodollars: 1000000 } };
@@ -578,6 +581,8 @@
   await navigate('/projects/p/runs/published/progress');
   const published = delivery();
   const mcpRow = find('.cost-table tbody tr:last-child');
+  check(find('.cost-table thead').textContent.includes('Duration') && find('.cost-table tbody td').textContent === '—' &&
+    mcpRow.querySelector('td').textContent === '1m 8s', 'missing timing stays unknown and an unpriced stage can still be timed');
   check(published['CWE MCP'] === configured.endpoint && mcpRow.querySelector('small').textContent === 'CWE MCP' &&
     mcpRow.lastChild.textContent === '—' && find('.cost-stats').textContent.includes('Known subtotal') &&
     find('p.cost-note').textContent.includes('unknown'), 'MCP charges are unknown, not free or attributed to the review provider');
