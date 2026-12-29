@@ -88,7 +88,7 @@ OPENAI_SOL = ModelSelection("openai", "gpt-6.2-sol", "responses-strict")
 def supported_model(provider: str, model: str) -> ModelSelection | None:
     if provider == "homelab":
         return ModelSelection("homelab", model, "chat-strict")
-    if provider == "kimi" and model in ("kimi-k3", "kimi-k3.1-pro"):
+    if provider == "kimi" and model in ("kimi-k3", "kimi-k3.1-pro", "kimi-k3.2-flash"):
         return ModelSelection("kimi", model, "chat-strict")
     for selection in (OPENAI_SOL, DEEPSEEK_FLASH, DEEPSEEK_PRO):
         if (provider, model) == (selection.provider, selection.model):

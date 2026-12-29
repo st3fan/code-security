@@ -39,8 +39,8 @@
     maxConcurrentRequests: 3, models: [{ id: 'gpt-6.2-sol' }, { id: 'gpt_6.2_sol' }],
   };
   const dynamic = { ...openai, id: 'two', name: 'Local', source: 'dynamic', maxConcurrentRequests: 1, models: [], noApiCharge: true };
-  const restricted = { ...openai, id: 'three', name: 'Kimi', unavailable: { 'kimi-k3.2-flash': 'Special access' },
-    models: [{ id: 'constructor' }, { id: 'kimi-k3.2-flash' }] };
+  const restricted = { ...openai, id: 'three', name: 'Kimi', unavailable: { 'kimi-unknown': 'Unsupported model' },
+    models: [{ id: 'constructor' }, { id: 'kimi-unknown' }, { id: 'kimi-k3.2-flash' }] };
   let providers = [openai, dynamic, restricted, { ...dynamic, id: 'four', name: 'Other', problem: 'Unsupported' }];
   let reviewPreference = { revision: 'initial', choice: null, problem: null };
   const cweUrl = '/v1/cwe/configuration';
@@ -304,11 +304,12 @@
     'explain a missing default without substituting a model');
   summary.click();
   change(other, restricted.id);
-  change(otherModel, 'constructor');
+  change(otherModel, 'kimi-k3.2-flash');
   check(!queue.disabled && !reads.slice(beforeRuns).includes(cweUrl), 'New run never requests CWE settings');
   queue.click();
   await turn();
   const defaultRun = writes.at(-1);
+  check(JSON.parse(defaultRun.body).model === 'kimi-k3.2-flash', 'send the selected Flash model');
   check(!('threatDestination' in JSON.parse(defaultRun.body)), 'never carry consent into another run');
   check(JSON.parse(defaultRun.body).engine === 'conversation-v4-v3', 'a replacement model still uses V3');
   find('#cancel-run').click();

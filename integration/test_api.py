@@ -721,7 +721,7 @@ async def test_manual_review_freezes_worker_cwe_configuration(
     providers = {
         p["name"]: p for p in (await client.get("/v1/providers")).json()["providers"]
     }
-    reviewer = providers["OpenAI"]
+    reviewer = providers["Kimi"]
     endpoint = "https://cwe.example/mcp" if enabled else None
     worker = AsyncMock(return_value=cwe_mcp.Configuration(endpoint=endpoint))
     monkeypatch.setattr(manual, "worker_configuration", worker)
@@ -737,7 +737,7 @@ async def test_manual_review_freezes_worker_cwe_configuration(
     body = {
         "scope": "full",
         "providerId": reviewer["id"],
-        "model": reviewer["models"][0]["id"],
+        "model": "kimi-k3.2-flash",
     }
     assert (
         await client.post(
@@ -833,7 +833,7 @@ async def test_manual_run_boundary(
     ).status_code == 412
     for provider, model in (
         (sol, "other"),
-        (next(p for p in choices if p["name"] == "Kimi"), "kimi-k3.2-flash"),
+        (next(p for p in choices if p["name"] == "Kimi"), "kimi-unknown"),
     ):
         response = await client.post(
             path,

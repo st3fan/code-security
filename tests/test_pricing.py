@@ -110,7 +110,8 @@ def test_deepseek_uses_provider_time_and_chinese_holidays(
 
 
 @pytest.mark.parametrize(
-    "model,price", [("kimi-k3", 54_600), ("kimi-k3.1-pro", 36_400)]
+    "model,price",
+    [("kimi-k3", 54_600), ("kimi-k3.1-pro", 36_400), ("kimi-k3.2-flash", 4_812)],
 )
 def test_kimi_prices_disjoint_cache_reads_writes_and_ordinary_input(
     model: str, price: int

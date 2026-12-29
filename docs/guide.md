@@ -176,7 +176,7 @@ The anonymous developer can edit the catalog without enabling DEBUG capture or s
 | --- | --- | --- |
 | OpenAI | `LLM_API_KEY_OPENAI` | `gpt-6.2-sol` (default) |
 | DeepSeek | `LLM_API_KEY_DEEPSEEK` | `deepseek-flash`, `deepseek-v4-pro` |
-| Kimi | `LLM_API_KEY_KIMI` | `kimi-k3`, `kimi-k3.1-pro`, `kimi-k3.2-flash` (special access, disabled) |
+| Kimi | `LLM_API_KEY_KIMI` | `kimi-k3`, `kimi-k3.1-pro`, `kimi-k3.2-flash` |
 | Homelab | `LLM_API_KEY_HOMELAB` | Discovered from `https://omlx.sateh.cloud/v1/models` |
 
 For dynamic providers, open **Discover models** or select the provider in **New run → Advanced**. Discovery needs Temporal and the manual worker below, but does not require manual reviews to be enabled. The worker sends no repository data. **Refresh** replaces the list. The server rechecks availability on submission. Discovery does not guarantee strict JSON output support. Kimi and Homelab use Chat Completions with a strict JSON schema. Kimi estimates need cache read and write counts.
@@ -185,7 +185,7 @@ For dynamic providers, open **Discover models** or select the provider in **New 
 
 Kimi receives schemas in its MFJS dialect: action constants become enums, and constraints outside that dialect remain visible as descriptions. The worker still validates the full local contract, including register length, evidence IDs and report integrity. Invalid output uses the existing bounded correction allowance; the worker does not repair JSON, truncate notes or switch models. Finishing before reading scan evidence also consumes a correction; it cannot publish an evidence-free review. Kimi's documented no-hit usage omits `cached_tokens` while reporting cache writes; only that omission counts as zero. Missing or invalid usage otherwise remains unknown.
 
-Kimi returns the full answer at once. The worker waits up to 15 minutes per `kimi-k3.1-pro` request and five minutes for `kimi-k3`. A shorter review deadline still wins. Temporal allows 30 minutes per Activity, including corrections. A timeout does not trigger another paid request.
+Kimi returns the full answer at once. The worker waits up to 15 minutes per `kimi-k3.1-pro` request and five minutes for `kimi-k3` or `kimi-k3.2-flash`. A shorter review deadline still wins. Temporal allows 30 minutes per Activity, including corrections. A timeout does not trigger another paid request.
 
 Homelab streams replies to the worker. Each request can take up to 15 minutes in total, with at most five minutes waiting for the next HTTP read. A shorter review deadline still wins. Corrections share the same 30-minute Activity limit. A proxy can return HTTP 524 sooner if the connection goes quiet.
 

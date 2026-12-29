@@ -75,9 +75,7 @@ class Provider(ProviderTarget):
 
     def unavailable(self, models: tuple[Model, ...]) -> dict[str, str]:
         return {
-            model.id: "Requires special access"
-            if self.name.lower() == "kimi" and model.id == "kimi-k3.2-flash"
-            else "Unsupported model"
+            model.id: "Unsupported model"
             for model in models
             if not supported_model(self.name.lower(), model.id)
         }

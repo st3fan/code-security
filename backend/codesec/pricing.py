@@ -50,6 +50,7 @@ class _KimiRates(NamedTuple):
 _KIMI = {
     "kimi-k3": _KimiRates(3000, 300, 3000, 15_000),
     "kimi-k3.1-pro": _KimiRates(2000, 200, 2000, 10_000),
+    "kimi-k3.2-flash": _KimiRates(300, 6, 300, 1200),
 }
 
 
@@ -265,7 +266,7 @@ def chat_usage(raw: Mapping[str, object], selection: ModelSelection | None) -> U
                     + writes * rates.write_5m
                     + totals.completion_tokens * rates.output
                 ),
-                rate_revision="2026-12-23",
+                rate_revision="2026-12-29",
                 basis=f"{selection.model}-5m",
             )
     # The trusted Homelab destination has no API fee for any model. This is
