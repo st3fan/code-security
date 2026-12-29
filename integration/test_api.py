@@ -1,6 +1,7 @@
 """Exercise the local HTTP boundary against a disposable MongoDB database."""
 
 import asyncio
+import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -11,14 +12,14 @@ from uuid import uuid4
 import pytest
 import pytest_asyncio
 from bson import ObjectId
-from httpx2 import ASGITransport, AsyncClient
+from httpx2 import ASGITransport, AsyncClient, MockTransport, Request, Response
 from pydantic import TypeAdapter
 from pymongo.errors import DuplicateKeyError
 
 from codesec import (
     catalog,
-    cwe_catalog,
     cwe_mcp,
+    discovery,
     manual,
     project_catalog,
     project_plan,
@@ -1283,8 +1284,72 @@ async def mapped_report(
     await publish_review(db, ref, await propose(assessment), cwe={"OBS-001": result})
 
 
+@pytest.fixture
+def cwe_catalog_worker(db: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CWE_MCP_ENDPOINT", "https://cwe.example/mcp")
+    monkeypatch.setenv("CWE_MCP_BEARER_TOKEN", "catalog-test-token")
+    record = {"id": 862, "name": "Missing Authorization", "description": "No check."}
+
+    def respond(request: Request) -> Response:
+        assert request.headers["Authorization"] == "Bearer catalog-test-token"
+        data = json.loads(request.content)
+        if data["method"] == "notifications/initialized":
+            return Response(202)
+        result: dict[str, object]
+        if data["method"] == "initialize":
+            result = {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "cwe-mcp", "version": "1"},
+            }
+        else:
+            params = data["params"]
+            if params["name"] == "search_cwe":
+                assert params["arguments"] == {
+                    "query": "missing authorization",
+                    "limit": 10,
+                    "mode": "keyword",
+                }
+                content = {
+                    "hits": [
+                        record | {"eligibility": "eligible"},
+                        {"id": 20, "name": "Invalid", "eligibility": "excluded"},
+                    ]
+                }
+            else:
+                assert params["name"] == "get_cwe"
+                number = int(params["arguments"]["identifier"])
+                content = {
+                    "version": "5.1",
+                    "record": record | {"id": number},
+                    "eligibility": "excluded" if number == 20 else "eligible",
+                }
+            result = {"content": [], "structuredContent": content}
+            if params["arguments"].get("identifier") == "999999":
+                result = {
+                    "isError": True,
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "Unknown CWE identifier in release 5.1.",
+                        }
+                    ],
+                }
+        return Response(
+            200, json={"jsonrpc": "2.0", "id": data["id"], "result": result}
+        )
+
+    worker = discovery.DiscoveryActivity(db, MockTransport(respond))
+
+    async def matches(db: Database, query: str | int) -> discovery.CweMatches | None:
+        return await worker.cwe_matches(query)
+
+    monkeypatch.setattr(discovery, "cwe_matches", matches)
+
+
+@pytest.mark.usefixtures("cwe_catalog_worker")
 async def test_cwe_corrections_preserve_export_and_detect_concurrent_edits(
-    db: Database, client: AsyncClient, orders: ObjectId
+    db: Database, client: AsyncClient, orders: ObjectId, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     original = CweResult(
         status="matched",
@@ -1297,7 +1362,10 @@ async def test_cwe_corrections_preserve_export_and_detect_concurrent_edits(
     await mapped_report(db, orders, ScanRef(run_id="another"), original)
     for q in ("862", "CWE-862", "missing authorization"):
         results = (await client.get("/v1/cwe", params={"q": q})).json()
-        assert results[0]["id"] == 862 and results[0]["description"]
+        assert [row["id"] for row in results] == [862]
+        if q != "missing authorization":
+            assert results[0]["description"] == "No check."
+    assert (await client.get("/v1/cwe?q=999999")).json() == []
     path = "/v1/runs/example"
     url = f"{path}/cwe/OBS-001"
     export = await client.get(path)
@@ -1309,6 +1377,14 @@ async def test_cwe_corrections_preserve_export_and_detect_concurrent_edits(
         body: dict[str, object] = {"revision": revision, "action": action}
         if action == "replace":
             body["id"] = 862
+        elif action == "clear":
+            monkeypatch.delenv("CWE_MCP_BEARER_TOKEN")
+            assert (await client.get("/v1/cwe?q=862")).status_code == 503
+            assert (
+                await client.put(
+                    url, headers=ORIGIN, json=body | {"action": "replace", "id": 862}
+                )
+            ).status_code == 503
         responses = await asyncio.gather(
             *(client.put(url, headers=ORIGIN, json=body) for _ in range(2))
         )
@@ -1318,7 +1394,7 @@ async def test_cwe_corrections_preserve_export_and_detect_concurrent_edits(
             "action": action,
             "id": body.get("id"),
             "name": "Missing Authorization" if action == "replace" else None,
-            "version": cwe_catalog.VERSION if action == "replace" else None,
+            "version": "5.1" if action == "replace" else None,
         }
         assert next(r.json() for r in responses if r.status_code == 200) == expected
         assert (await client.get(f"{path}/cwe")).json() == {
@@ -1332,7 +1408,7 @@ async def test_cwe_corrections_preserve_export_and_detect_concurrent_edits(
     assert (await client.put(url, headers=ORIGIN, json=stale)).status_code == 409
 
 
-@pytest.mark.usefixtures("scripted_report")
+@pytest.mark.usefixtures("scripted_report", "cwe_catalog_worker")
 @pytest.mark.parametrize("legacy_flag", [None, "0"])
 async def test_cwe_permissions_and_scope(
     db: Database,

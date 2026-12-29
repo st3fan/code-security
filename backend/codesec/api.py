@@ -20,7 +20,7 @@ from pymongo.errors import DuplicateKeyError, PyMongoError
 from starlette.middleware.base import RequestResponseEndpoint
 from temporalio.service import RPCError
 
-from codesec import capacity, catalog, cwe_catalog, cwe_mcp, manual, project_catalog
+from codesec import capacity, catalog, cwe_mcp, discovery, manual, project_catalog
 from codesec.debug import Capture, Part, capture_key
 from codesec.discovery import discover
 from codesec.domain import (
@@ -953,15 +953,26 @@ async def cwe_configuration(db: DB) -> cwe_mcp.Configuration:
     return await manual.worker_configuration(db)
 
 
+async def cwe_matches(db: Database, query: str | int) -> discovery.CweMatches:
+    result = await discovery.cwe_matches(db, query)
+    if result is None:
+        raise HTTPException(503, "CWE MCP lookup is unavailable.")
+    return result
+
+
 @app.get("/v1/cwe")
-def search_cwe(q: str) -> tuple[cwe_catalog.Weakness, ...]:
-    return cwe_catalog.search(q)
+async def search_cwe(q: str, db: DB) -> tuple[cwe_mcp.Weakness, ...]:
+    q = q.strip()
+    if not q or len(q) > 120:
+        raise HTTPException(422, "Enter a CWE ID or keyword up to 120 characters.")
+    number = re.fullmatch(r"(?:CWE-)?([0-9]+)", q, re.IGNORECASE)
+    return (await cwe_matches(db, int(number[1]) if number else q)).matches
 
 
 class ReplaceCwe(ScanValue):
     revision: int = Field(strict=True, ge=0, lt=2**63 - 1)
     action: Literal["replace"]
-    id: int = Field(strict=True, gt=0, lt=2**63)
+    id: int = Field(strict=True, gt=0, lt=2**31)
 
 
 class ResetCwe(ScanValue):
@@ -1023,17 +1034,19 @@ async def correct_cwe(
     if observation_id not in await mapped_observations(run_id, db):
         raise HTTPException(404, "Mapped observation not found.")
     weakness = None
+    version = None
     if isinstance(body, ReplaceCwe):
-        matches = cwe_catalog.search(str(body.id))
-        if not matches or matches[0].id != body.id:
+        result = await cwe_matches(db, body.id)
+        if not result.matches or result.matches[0].id != body.id or not result.version:
             raise HTTPException(422, "Select an eligible CWE.")
-        weakness = matches[0]
+        weakness = result.matches[0]
+        version = result.version
     correction = CweCorrection(
         revision=body.revision + 1,
         action=body.action,
         id=weakness.id if weakness else None,
         name=weakness.name if weakness else None,
-        version=cwe_catalog.VERSION if weakness else None,
+        version=version,
     )
     # Restore is a new revision, not a deletion: old tabs must remain stale.
     key = f"{run_id}:{observation_id}"

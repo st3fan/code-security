@@ -48,6 +48,7 @@ def worker(client: Client, steps: HostedSteps, queue: str | None = None) -> Work
             activities.interrupt_hosted,
             discovery.discover,
             discovery.cwe_configuration,
+            discovery.cwe_matches,
         ],
     )
 

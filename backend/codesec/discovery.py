@@ -1,4 +1,4 @@
-"""Read model IDs on the worker without sending source or exposing credentials."""
+"""Read model IDs and CWE definitions through the worker without exposing credentials."""
 
 import asyncio
 import os
@@ -34,6 +34,11 @@ class _Listing(BaseModel):
 class Discovery(ScanValue):
     models: tuple[Model, ...] = ()
     problem: str | None = None
+
+
+class CweMatches(ScanValue):
+    matches: tuple[cwe_mcp.Weakness, ...] = ()
+    version: str | None = None
 
 
 async def fetch_models(
@@ -95,6 +100,23 @@ class DiscoveryActivity:
         return cwe_mcp.configuration()
 
     @activity.defn
+    async def cwe_matches(self, query: str | int) -> CweMatches | None:
+        endpoint = cwe_mcp.configuration().endpoint
+        if not endpoint:
+            return None
+        client = cwe_mcp.CweClient(endpoint, self.transport)
+        try:
+            if isinstance(query, str):
+                return CweMatches(matches=await client.search(query))
+            result = await client.lookup(query)
+            if result is None:
+                return CweMatches()
+            weakness, version = result
+            return CweMatches(matches=(weakness,), version=version)
+        except cwe_mcp.Unavailable, ValueError:
+            return None
+
+    @activity.defn
     async def discover(self, provider_id: str, revision: str) -> Discovery:
         try:
             provider = await current(self.db, provider_id, revision)
@@ -124,6 +146,24 @@ async def worker_configuration(db: Database) -> cwe_mcp.Configuration:
         return cwe_mcp.Configuration(
             problem="Could not read CWE MCP settings. Check the manual worker."
         )
+
+
+async def cwe_matches(db: Database, query: str | int) -> CweMatches | None:
+    try:
+        async with asyncio.timeout(12):
+            client = await Client.connect(
+                TEMPORAL_ADDRESS, data_converter=pydantic_data_converter
+            )
+            return await client.execute_activity_method(
+                DiscoveryActivity.cwe_matches,
+                query,
+                id=f"cwe-lookup:{uuid4().hex}",
+                task_queue=manual_queue(db),
+                schedule_to_close_timeout=timedelta(seconds=10),
+                retry_policy=RetryPolicy(maximum_attempts=1),
+            )
+    except ActivityFailureError, RPCError, RuntimeError, TimeoutError:
+        return None
 
 
 async def discover(db: Database, provider: SavedProvider) -> tuple[Model, ...]:

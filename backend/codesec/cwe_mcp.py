@@ -70,6 +70,7 @@ type _Text = Annotated[str, Field(pattern=r"\S", max_length=4096)]
 class Weakness(BaseModel):
     id: int = Field(strict=True, gt=0, le=2**31 - 1)
     name: _Text
+    description: _Text | None = None
 
 
 class _Recommendation(Weakness):
@@ -127,6 +128,14 @@ class CweClient:
     async def _call(self, tool: str, arguments: dict[str, object]) -> object:
         if self.endpoint != configuration().endpoint:
             raise Unavailable
+        sensitive = secrets()
+        if any(
+            s in value
+            for value in arguments.values()
+            if isinstance(value, str)
+            for s in sensitive
+        ):
+            raise Unavailable
         token = os.environ["CWE_MCP_BEARER_TOKEN"]
         try:
             async with (
@@ -147,10 +156,22 @@ class CweClient:
             ):
                 await session.initialize()
                 result = await session.call_tool(tool, arguments)
+                # get_cwe reports an unknown ID as a tool error, not an empty record.
+                if (
+                    tool == "get_cwe"
+                    and result.is_error
+                    and len(result.content) == 1
+                    and result.content[0].type == "text"
+                    and result.content[0].text.startswith(
+                        "Unknown CWE identifier in release "
+                    )
+                ):
+                    return None
+                payload = result.model_dump_json()
                 if (
                     result.is_error
                     or result.structured_content is None
-                    or token in result.model_dump_json()
+                    or any(s in payload for s in sensitive)
                 ):
                     raise Unavailable
                 return result.structured_content
@@ -217,9 +238,10 @@ class CweClient:
         )
 
     async def lookup(self, number: int) -> tuple[Weakness, str] | None:
-        result = _Lookup.model_validate(
-            await self._call("get_cwe", {"identifier": str(number)})
-        )
+        record = await self._call("get_cwe", {"identifier": str(number)})
+        if record is None:
+            return None
+        result = _Lookup.model_validate(record)
         if result.record.id != number or result.eligibility not in {
             "eligible",
             "review_required",

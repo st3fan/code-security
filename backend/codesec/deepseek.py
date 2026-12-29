@@ -10,7 +10,6 @@ from pydantic_ai.models.deepseek import DeepSeekChatModel
 from pydantic_ai.providers.deepseek import DeepSeekModelProfile, DeepSeekProvider
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
 
-from codesec.cwe import Decision
 from codesec.domain import DEEPSEEK_FLASH, TRUSTED_TARGETS, ScanValue
 from codesec.pricing import deepseek_usage
 from codesec.projects import ProviderFailure
@@ -79,7 +78,6 @@ class DeepSeekCall(ProviderCall):
             "Write the decisions first. Put only the remaining register IDs in exclusions, "
             "once each. If every register ID appears in a decision, return exclusions: []."
         ),
-        Decision: "Keep the CWE rationale brief: one sentence of at most 500 characters.",
     }
 
     def configure[T: ScanValue](

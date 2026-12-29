@@ -110,7 +110,8 @@
     if (url === '/v1/projects/billing/runs' && !options.method) return response([scan]);
     if (url === '/v1/runs/saved?project=billing') return response({ scan, report: report(), usage, execution });
     if (url === '/v1/runs/saved/cwe') return response(local);
-    if (url === '/v1/cwe?q=cookie') return response(candidates);
+    if (url === '/v1/cwe?q=cookie') return response(candidates.map(({ id, name }) => ({ id, name })));
+    if (url === '/v1/cwe?q=1004') return response([candidates[1]]);
     if (url === '/v1/runs/saved/cwe/OBS-002' && options.method === 'PUT') {
       const { revision, action, id } = JSON.parse(options.body);
       if (revision !== (local.corrections['OBS-002']?.revision ?? 0)) return response({}, 409);
@@ -138,10 +139,10 @@
   if (view) {
     legacy = view === 'legacy';
     empty = view === 'empty';
-    if (view === 'off') config = { endpoint: null, problem: null };
+    if (view === 'off' || view === 'offline') config = { endpoint: null, problem: null };
     if (view === 'invalid') config = { endpoint: null, problem: 'Set a distinct CWE_MCP_BEARER_TOKEN on the worker.' };
     await navigate(['cwe', 'off', 'invalid'].includes(view) ? '/configuration/cwe' : view === 'preflight' ? '/projects/billing/runs/new' :
-      view === 'summary' ? root : view === 'detail' ? `${root}/observations/OBS-002` : `${root}/observations`);
+      view === 'summary' ? root : ['detail', 'offline'].includes(view) ? `${root}/observations/OBS-002` : `${root}/observations`);
   } else {
     check(cweLabel() === null && cweMapping() === null, 'legacy helpers omit absent mapping');
     const hostile = { status: 'matched', id: '1/../../evil', name: '<img src=x onerror=alert(1)>',
@@ -172,21 +173,26 @@
     await navigate(`${root}/observations/OBS-002`);
     check(find('main .cwe-mapping a').href.endsWith('/614.html') && find('main').textContent.includes(definitions[1][6]), 'detail mapping');
     check(find('.breadcrumbs [aria-current]').textContent === 'OBS-002', 'mapped observation keeps its breadcrumb');
-    const edit = () => find('.cwe-mapping > button').click();
+    const edit = async () => {
+      find('.cwe-mapping > button').click();
+      await turn();
+    };
     const click = async caption => {
       [...document.querySelectorAll('.cwe-editor[open] button')].find(b => b.textContent === caption).click();
       await turn();
     };
-    edit();
+    check(!requests.includes('/v1/cwe/configuration'), 'reading reports needs no worker');
+    await edit();
     check(document.activeElement.type === 'search', 'focus on catalog search');
     await click('Cancel');
     check(!Object.keys(local.corrections).length, 'cancel leaves original intact');
     await navigate(`${root}/observations/OBS-007`);
     check(find('.breadcrumbs [aria-current]').textContent === 'OBS-002', 'duplicate links show the canonical observation');
-    edit();
+    await edit();
     find('.cwe-editor[open] input').value = 'cookie';
     await click('Search');
     find('.cwe-results label:last-child input').click();
+    await turn();
     check(find('.cwe-preview').textContent === candidates[1].description, 'selection previews definition');
     await click('Save CWE');
     check(find('.cwe-original').textContent.includes(definitions[1][6]), 'canonical detail retains original reason');
@@ -201,13 +207,16 @@
     local.editable = true;
     await navigate('/projects/missing/runs');
     await navigate(`${root}/observations/OBS-002`);
-    edit();
+    config = { endpoint: null, problem: null };
+    await edit();
+    check(find('.cwe-editor[open] input').disabled && find('.cwe-editor[open] .primary').disabled, 'offline lookup disabled');
     await click('Clear CWE');
     check(find('main .cwe-label').textContent === 'CWE cleared manually', 'clear distinct from agent verdict');
-    edit();
+    await edit();
     await click('Restore original');
     check(!find('.cwe-original') && find('main .cwe-label').textContent.includes('614'), 'restore original');
-    edit();
+    config = { endpoint, problem: null };
+    await edit();
     local.corrections['OBS-002'].revision++;
     await click('Clear CWE');
     check(find('.cwe-editor[open] [role=status]').textContent.includes('Reload') &&

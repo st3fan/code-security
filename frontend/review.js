@@ -1,7 +1,7 @@
 import { coverageGaps, cweLabel, cweMapping, el, engineName, evidenceList, evidenceReferences, inline, prose, repositoryProblems, scanStatus, scanTime } from './content.js';
 import { renderHome } from './home.js';
 import { modelPicker, renderCatalog } from './models.js';
-import { editableMapping, effectiveCwe } from './cwe.js';
+import { cweConfiguration, editableMapping, effectiveCwe } from './cwe.js';
 import { renderProjects, repositoryList } from './projects.js';
 import { renderQueue } from './queue.js';
 import { historyPath, parsePath, projectPath, runPath } from './routes.js';
@@ -144,19 +144,6 @@ function historyNav() {
   history.setAttribute('aria-current', 'page');
   nav.append(title('Review'), history);
   if (current) nav.append(link(runPath(selected, current.scan.runId), icon('summary'), 'Selected review'));
-}
-
-async function cweConfiguration() {
-  try {
-    const response = await fetch('/v1/cwe/configuration', { cache: 'no-store', signal: AbortSignal.timeout(10000) });
-    if (response.ok) {
-      const { endpoint, problem } = await response.json();
-      return { endpoint: problem ? null : endpoint, problem };
-    }
-  } catch {
-    // Use the same message for network failures and unsuccessful responses.
-  }
-  return { endpoint: null, problem: 'Could not load the worker’s CWE MCP settings.' };
 }
 
 async function renderSettings() {
