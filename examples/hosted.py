@@ -25,6 +25,7 @@ from codesec.hosted import HostedSteps
 from codesec.hosted_workflow import HostedActivities, HostedScan, MapCwe
 from codesec.manual import approved
 from codesec.projects import HOSTED, Job, ProjectJob, development_model
+from codesec.publication import initialize_findings
 from codesec.storage import MONGO_URI, Database, Record, interrupt_scan, load_scan
 
 
@@ -145,6 +146,7 @@ async def main(command: str, project: str | None) -> None:
         )
         await project_catalog.initialize(steps.db)
         if command in ("worker", "manual-worker"):
+            await initialize_findings(steps.db)
             client = await Client.connect(
                 TEMPORAL_ADDRESS, plugins=[PydanticAIPlugin()]
             )

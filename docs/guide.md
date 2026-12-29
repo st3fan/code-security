@@ -101,6 +101,10 @@ The read-only **OIDC** tab shows a development mode banner instead of configurat
 
 The API and hosted worker seed an empty MongoDB `projects` collection from [projects.json](../backend/codesec/projects.json) without contacting GitHub. Restarting preserves edits and archived projects. The project selector shows display names. Links and the API’s `id` use permanent slugs such as `hello-web`. Archived projects remain accessible through existing links. Back up `projects` with the runs: the generated MongoDB IDs tie each review to its project, even when two projects share a repository.
 
+**Back up `finding_tracking`, `findings` and `finding_events` with those runs.** At startup the hosted worker initializes each untracked project from its latest valid completed report with pinned evidence. Earlier reports and their CWE corrections stay untouched. A valid report with no observations starts tracking at zero. Without a usable report, the project has no baseline. The first tracked sighting may be later than the first occurrence in the code.
+
+Subsequent scans update project findings when they publish. An empty report alone never closes an existing finding. The current Projects list and report pages still show scan results. They do not yet read the stored project totals.
+
 **Executive summary** shows the first three recommendations. Open **All observations** to see each distinct observation once, in the order the report recommends addressing them. Expand a row to see what the review found and the recommended next step. Follow the evidence link for the reasoning, expected benefit and verification steps. **Records → Groups** lists observations that share a goal.
 
 Select a severity to filter the list without changing its priority order. Severity describes impact. Confidence describes the strength of the evidence. Priority also accounts for prerequisites and expected benefit.
