@@ -109,6 +109,16 @@ dialog select, .picker-fields select, .editor-fields input, .cwe-editor input[ty
 #run-advanced summary::-webkit-details-marker { display: none; }
 #run-advanced:not([open]) .down { transform: rotate(-90deg); }
 #run-advanced summary span { margin-left: auto; text-align: right; }
+#run-engines { display: flex; flex-wrap: wrap; gap: 8px 14px; margin-top: 12px; }
+#run-engines legend { padding: 0; margin-bottom: 6px; font-weight: 550; }
+#run-engines label {
+  flex: 1 0 max-content; display: flex; align-items: center; gap: 8px; cursor: pointer;
+  padding: 8px 10px; border: 1px solid #d9deea; border-radius: 8px;
+}
+#run-engines label:hover { border-color: #b4afff; }
+#run-engines label:has(:checked) { border-color: var(--purple); background: #f6f6ff; }
+#run-engines input { margin: 0; accent-color: var(--purple); cursor: inherit; }
+#run-engines:disabled label { opacity: .65; cursor: not-allowed; }
 #run-threat label {
   display: flex; align-items: start; gap: 10px; padding: 11px 12px; margin-top: 8px;
   border: 1px solid var(--line); border-radius: 9px; cursor: pointer; font-weight: 600;
@@ -466,12 +476,12 @@ dd a { margin-right: 16px; }
 .prose > * + :is(h3, h4, h5, h6) { margin-top: 1em; }
 dd .prose + .prose { margin-top: 6px; }
 
-.cost-note, .cost-stats span, .cost-table thead, .run small, .cost-table small {
+.cost-note, .stats span, .cost-table thead, .run small, .cost-table small {
   color: var(--muted); font-size: 12px; font-weight: 500;
 }
-.cost-stats, .cost-table, .run-duration, .run-cost { font-variant-numeric: tabular-nums; }
-.cost-stats { display: grid; grid-template-columns: 1.35fr repeat(3, 1fr); gap: 14px; padding: 16px 20px; border-radius: 10px; background: #f5f6fc; }
-.cost-stats strong { display: block; margin-top: 3px; font-size: 21px; font-weight: 620; letter-spacing: -.025em; }
+.stats, .cost-table, .run-duration, .run-cost { font-variant-numeric: tabular-nums; }
+.stats { display: grid; grid-template-columns: 1.35fr repeat(3, 1fr); gap: 14px; padding: 16px 20px; border-radius: 10px; background: #f5f6fc; }
+.stats strong { display: block; margin-top: 3px; font-size: 21px; font-weight: 620; letter-spacing: -.025em; }
 .cost-stats > :first-child strong { color: var(--link); }
 .cost-stats + .spread { margin-top: 22px; }
 .spread + .table-scroll { margin-top: 6px; }
@@ -536,7 +546,7 @@ dd .prose + .prose { margin-top: 6px; }
   .hero { padding: 22px 20px; }
 }
 @media (max-width: 980px) {
-  .cost-stats { grid-template-columns: 1.3fr 1fr; }
+  .stats { grid-template-columns: 1.3fr 1fr; }
   .card .run { grid-template-columns: auto 1fr auto auto; gap: 10px; padding: 6px; }
   .run > div { grid-column: 1 / -1; }
   .run-duration, .run-cost { text-align: left; }
@@ -598,9 +608,9 @@ dd .prose + .prose { margin-top: 6px; }
   .observations-list summary { display: grid; grid-template-columns: 1fr auto; gap: 6px; }
   .observations-list .chip { grid-area: 1 / 1; margin: 0; justify-self: start; }
   .observations-list .down { grid-area: 1 / 2 / 3; }
-  .cost-stats { padding: 12px; gap: 12px 6px; grid-template-columns: 1.45fr 1fr; }
-  .cost-stats strong { font-size: 18px; }
-  .cost-stats span { font-size: 11px; }
+  .stats { padding: 12px; gap: 12px 6px; grid-template-columns: 1.45fr 1fr; }
+  .stats strong { font-size: 18px; }
+  .stats span { font-size: 11px; }
   .cost-table, .cost-table thead { font-size: 11px; }
   .cost-table :is(td, th) { padding-inline: 2px; }
   .cost-table th:first-child { min-width: 74px; }

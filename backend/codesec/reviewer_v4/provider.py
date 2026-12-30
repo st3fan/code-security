@@ -25,7 +25,7 @@ class _Preflight:
 
     def __call__(
         self, raw: str, body: dict[str, object], previous: int | None
-    ) -> str | None:
+    ) -> tuple[int, str | None]:
         full = inputs = estimate(raw)
         field = "messages" if "messages" in body else "input"
         history = body.get(field)
@@ -47,8 +47,11 @@ class _Preflight:
         output = min(4096, (self.context.window or 32768) // 8)
         room = self.context.room(inputs, output)
         if room is not None and room < 0:
-            return "Estimated reader input and response exceed the context limit"
-        return None
+            return (
+                inputs,
+                "Estimated reader input and response exceed the context limit",
+            )
+        return inputs, None
 
 
 @asynccontextmanager

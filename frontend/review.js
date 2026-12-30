@@ -19,7 +19,8 @@ const activeRun = document.querySelector('#active-run');
 const dialog = document.querySelector('#confirm-run');
 const picker = document.querySelector('#run-picker');
 const advanced = document.querySelector('#run-advanced');
-const engine = 'conversation-v4-v3';
+const engines = document.querySelector('#run-engines');
+const engineLabel = document.querySelector('#run-engine');
 const cancelRun = document.querySelector('#cancel-run');
 const queueRun = document.querySelector('#queue-run');
 const runStatus = document.querySelector('#run-status');
@@ -81,7 +82,6 @@ document.querySelector('.project').append(icon('down'));
 historyLink.prepend(icon('history'));
 newRun.prepend(icon('plus'));
 advanced.querySelector('summary').prepend(icon('down'));
-document.querySelector('#run-engine').append(icon('engine'), engineName(engine));
 activeRun.prepend(icon('progress'));
 fixture.prepend(icon('flask'));
 debugMode.prepend(icon('debug'));
@@ -265,6 +265,21 @@ function costLabel(scan, cost) {
   return active(scan) ? 'Cost so far' : 'Estimated cost';
 }
 
+const metric = (key, value) => el('div', '', el('span', '', key), el('strong', '', value));
+
+function readerContextCard(execution) {
+  if (!execution?.readerContext) return null;
+  const { window, latestInput, estimatedRoom, excerpts, closing } = execution.readerContext;
+  return card(el('div', 'row spread', title('Reader context'), el('span', 'cost-note', 'Tokens per request · Excerpts across the run')),
+    el('div', 'stats reader-stats',
+      metric('Latest reported input (tokens)', latestInput == null ? 'Not reported' : tokens(latestInput)),
+      metric('Window (tokens)', window == null ? 'Unknown' : tokens(window)),
+      metric('Estimated room (tokens)', estimatedRoom == null ? 'Unknown' : tokens(estimatedRoom)),
+      metric('Verified excerpts', tokens(excerpts))),
+    closing ? text(`Closing reason: ${closing}`) : null,
+    execution.problem ? text(`Stop reason: ${execution.problem}`) : null);
+}
+
 function costCard(scan, usage, execution) {
   const { provider, model } = scan.request.config;
   const plan = execution?.job.plan;
@@ -301,7 +316,6 @@ function costCard(scan, usage, execution) {
   if (inputs.length) notes.push(`Input includes ${inputs.join(' and ')}.`);
   if (reasoningTokens != null) notes.push(`Output includes ${tokens(reasoningTokens)} reasoning tokens.`);
 
-  const metric = (key, value) => el('div', '', el('span', '', key), el('strong', '', value));
   const rows = Object.entries(usage.stages).map(([stage, group]) => {
     const count = group.cost.attempts;
     const partial = group.reportedAttempts < count;
@@ -319,7 +333,7 @@ function costCard(scan, usage, execution) {
   });
   const caption = pricedAttempts && (active(scan) || pricedAttempts < attempts)
     ? `${status} (USD)` : 'Estimated API cost (USD)';
-  return card(heading, el('div', 'cost-stats',
+  return card(heading, el('div', 'stats cost-stats',
     metric(caption, cost.estimatedNanodollars == null ? status : price(cost)),
     metric('Input tokens', tokens(totals.inputTokens)), metric('Output tokens', tokens(totals.outputTokens)),
     metric('Total tokens', tokens(totals.totalTokens))),
@@ -586,7 +600,7 @@ function renderReport({ report, scan, usage, engine, projectScope, threatContext
         const inventory = new Set(source.coverage ? source.missing : []);
         return [readingCard(scan, projectScope, execution?.reading, evidence, cited), readingRejections(execution),
           threatCard(scan, threatContext, assumptions), scopeCard(projectScope, source.coverage, evidence, cited, execution?.reading),
-          costCard(scan, usage, execution), card(
+          readerContextCard(execution), costCard(scan, usage, execution), card(
           title(`Coverage: ${chapters.length - progress.unassessed.length} of ${chapters.length} chapters assessed`),
           progress.missing.filter(gap => !inventory.has(gap)).map(text),
           fields({ 'Next step': progress.nextStep }), chapters.map(key => el('div', 'check', chapterLink(key),
@@ -645,10 +659,16 @@ function confirmRun() {
   const enabled = manual.enabled && !!repositories?.length;
   document.querySelector('#run-title').textContent = enabled ? 'New run' : 'Manual runs unavailable';
   const details = document.querySelector('#run-details');
-  document.querySelector('#run-engine').hidden = advanced.hidden = !enabled;
+  engineLabel.hidden = advanced.hidden = !enabled;
   advanced.open = false;
   if (enabled) {
-    picker.disabled = false;
+    engines.disabled = picker.disabled = false;
+    engines.querySelector('[checked]').checked = true;
+    engines.onchange = () => {
+      consent.checked = false;
+      engineLabel.replaceChildren(icon('engine'), engineName(engines.querySelector(':checked').value));
+    };
+    engines.onchange();
     const [repo] = repositories;
     if (repositories.length === 1 && !repo.include.length && !repo.exclude.length) {
       details.replaceChildren(el('div', 'run-repo', icon('repo'), el('div', '', el('strong', '', repo.repository),
@@ -686,7 +706,8 @@ function confirmRun() {
   const key = crypto.randomUUID();
   queueRun.onclick = async () => {
     const { providerId, revision, model, endpoint } = selection;
-    consent.disabled = picker.disabled = cancelRun.disabled = queueRun.disabled = true;
+    const engine = engines.querySelector(':checked').value;
+    consent.disabled = engines.disabled = picker.disabled = cancelRun.disabled = queueRun.disabled = true;
     const threatDestination = threatModel === 'optional' && consent.checked ? endpoint : undefined;
     queueRun.textContent = 'Preparing…';
     runStatus.hidden = false;
@@ -836,13 +857,13 @@ function rawDetails({ scan, engine, execution }, previous) {
     if (rejection) state = `Rejected: ${rejection}`;
     else if (accepted) state = 'Accepted';
     const id = `calls/${stage}/${slot}`;
-    const agentRead = stage === 'read' && engine === 'conversation-v4-v3';
+    const agentRead = stage === 'read' && ['conversation-v4-v3', 'conversation-v4-v4'].includes(engine);
     const stopped = agentRead && slot === attempts.length - 1 && !accepted && execution.problem;
     if (stopped) state = 'Stopped';
     group.push(section(id, `Attempt ${group.length + 1}`, state + tokens,
       readingIssue ? text(`${readingIssue}.`) : null,
       stopped ? text(execution.problem) : null,
-      agentRead ? text('V3 does not save reading prompts or responses because they can contain workspace notes and scripts.') :
+      agentRead ? text(`${engineName(engine)} does not save reading prompts or responses because they can contain workspace notes and scripts.`) :
       stage === 'assumptions' ? text('Private request and response are never captured.') :
         [part(slot, 'prompt', 'Prompt'), part(slot, 'response', 'Raw response')], more(`debug/${id}`, 'Link to attempt')));
   });
@@ -961,7 +982,8 @@ function renderReview(review) {
       text(`Run ${scan.runId} · ${scan.documents.length} saved records`),
       active(scan) ? text('Checking for updates every 5 seconds.') : link(historyPath(page.slug), 'Run history', icon('arrow'))),
       readingCard(scan, projectScope, execution?.reading), readingRejections(execution),
-      threatCard(scan, threatContext, execution?.assumptions), scopeCard(projectScope), costCard(scan, usage, execution)));
+      threatCard(scan, threatContext, execution?.assumptions), scopeCard(projectScope),
+      readerContextCard(execution), costCard(scan, usage, execution)));
   }
   if (!report) {
     const progress = reviewLink('progress', icon('progress'), 'Progress');

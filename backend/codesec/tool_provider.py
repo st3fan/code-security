@@ -29,7 +29,7 @@ from codesec.provider import credential, secrets
 from codesec.provider_http import ProviderHTTP
 
 type _Calls = list[tuple[str, str, str]]
-type Preflight = Callable[[str, dict[str, object], int | None], str | None]
+type Preflight = Callable[[str, dict[str, object], int | None], tuple[int, str | None]]
 
 
 def _object(raw: str) -> dict[str, object]:
@@ -164,6 +164,7 @@ class _ToolModel(WrapperModel):
         self._reader = reader
         self._max_calls = max_calls
         self._preflight = preflight
+        self.estimated_input: int | None = None
         self._last_prompt: int | None = None
         self.usage: Usage | None = None
         self._pending = False
@@ -240,7 +241,8 @@ class _ToolModel(WrapperModel):
             raise ProviderFailure()
         if self._preflight is not None:
             previous, self._last_prompt = self._last_prompt, None
-            if problem := self._preflight(raw, body, previous):
+            self.estimated_input, problem = self._preflight(raw, body, previous)
+            if problem:
                 self._failure = problem
                 raise ProviderFailure()
         self._pending = False

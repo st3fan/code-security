@@ -3,9 +3,18 @@
 import re
 from typing import Literal
 
-from pydantic import PositiveInt
+from pydantic import NonNegativeInt, PositiveInt
 
 from codesec.domain import ModelSelection, ScanValue
+
+
+class ReaderContext(ScanValue):
+    window: PositiveInt | None
+    latest_input: NonNegativeInt | None = None
+    input_estimate_error: int | None = None
+    estimated_room: NonNegativeInt | None = None
+    excerpts: NonNegativeInt = 0
+    closing: str | None = None
 
 
 class Context(ScanValue):
@@ -43,6 +52,32 @@ class Context(ScanValue):
             return None
         reserved = min(output, self.max_output or output)
         return min(self.max_input or self.window, self.window - reserved) - inputs
+
+    @property
+    def stage_output(self) -> int:
+        # Forecast one structured response, never impose a generation limit.
+        return min(8192, (self.window or 65536) // 8, self.max_output or 8192)
+
+
+def schema_problem(schema: object) -> str | None:
+    """Check OpenAI's aggregate and per-enum limits on the generated schema."""
+    total = 0
+    pending = [schema]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(item.values())
+            choices = item.get("enum")
+            if isinstance(choices, list):
+                total += len(choices)
+                if total > 1000 or (
+                    len(choices) > 250
+                    and sum(len(x) for x in choices if isinstance(x, str)) > 15000
+                ):
+                    return "OpenAI structured output schema exceeds enum capacity"
+        elif isinstance(item, list):
+            pending.extend(item)
+    return None
 
 
 def estimate(text: str) -> int:

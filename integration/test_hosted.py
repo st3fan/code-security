@@ -65,6 +65,8 @@ from codesec.reviewer_v1.reading import AGENT_ENGINE, MAX_TURNS, ReadingIssue, S
 from codesec.reviewer_v2 import assessment as assessment_v2
 from codesec.reviewer_v2 import conversation as v2
 from codesec.reviewer_v3 import session as v3
+from codesec.reviewer_v4 import session as v4
+from codesec.reviewer_v4.context import Context
 from codesec.scripted import ACTION, CHECK, DRAFT, MODELS, RATING
 from codesec.snapshot import Pin, Snapshot
 from codesec.sol import SolCall
@@ -1753,17 +1755,19 @@ def clone_transport(clones: dict[str, Remote]) -> httpx2.MockTransport:
 
 
 @pytest.mark.usefixtures("mcp")
-async def test_v3_worker_reopens_pins_and_keeps_scratch_out_of_history(
+@pytest.mark.parametrize("engine", ["conversation-v4-v3", "conversation-v4-v4"])
+async def test_agent_worker_reopens_pins_and_keeps_scratch_out_of_history(
     db: Database,
     provider: Double,
     monkeypatch: pytest.MonkeyPatch,
     clones: dict[str, Remote],
     clone_transport: httpx2.MockTransport,
+    engine: ManualEngine,
 ) -> None:
     ref, job = await queued_project(
         db,
         monkeypatch,
-        "conversation-v4-v3",
+        engine,
         names=tuple(clones),
         github_transport=clone_transport,
     )
@@ -1788,6 +1792,8 @@ async def test_v3_worker_reopens_pins_and_keeps_scratch_out_of_history(
             [("final_result", {**final, "evidenceIds": ["E1", "E2"]})],
         ]
     )
+    if engine == "conversation-v4-v4":
+        agent.calls[0].append(v3_read(11))  # sixth call reuses E1
     agent.outputs[-5:] = [
         {**DRAFT.model_dump(mode="json"), "concerns": []},
         {"decisions": [], "exclusions": []},
@@ -1808,7 +1814,17 @@ async def test_v3_worker_reopens_pins_and_keeps_scratch_out_of_history(
     assert paused and paused.stage_timings["read"].finished_at is None
     saved = await db.hosted_runs.find_one({"_id": ref.run_id})
     assert saved
-    session = v3.Session.model_validate(saved["session"])
+    if engine == "conversation-v4-v4":
+        session = v4.Session.model_validate(saved["session"])
+        assert paused.reader_context and paused.reader_context.excerpts == 2
+        assert paused.reader_context.window == 1_050_000
+        assert paused.reader_context.estimated_room and paused.attempts[0].usage
+        assert (
+            paused.reader_context.latest_input == paused.attempts[0].usage.prompt_tokens
+        )
+    else:
+        session = v3.Session.model_validate(saved["session"])
+        assert "readerContext" not in saved
     assert session.calls == 1
     assert [r.repository_id for r in session.receipts] == [11, 12]
     client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
@@ -1861,6 +1877,64 @@ async def test_v3_worker_reopens_pins_and_keeps_scratch_out_of_history(
         "policy.txt: unread lines 3-3",
     )
     assert len(docs) == 15
+
+
+async def test_v4_preflights_actual_structured_requests(provider: Double) -> None:
+    adapter = SolCall(
+        "development",
+        httpx2.MockTransport(provider.respond),
+        target=TRUSTED_TARGETS["openai"],
+    )
+    adapter.context = Context.resolve(OPENAI_SOL)
+    ids = [f"E{i}" for i in range(1, 994)]
+    assert (
+        await adapter.generate(
+            agent, "{}", ids, "Assess", AssessmentDraft, selected=OPENAI_SOL
+        )
+        == DRAFT
+    )
+    with pytest.raises(ProviderFailure, match="enum capacity"):
+        await adapter.generate(
+            agent, "{}", [*ids, "E994"], "Assess", AssessmentDraft, selected=OPENAI_SOL
+        )
+    adapter.context = Context(source="published", window=4096)
+    with pytest.raises(ProviderFailure, match="context limit"):
+        await adapter.generate(
+            agent,
+            json.dumps({"register": ["a;b;c;"] * 1000}),
+            ["E1"],
+            "Correct",
+            AssessmentDraft,
+            selected=OPENAI_SOL,
+        )
+    assert len(provider.requests) == 1
+
+
+async def test_v4_bson_pressure_preserves_usage_without_evidence_credit(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v4",
+        names=("web",),
+        github_transport=clone_transport,
+    )
+    monkeypatch.setattr("codesec.hosted.MAX_BSON_SIZE", 32 * 1024)
+    reply = AgentDouble([[v3_read(11)]])
+    steps = HostedSteps(
+        db, github=clone_transport, provider=httpx2.MockTransport(reply.respond)
+    )
+    with pytest.raises(
+        ProviderFailure, match="worker capacity: missing primary evidence"
+    ):
+        await steps.run_stage(ref, job, "read", pause_at=0)
+    state = await execution(db, ref)
+    assert state and state.reader_context and state.reader_context.excerpts == 0
+    assert len(state.attempts) == 1 and state.attempts[0].usage
 
 
 async def test_v3_homelab_lists_both_repositories_then_reports_invalid_reply(
@@ -2014,18 +2088,20 @@ async def test_report_adapters_retry_5xx_for_every_provider_without_exceeding_bu
 
 
 @pytest.mark.parametrize("outcome", ["recovered", "exhausted", "cancelled", "deadline"])
-async def test_v3_persists_5xx_dispatches_without_replaying_uncertain_calls(
+@pytest.mark.parametrize("engine", ["conversation-v4-v3", "conversation-v4-v4"])
+async def test_agent_persists_5xx_dispatches_without_replaying_uncertain_calls(
     db: Database,
     provider: Double,
     monkeypatch: pytest.MonkeyPatch,
     clone_transport: httpx2.MockTransport,
     outcome: str,
+    engine: ManualEngine,
 ) -> None:
     local = ModelSelection("homelab", "MacStudio/Local", "chat-strict")
     ref, job = await queued_project(
         db,
         monkeypatch,
-        "conversation-v4-v3",
+        engine,
         selection=local,
         names=("web",),
         github_transport=clone_transport,
@@ -2040,7 +2116,7 @@ async def test_v3_persists_5xx_dispatches_without_replaying_uncertain_calls(
     monkeypatch.setattr(provider_http, "sleep", backoff)
     if outcome == "deadline":
         monkeypatch.setattr(
-            "codesec.reviewer_v3.provider.HOMELAB_REQUEST_TIMEOUT", 0.05
+            f"codesec.reviewer_{engine[-2:]}.provider.HOMELAB_REQUEST_TIMEOUT", 0.05
         )
 
     def respond(request: httpx2.Request) -> httpx2.Response:
@@ -2083,10 +2159,14 @@ async def test_v3_persists_5xx_dispatches_without_replaying_uncertain_calls(
             await steps.run_stage(ref, job, "read")
         if outcome == "deadline":
             assert str(error.value) == "Provider request timed out"
-        with pytest.raises(ProviderFailure, match="no matching V3 checkpoint"):
+        with pytest.raises(
+            ProviderFailure, match=f"no matching {engine[-2:].upper()} checkpoint"
+        ):
             await steps.run_stage(ref, job, "read")
     state = await execution(db, ref)
     assert state
+    if engine == "conversation-v4-v4":
+        assert state.reader_context and state.reader_context.window is None
     (attempt,) = state.attempts
     statuses = (
         [502, 503, 200]

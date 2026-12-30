@@ -1,5 +1,6 @@
 """Durable evidence and closing decisions, independent of conversation history."""
 
+import json
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import Annotated, Literal
@@ -10,10 +11,15 @@ from codesec.citations import ReadContext
 from codesec.domain import ProjectRequest, ScanRef, ScanValue
 from codesec.project_plan import ProjectPlan
 from codesec.reader import Span, lines, source_files, span_for, supplied_ranges
-from codesec.review import project_scope
+from codesec.review import Evidence, Origin, project_scope
+from codesec.reviewer_v4.context import estimate
 from codesec.workspace import Scratch
 
 type Brief = Annotated[str, Field(min_length=1, max_length=2048, pattern=r"\S")]
+
+
+class OversizedRead(ValueError):
+    pass
 
 
 class Receipt(ScanValue):
@@ -74,6 +80,9 @@ class Review:
         self.reads = reads.copy()
         self.files: dict[int, dict[str, bytes]] = {}
         self.text: dict[str, str] = {}
+        self.evidence_tokens = 0
+        self.primary_reserve: dict[int, int] = {}
+        self.fits_worker: Callable[[Session], bool] | None = None
         self.check_active: Callable[[], Awaitable[None]] | None = None
         self.narrow: str | None = None
         self.primary: set[int] = set()
@@ -95,6 +104,25 @@ class Review:
             self.files[key] = source_files(read.snapshot, read.inventory)
             if repo.source.mode == "scan":
                 self.primary.add(key)
+                # Size a real one-line option without creating a receipt or
+                # sending any text. A project can contain whitespace-only files.
+                for path, data in self.files[key].items():
+                    line = next(
+                        (
+                            s
+                            for s in lines(data)
+                            if len(s) <= 32768 and s.decode().strip()
+                        ),
+                        None,
+                    )
+                    if line:
+                        self.primary_reserve[key] = 256 + estimate(
+                            json.dumps(
+                                [path, line.decode(), repo.pin.model_dump()],
+                                ensure_ascii=False,
+                            )
+                        )
+                        break
         if not self.primary or self.files.keys() != self.reads.keys():
             raise ValueError("Invalid V4 repository scope")
         self.session = saved.model_copy(update={"receipts": (), "handoff": None})
@@ -121,14 +149,16 @@ class Review:
 
     def excerpt(self, key: int, path: str, start: int, end: int) -> str:
         data = self.files.get(key, {}).get(path)
-        if data is None or start < 1 or end < start or end - start >= 500:
+        if data is None or start < 1 or end < start:
             raise ValueError("Use a listed file and 1–500 inclusive lines")
+        if end - start >= 500:
+            raise OversizedRead("Select a smaller range (500 lines maximum)")
         selected = lines(data)[start - 1 : end]
         if not selected:
             raise ValueError("No lines in range")
         text = b"\n".join(selected)
         if len(text) > 32768:
-            raise ValueError("Select a smaller range (32 KiB maximum)")
+            raise OversizedRead("Select a smaller range (32 KiB maximum)")
         return text.decode()
 
     def read(self, key: int, path: str, start: int, end: int) -> str:
@@ -159,6 +189,19 @@ class Review:
         )
         evidence_id = f"E{len(self.session.receipts)}"
         self.text[evidence_id] = text
+        # Incremental projection of the JSON inside a provider message. Rebuilt
+        # from verified reads after a yield, never trusted as a checkpoint.
+        evidence = Evidence(
+            id=evidence_id,
+            path=path,
+            line=start,
+            excerpt=text,
+            origin=Origin.from_span(
+                ctx.expected.pin, "scan" if key in self.primary else "context", span
+            ),
+        )
+        wire = evidence.model_dump_json(exclude={"origin": {"span_id"}})
+        self.evidence_tokens += estimate(json.dumps(wire, ensure_ascii=False)) + 1
         return evidence_id
 
     def validate(self, handoff: Handoff) -> None:
