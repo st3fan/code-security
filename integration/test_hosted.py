@@ -1775,6 +1775,11 @@ async def test_agent_worker_reopens_pins_and_keeps_scratch_out_of_history(
         "summary": "Compare exports with the checklist.",
         "limitations": "No test results.",
     }
+    # After reconsideration, even distinct analysis errors can exhaust the
+    # tool's corrections. V4 must preserve the reads and still validate handoff.
+    failures: list[list[V3Call]] = []
+    if engine == "conversation-v4-v4":
+        failures = [[("run_code", {"code": f"missing_name_{i}()"})] for i in range(4)]
     agent = AgentDouble(
         [
             [
@@ -1788,6 +1793,7 @@ async def test_agent_worker_reopens_pins_and_keeps_scratch_out_of_history(
                 v3_read(12),
             ],
             [v3_read(13, 2), ("reconsider", {"gaps": "No deployment evidence."})],
+            *failures,
             [("final_result", {**final, "evidenceIds": ["E3"]})],
             [("final_result", {**final, "evidenceIds": ["E1", "E2"]})],
         ]
@@ -1852,9 +1858,18 @@ async def test_agent_worker_reopens_pins_and_keeps_scratch_out_of_history(
     assert not agent.cwe_calls  # No canonical observations to classify.
     assert summarize(state).totals.total_tokens == 444 * len(agent.requests)
     assert b"resumingWithEmptyScratch" in agent.requests[1].content
-    assert b"every readable scan repository" in agent.requests[3].content
-    assert b"Compare exports" in agent.requests[4].content
-    assert b"Export checks: column order only" in agent.requests[4].content
+    if engine == "conversation-v4-v4":
+        assert (
+            state.reader_context
+            and state.reader_context.closing == "tool corrections exhausted"
+        )
+        assert state.reader_context.excerpts == 3
+        assert [t["name"] for t in json.loads(agent.requests[-7].content)["tools"]] == [
+            "final_result"
+        ]
+    assert b"every readable scan repository" in agent.requests[-6].content
+    assert b"Compare exports" in agent.requests[-5].content
+    assert b"Export checks: column order only" in agent.requests[-5].content
     assert all(
         b"Private threat text" not in r.content and b"Excluded marker" not in r.content
         for r in agent.requests

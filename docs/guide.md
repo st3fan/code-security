@@ -373,7 +373,9 @@ V4 uses the same [Git and source requirements](#conversational-v3), evidence rul
 
 **Progress → Reader context** shows the latest reported input, estimated room for more work, verified excerpt count and any reason for closing. The model window applies to one request. Cost includes earlier requests, corrections and retries. The worker pins the window at submission. If Homelab doesn't advertise a usable `max_model_len`, the window stays unknown and the provider enforces it. Even with a known window, local token estimates can be wrong.
 
-V4 checks that all verified evidence can go to assessment, including excerpts omitted from the handoff. Each reporting stage checks its own request, including the generated schema and earlier records. Large results may still prevent a later stage from fitting. V4 never silently drops evidence. Under context pressure or after repeated results without new coverage, the reader closes exploration, reconsiders gaps and hands off separately. Closing survives worker replacement. A missing primary, invalid handoff or required stage that cannot fit prevents publication. A completed review still lists unread lines.
+V4 checks that all verified evidence can go to assessment, including excerpts omitted from the handoff. Each reporting stage checks its own request, including the generated schema and earlier records. Large results may still prevent a later stage from fitting. V4 never silently drops evidence.
+
+The reader closes exploration under context pressure, after repeated results without new coverage, or when a tool still fails after three corrections. It keeps verified reads, reconsiders gaps if needed and requests a separate handoff. Closing survives worker replacement. Missing primary evidence, an invalid handoff or a required stage that cannot fit prevents publication. A completed review still lists unread lines.
 
 ### Conversational V3
 
