@@ -2104,7 +2104,7 @@ V5_NOTES: list[dict[str, object]] = [
         "chapters": [{"chapter": gap.chapter} for gap in DRAFT.limitations],
     },
 ]
-V5_CLOSE: V3Call = ("assess", {"next": None, "reconsidered": True})
+V5_CLOSE: V3Call = ("assess", {"decision": "finish", "reconsidered": True})
 
 
 async def test_v5_replays_a_group_skip_and_acknowledges_only_the_opened_member(
@@ -2402,7 +2402,6 @@ async def test_v5_breaks_a_browsing_loop_without_forcing_a_finding(
             [("assess", {"next": {}, "question": "Check the scope again?"})],
             [("assess", {"next": {}, "edits": [{**V5_NOTES[0], "kind": "question"}]})],
             [("assess", {"next": originals, "edits": V5_NOTES[1:]})],
-            [("assess", {"next": {"view": "notebook"}})],
             [V5_CLOSE],
         ]
     )
@@ -2441,6 +2440,88 @@ async def test_v5_breaks_a_browsing_loop_without_forcing_a_finding(
         assert retry == page
     assert b"without progress" not in requests[8].content
     assert OutputRule.FIRST_NOTE.feedback.encode() not in requests[8].content
+
+
+@pytest.mark.parametrize(
+    "selection", [OPENAI_SOL, ModelSelection("kimi", "kimi-k3.2-flash", "chat-strict")]
+)
+async def test_v5_reviews_a_complete_notebook_before_browsing_again(
+    db: Database,
+    v4_agent: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    selection: ModelSelection,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v5",
+        names=("web", "api"),
+        selection=selection,
+        github_transport=clone_transport,
+    )
+    question = {
+        "kind": "question",
+        "statement": "Does the checklist cover the omission policy?",
+        "chapters": [{"chapter": "07-test-coverage"}],
+    }
+    answer = {
+        **question,
+        "noteId": "N3",
+        "kind": "limitation",
+        "statement": "The checklist only covers column order.",
+    }
+    v4_agent.calls.extend(
+        [
+            [("assess", {"next": {"ids": ["E1", "E2"]}})],
+            [("assess", {"next": {}, "edits": V5_NOTES})],
+            [("assess", {"next": {"ids": ["E2"]}, "question": question["statement"]})],
+            [("assess", {"decision": "revise", "edits": [question]})],
+            [("assess", {"next": {"ids": ["E2"]}, "includeNotes": ["N3"]})],
+            [("assess", {"next": None, "edits": [answer]})],
+            [("assess", {"decision": "finish"})],
+            [V5_CLOSE],
+        ]
+    )
+    transport = httpx2.MockTransport(v4_agent.respond)
+
+    def worker() -> HostedSteps:
+        return HostedSteps(db, github=clone_transport, provider=transport)
+
+    await worker().run_stage(ref, job, "read")
+    for _ in range(3):
+        assert await worker().run_stage(ref, job, "assess", pause_at=0)
+    state = await execution(db, ref)
+    assert state and state.assessment_progress and state.assessment_progress.notes == 2
+    assert state.attempts[-1].rejection == OutputRule.SCHEMA
+    assert not state.attempts[-1].turn_digest
+    assert not (await load_scan(db, ref)).documents
+
+    await worker().run_stage(ref, job, "assess")
+    state = await execution(db, ref)
+    assert state and state.completed == 2 and state.assessment_progress
+    assert state.assessment_progress.notes == 3
+    assert state.attempts[-2].rejection == OutputRule.RECONSIDER
+    assert not state.attempts[-2].turn_digest
+    assert all(a.usage for a in state.attempts)
+    field = "input" if selection == OPENAI_SOL else "messages"
+    first, retry, index, opened, final, confirmed = [
+        json.loads(json.loads(r.content)[field][-1]["content"])
+        for r in v4_agent.requests[4:]
+    ]
+    assert first["view"] == "review" and not first["more"]
+    assert [row["noteId"] for row in first["rows"]] == ["N1", "N2"]
+    assert retry.pop("rejected") and retry == first
+    assert index["openQuestions"] == 1 and index["rows"][0]["noteId"] == "N3"
+    assert opened["view"] == "open" and opened["rows"][-1]["id"] == "E2"
+    assert (
+        final["view"] == "review"
+        and final["rows"][2]["statement"] == answer["statement"]
+    )
+    assert confirmed.pop("rejected") and confirmed == final
+    scan = await load_scan(db, ref)
+    coverage = (await read_record(db, scan.documents[6])).content.model_dump()
+    assert answer["statement"] in coverage["limitations"]
 
 
 @pytest.mark.parametrize("sent", [False, True], ids=["local", "timeout"])

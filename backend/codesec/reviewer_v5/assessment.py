@@ -4,7 +4,7 @@ from collections.abc import Iterator
 from copy import copy
 from typing import Annotated, Literal, get_args
 
-from pydantic import Field, NonNegativeInt, PositiveInt
+from pydantic import Field, NonNegativeInt, PositiveInt, StrictBool
 
 from codesec.domain import ScanValue
 from codesec.projects import AssessmentProgress
@@ -68,7 +68,6 @@ class Assess(ScanValue):
     include_notes: tuple[NoteId, ...] = ()
     edits: tuple[Edit, ...] = ()
     skips: tuple[Skip, ...] = ()
-    reconsidered: bool = False
 
     @property
     def has_conclusion(self) -> bool:
@@ -82,14 +81,33 @@ class Assess(ScanValue):
         )
 
 
+class LegacyAssess(Assess):
+    """Saved turns from before the worker directed final review."""
+
+    reconsidered: bool
+
+
+class Review(ScanValue):
+    decision: Literal["more", "finish", "revise"]
+    edits: tuple[Edit, ...] = ()
+    reconsidered: StrictBool = False
+
+
+EDIT_RULES = """Use null noteId for a new entry, an active N ID to replace it, and supersedes to retire other entries. Link supporting and contradictory originals per chapter. Cite each strength. Explain unsupported concerns and chapters with limitations. Only scan evidence can originate a decision. Context can qualify it."""
+
+ASSESS = f"""Assess this project across seven chapters in any order. Follow a question across files and repositories. Save conclusions as edits, not a transcript.
+
+Use next to choose your next page: {{}} for the full index (optionally repositoryId, prefix and offset), ids to open originals, or view for overview (scope and reader handoff), gaps, notebook or skips. Use more for the rest of this view. Carry a short question and includeNotes to revisit relevant entries. The handoff contains leads, not proof. Only delivered originals, including this page, are citable. To skip pending indexed IDs give exact IDs or complete paths within one repository, why and what remains unknown. Skips cannot establish absence. Reopening a skipped original withdraws that skip; revisit its limitation.
+
+{EDIT_RULES} Save unresolved questions as question notes. Resolve them or turn them into limitations. Cover all seven chapters, open an original from each readable scan repository and explain any skips. Use next null when ready. The worker starts final review as soon as the draft and coverage validate, regardless of next."""
+
+REVIEW = f"""Review the saved notebook for contradictions and omissions. Treat skipped and unread material as unknown. If more is true, choose more to advance one page. On the last page choose finish with reconsidered true only after checking the draft. Neither choice allows edits.
+
+To change the draft on any page, choose revise with edits and reconsidered false. To revisit evidence, save a question note stating what to check and why. The index will reopen with that question. Changes restart review at the first page. {EDIT_RULES}"""
+
+
 class Notebook:
     stage: Literal["assess"] = "assess"
-    output = Assess
-    task = """Assess this project across seven chapters in any order. Follow a question across files and repositories. Save conclusions as edits, not a transcript. Only scan evidence can originate a decision. Context can qualify it.
-
-Use next to choose your next page: {} for the full index (optionally repositoryId, prefix and offset), ids to open originals, or view for overview (scope and reader handoff), gaps, notebook or skips. Use more for the rest of this view. Carry a short question and includeNotes to revisit relevant entries. The handoff contains leads, not proof. Only delivered originals, including this page, are citable. To skip pending indexed IDs give exact IDs or complete paths within one repository, why and what remains unknown. Skips cannot establish absence. Reopening a skipped original withdraws that skip; revisit its limitation.
-
-Use null noteId for a new entry, an active N ID to replace it, and supersedes to retire other entries. Link supporting and contradictory originals per chapter. Cite each strength. Explain unsupported concerns and chapters with limitations. Resolve open questions or revise them into limitations. After accounting for all evidence and opening an original from every readable scan repository, revisit the notebook. Reconsider contradictions and omissions after the last change, then finish with reconsidered true and next null on a separate turn."""
 
     def __init__(self, archive: Archive, handoff: Handoff) -> None:
         self.archive = archive
@@ -104,7 +122,17 @@ Use null noteId for a new entry, an active N ID to replace it, and supersedes to
         self.omissions: tuple[Omission, ...] = ()
         self.notes: dict[str, Edit] = {}
         self.serial = 0
+        self.draft: Assessment | None = None
+        self.reviewed = 0
         self.result: Assessment | None = None
+
+    @property
+    def output(self) -> type[Assess | Review]:
+        return Review if self.draft else Assess
+
+    @property
+    def task(self) -> str:
+        return REVIEW if self.draft else ASSESS
 
     @property
     def skipped(self) -> set[str]:
@@ -146,19 +174,38 @@ Use null noteId for a new entry, an active N ID to replace it, and supersedes to
             and not self.missing_primary
         )
 
-    def header(self) -> Record:
+    @property
+    def questions(self) -> tuple[str, ...]:
+        return tuple(k for k, n in self.notes.items() if n.kind == "question")
+
+    @property
+    def _contents(self) -> set[Edit]:
+        # Repeating a note under a fresh ID isn't a revision.
+        return {n.model_copy(update={"note_id": None}) for n in self.notes.values()}
+
+    @property
+    def unaddressed(self) -> list[str]:
         entered = {
             s.chapter
             for n in self.notes.values()
             if n.kind != "question"
             for s in n.chapters
         }
+        return [c for c in get_args(Chapter.__value__) if c not in entered]
+
+    def header(self) -> Record:
+        if self.draft:
+            return {
+                "view": "review",
+                "coverage": self.progress.model_dump(),
+                "reviewed": self.reviewed,
+            }
         return {
             "question": self.question,
             "coverage": self.progress.model_dump(),
             "missingPrimary": self.missing_primary,
-            "unaddressed": [c for c in get_args(Chapter.__value__) if c not in entered],
-            "openQuestions": sum(n.kind == "question" for n in self.notes.values()),
+            "unaddressed": self.unaddressed,
+            "openQuestions": len(self.questions),
             "nextNoteId": f"N{self.serial + 1}",
             "view": self.query.view
             if isinstance(self.query, Browse)
@@ -206,10 +253,18 @@ Use null noteId for a new entry, an active N ID to replace it, and supersedes to
             for skip in self.omissions:
                 yield skip.model_dump()
 
-    def rows(self) -> list[Record]:
+    def browse_rows(self) -> list[Record]:
         start = self.query.offset if isinstance(self.query, Browse) else 0
         notes = [self.notes[key].model_dump() for key in self.include]
         return (notes + list(self._entries())[start:])[self.offset :]
+
+    def rows(self) -> list[Record]:
+        if not self.draft:
+            return self.browse_rows()
+        rows = [note.model_dump() for note in self.notes.values()]
+        rows.extend({"skipped": skip.model_dump()} for skip in self.omissions)
+        rows.extend({"unread": gap} for gap in self.archive.source.missing)
+        return rows[self.reviewed :]
 
     def _skip(self, request: Skip) -> None:
         pending = self.archive.items.keys() - self.delivered - self.skipped
@@ -272,10 +327,33 @@ Use null noteId for a new entry, an active N ID to replace it, and supersedes to
     def accept(self, sent: list[Record], more: bool, turn: ScanValue) -> Notebook:
         # Apply delivery and all proposed edits on a candidate. One bad edit or
         # a rejected close must not change what the next turn can cite.
-        if not isinstance(turn, Assess) or self.result:
+        if self.result or not isinstance(turn, (self.output, LegacyAssess)):
             raise ValueError("Unexpected assessment edit")
         book = copy(self)
         book.notes = self.notes.copy()
+        if isinstance(turn, Review):
+            if turn.decision == "finish":
+                if more or turn.edits or not turn.reconsidered:
+                    raise RejectedOutput(OutputRule.RECONSIDER)
+                book.result = self.draft
+            elif turn.decision == "more":
+                if not more or turn.edits or turn.reconsidered:
+                    raise RejectedOutput(OutputRule.PAGE)
+                book.reviewed += len(sent)
+            else:
+                book._edit(turn.edits)
+                if turn.reconsidered or book._contents == self._contents:
+                    raise RejectedOutput(OutputRule.RECONSIDER)
+                book.reviewed = 0
+                book.draft = book._candidate(required=not book.questions)
+                if not book.draft:
+                    book.query = Index()
+                    book.offset = 0
+                    book.include = book.questions
+                    book.question = None
+            return book
+
+        assert isinstance(turn, Assess)
         ids = {str(row["id"]) for row in sent if "id" in row}
         if isinstance(self.query, Index):
             book.indexed = self.indexed | ids
@@ -291,18 +369,19 @@ Use null noteId for a new entry, an active N ID to replace it, and supersedes to
             book._skip(skip)
         book._edit(turn.edits)
         book.question = turn.question
+        book.draft = book._candidate(required=turn.next is None)
         if turn.next is None:
-            if book.progress.pending or book.missing_primary:
-                raise RejectedOutput(OutputRule.COVERAGE)
-            if (
-                not turn.reconsidered
-                or turn.edits
-                or turn.skips
-                or book.delivered != self.delivered
-                or any(n.kind == "question" for n in book.notes.values())
-            ):
-                raise RejectedOutput(OutputRule.RECONSIDER)
-            book.result = book._assemble()
+            # Only old checkpoints could finish on a browsing turn. New
+            # assessments must review the validated draft on a separate turn.
+            if isinstance(turn, LegacyAssess):
+                if (
+                    not turn.reconsidered
+                    or turn.edits
+                    or turn.skips
+                    or book.delivered != self.delivered
+                ):
+                    raise RejectedOutput(OutputRule.RECONSIDER)
+                book.result = book.draft
         elif turn.next == "more":
             if (
                 not more
@@ -328,6 +407,19 @@ Use null noteId for a new entry, an active N ID to replace it, and supersedes to
             book.offset = 0
             book.include = turn.include_notes
         return book
+
+    def _candidate(self, *, required: bool) -> Assessment | None:
+        if self.progress.pending or self.missing_primary:
+            rule = OutputRule.COVERAGE
+        elif self.questions:
+            rule = OutputRule.RECONSIDER
+        elif self.unaddressed:
+            rule = OutputRule.UNASSESSED
+        else:
+            return self._assemble()
+        if required:
+            raise RejectedOutput(rule)
+        return None
 
     def _assemble(self) -> Assessment:
         strengths: list[Strength] = []

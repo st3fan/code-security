@@ -76,7 +76,7 @@ _FEEDBACK = {
     OutputRule.DELIVERY: "Cite only original excerpts delivered to assessment, including on this page. Open other IDs first",
     OutputRule.SKIP: "Skip pending IDs seen in the index. Use IDs or exact indexed paths in one repository, with a reason and a remaining unknown",
     OutputRule.COVERAGE: "Open an original from every readable scan repository and open or explicitly skip each remaining ID",
-    OutputRule.RECONSIDER: "Resolve questions or turn them into limitations. Reconsider contradictions and omissions on a separate turn after the last change",
+    OutputRule.RECONSIDER: "Resolve questions or turn them into limitations. Reconsider contradictions and omissions. Finish only on the last page with reconsidered true and no edits, or revise with a changed note",
     OutputRule.PAGE: "Request a valid page. Use more only when this view has remaining rows",
     OutputRule.READING_ACTION: "Choose an allowed action in the current phase and a listed repository, eligible range or known E ID",
     OutputRule.NOTE_EDIT: "Add with a null noteId or change an active note once. Cite previously delivered E IDs for statements",

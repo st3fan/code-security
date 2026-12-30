@@ -17,7 +17,7 @@ from codesec.review import OutputRule, RejectedOutput, ReviewInput
 from codesec.review_contract import Stage
 from codesec.review_inputs import StorageLimit
 from codesec.reviewer_v4.session import Handoff
-from codesec.reviewer_v5.assessment import Assess, Notebook
+from codesec.reviewer_v5.assessment import Assess, LegacyAssess, Notebook
 from codesec.reviewer_v5.evidence import Archive, Window, wire_size
 from codesec.stages import REVIEW_RULES
 from codesec.storage import Database, Record
@@ -94,8 +94,15 @@ class Journal:
                 run_id=source.scan.run_id, slot=slot
             ):
                 raise ValueError("V5 turn differs from ledger")
-            edit = journal.work.output.model_validate(saved.edit)
-            if journal.accept(slot, journal.work.rows(), saved.count, edit) != saved:
+            # A historical turn could still browse after the draft validated.
+            # Reconstruct its actual page, not the one we'd offer today.
+            if "next" in saved.edit and "reconsidered" in saved.edit:
+                edit = LegacyAssess.model_validate(saved.edit)
+                rows = journal.work.browse_rows()
+            else:
+                edit = journal.work.output.model_validate(saved.edit)
+                rows = journal.work.rows()
+            if journal.accept(slot, rows, saved.count, edit) != saved:
                 raise ValueError("V5 page differs from checkpoint")
             progress = journal.work.progress
         if (
@@ -136,6 +143,7 @@ class Journal:
             or after.indexed != before.indexed
             or after.omissions != before.omissions
             or after.notes != before.notes
+            or after.reviewed > before.reviewed
         )
         self.furthest[view] = max(end, self.furthest.get(view, 0))
         self.stalls = 0 if advanced else self.stalls + 1

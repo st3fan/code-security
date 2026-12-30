@@ -6,7 +6,15 @@ from pydantic import ValidationError
 from codesec.project_review import ProjectContext
 from codesec.review import RejectedOutput
 from codesec.reviewer_v4.session import Handoff
-from codesec.reviewer_v5.assessment import Assess, Browse, Edit, Notebook, Skip, Support
+from codesec.reviewer_v5.assessment import (
+    Assess,
+    Browse,
+    Edit,
+    Notebook,
+    Review,
+    Skip,
+    Support,
+)
 from codesec.reviewer_v5.evidence import Archive, Index, Open
 from codesec.scripted import DRAFT
 from tests.test_reviewer_v4 import fixture
@@ -37,7 +45,8 @@ SKIP = Skip(
     limitation="Whether tests check the default is unknown.",
     ids=("E2",),
 )
-CLOSE = Assess(next=None, reconsidered=True)
+REQUEST_REVIEW = Assess(next=None)
+FINISH = Review(decision="finish", reconsidered=True)
 
 
 def test_unseen_group_and_missing_primary_are_not_coverage(notebook: Notebook) -> None:
@@ -52,7 +61,7 @@ def test_unseen_group_and_missing_primary_are_not_coverage(notebook: Notebook) -
         book.accept(book.rows()[:2], True, turn)  # second overlapping range unseen
     assert not book.indexed and not book.skipped
     with pytest.raises(RejectedOutput, match="every readable"):
-        book.accept(book.rows(), False, CLOSE)
+        book.accept(book.rows(), False, REQUEST_REVIEW)
     with pytest.raises(RejectedOutput, match="Skip pending"):
         book.accept(
             book.rows(),
@@ -64,7 +73,7 @@ def test_unseen_group_and_missing_primary_are_not_coverage(notebook: Notebook) -
     )
     assert book.progress.pending == 0 and book.progress.skipped == 3
     with pytest.raises(RejectedOutput, match="every readable"):
-        book.accept(book.rows(), False, CLOSE)
+        book.accept(book.rows(), False, REQUEST_REVIEW)
 
 
 def test_sparse_handoff_revision_and_explained_skip(notebook: Notebook) -> None:
@@ -97,7 +106,7 @@ def test_sparse_handoff_revision_and_explained_skip(notebook: Notebook) -> None:
         assert book.delivered == {"E1"}
     book = book.accept(book.rows(), False, Assess(next=Browse(view="notebook")))
     with pytest.raises(RejectedOutput, match="Resolve questions"):
-        book.accept(book.rows(), False, CLOSE)
+        book.accept(book.rows(), False, REQUEST_REVIEW)
     revise = Edit(
         note_id="N1",
         kind="concern",
@@ -118,9 +127,27 @@ def test_sparse_handoff_revision_and_explained_skip(notebook: Notebook) -> None:
     )
     assert book.notes["N1"].chapters[0].conflicting == ("E3",)
     with pytest.raises(RejectedOutput, match="Reconsider"):
-        book.accept(book.rows(), False, Assess(next=None))
-    result = book.accept(book.rows(), False, CLOSE).result
+        book.accept(book.rows()[:1], True, FINISH)
+    book = book.accept(book.rows()[:1], True, Review(decision="more"))
+    assert book.rows()[0]["noteId"] == "N2"
+    skipped = book.rows()[1]["skipped"]
+    assert isinstance(skipped, dict) and skipped["evidenceIds"] == ("E2",)
+    revised = revise.model_copy(
+        update={"statement": "The examples disagree on defaults."}
+    )
+    for invalid in (
+        Review(decision="more"),
+        Review(decision="revise", edits=(revise,)),
+        Review(decision="revise", edits=(limits,)),
+        Review(decision="finish", reconsidered=True, edits=(revised,)),
+    ):
+        with pytest.raises(RejectedOutput):
+            book.accept(book.rows(), False, invalid)
+    book = book.accept(book.rows(), False, Review(decision="revise", edits=(revised,)))
+    assert not book.result and book.rows()[0]["noteId"] == "N1"
+    result = book.accept(book.rows(), False, FINISH).result
     assert result and result.register_entries[0].evidence_ids == ("E1", "E3")
+    assert result.register_entries[0].concern == revised.statement
     assert result.omissions[0].evidence_ids == ("E2",)
     assert result.omissions[0].limitation == SKIP.limitation
     assert result.source == notebook.archive.source
