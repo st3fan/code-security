@@ -35,7 +35,13 @@ def fixture(
     *,
     data: bytes = (b"abcd" * 60 + b"\n") * 650,
 ) -> Review:
-    tree = Snapshot(mixed_tree().pin, (regular("data.txt", data),))
+    tree = Snapshot(
+        mixed_tree().pin,
+        (
+            regular("data.txt", data),
+            regular("index.txt", b"alpha\nbeta\ngamma\ndelta\nepsilon\n"),
+        ),
+    )
     files = inventory(tree)
     plan = ProjectPlan(
         project_id=ObjectId("a" * 24),
@@ -107,12 +113,59 @@ async def test_productive_batches_have_no_legacy_or_sdk_ceiling(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
-async def test_batch_narrows_before_effects_and_keeps_ids(tmp_path: Path) -> None:
+async def test_distinct_search_results_can_lead_to_new_evidence(tmp_path: Path) -> None:
+    # A long first line must not reserve the entire window before navigation.
+    review = fixture(tmp_path / "scratch", 32768, data=b"{}" * 14500 + b"\nshort\n")
+    terms = ["alpha", "beta", "gamma", "delta", "epsilon"]
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        n = review.session.calls
+        if n < len(terms):
+            return ModelResponse(
+                parts=[
+                    ToolCallPart("search", {"repository_id": 7, "literal": terms[n]})
+                ]
+            )
+        assert "index.txt" in str(messages[-1])
+        return ModelResponse(parts=[read(2)])
+
+    async def pause(saved: Session) -> bool:
+        return bool(saved.receipts)
+
+    saved = await explore(review, FunctionModel(respond), acknowledge=pause)
+    assert saved.calls == 6 and not saved.closing
+    assert review.text == {"E1": "short"}
+
+
+@pytest.mark.asyncio
+async def test_oversized_range_updates_room_before_closing(tmp_path: Path) -> None:
+    review = fixture(tmp_path / "scratch", 32768)
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not review.session.calls:
+            return ModelResponse(parts=[read(1)], usage=RequestUsage(input_tokens=4000))
+        return ModelResponse(
+            parts=[read(2, 502)], usage=RequestUsage(input_tokens=26000)
+        )
+
+    async def pause(saved: Session) -> bool:
+        return saved.calls == 2
+
+    saved = await explore(review, FunctionModel(respond), acknowledge=pause)
+    assert saved.closing == "reader context" and len(saved.receipts) == 1
+    assert saved.room is not None and 0 < saved.room < 3000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last", [120, 150])
+async def test_batch_narrows_before_effects_and_keeps_ids(
+    tmp_path: Path, last: int
+) -> None:
     review = fixture(tmp_path / "scratch", 6000)
     calls = [
         ToolCallPart("scratch", {"action": "write", "name": "todo", "text": "private"}),
         read(1),
-        read(2, 120),
+        read(2, last),
     ]
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -129,6 +182,34 @@ async def test_batch_narrows_before_effects_and_keeps_ids(tmp_path: Path) -> Non
 
     saved = await explore(review, FunctionModel(respond), acknowledge=pause)
     assert [r.span.start for r in saved.receipts] == [3]
+
+
+@pytest.mark.asyncio
+async def test_assessment_schema_reserves_a_valid_handoff(tmp_path: Path) -> None:
+    review = fixture(tmp_path / "scratch")
+    for line in range(1, 497):
+        review.read(7, "data.txt", line, line)
+        review.read(7, "data.txt", line, line + 1)
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        match review.session.calls:
+            case 0:
+                return ModelResponse(parts=[read(498), read(499)])
+            case 1:
+                assert "enum capacity" in str(messages[-1]) and len(review.text) == 992
+                return ModelResponse(parts=[read(498), read(498)])
+            case 2:
+                assert {t.name for t in info.function_tools} == {"reconsider"}
+                return ModelResponse(
+                    parts=[ToolCallPart("reconsider", {"gaps": "Partial"})]
+                )
+            case _:
+                assert not info.function_tools
+                return ModelResponse(parts=[finish(info)])
+
+    saved = await explore(review, FunctionModel(respond))
+    assert saved.finished and len(saved.receipts) == 993
+    assert saved.closing == "assessment capacity"
 
 
 @pytest.mark.asyncio

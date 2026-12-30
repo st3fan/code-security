@@ -19,12 +19,17 @@ from codesec.projects import CATALOG, CweModel, Job, ProjectJob, ProviderFailure
 from codesec.reviewer_v1.reading import AGENT_ENGINE
 from codesec.reviewer_v2 import assessment as assessment_v2
 from codesec.reviewer_v3.session import ROUTE as V3
+from codesec.reviewer_v4 import ROUTE as V4
 from codesec.snapshot import SnapshotLimit
 from codesec.stages import FIXED_ENGINE
 from codesec.storage import _UTC, Database, Record, _parse_scan, _scan_record
 
 type ManualEngine = Literal[
-    "fixed-v4", "conversation-v4", "conversation-v4-v2", "conversation-v4-v3"
+    "fixed-v4",
+    "conversation-v4",
+    "conversation-v4-v2",
+    "conversation-v4-v3",
+    "conversation-v4-v4",
 ]
 DEFAULT_ENGINE: ManualEngine = "conversation-v4-v3"
 ENGINES = {
@@ -34,6 +39,7 @@ ENGINES = {
         AGENT_ENGINE.route,
         assessment_v2.ENGINE.route,
         V3,
+        V4,
     )
 }
 

@@ -27,7 +27,8 @@ from pydantic_ai_harness import CodeMode
 from codesec.projects import ProviderFailure
 from codesec.reader import DEFAULT_LIMITS, Limits, Matches, SourceReader
 from codesec.reviewer_v4.context import estimate
-from codesec.reviewer_v4.session import Brief, Handoff, Review, Session
+from codesec.reviewer_v4.reporting import assessment_problem
+from codesec.reviewer_v4.session import Brief, Handoff, OversizedRead, Review, Session
 from codesec.snapshot import MAX_SNAPSHOT_BYTES
 from codesec.workspace import MAX_FILE_BYTES, MAX_FILES
 
@@ -324,6 +325,8 @@ async def admit(review: Review, response: ModelResponse) -> str | None:
                                 content = json.dumps(sorted(scratch_files))
                     case "reconsider":
                         result = 32 * len(review.files)
+        except OversizedRead as exc:
+            return narrow(str(exc))
         except ValueError, KeyError:
             # Leave bad individual arguments to normal typed tool correction.
             result = 512 + len(call.args_as_json_str().encode())
@@ -348,15 +351,35 @@ async def admit(review: Review, response: ModelResponse) -> str | None:
         exploring = any(
             c.tool_name not in ("reconsider", "final_result") for c in calls
         )
-        if (exploring and (closing or tokens + reserve + 512 > room)) or (
-            tokens > room and calls[0].tool_name != "final_result"
-        ):
+        primary_room = sum(review.primary_reserve[k] for k in proposed.missing)
+        if (
+            exploring and (closing or tokens + primary_room + reserve + 512 > room)
+        ) or (tokens > room and calls[0].tool_name != "final_result"):
             return narrow(
                 "Batch exceeds reader context. Request a smaller range or finish."
             )
         review.session = review.session.model_copy(
             update={"room": max(0, room - tokens)}
         )
+    if len(proposed.text) > len(review.text):
+        if problem := assessment_problem(proposed):
+            if assessment_problem(review):
+                raise ProviderFailure(
+                    f"assess: {problem}; required evidence cannot fit"
+                )
+            return narrow(f"{problem}. Request fewer or shorter ranges.")
+        if review.fits_worker and not review.fits_worker(proposed.session):
+            if not review.fits_worker(review.session):
+                review.session = review.session.model_copy(
+                    update={"closing": "worker capacity"}
+                )
+            return narrow(
+                "Batch exceeds worker storage. Request fewer ranges or finish."
+            )
+        if not proposed.missing and assessment_problem(proposed, extra=1):
+            review.session = review.session.model_copy(
+                update={"closing": "assessment capacity"}
+            )
     return None
 
 
@@ -491,6 +514,8 @@ async def explore(
     saved = review.session
     if saved.finished:
         raise ValueError("Closed V4 review")
+    if review.missing - review.primary_reserve.keys():
+        raise ProviderFailure("V4 cannot obtain nonblank evidence from every primary")
     prompt = json.dumps(
         {
             "repositories": [

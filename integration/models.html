@@ -52,6 +52,7 @@
   let discoveryEnabled = false;
   let discover;
   const writes = [];
+  let retrySubmission = false;
   const runs = [];
   const findingId = `F-${'a'.repeat(64)}`;
   const zero = { critical: 0, high: 0, medium: 0, low: 0, informational: 0 };
@@ -124,6 +125,7 @@
     }
     if (url === '/v1/project-settings/p') return response({ detail: 'Stale project' }, 412);
     if (url === '/v1/providers/two/discover') return new Promise(resolve => { discover = resolve; });
+    if (url === '/v1/projects/p/runs' && retrySubmission) throw new Error('Lost response');
     if (url === '/v1/projects/p/runs') return response({ detail: 'Stale selection' }, 412);
     return response(null, 204);
   };
@@ -250,10 +252,11 @@
   const advanced = find('#run-advanced');
   const summary = advanced.querySelector('summary');
   check(!advanced.open && !model.checkVisibility() && summary.textContent.includes(model.value), 'model controls start collapsed');
-  check(!find('#confirm-run [name="engine"]') && find('#confirm-run').innerText.includes('Conversational V3'),
-    'V3 is visible without an engine picker');
+  const v3 = find('[name="engine"][value="conversation-v4-v3"]');
+  const v4 = find('[name="engine"][value="conversation-v4-v4"]');
+  check(v3.checked && !v4.checkVisibility() && find('#run-engine').innerText === 'Conversational V3', 'V3 by default');
   summary.click();
-  check(provider.checkVisibility() && model.checkVisibility(), 'Advanced reveals both controls');
+  check(v4.checkVisibility() && provider.checkVisibility() && model.checkVisibility(), 'Advanced reveals engine and model controls');
   check(model.options[1].text !== model.options[2].text && provider.options[4].disabled, 'collisions and unsupported providers');
   const consent = find('#run-threat input');
   check(!consent.checked && find('#run-threat').textContent.includes(openai.endpoint), 'explicit disclosure, off by default');
@@ -264,6 +267,8 @@
   change(provider, dynamic.id);
   check(!consent.checked && find('#run-threat').hidden, 'provider change resets consent');
   check(model.disabled && queue.disabled, 'loading clears selection');
+  v4.click();
+  check(queue.disabled && !find('#run-threat input').checked, 'engine changes cannot bypass discovery');
   change(provider, restricted.id);
   discover(response({ models: [{ id: 'stale' }] }));
   await turn();
@@ -281,17 +286,27 @@
   check(find('#run-threat').innerText.includes(exact) && find('#run-threat').innerText.includes(dynamic.endpoint),
     'private sharing identifies the exact destination');
   summary.click();
-  check(!advanced.open && summary.textContent.includes(exact) && consent.checkVisibility(), 'collapsed override keeps consent visible');
+  check(!advanced.open && summary.textContent.includes(exact) && consent.checkVisibility() &&
+    find('#run-engine').innerText === 'Conversational V4', 'collapsed override keeps engine and consent visible');
   consent.click();
+  retrySubmission = true;
+  queue.click();
+  await turn();
+  retrySubmission = false;
+  const lost = writes.at(-1);
+  check(queue.textContent === 'Retry' && v3.matches(':disabled') && model.matches(':disabled'), 'retry freezes the choices');
+  v3.click();
   queue.click();
   await turn();
   const run = writes.at(-1);
   const payload = JSON.parse(run.body);
+  check(run !== lost && run.body === lost.body && run.headers['Idempotency-Key'] === lost.headers['Idempotency-Key'],
+    'retry repeats the exact V4 request');
   check(!Object.keys(payload).some(k => k.startsWith('cwe')), 'worker selects the mapping destination');
   check(payload.threatDestination === dynamic.endpoint && consent.disabled, 'bind consent to the selected destination');
   check(payload.projectRevision === 3 && payload.confirmedScope === 'p@approved', 'confirmation uses the project scope shown');
   check(run.headers['If-Match'] === '"rev-A"' && run.headers['Idempotency-Key'] && payload.model === exact &&
-    payload.providerId === dynamic.id && payload.engine === 'conversation-v4-v3' && queue.hidden, 'pinned request and stale response');
+    payload.providerId === dynamic.id && payload.engine === 'conversation-v4-v4' && queue.hidden, 'pinned request and stale response');
   find('#cancel-run').click();
   await turn();
 
@@ -299,6 +314,7 @@
   providers = [restricted];
   find('#new-run').click();
   await turn();
+  check(v3.checked && v4.matches(':enabled') && find('#run-engine').innerText === 'Conversational V3', 'V4 is for one run only');
   const [other, otherModel] = document.querySelectorAll('#run-picker select');
   check(!other.value && !otherModel.value && queue.disabled && !advanced.open && summary.textContent.includes('unavailable'),
     'explain a missing default without substituting a model');
@@ -484,11 +500,13 @@
     config: { scope: 'full', provider: 'removed', model: exact } } });
   runs.push({ ...runs[0], runId: 'saved', state: 'complete', engine: 'conversation-v4-v2',
     startedAt: '2026-01-01T00:03:00Z', finishedAt: '2026-01-01T01:05:03Z' });
+  runs.push({ ...runs[1], runId: 'v4', engine: 'conversation-v4-v4' });
   await navigate('/projects/p/runs');
   check(!find('#debug-mode').hidden && find('#debug-mode svg.debug'), 'debug badge in history');
   check(find('.run').pathname === '/projects/p/runs/old' && find('.run').textContent.includes(`removed · ${exact}`), 'pinned history');
   check(find('.run[href$="/saved"]').textContent.includes('1h 02m 03s'), 'history excludes queue time');
-  check(find('.run').textContent.includes('Conversational V1') && find('.run[href$="/saved"]').textContent.includes('Conversational V2'),
+  check(find('.run').textContent.includes('Conversational V1') && find('.run[href$="/saved"]').textContent.includes('Conversational V2') &&
+    find('.run[href$="/v4"]').textContent.includes('Conversational V4'),
     'history distinguishes the original and new engines without the catalog');
   find('#active-run').click();
   await turn();
@@ -594,12 +612,50 @@
   await navigate('/projects/p/runs/published/observations');
   check(find('.cwe-mapping').textContent.includes('No CWE candidates') && !find('.cwe-mapping a'), 'no candidates is not a match or service failure');
 
+  const readerValues = () => [...document.querySelectorAll('.reader-stats strong')].map(node => node.textContent).join('|');
+  const readerContext = { window: null, latestInput: null, estimatedRoom: null, excerpts: 0, closing: null };
+  readingRun = { scan: { ...runs[2], runId: 'active-v4', state: 'running', finishedAt: null }, engine: runs[2].engine, report: null,
+    execution: { job: { plan: {} }, attempts: [], readerContext } };
+  const progress = '/projects/p/runs/active-v4/progress';
+  await navigate(progress);
+  check(readerValues() === 'Not reported|Unknown|Unknown|0' && find('main').textContent.includes('Waiting for the first model request'),
+    'unknown capacity and missing usage are not zero');
+  Object.assign(readerContext, { window: 8192, latestInput: 6500, estimatedRoom: 0, excerpts: 23, closing: 'reader context' });
+  readingRun.execution.attempts = [saved, saved];
+  const usage = { ...reviewUsage, reportedAttempts: 2, inputTokens: 11000, outputTokens: 500, totalTokens: 11500,
+    cost: { attempts: 2, pricedAttempts: 2, estimatedNanodollars: 35000000 } };
+  readingRun.usage = { totals: usage, stages: { read: usage } };
+  await navigate(progress);
+  check(readerValues() === '6,500|8,192|0|23' && find('.reader-stats').textContent.includes('Estimated room') &&
+    find('main').textContent.includes('Closing reason: reader context') && find('.cost-stats').textContent.includes('11,000'),
+    'reported input and estimated room are independent of cumulative usage');
+  readingRun.scan.state = 'failed';
+  readingRun.execution.problem = 'V4 reader context: missing primary evidence';
+  debug = true;
+  await navigate(progress);
+  check(find('main').textContent.includes(`Stop reason: ${readingRun.execution.problem}`), 'V4 stop reason');
+  await navigate('/projects/p/runs/active-v4/debug/calls/read/1');
+  const stopped = find('[data-key="calls/read/1"][open]');
+  check(stopped.textContent.includes('Stopped') && stopped.textContent.includes('does not save reading prompts') &&
+    !stopped.querySelector('details'), 'V4 has no raw reader prompt or response controls');
+  debug = false;
+  readingRun.scan = runs[2];
+  readingRun.report = report(readingRun.scan);
+  delete readingRun.execution.problem;
+  await navigate('/projects/p/runs');
+  find('.run[href$="/v4"]').click();
+  await turn();
+  find('nav a[href$="/progress"]').click();
+  await turn();
+  check(path === '/projects/p/runs/v4/progress' && delivery().Engine === 'Conversational V4' && readerValues() === '6,500|8,192|0|23' &&
+    find('.cost-stats').textContent.includes('11,000') && !find('a[href*="/debug"]'), 'saved V4 progress from history');
+
   const base = '/projects/p/runs/saved';
   const list = `${base}/observations`;
   const counts = () => [...document.querySelectorAll('nav b')].map(b => b.textContent).join(',');
   const titles = () => [...document.querySelectorAll('main summary .inline')].map(s => s.textContent).join(',');
   await navigate(`${base}/progress`);
-  check(find('main').textContent.includes('chapters assessed') && !find('main').textContent.includes('Evidence delivery'),
+  check(find('main').textContent.includes('chapters assessed') && !find('main').textContent.includes('Evidence delivery') && !find('.reader-stats'),
     'earlier V2 plans have no delivery data');
   await navigate(base);
   check(find('.meta').textContent.includes('Conversational V2'), 'reopened report shows the selected version');

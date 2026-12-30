@@ -27,6 +27,11 @@
     <div id="run-details"></div>
     <details id="run-advanced">
       <summary>Advanced <span class="model-status" role="status"></span></summary>
+      <fieldset id="run-engines">
+        <legend>Review engine</legend>
+        <label><input type="radio" name="engine" value="conversation-v4-v3" checked>Conversational V3</label>
+        <label><input type="radio" name="engine" value="conversation-v4-v4">Conversational V4</label>
+      </fieldset>
       <fieldset id="run-picker" aria-label="Review model"></fieldset>
     </details>
     <div id="run-threat" hidden></div>

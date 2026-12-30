@@ -50,6 +50,7 @@ from codesec.projects import (
     whole_repository_plan,
 )
 from codesec.provider import secrets
+from codesec.provider_http import ProviderHTTP
 from codesec.publication import (
     load_report,
     publish_review,
@@ -68,7 +69,7 @@ from codesec.review import (
     canonical_set,
 )
 from codesec.review_contract import ReviewEngine
-from codesec.review_inputs import InputRef, StorageLimit
+from codesec.review_inputs import InputRef, StorageLimit, input_records
 from codesec.reviewer_v1.project import ProjectSession, answer
 from codesec.reviewer_v1.reading import (
     AGENT_ENGINE,
@@ -86,6 +87,7 @@ from codesec.reviewer_v3.provider import connection
 from codesec.reviewer_v4 import ROUTE as V4
 from codesec.reviewer_v4 import session as v4
 from codesec.reviewer_v4.agent import explore as explore_v4
+from codesec.reviewer_v4.context import ReaderContext
 from codesec.reviewer_v4.provider import connection as connection_v4
 from codesec.snapshot import MAX_BYTES, RepositoryUnavailable, SnapshotLimit, snapshot
 from codesec.stages import FIXED_ENGINE, agent
@@ -137,10 +139,10 @@ def _cwe_results(
     return results
 
 
-def _fits_worker(row: Record) -> bool:
+def _fits_worker(row: Record, *, reserve: int = 0) -> bool:
     # Always leave room to acknowledge one reservation with usage, a fixed
     # rejection code, a safe failure message and the interruption marker.
-    return len(BSON.encode(row)) + 4096 <= MAX_BSON_SIZE
+    return len(BSON.encode(row)) + reserve + 4096 <= MAX_BSON_SIZE
 
 
 def _stage_attempt(row: Record, slot: int, attempt: Record, changes: Record) -> bool:
@@ -158,6 +160,20 @@ def _stage_attempt(row: Record, slot: int, attempt: Record, changes: Record) -> 
         else:
             row[field] = value
     return _fits_worker(row)
+
+
+def _attempt_update(
+    job: Job | ProjectJob,
+    http: ProviderHTTP,
+    slot: int,
+    attempt: Attempt,
+    changes: Record,
+) -> Record:
+    # Only the holder of the last reservation can prove it never dispatched.
+    # Diagnostics omit successful HTTP calls, so use the transport's raw log.
+    if job.plan.engine == V4 and not http.attempts and attempt.usage is None:
+        return {"$pop": {"attempts": 1}, **({"$set": changes} if changes else {})}
+    return {"$set": {**changes, f"attempts.{slot}": attempt.model_dump()}}
 
 
 def _assessment_record(checkpoint: object) -> Record:
@@ -350,7 +366,12 @@ class HostedSteps:
         return await read_approved(ref, job.plan, self.github, session=session)
 
     async def _agent_project(
-        self, ref: ScanRef, current: Execution, saved: object, pause_at: float | None
+        self,
+        ref: ScanRef,
+        current: Execution,
+        saved: object,
+        pause_at: float | None,
+        row: Record,
     ) -> ProjectContext:
         job = current.job
         if not isinstance(job, ProjectJob):
@@ -389,6 +410,16 @@ class HostedSteps:
             if isinstance(session, v4.Session):
                 review = v4.Review(project.plan, project.reads, session, scratch)
                 review.check_active = partial(self._check_dispatch, ref)
+
+                # Reserve the argument envelope for the final handoff, plus
+                # reconsideration, remaining primary receipts and attempt metadata.
+                def fits(saved: v4.Session) -> bool:
+                    return _fits_worker(
+                        {**row, "session": saved.model_dump()},
+                        reserve=128 * 1024 + 8192 + len(project.reads) * 1024,
+                    )
+
+                review.fits_worker = fits
             else:
                 review = v3.Review(
                     tuple(
@@ -406,7 +437,7 @@ class HostedSteps:
                     scratch,
                 )
             if reading:
-                await self._explore(ref, current, review, pause_at)
+                await self._explore(ref, current, review, pause_at, row)
             project.reads = review.reads
             project.session = review.session
             return project
@@ -417,6 +448,7 @@ class HostedSteps:
         current: Execution,
         review: v3.Review | v4.Review,
         pause_at: float | None,
+        row: Record,
     ) -> None:
         job = current.job
         assert isinstance(job, ProjectJob)
@@ -437,9 +469,14 @@ class HostedSteps:
                 async with capacity.request_slot(
                     self.db, ref, job.plan.selection.provider
                 ):
+                    reservation = Attempt(stage="read").model_dump()
+                    if isinstance(review, v4.Review) and not _stage_attempt(
+                        row, slot, reservation, {}
+                    ):
+                        raise StorageLimit(_WORKER_LIMIT)
                     result = await runs.update_one(
                         {**key, f"attempts.{slot}": {"$exists": False}},
-                        {"$push": {"attempts": Attempt(stage="read").model_dump()}},
+                        {"$push": {"attempts": reservation}},
                     )
                     if not result.matched_count:
                         raise ProviderFailure(
@@ -460,10 +497,23 @@ class HostedSteps:
                     http_attempts=conn.model.http.diagnostics,
                 )
                 changes: Record = {
-                    f"attempts.{slot}": attempt.model_dump(),
                     "completed": int(saved.finished),
                     "session": saved.model_dump(),
                 }
+                if isinstance(saved, v4.Session):
+                    assert job.plan.context and conn.model.estimated_input is not None
+                    changes["readerContext"] = ReaderContext(
+                        window=job.plan.context.window,
+                        latest_input=conn.usage.prompt_tokens,
+                        input_estimate_error=conn.model.estimated_input
+                        - conn.usage.prompt_tokens,
+                        estimated_room=saved.room,
+                        excerpts=len(saved.receipts),
+                        closing=saved.closing,
+                    ).model_dump()
+                    if not _stage_attempt(row, slot, attempt.model_dump(), changes):
+                        raise StorageLimit(_WORKER_LIMIT)
+                changes[f"attempts.{slot}"] = attempt.model_dump()
                 if saved.finished and "read" in current.stage_timings:
                     changes["stageTimings.read.finishedAt"] = datetime.now(UTC)
                 result = await runs.update_one(
@@ -497,7 +547,7 @@ class HostedSteps:
                     reserve=reserve,
                     acknowledge=acknowledge,
                 )
-            except ProviderFailure, capacity.CapacityWait:
+            except ProviderFailure, capacity.CapacityWait, StorageLimit:
                 raise
             except Exception as exc:  # noqa: BLE001 - never expose framework inputs
                 match exc:
@@ -522,13 +572,19 @@ class HostedSteps:
                         usage=conn.usage,
                         http_attempts=conn.model.http.diagnostics,
                     )
+                    failed: Record = {}
+                    if isinstance(review, v4.Review) and conn.usage:
+                        failed["readerContext.latestInput"] = conn.usage.prompt_tokens
+                        failed["readerContext.inputEstimateError"] = None
+                        failed["readerContext.estimatedRoom"] = None
                     await runs.update_one(
                         {
                             **key,
+                            f"attempts.{slot}.stage": "read",
                             f"attempts.{slot}.usage": None,
                             f"attempts.{slot + 1}": {"$exists": False},
                         },
-                        {"$set": {f"attempts.{slot}": attempt.model_dump()}},
+                        _attempt_update(job, conn.model.http, slot, attempt, failed),
                     )
 
     async def _expand_checkpoint(
@@ -593,6 +649,10 @@ class HostedSteps:
                 "storageVersion": _VERSION,
                 **Execution(job=job, simulated=simulated).model_dump(),
             }
+            if isinstance(plan, CombinedPlan) and plan.context:
+                initial["readerContext"] = ReaderContext(
+                    window=plan.context.window
+                ).model_dump()
             if file_backed and not _fits_worker({**key, **initial}):
                 raise ProviderFailure(_WORKER_LIMIT)
             await runs.update_one(key, {"$setOnInsert": initial}, upsert=True)
@@ -652,6 +712,10 @@ class HostedSteps:
                 {"$set": {f"stageTimings.{stage}": timing.model_dump()}},
             )
             current.stage_timings[stage] = timing
+            if route == V4:
+                row["stageTimings"] = {
+                    name: t.model_dump() for name, t in current.stage_timings.items()
+                }
         remaining = None
         if plan.budget != "development":
             deadline = scan.requested_at + timedelta(seconds=plan.budget.seconds)
@@ -668,7 +732,7 @@ class HostedSteps:
                 project = None
                 if route in (v3.ROUTE, V4):
                     project = await self._agent_project(
-                        ref, current, saved_session, pause_at
+                        ref, current, saved_session, pause_at, row
                     )
                     if stage == "read":
                         return None if project.session.finished else True
@@ -793,6 +857,12 @@ class HostedSteps:
                     )
         except (ProviderFailure, v2.LimitReached, SnapshotLimit, StorageLimit) as exc:
             problem = str(exc)
+            if (
+                route == V4
+                and stage != "read"
+                and not problem.startswith((f"{stage}:", "assumptions:"))
+            ):
+                problem = f"{stage}: {problem}"
         except TimeoutError:
             problem = (
                 "Source timeout reached"
@@ -839,6 +909,7 @@ class HostedSteps:
             "completed": len(job.plan.stages),
             "interrupted": {"$ne": True},
             "attempts.stage": {"$ne": "recheck"},
+            "verification": {"$exists": False},
         }
         row = await runs.find_one(key)
         if not row or not isinstance(row["attempts"], list):
@@ -902,15 +973,15 @@ class HostedSteps:
             changes: Record = {"verification": [c.model_dump() for c in confirmed]}
             if not _stage_attempt(row, slot, attempt.model_dump(), changes):
                 changes.clear()
-            changes[f"attempts.{slot}"] = attempt.model_dump()
             changes["stageTimings.recheck.finishedAt"] = datetime.now(UTC)
             await runs.update_one(
                 {
                     "_id": ref.run_id,
                     "interrupted": {"$ne": True},
                     f"attempts.{slot}.stage": "recheck",
+                    f"attempts.{slot + 1}": {"$exists": False},
                 },
-                {"$set": changes},
+                _attempt_update(job, adapter.http, slot, attempt, changes),
             )
 
     async def _private_input(
@@ -1027,10 +1098,18 @@ class HostedSteps:
                 calls=calls,
             )
             model.adapter.http.before_dispatch = partial(self._check_dispatch, ref)
+            if plan.engine == V4 and stage == "assess":
+                # The immutable input is stored separately from the worker row.
+                # Check its header and file records before paying for assessment.
+                input_ref = InputRef.for_source(model.source)
+                input_records(model.source, input_ref)
             # Claim this exact slot before I/O, including on Activity redelivery.
             reservation = Attempt(stage=purpose).model_dump()
+            worker_limit = (
+                f"{purpose}: {_WORKER_LIMIT}" if plan.engine == V4 else _WORKER_LIMIT
+            )
             if worker is not None and not _stage_attempt(worker, slot, reservation, {}):
-                raise StorageLimit(_WORKER_LIMIT)
+                raise StorageLimit(worker_limit)
             await request.enter_async_context(
                 capacity.request_slot(self.db, ref, plan.selection.provider)
             )
@@ -1051,6 +1130,10 @@ class HostedSteps:
                 if private:
                     try:
                         result = await model.interpret(*private)
+                    except ProviderFailure as exc:
+                        if plan.engine == V4:
+                            raise ProviderFailure(f"assumptions: {exc}") from None
+                        raise
                     except ValueError, RejectedOutput:
                         raise ProviderFailure(
                             "The private assessment returned invalid references. No assumptions were saved."
@@ -1119,7 +1202,7 @@ class HostedSteps:
                 elif result is not None:
                     payload = result.model_dump()
                     if worker is not None:
-                        if isinstance(result, Assessment):
+                        if isinstance(result, Assessment) and input_ref is None:
                             input_ref = InputRef.for_source(result.source)
                         assert input_ref is not None
                         assessment = _assessment_record(payload)
@@ -1138,7 +1221,7 @@ class HostedSteps:
                 if worker is not None and not _stage_attempt(
                     worker, slot, acknowledged, changes
                 ):
-                    changes = {"interrupted": True, "problem": _WORKER_LIMIT}
+                    changes = {"interrupted": True, "problem": worker_limit}
                 if "assumptions" in changes and private:
                     # Private interpretation precedes classification in this Activity.
                     finished = datetime.now(UTC)
@@ -1149,19 +1232,22 @@ class HostedSteps:
                     and stage in current.stage_timings
                 ):
                     changes[f"stageTimings.{stage}.finishedAt"] = datetime.now(UTC)
-                changes[f"attempts.{slot}"] = acknowledged
                 # Only the latest reservation may acknowledge work. Save its usage
                 # and checkpoint together, even if the worker dies before publication.
                 updated = await runs.update_one(
-                    {**key, f"attempts.{slot + 1}": {"$exists": False}},
-                    {"$set": changes},
+                    {
+                        **key,
+                        f"attempts.{slot}.stage": purpose,
+                        f"attempts.{slot + 1}": {"$exists": False},
+                    },
+                    _attempt_update(job, model.adapter.http, slot, attempt, changes),
                 )
                 if updated.matched_count and model.adapter.captures:
                     await save_captures(self.db, ref, slot, model.adapter.captures)
             if not updated.matched_count:
                 raise ProviderFailure("Stale or interrupted attempt")
             if "interrupted" in changes:
-                raise StorageLimit(_WORKER_LIMIT)
+                raise StorageLimit(worker_limit)
             if isinstance(result, Assumptions):
                 assumptions = result
             elif isinstance(result, Session | ProjectSession) and not result.finished:

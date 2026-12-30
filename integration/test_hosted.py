@@ -14,7 +14,7 @@ from zipfile import ZipFile
 import httpx2
 import pytest
 import pytest_asyncio
-from bson import ObjectId
+from bson import BSON, ObjectId
 from jsonschema import Draft202012Validator
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
 from temporalio import activity
@@ -22,7 +22,7 @@ from temporalio.client import Client, WorkflowFailureError
 from temporalio.worker import Replayer
 
 from codesec import capacity, catalog, cwe_mcp, project_catalog, provider_http
-from codesec.api import Review, app, database
+from codesec.api import Review, app, database, threat_context
 from codesec.discovery import manual_queue
 from codesec.domain import (
     DEEPSEEK_FLASH,
@@ -65,6 +65,8 @@ from codesec.reviewer_v1.reading import AGENT_ENGINE, MAX_TURNS, ReadingIssue, S
 from codesec.reviewer_v2 import assessment as assessment_v2
 from codesec.reviewer_v2 import conversation as v2
 from codesec.reviewer_v3 import session as v3
+from codesec.reviewer_v4 import session as v4
+from codesec.reviewer_v4.context import Context
 from codesec.scripted import ACTION, CHECK, DRAFT, MODELS, RATING
 from codesec.snapshot import Pin, Snapshot
 from codesec.sol import SolCall
@@ -1753,17 +1755,19 @@ def clone_transport(clones: dict[str, Remote]) -> httpx2.MockTransport:
 
 
 @pytest.mark.usefixtures("mcp")
-async def test_v3_worker_reopens_pins_and_keeps_scratch_out_of_history(
+@pytest.mark.parametrize("engine", ["conversation-v4-v3", "conversation-v4-v4"])
+async def test_agent_worker_reopens_pins_and_keeps_scratch_out_of_history(
     db: Database,
     provider: Double,
     monkeypatch: pytest.MonkeyPatch,
     clones: dict[str, Remote],
     clone_transport: httpx2.MockTransport,
+    engine: ManualEngine,
 ) -> None:
     ref, job = await queued_project(
         db,
         monkeypatch,
-        "conversation-v4-v3",
+        engine,
         names=tuple(clones),
         github_transport=clone_transport,
     )
@@ -1771,6 +1775,11 @@ async def test_v3_worker_reopens_pins_and_keeps_scratch_out_of_history(
         "summary": "Compare exports with the checklist.",
         "limitations": "No test results.",
     }
+    # After reconsideration, even distinct analysis errors can exhaust the
+    # tool's corrections. V4 must preserve the reads and still validate handoff.
+    failures: list[list[V3Call]] = []
+    if engine == "conversation-v4-v4":
+        failures = [[("run_code", {"code": f"missing_name_{i}()"})] for i in range(4)]
     agent = AgentDouble(
         [
             [
@@ -1784,10 +1793,13 @@ async def test_v3_worker_reopens_pins_and_keeps_scratch_out_of_history(
                 v3_read(12),
             ],
             [v3_read(13, 2), ("reconsider", {"gaps": "No deployment evidence."})],
+            *failures,
             [("final_result", {**final, "evidenceIds": ["E3"]})],
             [("final_result", {**final, "evidenceIds": ["E1", "E2"]})],
         ]
     )
+    if engine == "conversation-v4-v4":
+        agent.calls[0].append(v3_read(11))  # sixth call reuses E1
     agent.outputs[-5:] = [
         {**DRAFT.model_dump(mode="json"), "concerns": []},
         {"decisions": [], "exclusions": []},
@@ -1808,7 +1820,17 @@ async def test_v3_worker_reopens_pins_and_keeps_scratch_out_of_history(
     assert paused and paused.stage_timings["read"].finished_at is None
     saved = await db.hosted_runs.find_one({"_id": ref.run_id})
     assert saved
-    session = v3.Session.model_validate(saved["session"])
+    if engine == "conversation-v4-v4":
+        session = v4.Session.model_validate(saved["session"])
+        assert paused.reader_context and paused.reader_context.excerpts == 2
+        assert paused.reader_context.window == 1_050_000
+        assert paused.reader_context.estimated_room and paused.attempts[0].usage
+        assert (
+            paused.reader_context.latest_input == paused.attempts[0].usage.prompt_tokens
+        )
+    else:
+        session = v3.Session.model_validate(saved["session"])
+        assert "readerContext" not in saved
     assert session.calls == 1
     assert [r.repository_id for r in session.receipts] == [11, 12]
     client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
@@ -1836,9 +1858,18 @@ async def test_v3_worker_reopens_pins_and_keeps_scratch_out_of_history(
     assert not agent.cwe_calls  # No canonical observations to classify.
     assert summarize(state).totals.total_tokens == 444 * len(agent.requests)
     assert b"resumingWithEmptyScratch" in agent.requests[1].content
-    assert b"every readable scan repository" in agent.requests[3].content
-    assert b"Compare exports" in agent.requests[4].content
-    assert b"Export checks: column order only" in agent.requests[4].content
+    if engine == "conversation-v4-v4":
+        assert (
+            state.reader_context
+            and state.reader_context.closing == "tool corrections exhausted"
+        )
+        assert state.reader_context.excerpts == 3
+        assert [t["name"] for t in json.loads(agent.requests[-7].content)["tools"]] == [
+            "final_result"
+        ]
+    assert b"every readable scan repository" in agent.requests[-6].content
+    assert b"Compare exports" in agent.requests[-5].content
+    assert b"Export checks: column order only" in agent.requests[-5].content
     assert all(
         b"Private threat text" not in r.content and b"Excluded marker" not in r.content
         for r in agent.requests
@@ -1861,6 +1892,188 @@ async def test_v3_worker_reopens_pins_and_keeps_scratch_out_of_history(
         "policy.txt: unread lines 3-3",
     )
     assert len(docs) == 15
+
+
+async def test_v4_preflights_actual_structured_requests(provider: Double) -> None:
+    adapter = SolCall(
+        "development",
+        httpx2.MockTransport(provider.respond),
+        target=TRUSTED_TARGETS["openai"],
+    )
+    adapter.context = Context.resolve(OPENAI_SOL)
+    ids = [f"E{i}" for i in range(1, 994)]
+    assert (
+        await adapter.generate(
+            agent, "{}", ids, "Assess", AssessmentDraft, selected=OPENAI_SOL
+        )
+        == DRAFT
+    )
+    with pytest.raises(ProviderFailure, match="enum capacity"):
+        await adapter.generate(
+            agent, "{}", [*ids, "E994"], "Assess", AssessmentDraft, selected=OPENAI_SOL
+        )
+    adapter.context = Context(source="published", window=4096)
+    with pytest.raises(ProviderFailure, match="context limit"):
+        await adapter.generate(
+            agent,
+            json.dumps({"register": ["a;b;c;"] * 1000}),
+            ["E1"],
+            "Correct",
+            AssessmentDraft,
+            selected=OPENAI_SOL,
+        )
+    assert len(provider.requests) == 1
+
+
+async def test_v4_reader_context_rejection_counts_no_dispatch(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v4",
+        names=("web",),
+        github_transport=clone_transport,
+    )
+    steps = HostedSteps(
+        db, github=clone_transport, provider=httpx2.MockTransport(provider.respond)
+    )
+    monkeypatch.setattr(Context, "room", lambda self, inputs, output: -1)
+    with pytest.raises(ProviderFailure, match="context limit"):
+        await steps.run_stage(ref, job, "read")
+    state = await execution(db, ref)
+    assert state and state.completed == 0
+    assert not provider.requests
+    assert summarize(state).totals.cost.attempts == 0
+
+
+@pytest.fixture
+def v4_agent(provider: Double) -> AgentDouble:
+    handoff = {
+        "summary": "Compare exports with the checklist.",
+        "limitations": "No test results.",
+        "evidenceIds": ["E1", "E2"],
+    }
+    return AgentDouble(
+        [
+            [v3_read(11), v3_read(12), ("reconsider", {"gaps": "No test results."})],
+            [("final_result", handoff)],
+        ]
+    )
+
+
+@pytest.mark.parametrize("sent", [False, True], ids=["local", "timeout"])
+async def test_v4_private_assumptions_dispatch_status(
+    db: Database,
+    v4_agent: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    sent: bool,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v4",
+        share=True,
+        names=("web", "api"),
+        github_transport=clone_transport,
+    )
+    steps = HostedSteps(
+        db, github=clone_transport, provider=httpx2.MockTransport(v4_agent.respond)
+    )
+    for stage in ("read", "assess", "observe"):
+        await steps.run_stage(ref, job, stage)
+    if sent:
+        v4_agent.failure = "timeout"
+    else:
+        monkeypatch.setattr(Context, "room", lambda self, inputs, output: -1)
+    with pytest.raises(ProviderFailure) as error:
+        await steps.run_stage(ref, job, "classify")
+    state = await execution(db, ref)
+    assert state and state.completed == 3 and state.problem == str(error.value)
+    assert len(v4_agent.requests) == (5 if sent else 4)
+    assert any(b"Private threat text" in r.content for r in v4_agent.requests) == sent
+    context = threat_context(await load_plan(db, ref), state)
+    assert context.status == ("uncertain" if sent else "authorized")
+    assert summarize(state).totals.cost.attempts == len(v4_agent.requests)
+    if sent:
+        with pytest.raises(ProviderFailure, match="Refusing to resend"):
+            await steps.run_stage(ref, job, "classify")
+        assert len(v4_agent.requests) == 5
+    else:
+        assert state.problem.startswith("assumptions:")
+        assert "context limit" in state.problem
+
+
+@pytest.mark.parametrize("overflow", ["input", "checkpoint"])
+async def test_v4_assessment_storage_failure_preserves_stage_and_usage(
+    db: Database,
+    v4_agent: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    overflow: str,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v4",
+        names=("web", "api"),
+        github_transport=clone_transport,
+    )
+    steps = HostedSteps(
+        db, github=clone_transport, provider=httpx2.MockTransport(v4_agent.respond)
+    )
+    await steps.run_stage(ref, job, "read")
+    if overflow == "input":
+        monkeypatch.setattr("codesec.review_inputs.MAX_BSON_SIZE", 1024)
+        expected = 2  # The immutable header is known before dispatch.
+    else:
+        row = await db.hosted_runs.find_one({"_id": ref.run_id})
+        assert row
+        # Leave the worker's safety margin and space to reserve, not to save the reply.
+        monkeypatch.setattr(
+            "codesec.hosted.MAX_BSON_SIZE", len(BSON.encode(row)) + 4096 + 256
+        )
+        expected = 3
+    with pytest.raises(ProviderFailure, match="^assess: .*BSON") as error:
+        await steps.run_stage(ref, job, "assess")
+    assert len(v4_agent.requests) == expected
+    state = await execution(db, ref)
+    assert state and state.completed == 1 and state.problem == str(error.value)
+    totals = summarize(state).totals
+    assert totals.cost.attempts == totals.reported_attempts == expected
+    assert totals.total_tokens == expected * 444
+    assert not await db.review_inputs.find_one({"_id": ref.run_id})
+
+
+async def test_v4_bson_pressure_preserves_usage_without_evidence_credit(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v4",
+        names=("web",),
+        github_transport=clone_transport,
+    )
+    monkeypatch.setattr("codesec.hosted.MAX_BSON_SIZE", 32 * 1024)
+    reply = AgentDouble([[v3_read(11)]])
+    steps = HostedSteps(
+        db, github=clone_transport, provider=httpx2.MockTransport(reply.respond)
+    )
+    with pytest.raises(
+        ProviderFailure, match="worker capacity: missing primary evidence"
+    ):
+        await steps.run_stage(ref, job, "read", pause_at=0)
+    state = await execution(db, ref)
+    assert state and state.reader_context and state.reader_context.excerpts == 0
+    assert len(state.attempts) == 1 and state.attempts[0].usage
 
 
 async def test_v3_homelab_lists_both_repositories_then_reports_invalid_reply(
@@ -2014,18 +2227,20 @@ async def test_report_adapters_retry_5xx_for_every_provider_without_exceeding_bu
 
 
 @pytest.mark.parametrize("outcome", ["recovered", "exhausted", "cancelled", "deadline"])
-async def test_v3_persists_5xx_dispatches_without_replaying_uncertain_calls(
+@pytest.mark.parametrize("engine", ["conversation-v4-v3", "conversation-v4-v4"])
+async def test_agent_persists_5xx_dispatches_without_replaying_uncertain_calls(
     db: Database,
     provider: Double,
     monkeypatch: pytest.MonkeyPatch,
     clone_transport: httpx2.MockTransport,
     outcome: str,
+    engine: ManualEngine,
 ) -> None:
     local = ModelSelection("homelab", "MacStudio/Local", "chat-strict")
     ref, job = await queued_project(
         db,
         monkeypatch,
-        "conversation-v4-v3",
+        engine,
         selection=local,
         names=("web",),
         github_transport=clone_transport,
@@ -2040,7 +2255,7 @@ async def test_v3_persists_5xx_dispatches_without_replaying_uncertain_calls(
     monkeypatch.setattr(provider_http, "sleep", backoff)
     if outcome == "deadline":
         monkeypatch.setattr(
-            "codesec.reviewer_v3.provider.HOMELAB_REQUEST_TIMEOUT", 0.05
+            f"codesec.reviewer_{engine[-2:]}.provider.HOMELAB_REQUEST_TIMEOUT", 0.05
         )
 
     def respond(request: httpx2.Request) -> httpx2.Response:
@@ -2083,10 +2298,14 @@ async def test_v3_persists_5xx_dispatches_without_replaying_uncertain_calls(
             await steps.run_stage(ref, job, "read")
         if outcome == "deadline":
             assert str(error.value) == "Provider request timed out"
-        with pytest.raises(ProviderFailure, match="no matching V3 checkpoint"):
+        with pytest.raises(
+            ProviderFailure, match=f"no matching {engine[-2:].upper()} checkpoint"
+        ):
             await steps.run_stage(ref, job, "read")
     state = await execution(db, ref)
     assert state
+    if engine == "conversation-v4-v4":
+        assert state.reader_context and state.reader_context.window is None
     (attempt,) = state.attempts
     statuses = (
         [502, 503, 200]

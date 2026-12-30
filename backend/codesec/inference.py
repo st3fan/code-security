@@ -62,9 +62,12 @@ def provider_for(
     protocol = plan.selection.protocol
     if protocol not in _ADAPTERS:
         raise ProviderFailure("Unsupported hosted model selection")
-    return _ADAPTERS[protocol](
+    adapter = _ADAPTERS[protocol](
         plan.budget, transport, selection=plan.selection, target=plan.target
     )
+    if isinstance(job, ProjectJob):
+        adapter.context = job.plan.context
+    return adapter
 
 
 def stage_ids(inputs: ScanValue) -> list[str]:

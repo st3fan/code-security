@@ -187,7 +187,7 @@ For dynamic providers, open **Discover models** or select the provider in **New 
 
 Kimi receives schemas in its MFJS dialect: action constants become enums, and constraints outside that dialect remain visible as descriptions. The worker still validates the full local contract, including register length, evidence IDs and report integrity. Invalid output uses the existing bounded correction allowance; the worker does not repair JSON, truncate notes or switch models. Finishing before reading scan evidence also consumes a correction; it cannot publish an evidence-free review. Kimi's documented no-hit usage omits `cached_tokens` while reporting cache writes; only that omission counts as zero. Missing or invalid usage otherwise remains unknown.
 
-Kimi returns the full answer at once. For structured output, the worker waits up to 15 minutes per request for `kimi-k3.1-pro` and `kimi-k3.2-flash`, and five minutes for `kimi-k3`. V3 reading requests have a five-minute limit for Flash and K3, and 15 minutes for Pro. A shorter review deadline still wins. Temporal allows 30 minutes per Activity, including corrections. A timeout does not trigger another paid request.
+Kimi returns the full answer at once. For structured output, the worker waits up to 15 minutes per request for `kimi-k3.1-pro` and `kimi-k3.2-flash`, and five minutes for `kimi-k3`. V3 and V4 reading requests have a five-minute limit for Flash and K3, and 15 minutes for Pro. A shorter review deadline still wins. Temporal allows 30 minutes per Activity, including corrections. A timeout does not trigger another paid request.
 
 Homelab streams replies to the worker. Each request can take up to 15 minutes in total, with at most five minutes waiting for the next HTTP read. A shorter review deadline still wins. Corrections share the same 30-minute Activity limit. A proxy can return HTTP 524 sooner if the connection goes quiet.
 
@@ -230,7 +230,7 @@ Compose passes provider keys only to the worker. Keep keys out of the checkout a
 New UI runs ignore `LLM_PROVIDER`, `LLM_MODEL_*` and `LLM_BASE_URL_*`.
 
 1. Open [Code Security](http://127.0.0.1:8080/) and select an enabled project.
-2. Select **New run** in the project row or beside **Run history**. The dialog always uses [Conversational V3](#conversational-v3), which chooses what to read from local clones and reports unread lines. **Advanced** starts collapsed. Expand it to override the [review model](#choose-a-default-review-model) for this run.
+2. Select **New run** in the project row or beside **Run history**. The dialog defaults to [Conversational V3](#conversational-v3). Expand **Advanced** to choose [Conversational V4](#conversational-v4) or override the [review model](#choose-a-default-review-model) for this run.
 3. Select **Queue run** to review the latest commit on each named or default branch. The server verifies each repository identity and applies the snapshot limits separately. Unavailable repositories appear as gaps. It never substitutes an older commit and refuses to queue without readable primary source.
 4. Follow **Progress**. The API saves the queued scan, exact plan and request receipt together in MongoDB. **Retry** reuses the same request after a lost response. A second tab with the same project revision, provider revision, model, engine and sharing choice opens the outstanding run. A different choice cannot replace it or start a second run. Reload if settings changed before submission. Later edits do not change accepted runs.
 
@@ -364,6 +364,18 @@ Run `uv run --locked --offline python -m examples.evaluation.conversation`. All 
 | Conversational V2 | 3 | 9 | 3 of 3 | The reader receives all three files in one batch. Assessment recalls the omitted example (`E2`) without another read. |
 
 All three publish 15 records, retain the deployment gap and recommend checking the example setting. **Scripted results test the scorer and evidence handoff. They do not rank the engines.** The last two fields compare two wordings of the same saved proposal. Durations measure local scripted calls. The example estimates tokens at four UTF-8 bytes per token and uses uncached default Sol rates, excluding provider framing and schemas. It needs no model service, MongoDB, Temporal or OpenCode.
+
+### Conversational V4
+
+Choose **New run → Advanced → Conversational V4** for a context-aware review. **Set spending controls at the provider.** V4 can make more requests and cost more than V3. The application reports usage and estimated cost. It does not enforce a spending target, switch providers or guarantee that the provider will let the review finish.
+
+V4 uses the same [Git and source requirements](#conversational-v3), evidence rules and sandbox as V3. It accepts six or more calls in a turn and has no fixed totals for requests, tools, excerpts or evidence bytes. The worker validates the whole envelope, including the 128 KiB argument limit. It checks the proposed work before dispatch. If a batch needs narrowing, none of its calls run. The model can request fewer or shorter ranges. An invalid envelope stops the review.
+
+**Progress → Reader context** shows the latest reported input, estimated room for more work, verified excerpt count and any reason for closing. The model window applies to one request. Cost includes earlier requests, corrections and retries. The worker pins the window at submission. If Homelab doesn't advertise a usable `max_model_len`, the window stays unknown and the provider enforces it. Even with a known window, local token estimates can be wrong.
+
+V4 checks that all verified evidence can go to assessment, including excerpts omitted from the handoff. Each reporting stage checks its own request, including the generated schema and earlier records. Large results may still prevent a later stage from fitting. V4 never silently drops evidence.
+
+The reader closes exploration under context pressure, after repeated results without new coverage, or when a tool still fails after three corrections. It keeps verified reads, reconsiders gaps if needed and requests a separate handoff. Closing survives worker replacement. Missing primary evidence, an invalid handoff or a required stage that cannot fit prevents publication. A completed review still lists unread lines.
 
 ### Conversational V3
 
@@ -685,7 +697,7 @@ uv run --locked pytest integration/test_hosted.py -k 'conversational_grouping or
 
 These tests use every supported static model in the default catalog and one simulated Homelab model. They check single-repository and repository-qualified turns, evidence from two repositories, restart, grouping and publication. A first-pass reply and a reply that needs correction must produce the same groups with different request counts. Refusals, missing usage and timeouts must stop without resending the request. This checks how the worker handles replies, not how often a live model will produce a valid one.
 
-New manual API requests that omit `engine` use [Conversational V3](#conversational-v3) (`conversation-v4-v3`). Send `conversation-v4-v2` for a full V2 reading pass, `conversation-v4` for V1 or `fixed-v4` for Fixed V4. A retry with the same `Idempotency-Key` uses the default that applied when the server accepted the request. A saved plan without an engine still means the original five-stage Fixed V4 sequence.
+New manual API requests that omit `engine` use [Conversational V3](#conversational-v3) (`conversation-v4-v3`). Send `conversation-v4-v4` for [Conversational V4](#conversational-v4), `conversation-v4-v2` for a full V2 reading pass, `conversation-v4` for V1 or `fixed-v4` for Fixed V4. A retry with the same `Idempotency-Key` uses the default that applied when the server accepted the request. A saved plan without an engine still means the original five-stage Fixed V4 sequence.
 
 `whole_repository_plan` freezes the selected engine's ID, build, contract revision and ordered steps independently of the model. The server supplies the full route and the V2 reading policy. Workers check both against installed code before inference. The two-step fixture is installed only by the tests.
 

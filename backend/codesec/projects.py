@@ -48,7 +48,7 @@ from codesec.reviewer_v2.conversation import (
     policy_for,
 )
 from codesec.reviewer_v4 import ROUTE as V4
-from codesec.reviewer_v4.context import Context
+from codesec.reviewer_v4.context import Context, ReaderContext
 from codesec.snapshot import MAX_READS, MAX_TREE_ENTRIES, Pin, Snapshot
 from codesec.storage import _UTC, Database, _payload
 
@@ -449,6 +449,9 @@ class StageTiming(ScanValue):
 
 class Execution(AttemptLog):
     job: Job | ProjectJob
+    reader_context: ReaderContext | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     stage_timings: dict[AttemptStage, StageTiming] = Field(
         default_factory=dict, exclude_if=lambda v: not v
     )

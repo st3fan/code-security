@@ -42,6 +42,7 @@ from codesec.projects import ProviderFailure, ReviewBudget, Usage
 from codesec.provider_http import ProviderHTTP
 from codesec.review import OutputRule, RejectedOutput
 from codesec.reviewer_v1.reading import Move, ReadingIssue, reading_issue
+from codesec.reviewer_v4.context import Context, estimate, schema_problem
 
 if TYPE_CHECKING:
     from codesec.homelab import HomelabStream
@@ -125,6 +126,7 @@ def native_schema(
 
 class ProviderCall(ABC):
     default_selection: ModelSelection | None = None
+    context: Context | None = None
     protocol: HostedProtocol
     path: str
     output_instructions: Mapping[type[ScanValue], str] = {}
@@ -254,6 +256,20 @@ class ProviderCall(ABC):
             ):
                 failure = "Provider input budget exceeded"
                 raise ProviderFailure()
+            if self.context:
+                if selected.provider == "openai":
+                    schema = json.loads(request.content)["text"]["format"]["schema"]
+                    if problem := schema_problem(schema):
+                        failure = problem
+                        raise ProviderFailure()
+                room = self.context.room(
+                    estimate(request.content.decode()), self.context.stage_output
+                )
+                if room is not None and room < 0:
+                    failure = (
+                        "Estimated stage input and response exceed the context limit"
+                    )
+                    raise ProviderFailure()
             if record:
                 self.captures["prompt"] = capture(request.content, sensitive)
             sent = True
