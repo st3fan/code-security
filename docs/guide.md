@@ -181,6 +181,10 @@ The anonymous developer can edit the catalog without enabling DEBUG capture or s
 | Kimi | `LLM_API_KEY_KIMI` | `kimi-k3`, `kimi-k3.1-pro`, `kimi-k3.2-flash` |
 | Homelab | `LLM_API_KEY_HOMELAB` | Discovered from `https://omlx.sateh.cloud/v1/models` |
 
+Choose **Edit** beside a supported model to set **Reasoning effort**. **Provider default** omits the setting, as in earlier reviews. [GPT 6.2 Sol](https://developers.openai.com/api/docs/guides/deployment-checklist#set-up-reasoningeffort) and [Kimi K3.2 Flash](https://platform.kimi.ai/docs/guide/use-reasoning-effort) offer Low, Medium, High, XHigh and Max. Kimi K3 and K3.1 Pro offer Low, High and Max. For example, `{"id":"kimi-k3","reasoningEffort":"high"}` sets High for K3 alone. Higher effort can increase time and token cost. Existing request limits still apply.
+
+**New run** shows the selected model’s effort. Saving an effort change preserves the default review model and affects only future submissions. **Run history** and **Progress** show what the run requested, including after a worker restart or a later edit. **Provider default** does not indicate which level the provider used.
+
 For dynamic providers, open **Discover models** or select the provider in **New run → Advanced**. Discovery needs Temporal and the manual worker below, but does not require manual reviews to be enabled. The worker sends no repository data. **Refresh** replaces the list. The server rechecks availability on submission. Discovery does not guarantee strict JSON output support. Kimi and Homelab use Chat Completions with a strict JSON schema. Kimi estimates need cache read and write counts.
 
 **No API charge** applies to the trusted Homelab provider, including newly discovered models, with any review engine. The worker still records attempts, tokens and elapsed time. This excludes the cost of running your hardware and any separate CWE MCP processing. Unknown prices stay unknown and earlier runs keep their original estimates.

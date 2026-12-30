@@ -36,6 +36,19 @@ SeverityScale = Annotated[
     Literal["four-level", "five-level"], Field(exclude_if=lambda v: v == "four-level")
 ]
 CURRENT_SEVERITY_SCALE: SeverityScale = "five-level"
+ReasoningEffort = Annotated[
+    Literal["low", "medium", "high", "xhigh", "max"] | None,
+    Field(exclude_if=lambda v: v is None),
+]
+_ALL_LEVELS = ("low", "medium", "high", "xhigh", "max")
+REASONING_LEVELS: dict[str, dict[str, tuple[str, ...]]] = {
+    "openai": {"gpt-6.2-sol": _ALL_LEVELS},
+    "kimi": {
+        "kimi-k3": ("low", "high", "max"),
+        "kimi-k3.1-pro": ("low", "high", "max"),
+        "kimi-k3.2-flash": _ALL_LEVELS,
+    },
+}
 
 
 class ScanConfig(ScanValue):
@@ -43,6 +56,15 @@ class ScanConfig(ScanValue):
     provider: Identifier
     model: str = Field(pattern=r"^\S+$")
     severity_scale: SeverityScale = "four-level"
+    reasoning_effort: ReasoningEffort = None
+
+    @model_validator(mode="after")
+    def check_effort(self) -> Self:
+        if self.reasoning_effort and self.reasoning_effort not in REASONING_LEVELS.get(
+            self.provider, {}
+        ).get(self.model, ()):
+            raise ValueError("Unsupported reasoning effort for this model")
+        return self
 
 
 type HostedProvider = Literal["deepseek", "openai", "kimi", "homelab"]

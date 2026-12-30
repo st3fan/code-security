@@ -1764,6 +1764,10 @@ async def test_agent_worker_reopens_pins_and_keeps_scratch_out_of_history(
     clone_transport: httpx2.MockTransport,
     engine: ManualEngine,
 ) -> None:
+    await catalog.initialize(db)
+    await db.providers.update_one(
+        {"name": "OpenAI"}, {"$set": {"models.0.reasoningEffort": "max"}}
+    )
     ref, job = await queued_project(
         db,
         monkeypatch,
@@ -1833,6 +1837,9 @@ async def test_agent_worker_reopens_pins_and_keeps_scratch_out_of_history(
         assert "readerContext" not in saved
     assert session.calls == 1
     assert [r.repository_id for r in session.receipts] == [11, 12]
+    await db.providers.update_one(
+        {"name": "OpenAI"}, {"$set": {"models.0.reasoningEffort": "low"}}
+    )
     client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
     queue = uuid4().hex
     async with worker(
@@ -1856,6 +1863,9 @@ async def test_agent_worker_reopens_pins_and_keeps_scratch_out_of_history(
         and reading.finished_at <= state.stage_timings["assess"].started_at
     )
     assert not agent.cwe_calls  # No canonical observations to classify.
+    assert all(
+        json.loads(r.content)["reasoning"]["effort"] == "max" for r in agent.requests
+    )
     assert summarize(state).totals.total_tokens == 444 * len(agent.requests)
     resumed = agent.requests[1].content
     assert (

@@ -78,6 +78,8 @@ dialog fieldset { border: 0; min-width: 0; padding: 0; margin: 20px 0 0; }
 #confirm-run { width: min(560px, 100% - 32px); }
 #confirm-run > .spread { flex-wrap: wrap; margin-bottom: 18px; }
 #run-title { margin: 0; }
+#confirm-run > #run-effort { margin: 14px 0 0; }
+#run-effort strong { font-weight: 600; }
 #run-engine { display: flex; align-items: center; gap: 6px; }
 #run-engine .icon, #run-advanced .icon { width: 16px; height: 16px; }
 .run-repo { display: flex; align-items: center; gap: 12px; background: #f7f8fc; padding: 14px 16px; border-radius: 9px; }
@@ -213,9 +215,12 @@ main > * { max-width: 1220px; margin-inline: auto; }
 }
 .breadcrumbs a { padding-block: 3px; }
 .heading, main > h1 { margin-bottom: 26px; }
-.meta { color: var(--muted); font-size: 13px; margin-top: 9px; gap: 0; flex-wrap: wrap; row-gap: 9px; font-weight: 450; }
+.meta { color: var(--muted); font-size: 13px; margin-top: 9px; gap: 9px 18px; flex-wrap: wrap; font-weight: 450; }
 .meta span { gap: 6px; line-height: 16px; min-width: 0; }
-.meta span + span { padding-left: 14px; margin-left: 14px; border-left: 1px solid #d6dbe7; }
+@media (width > 1130px) {
+  .meta:not(:has(.effort)) { column-gap: 0; }
+  .meta:not(:has(.effort)) span + span { padding-left: 14px; margin-left: 14px; border-left: 1px solid #d6dbe7; }
+}
 .meta .icon, .arrow { width: 16px; height: 16px; }
 .chip { display: inline-flex; align-items: center; gap: 7px; padding: 3px 10px; border-radius: 20px; font-size: 12px; font-weight: 600; background: #eeedff; color: var(--link); }
 .heading .chip::before, .legend span::before { content: ''; width: 7px; height: 7px; background: currentColor; border-radius: 50%; }
@@ -539,8 +544,6 @@ dd .prose + .prose { margin-top: 6px; }
   nav { padding-inline: 8px; }
   .project:not([hidden]) ~ #queue { width: 40px; padding: 0; }
   .project:not([hidden]) ~ #queue span { display: none; }
-  .meta { column-gap: 18px; }
-  .meta span + span { padding-left: 0; margin-left: 0; border: 0; }
   .layout { grid-template-columns: minmax(0, 1fr) 270px; }
   .card:not(.overview), .notes { padding: 20px; }
   .hero { padding: 22px 20px; }
@@ -628,7 +631,7 @@ dd .prose + .prose { margin-top: 6px; }
   .picker-fields { grid-template-columns: 1fr; }
   .model-settings section { padding: 16px; }
   .model-settings .model-link { min-height: 36px; }
-  .model-settings select, #run-picker select { min-height: 44px; font-size: 16px; }
+  .model-settings select, #run-picker select, .model-editor select { min-height: 44px; font-size: 16px; }
   .model-actions .button { min-height: 44px; }
   .model-actions { padding: 12px 16px; }
   .model-actions .model-status { flex-basis: 100%; }

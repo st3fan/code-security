@@ -1,6 +1,6 @@
 import { coverageGaps, cweLabel, cweMapping, el, engineName, evidenceList, evidenceReferences, inline, prose, repositoryProblems, scanStatus, scanTime } from './content.js';
 import { renderHome } from './home.js';
-import { modelPicker, renderCatalog } from './models.js';
+import { effortLabel, modelPicker, renderCatalog } from './models.js';
 import { cweConfiguration, editableMapping, effectiveCwe } from './cwe.js';
 import { renderProjects, repositoryList } from './projects.js';
 import { renderQueue } from './queue.js';
@@ -220,7 +220,9 @@ function metadata(scan, engine, projectScope) {
     scan.cancelRequestedAt && scan.finishedAt ? el('span', '', 'Finished ', scanTime(scan.finishedAt)) : null,
     revision, el('span', '', icon('scope'), scope),
     engine ? el('span', '', icon('engine'), engineName(engine)) : null,
-    el('span', '', icon('models'), `${config.provider} · ${config.model}`));
+    el('span', '', icon('models'), `${config.provider} · ${config.model}`),
+    config.reasoningEffort || ['openai', 'kimi'].includes(config.provider)
+      ? el('span', 'effort', `Reasoning effort: ${effortLabel(config.reasoningEffort)}`) : null);
 }
 
 function coverage(unassessed) {
@@ -652,6 +654,8 @@ function confirmRun() {
   const slug = confirmation.slug;
   const { projectRevision, repositories, confirmedScope, threatModel } = manual;
   const threat = document.querySelector('#run-threat');
+  const effort = document.querySelector('#run-effort');
+  effort.hidden = true;
   threat.hidden = true;
   const consent = el('input', '');
   consent.type = 'checkbox';
@@ -690,7 +694,9 @@ function confirmRun() {
   dialog.scrollTop = 0;
   if (!enabled) return;
   let selection;
-  modelPicker(picker, advanced.querySelector('summary span'), (provider, model) => {
+  modelPicker(picker, advanced.querySelector('summary span'), (provider, model, level) => {
+    effort.hidden = !level;
+    effort.querySelector('strong').textContent = level;
     consent.checked = false;
     threat.hidden = !model || threatModel !== 'optional';
     runStatus.hidden = true;

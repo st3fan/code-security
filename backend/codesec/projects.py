@@ -24,6 +24,7 @@ from codesec.domain import (
     ModelSelection,
     ProjectRequest,
     ProviderTarget,
+    ReasoningEffort,
     Repository,
     ScanConfig,
     ScanRef,
@@ -180,6 +181,7 @@ class HostedPlan(ScanValue):
     policy: Policy | None = Field(default=None, exclude_if=lambda v: v is None)
     provider: HostedProvider
     model: HostedModel
+    reasoning_effort: ReasoningEffort = None
     # Catalog plans freeze the trusted destination. Older CLI plans use local settings.
     target: ProviderTarget | None = Field(default=None, exclude_if=lambda v: v is None)
     # Saved and queued plans without a protocol predate strict tool calling.
@@ -222,6 +224,7 @@ class HostedPlan(ScanValue):
                 scope="full",
                 provider=self.provider,
                 model=self.model,
+                reasoning_effort=self.reasoning_effort,
                 severity_scale=self.severity_scale,
             ),
         )
@@ -294,6 +297,7 @@ def whole_repository_plan(
     engine: EngineRoute | None = ROUTE,
     selection: ModelSelection | None = None,
     target: ProviderTarget | None = None,
+    reasoning_effort: ReasoningEffort = None,
     severity_scale: SeverityScale = CURRENT_SEVERITY_SCALE,
     cwe_mcp_endpoint: str | None = None,
     cwe_version: str | None = None,
@@ -316,6 +320,7 @@ def whole_repository_plan(
         policy=reading_policy(engine, selection, budget),
         provider=selection.provider,
         model=selection.model,
+        reasoning_effort=reasoning_effort,
         protocol=selection.protocol,
         target=target,
         excerpts=whole_excerpts(source, files),

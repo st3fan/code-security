@@ -25,7 +25,7 @@ from pydantic_ai.settings import ModelSettings
 from codesec.chat import _KimiSchema
 from codesec.pricing import chat_usage, deepseek_usage, sol_usage
 from codesec.projects import ProjectJob, ProviderFailure, Usage
-from codesec.provider import credential, secrets
+from codesec.provider import credential, secrets, with_reasoning_effort
 from codesec.provider_http import ProviderHTTP
 
 type _Calls = list[tuple[str, str, str]]
@@ -413,4 +413,7 @@ async def connection(
         )
         http.event_hooks["request"].append(model.before)
         http.event_hooks["response"].append(model.after)
-        yield Connection(model, settings)
+        yield Connection(
+            model,
+            with_reasoning_effort(settings, job.plan.request.config.reasoning_effort),
+        )

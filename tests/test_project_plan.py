@@ -260,10 +260,17 @@ async def test_only_full_v2_approves_all_ranges_across_the_request_boundary(
         repository=WEB.repository, repository_id=WEB.repository_id
     )
     project = PROJECT.model_copy(update={"repositories": (source,)})
+    provider = SOL.model_copy(
+        update={"models": (catalog.Model(id=OPENAI_SOL.model, reasoning_effort="low"),)}
+    )
     prepared = await prepare(
-        project, (source,), engine, SOL, OPENAI_SOL.model, transport=many_files
+        project, (source,), engine, provider, OPENAI_SOL.model, transport=many_files
     )
     assert prepared.job and prepared.plan.matches(prepared.job)
+    assert prepared.job.plan.request.config.reasoning_effort == "low"
+    assert not prepared.plan.model_copy(update={"reasoning_effort": None}).matches(
+        prepared.job
+    )
     (files,) = prepared.inventories
     complete = engine == ROUTE
     assert len(files.files) == 199

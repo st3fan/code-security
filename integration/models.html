@@ -36,11 +36,13 @@
   const openai = {
     id: 'opaque:01', revision: 'rev-A', name: 'OPENAI', endpoint: 'https://example.invalid/v1',
     flavour: 'openai', tokenEnv: 'TEST_TOKEN', source: 'static', problem: null, unavailable: {},
+    reasoningLevels: { 'gpt-6.2-sol': ['low', 'medium', 'high', 'xhigh', 'max'] },
     maxConcurrentRequests: 3, models: [{ id: 'gpt-6.2-sol' }, { id: 'gpt_6.2_sol' }],
   };
   const dynamic = { ...openai, id: 'two', name: 'Local', source: 'dynamic', maxConcurrentRequests: 1, models: [], noApiCharge: true };
   const restricted = { ...openai, id: 'three', name: 'Kimi', unavailable: { 'kimi-unknown': 'Unsupported model' },
-    models: [{ id: 'constructor' }, { id: 'kimi-unknown' }, { id: 'kimi-k3.2-flash' }] };
+    reasoningLevels: { 'kimi-k3.2-flash': ['low', 'medium', 'high', 'xhigh', 'max'] },
+    models: [{ id: 'constructor' }, { id: 'kimi-unknown' }, { id: 'kimi-k3.2-flash', reasoningEffort: 'xhigh' }] };
   let providers = [openai, dynamic, restricted, { ...dynamic, id: 'four', name: 'Other', problem: 'Unsupported' }];
   let reviewPreference = { revision: 'initial', choice: null, problem: null };
   const cweUrl = '/v1/cwe/configuration';
@@ -255,6 +257,8 @@
   const v3 = find('[name="engine"][value="conversation-v4-v3"]');
   const v4 = find('[name="engine"][value="conversation-v4-v4"]');
   check(v3.checked && !v4.checkVisibility() && find('#run-engine').innerText === 'Conversational V3', 'V3 by default');
+  const effort = find('#run-effort strong');
+  check(effort.checkVisibility() && effort.textContent === 'Provider default', 'effort visible with Advanced closed');
   summary.click();
   check(v4.checkVisibility() && provider.checkVisibility() && model.checkVisibility(), 'Advanced reveals engine and model controls');
   check(model.options[1].text !== model.options[2].text && provider.options[4].disabled, 'collisions and unsupported providers');
@@ -262,6 +266,7 @@
   check(!consent.checked && find('#run-threat').textContent.includes(openai.endpoint), 'explicit disclosure, off by default');
   consent.click();
   change(model, 'gpt_6.2_sol');
+  check(!effort.checkVisibility(), 'unsupported model clears effort');
   check(!consent.checked && !queue.disabled, 'model change resets optional sharing');
   consent.click();
   change(provider, dynamic.id);
@@ -321,6 +326,7 @@
   summary.click();
   change(other, restricted.id);
   change(otherModel, 'kimi-k3.2-flash');
+  check(effort.checkVisibility() && effort.textContent === 'XHigh', 'use the selected model’s effort');
   check(!queue.disabled && !reads.slice(beforeRuns).includes(cweUrl), 'New run never requests CWE settings');
   queue.click();
   await turn();
@@ -347,6 +353,13 @@
   check(edit.url === '/v1/providers/opaque%3A01' && edit.method === 'PUT' && edit.headers['If-Match'] === '"rev-A"' &&
     JSON.stringify(JSON.parse(edit.body).models) === '[{"id":"gpt-6.2-sol"},{"id":"New-ID"}]', 'sibling IDs preserved');
   check(JSON.parse(edit.body).maxConcurrentRequests === 3, 'model edits preserve the provider limit');
+  find('[aria-label="Edit model gpt-6.2-sol for OPENAI"]').click();
+  const levels = find('dialog[open] select');
+  check([...levels.options].map(o => o.value).join() === ',low,medium,high,xhigh,max', 'model effort options');
+  change(levels, 'high');
+  find('dialog[open] form').requestSubmit();
+  await turn();
+  check(JSON.parse(writes.at(-1).body).models[0].reasoningEffort === 'high', 'save effort on the edited model');
   find('[aria-label="Delete provider OPENAI"]').click();
   check(find('form').textContent.includes('next startup'), 'last provider warning');
   providers = [];
