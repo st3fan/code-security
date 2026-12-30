@@ -47,6 +47,8 @@ from codesec.reviewer_v2.conversation import (
     ReadingProgress,
     policy_for,
 )
+from codesec.reviewer_v4 import ROUTE as V4
+from codesec.reviewer_v4.context import Context
 from codesec.snapshot import MAX_READS, MAX_TREE_ENTRIES, Pin, Snapshot
 from codesec.storage import _UTC, Database, _payload
 
@@ -337,6 +339,7 @@ class Job(ScanValue):
 
 
 class CombinedPlan(ScanValue):
+    context: Context | None = Field(default=None, exclude_if=lambda v: v is None)
     cwe_mcp_endpoint: str | None = Field(default=None, exclude_if=lambda v: v is None)
     cwe_version: str | None = Field(default=None, exclude_if=lambda v: v is None)
     cwe_model: CweModel | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -350,6 +353,8 @@ class CombinedPlan(ScanValue):
 
     @model_validator(mode="after")
     def check_cwe(self) -> Self:
+        if (self.engine == V4) != (self.context is not None):
+            raise ValueError("Only Conversational V4 requires a context profile")
         if self.cwe_mcp_endpoint is not None and self.cwe_version is not None:
             raise ValueError("Cannot combine legacy CWE classification with MCP")
         if self.cwe_model is not None and not self.cwe_version:

@@ -435,6 +435,35 @@ async def test_catalog_chat_uses_exact_model_native_schema_and_only_its_key(
 
 
 @pytest.mark.asyncio
+async def test_discovery_keeps_only_unambiguous_windows() -> None:
+    rows = [
+        {"id": name, "max_model_len": size}
+        for name, size in (
+            ("a", 8192),
+            ("b", 32768),
+            ("c", True),
+            ("a", 16384),
+            ("d", None),
+            ("e", -1),
+        )
+    ]
+    result = await fetch_models(
+        HOME, httpx2.MockTransport(lambda _: httpx2.Response(200, json={"data": rows}))
+    )
+    assert [(m.id, m.max_model_len) for m in result.models] == [
+        ("a", None),
+        ("b", 32768),
+        ("c", None),
+        ("d", None),
+        ("e", None),
+    ]
+    with pytest.raises(ValueError, match="discovery metadata"):
+        Provider.model_validate(
+            {**HOME.model_dump(), "source": "static", "models": [result.models[1]]}
+        )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("model_id", [LOCAL.model, "MacStudio/Qwen3.5-Q4_K_M"])
 async def test_discovered_homelab_models_have_no_api_charge_without_cache_details(
     model_id: str,

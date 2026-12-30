@@ -38,7 +38,8 @@ from codesec.projects import (
 from codesec.review_contract import EngineRoute
 from codesec.reviewer_v2.conversation import ROUTE, Policy
 from codesec.reviewer_v3.session import ROUTE as V3
-from codesec.reviewer_v3.workspace import workspace
+from codesec.reviewer_v4 import ROUTE as V4
+from codesec.reviewer_v4.context import Context
 from codesec.snapshot import (
     BranchHead,
     Pin,
@@ -48,6 +49,7 @@ from codesec.snapshot import (
     snapshot,
 )
 from codesec.storage import _VERSION, Database, _payload
+from codesec.workspace import workspace
 
 
 class ProjectChanged(Exception):
@@ -112,6 +114,7 @@ class RepositoryPlan(ScanValue):
 
 
 class ProjectPlan(ScanValue):
+    context: Context | None = Field(default=None, exclude_if=lambda v: v is None)
     cwe_mcp_endpoint: str | None = Field(default=None, exclude_if=lambda v: v is None)
     cwe_version: str | None = Field(default=None, exclude_if=lambda v: v is None)
     cwe_model: CweModel | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -175,6 +178,7 @@ class ProjectPlan(ScanValue):
         )
         return ProjectJob(
             plan=CombinedPlan(
+                context=self.context,
                 cwe_mcp_endpoint=self.cwe_mcp_endpoint,
                 cwe_version=self.cwe_version,
                 cwe_model=self.cwe_model,
@@ -245,6 +249,7 @@ async def prepare(
     provider: SavedProvider,
     model: str,
     *,
+    discovered_window: int | None = None,
     share_threat: bool = False,
     cwe_mcp_endpoint: str | None = None,
     transport: httpx2.AsyncBaseTransport | None = None,
@@ -263,12 +268,12 @@ async def prepare(
         raise ValueError("Unapproved model selection")
     repositories: list[RepositoryPlan] = []
     manifests: list[Inventory] = []
-    complete = engine in (ROUTE, V3)
+    complete = engine in (ROUTE, V3, V4)
     retained = 0
     job = None
     for source in sorted(project.repositories, key=lambda r: r.repository_id):
         try:
-            with workspace() if engine == V3 else nullcontext() as root:
+            with workspace() if engine in (V3, V4) else nullcontext() as root:
                 tree = await snapshot(
                     source.repository,
                     BranchHead(
@@ -313,7 +318,7 @@ async def prepare(
         )
         # Only the combined job binds consent to its request digest.
         if (
-            engine != V3
+            engine not in (V3, V4)
             and not share_threat
             and len(project.repositories) == 1
             and usable
@@ -332,6 +337,7 @@ async def prepare(
                 ),
             )
     plan = ProjectPlan(
+        context=Context.resolve(selection, discovered_window) if engine == V4 else None,
         cwe_mcp_endpoint=cwe_mcp_endpoint,
         quoted_rates={"review": rate_label(selection)},
         project_id=project.id,

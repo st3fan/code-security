@@ -25,6 +25,9 @@ DEFAULTS = Path(__file__).with_name("models.json")
 
 class Model(ScanValue):
     id: HostedModel
+    max_model_len: int | None = Field(
+        default=None, strict=True, gt=0, lt=2**53, exclude_if=lambda v: v is None
+    )
 
 
 class Provider(ProviderTarget):
@@ -55,6 +58,10 @@ class Provider(ProviderTarget):
     def model_source(self) -> Self:
         if self.source == "dynamic" and self.models:
             raise ValueError("A dynamic provider cannot have a static model list")
+        if any(model.max_model_len is not None for model in self.models):
+            raise ValueError(
+                "Model windows are discovery metadata, not provider settings"
+            )
         if len({model.id for model in self.models}) != len(self.models):
             raise ValueError("Model IDs must be unique within a provider")
         return self

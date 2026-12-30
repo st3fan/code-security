@@ -83,7 +83,6 @@ from codesec.reviewer_v2.reader import Reader
 from codesec.reviewer_v3 import session as v3
 from codesec.reviewer_v3.agent import explore
 from codesec.reviewer_v3.provider import connection
-from codesec.reviewer_v3.workspace import Scratch, workspace
 from codesec.snapshot import MAX_BYTES, RepositoryUnavailable, SnapshotLimit, snapshot
 from codesec.stages import FIXED_ENGINE, agent
 from codesec.storage import (
@@ -96,6 +95,7 @@ from codesec.storage import (
     interrupt_scan,
     load_scan,
 )
+from codesec.workspace import Scratch, workspace
 
 _WORKER_LIMIT = "Review checkpoint exceeds the BSON storage limit"
 _mappings = TypeAdapter(

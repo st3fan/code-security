@@ -25,6 +25,7 @@ TEMPORAL_ADDRESS = os.getenv("CODESEC_TEMPORAL_ADDRESS", "127.0.0.1:7233")
 
 class _Entry(BaseModel):
     id: HostedModel
+    max_model_len: object = None
 
 
 class _Listing(BaseModel):
@@ -76,12 +77,19 @@ async def fetch_models(
                 if len(data) + len(chunk) > 1024 * 1024:
                     raise ValueError
                 data.extend(chunk)
-        ids = dict.fromkeys(
-            entry.id for entry in _Listing.model_validate_json(data).data
-        )
-        if any(secret in model for secret in secrets() for model in ids):
+        windows: dict[str, int | None] = {}
+        for entry in _Listing.model_validate_json(data).data:
+            value = entry.max_model_len
+            window = value if type(value) is int and 0 < value < 2**53 else None
+            if windows.setdefault(entry.id, window) != window:
+                windows[entry.id] = None
+        if any(secret in model for secret in secrets() for model in windows):
             raise ValueError
-        return Discovery(models=tuple(Model(id=model) for model in ids))
+        return Discovery(
+            models=tuple(
+                Model(id=model, max_model_len=size) for model, size in windows.items()
+            )
+        )
     except ValueError:
         return Discovery(problem="The provider returned an invalid model list.")
     except httpx2.HTTPError, TimeoutError:

@@ -8,9 +8,9 @@ from pathlib import Path
 import httpx2
 import pytest
 
+from codesec import clone
 from codesec.file_rules import FileRules
 from codesec.inventory import inventory
-from codesec.reviewer_v3 import clone
 from codesec.snapshot import MAX_BYTES, BranchHead, SnapshotLimit, snapshot
 
 pytestmark = pytest.mark.asyncio

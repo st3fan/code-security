@@ -1,5 +1,6 @@
 """Project planning is independent of MongoDB, Temporal and model calls."""
 
+from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import httpx2
@@ -15,10 +16,12 @@ from codesec.project_review import read_project
 from codesec.review_contract import EngineRoute
 from codesec.reviewer_v1.reading import AGENT_ENGINE
 from codesec.reviewer_v2.conversation import ROUTE, SAMPLED_ROUTE
+from codesec.reviewer_v4 import ROUTE as V4
+from codesec.reviewer_v4.context import Context
 from codesec.snapshot import RepositoryUnavailable, SnapshotLimit
 from codesec.stages import FIXED_ENGINE
 from codesec.storage import _VERSION
-from examples.inventory import regular
+from examples.inventory import mixed_tree, regular
 
 pytestmark = pytest.mark.asyncio
 WEB = ProjectRepository(
@@ -33,6 +36,36 @@ PROJECT = project_catalog.saved(
 SOL = catalog.saved(
     catalog.record(next(p for p in catalog.load_defaults() if p.name == "OpenAI"))
 )
+
+
+async def test_v4_context_is_sealed_without_changing_old_jobs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tree = replace(mixed_tree(), branch="main")
+    monkeypatch.setattr("codesec.project_plan.snapshot", AsyncMock(return_value=tree))
+    source = ProjectRepository(
+        repository=tree.pin.repository.name, repository_id=tree.pin.repository_id
+    )
+    project = PROJECT.model_copy(update={"repositories": (source,)})
+    prepared = await prepare(project, (source,), V4, SOL, OPENAI_SOL.model)
+    assert prepared.job is None
+    job = prepared.plan.combined_job()
+    context = job.plan.context
+    assert context and context.room(922_000, 128_000) == 0
+    assert context.room(922_001, 1000) == -1
+    assert type(job).model_validate_json(job.model_dump_json()) == job
+    different = prepared.plan.model_copy(
+        update={"context": Context(source="unknown", window=None)}
+    )
+    assert (
+        different.combined_job().plan.request.plan_digest
+        != job.plan.request.plan_digest
+    )
+    legacy = prepared.plan.model_copy(
+        update={"context": None, "engine": FIXED_ENGINE.route}
+    )
+    assert "context" not in legacy.model_dump()
+    assert "context" not in legacy.combined_job().plan.model_dump()
 
 
 async def test_scope_is_checked_in_full_before_reading() -> None:
