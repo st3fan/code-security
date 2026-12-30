@@ -380,7 +380,9 @@ async def admit(review: Review, response: ModelResponse) -> str | None:
     return None
 
 
-def progress(review: Review, parts: list[ToolReturnPart], before: int) -> str:
+def progress(
+    review: Review, parts: list[ToolReturnPart], before: int, was_closing: bool
+) -> str:
     session = review.session
     recent, repeats, closing = session.recent, session.repeats, session.closing
     corrections = (
@@ -388,14 +390,12 @@ def progress(review: Review, parts: list[ToolReturnPart], before: int) -> str:
         if review.narrow or not parts or any(p.outcome == "retried" for p in parts)
         else 0
     )
-    if corrections > _RETRIES and review.narrow and not session.closing:
-        # Exhausted exploration is not a failed handoff. Give closing its own
-        # bounded corrections, but never bypass the primary evidence check.
-        closing, corrections = "repeated results", 0
-    elif corrections > _RETRIES:
-        raise ProviderFailure(
-            f"V4 corrections exhausted: {review.narrow or 'invalid tool or handoff'}"
-        )
+    if corrections > _RETRIES:
+        if was_closing or not review.narrow:
+            raise ProviderFailure(
+                f"V4 corrections exhausted: {review.narrow or 'invalid tool or handoff'}"
+            )
+        closing = closing or "repeated results"
     if closing is None:
         if review.coverage() > before:
             recent, repeats = (), 0
@@ -419,6 +419,10 @@ def progress(review: Review, parts: list[ToolReturnPart], before: int) -> str:
             recent = (*recent[-15:], digest)
             if repeats >= _RETRIES:
                 closing = "repeated results"
+    # Admission may have started closing on this very turn. Only subsequent
+    # corrections count against the handoff, including after a worker yield.
+    if closing and not was_closing:
+        corrections = 0
     review.session = session.model_copy(
         update={
             "closing": closing,
@@ -541,11 +545,13 @@ async def explore(
         ):
             pending = False
             before = 0
+            was_closing = False
             async for node in run:
                 # The previous model node has returned. Release before executing tools.
                 await request.aclose()
                 if agent.is_call_tools_node(node):
                     before = review.coverage()
+                    was_closing = review.session.closing is not None
                     review.narrow = await admit(review, node.model_response)
                     continue
                 if not (agent.is_model_request_node(node) or agent.is_end_node(node)):
@@ -562,7 +568,7 @@ async def explore(
                             part.content = "Analysis output exceeded 32 KiB. Return a smaller summary."
                     node.request.parts = [
                         *node.request.parts,
-                        UserPromptPart(progress(review, parts, before)),
+                        UserPromptPart(progress(review, parts, before, was_closing)),
                     ]
                 if pending:
                     result = run.result
