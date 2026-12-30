@@ -1437,7 +1437,7 @@ async def test_discovered_selection_is_checked_then_frozen(
         assert body["stream_options"]["include_usage"] is True
         if scenario == "fixed" and calls == 2:
             schema = body["response_format"]["json_schema"]["schema"]
-            rating = {**RATING.model_dump(), "severity": "critical"}
+            rating = {**RATING.model_dump(mode="json"), "severity": "critical"}
             Draft202012Validator(schema).validate({"ratings": {"OBS-001": rating}})
         return await provider.respond(request)
 
@@ -2567,7 +2567,7 @@ async def test_conversational_grouping(
             ],
             "exclusions": [],
         },
-        {"ratings": dict.fromkeys(ids, RATING.model_dump())},
+        {"ratings": dict.fromkeys(ids, RATING.model_dump(mode="json"))},
         grouping,
         {
             "summary": "The policy and checklist differ.",
@@ -4512,7 +4512,10 @@ async def test_offline_provider_and_api(
             assert decisions["items"][0]["verification"]
         if stage in ("consolidate", "report"):
             assert payload["ratings"] == [
-                {"observationId": "OBS-001", **RATING.model_dump(exclude={"rationale"})}
+                {
+                    "observationId": "OBS-001",
+                    **RATING.model_dump(mode="json", exclude={"rationale"}),
+                }
             ]
     monkeypatch.delenv("LLM_API_KEY_OPENAI")
     monkeypatch.delenv("LLM_API_KEY_DEEPSEEK")
@@ -5254,9 +5257,10 @@ async def test_classification_retry_keeps_the_saved_scale(
         await steps.run_stage(REF, job, stage)
     saved = await execution(db, REF)
     assert saved and saved.completed == 2
-    critical = {**RATING.model_dump(), "severity": "critical"}
+    rating = RATING.model_dump(mode="json")
+    critical = {**rating, "severity": "critical"}
     invalid = critical if legacy else {**critical, "confidence": "critical"}
-    accepted = RATING.model_dump() if legacy else critical
+    accepted = rating if legacy else critical
     provider.outputs[2:3] = [
         {"ratings": {"OBS-001": invalid}},
         {"ratings": {"OBS-001": accepted}},
@@ -5272,9 +5276,13 @@ async def test_classification_retry_keeps_the_saved_scale(
         )
         validator = Draft202012Validator(schema)
         assert validator.is_valid({"ratings": {"OBS-001": critical}}) is not legacy
+        assert validator.is_valid({"ratings": {"OBS-001": {**rating, "tags": []}}})
+        assert not validator.is_valid(
+            {"ratings": {"OBS-001": {**rating, "tags": ["unknown"]}}}
+        )
         for field in ("confidence", "engineeringValue"):
             assert not validator.is_valid(
-                {"ratings": {"OBS-001": {**RATING.model_dump(), field: "critical"}}}
+                {"ratings": {"OBS-001": {**rating, field: "critical"}}}
             )
         assert (b"Reserve critical" in request.content) is not legacy
     assert b"Previous proposal rejected" in provider.requests[3].content

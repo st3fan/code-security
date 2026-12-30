@@ -82,11 +82,14 @@ Each row opens the project’s **Observations** page. Counts and severity filter
 
 Bookmark the project to follow its current status or a finding to follow one concern across scans. **Scan activity** separates the latest attempt, the last completed scan and what the scan that updated the findings covered. Open **Run history** to review individual reports.
 
+On a project or scan, select tags to narrow the observation list. **CI/CD** and **Hardening** together show only pipeline work that adds defense in depth. Select a severity to narrow it further. **Clear filters** restores the full list, including observations from older reports without tags. The project shows each finding’s latest observed tags. Opening an earlier report shows its original classifications.
+
 | Page | Browser path |
 | --- | --- |
 | Scan queue across projects | `/queue` |
 | Project observations | `/projects/hello-web` |
 | Open High findings | `/projects/hello-web?severity=high` |
+| Pipeline hardening | `/projects/hello-web?tag=ci-cd&tag=hardening` |
 | Finding and history | `/projects/hello-web/findings/{finding-id}` |
 | Run history | `/projects/hello-web/runs` |
 | New run dialog | `/projects/hello-web/runs/new` |
@@ -474,7 +477,7 @@ The [answer key](../examples/evaluation/scoring.py) maps a small set of known ph
 
 Read support alongside omissions. The stand-in supports all five claims it makes, but omits ten of fifteen expected facts. The reference deliberately includes errors to test the scorer. Totals sum numerators and denominators over finished cases. Lower contradiction and omission counts are better. A zero denominator means not applicable. Actions must match the expected next step and verification together. `empty` checks for a justified exclusion separately. **These checks cannot rank real reviewers.** New phrasing needs a label, and real claims and actions need a blinded human review.
 
-Each [recording](../examples/evaluation/exports-v2.json) maps a case ID and strategy revision to SHA-256 digests of the input and each simulated call (instructions, input JSON and scripted reply, separated by NUL). Missing, mismatched or unused steps stop replay. To revise the fixtures, update the cases and revision, review the answer key separately and use `uv run --locked --offline python -m examples.evaluation.record` to print candidate digests for a new recording. Keep the previous recording and results.
+Each [recording](../examples/evaluation/exports-v3.json) maps a case ID and strategy revision to SHA-256 digests of the input and each simulated call (instructions, input JSON and scripted reply, separated by NUL). Missing, mismatched or unused steps stop replay. To revise the fixtures, update the cases and revision, review the answer key separately and use `uv run --locked --offline python -m examples.evaluation.record` to print candidate digests for a new recording. Keep the previous recording and results.
 
 ### Compare fixed, staged and on-demand reading
 
@@ -489,7 +492,7 @@ The [reader comparison](../examples/evaluation/readers.py) reuses the six cases,
 
 All five finished cases tie between B and C. Both retain A's eleven supported facts and recover four more. The sixth case finishes the assessment but stops before observation, so it earns no report score. Coverage stays partial even when all available text was supplied. The JSON includes the synthetic excerpts, read attempts, delivered ranges, notes, exclusions, gaps and paired changes. `localSeconds` measures local preparation and replay after freezing the shared pool. It varies between runs.
 
-B and C construct drafts directly in Python. Only A uses a simulated model call for assessment. No arm uses a live model. **The scores and timings do not establish a quality or cost advantage.** That requires a separately approved, blinded comparison. Hosted reviews still use the fixed strategy. For a new fixture revision, `python -m examples.evaluation.record --readers` prints candidate [recordings](../examples/evaluation/readers-v2.json) for B and C, including a digest of the ordered notes.
+B and C construct drafts directly in Python. Only A uses a simulated model call for assessment. No arm uses a live model. **The scores and timings do not establish a quality or cost advantage.** That requires a separately approved, blinded comparison. Hosted reviews still use the fixed strategy. For a new fixture revision, `python -m examples.evaluation.record --readers` prints candidate [recordings](../examples/evaluation/readers-v3.json) for B and C, including a digest of the ordered notes.
 
 ### Does a fresh evidence check add anything?
 

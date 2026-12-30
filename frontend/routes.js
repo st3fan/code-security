@@ -2,6 +2,17 @@ export const projectPath = slug => `/projects/${slug}`;
 export const historyPath = slug => `${projectPath(slug)}/runs`;
 export const findingPath = (slug, id) => `${projectPath(slug)}/findings/${id}`;
 
+export const observationTags = {
+  security: 'Security', 'ci-cd': 'CI/CD', 'test-coverage': 'Test Coverage', hardening: 'Hardening',
+};
+
+export function observationQuery(severity, tags) {
+  const params = new URLSearchParams();
+  if (severity) params.set('severity', severity);
+  for (const tag of tags) params.append('tag', tag);
+  return params.size ? `?${params}` : '';
+}
+
 const uuid = /^[0-9a-f]{32}$/;
 
 export function runPath(slug, runId) {
@@ -22,10 +33,12 @@ export function parsePath(path) {
   if (root === 'queue') return { queue: true };
   if (root === 'configuration') return { configuration: slug };
   if (root !== 'projects') return { home: true };
-  if (!collection || collection === 'findings') return { slug, finding: id, severity: url.searchParams.get('severity') };
+  const severity = url.searchParams.get('severity');
+  const tags = Object.keys(observationTags).filter(tag => url.searchParams.has('tag', tag));
+  if (!collection || collection === 'findings') return { slug, finding: id, severity, tags };
   if (!id || id === 'new') return { slug, history: true, confirm: id === 'new' };
   const run = uuid.test(id) ? `${slug}-${id}` : id.replace(/^~/, '');
   const section = parts[0] === 'chapters' ? parts[1] : parts.join('/') || 'summary';
-  const severity = parts[0] === 'observations' ? url.searchParams.get('severity') : null;
-  return { slug, run, section, severity };
+  const observations = parts[0] === 'observations' || parts[0] === 'recommendations';
+  return { slug, run, section, severity: observations ? severity : null, tags: observations ? tags : [] };
 }

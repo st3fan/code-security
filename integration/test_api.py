@@ -1202,11 +1202,20 @@ async def test_project_findings_outlive_reports(
     assert (await client.get(path)).json() is None
     first, proposal, ctx = await prepared(db, orders, 1)
     data = proposal.model_dump()
-    data["consolidated"]["classified"]["ratings"][0]["severity"] = "high"
+    data["consolidated"]["classified"]["ratings"][0].update(
+        severity="high", tags=["ci-cd", "hardening"]
+    )
     await publish_review(db, first, proposal.model_validate(data), context=ctx)
     original = (await client.get("/v1/runs/scan-1")).json()
+    index = next(
+        d["content"]
+        for d in original["report"]
+        if d["ref"]["key"] == "11-observation-index"
+    )
+    assert index["items"][0]["rating"]["tags"] == ["ci-cd", "hardening"]
     view = (await client.get(path)).json()
     [item] = view["items"]
+    assert item["tags"] == ["ci-cd", "hardening"]
     key = item["id"]
     detail = f"{path}?finding={key}"
     assert item["title"] == "Check the export columns"
@@ -1254,6 +1263,8 @@ async def test_project_findings_outlive_reports(
     await publish_review(db, back, proposal, context=ctx)
     reopened = (await client.get(detail)).json()
     assert reopened["items"][0]["resolution"] is None
+    assert reopened["items"][0]["tags"] == ["test-coverage"]
+    assert (await client.get("/v1/runs/scan-1")).json() == original
     assert reopened["events"][:-1] == view["events"]
     assert (
         reopened["openCounts"]["informational"]

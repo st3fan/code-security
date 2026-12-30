@@ -115,9 +115,11 @@ async def test_resume_each_stage_with_only_saved_records() -> None:
     ratings = ClassificationDraft(
         ratings={
             "OBS-003": RATING.model_copy(
-                update={"type": "documentation-gap", "effort": "large"}
+                update={"type": "documentation-gap", "effort": "large", "tags": ()}
             ),
-            "OBS-002": RATING.model_copy(update={"confidence": "low"}),
+            "OBS-002": RATING.model_copy(
+                update={"confidence": "low", "tags": ("ci-cd", "test-coverage")}
+            ),
             "OBS-001": RATING,
         }
     )
@@ -208,6 +210,8 @@ async def test_resume_each_stage_with_only_saved_records() -> None:
     index = records["11-observation-index"]
     assert isinstance(index, Index)
     first, third = index.items
+    assert first.rating.tags == ("test-coverage", "ci-cd")
+    assert third.rating.tags == ()
     assert third.observation.verification == "The checklist names the policy."
     assert first.related == ("OBS-003",) and third.related == ("OBS-001",)
     assert first.group_id == third.group_id == "GRP-001"
@@ -339,6 +343,11 @@ async def test_incomplete_or_forged_handoffs_fail() -> None:
     for ratings in ({}, {"OBS-999": RATING}, {"OBS-001": RATING, "OBS-999": RATING}):
         with pytest.raises(ValueError, match="one rating"):
             await classify(observations, scripted(ClassificationDraft(ratings=ratings)))
+    for tags in (["security", "security"], ["unknown"]):
+        with pytest.raises(ValidationError):
+            ClassificationDraft.model_validate(
+                {"ratings": {"OBS-001": {**RATING.model_dump(), "tags": tags}}}
+            )
     forged = DRAFT.model_dump(mode="json")
     forged["concerns"][0]["id"] = "REG-999"
     with pytest.raises(UnexpectedModelBehavior):

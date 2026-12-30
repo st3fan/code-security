@@ -5,7 +5,7 @@ import json
 from enum import StrEnum, auto
 from typing import Annotated, Literal, Self, get_args
 
-from pydantic import Field, PositiveInt, model_validator
+from pydantic import Field, PositiveInt, field_validator, model_validator
 
 from codesec.domain import (
     Identifier,
@@ -32,6 +32,7 @@ type Chapter = Literal[
 ]
 type Level = Literal["low", "medium", "high"]
 type Severity = Literal["informational", "low", "medium", "high", "critical"]
+type ObservationTag = Literal["security", "ci-cd", "test-coverage", "hardening"]
 
 
 class OutputRule(StrEnum):
@@ -472,6 +473,19 @@ class _Rating[S](ScanValue):
     engineering_value: Level
     effort: Literal["small", "medium", "large"]
     rationale: Text
+    # Omit empty tags so older checkpoints and sealed report bytes round-trip.
+    tags: tuple[ObservationTag, ...] = Field(
+        default_factory=tuple, exclude_if=lambda tags: not tags
+    )
+
+    @field_validator("tags")
+    @classmethod
+    def distinct_tags(
+        cls, tags: tuple[ObservationTag, ...]
+    ) -> tuple[ObservationTag, ...]:
+        if len(set(tags)) != len(tags):
+            raise ValueError("Duplicate observation tag")
+        return tags
 
 
 # Keep the original schema and tool names for unmarked runs.
@@ -697,12 +711,16 @@ class CanonicalSet(ScanValue):
 def canonical_set(stage: Consolidated) -> CanonicalSet:
     observations = stage.classified.observations
     aliases = stage.aliases
+    ratings = {r.observation_id: r for r in stage.classified.ratings}
     canonical: dict[str, Observation] = {}
     for item in observations.items:
         if item.id not in aliases:
             canonical[item.id] = item
             continue
         original = canonical[aliases[item.id]]
+        rating = ratings[original.id]
+        tags = tuple(dict.fromkeys(rating.tags + ratings.pop(item.id).tags))
+        ratings[original.id] = rating.model_copy(update={"tags": tags})
         canonical[original.id] = Observation(
             **original.model_dump(
                 exclude={"register_ids", "limitations", "mitigations"}
@@ -717,9 +735,7 @@ def canonical_set(stage: Consolidated) -> CanonicalSet:
         assessment=observations.assessment,
         exclusions=observations.exclusions,
         items=tuple(canonical.values()),
-        ratings=tuple(
-            r for r in stage.classified.ratings if r.observation_id not in aliases
-        ),
+        ratings=tuple(ratings.values()),
         groups=stage.proposal.groups,
         relationships=tuple(
             r for r in stage.proposal.relationships if r.kind != "duplicate-of"

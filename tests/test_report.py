@@ -270,7 +270,10 @@ async def two_observations(*, duplicate: bool = False) -> ReportProposal:
 @pytest.mark.asyncio
 async def test_cwe_legacy_bytes_and_catalog_independent_round_trip() -> None:
     assessment = await assess(SOURCE, MODELS["assess"])
-    proposal = await propose(assessment)
+    raw = (await propose(assessment)).model_dump()
+    rating = raw["consolidated"]["classified"]["ratings"][0]
+    del rating["tags"]
+    proposal = ReportProposal.model_validate(raw)
     legacy = reconcile(assessment, proposal)
     old_index = next(d for d in legacy if isinstance(d.content, Index))
     assert isinstance(old_index.content, Index)
