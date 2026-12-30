@@ -20,6 +20,7 @@ from codesec.reviewer_v1.reading import AGENT_ENGINE
 from codesec.reviewer_v2 import assessment as assessment_v2
 from codesec.reviewer_v3.session import ROUTE as V3
 from codesec.reviewer_v4 import ROUTE as V4
+from codesec.reviewer_v5 import ROUTE as V5
 from codesec.snapshot import SnapshotLimit
 from codesec.stages import FIXED_ENGINE
 from codesec.storage import _UTC, Database, Record, _parse_scan, _scan_record
@@ -40,6 +41,7 @@ ENGINES = {
         assessment_v2.ENGINE.route,
         V3,
         V4,
+        V5,
     )
 }
 
@@ -93,6 +95,13 @@ async def cancel_run(db: Database, project: str, ref: ScanRef) -> CancelOutcome:
             stopped = transition(scan, "skipped", now)
             changes.update(state=stopped.state, finishedAt=stopped.finished_at)
         await runs.update_one(key, {"$set": changes}, session=session)
+        # Compete on the same document as a V5 turn. A late reply cannot
+        # commit evidence or edits after withdrawal, even during cancellation.
+        await db.hosted_runs.update_one(
+            {"_id": ref.run_id, "job.plan.engine.pin.id": V5.pin.id},
+            {"$set": {"interrupted": True}},
+            session=session,
+        )
         return "cancelled" if scan.state == "queued" else "cancelling"
 
     async with db.client.start_session() as session:
@@ -217,7 +226,7 @@ async def enqueue(
     db: Database,
     project: str,
     key: UUID,
-    engine: ManualEngine,
+    engine: ManualEngine | Literal["conversation-v4-v5"],
     provider_id: str,
     revision: str,
     model: str,

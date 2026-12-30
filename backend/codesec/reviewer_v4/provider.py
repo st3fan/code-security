@@ -13,6 +13,7 @@ from codesec.chat import HOMELAB_REQUEST_TIMEOUT
 from codesec.projects import ProjectJob, ProviderFailure
 from codesec.reviewer_v4 import ROUTE
 from codesec.reviewer_v4.context import Context, estimate
+from codesec.reviewer_v5 import ROUTE as V5
 from codesec.tool_provider import Connection
 
 
@@ -61,7 +62,7 @@ async def connection(
     if (
         not isinstance(job, ProjectJob)
         or job.plan.budget != "development"
-        or job.plan.engine != ROUTE
+        or job.plan.engine not in (ROUTE, V5)
         or job.plan.context is None
     ):
         raise ProviderFailure(
@@ -70,7 +71,7 @@ async def connection(
     async with tool_provider.connection(
         job,
         transport,
-        reader="V4",
+        reader="V5" if job.plan.engine == V5 else "V4",
         homelab_timeout=HOMELAB_REQUEST_TIMEOUT,
         max_calls=None,
         preflight=_Preflight(job.plan.context),

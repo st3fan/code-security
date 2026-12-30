@@ -24,7 +24,9 @@ from codesec.review import project_scope
 from codesec.reviewer_v4 import ROUTE
 from codesec.reviewer_v4.agent import explore
 from codesec.reviewer_v4.context import Context
-from codesec.reviewer_v4.session import Review, Session
+from codesec.reviewer_v4.session import OversizedRead, Review, Session
+from codesec.reviewer_v5 import ROUTE as V5
+from codesec.reviewer_v5.evidence import Window
 from codesec.snapshot import Snapshot
 from codesec.workspace import Scratch
 from examples.inventory import mixed_tree, regular
@@ -36,6 +38,7 @@ def fixture(
     saved: Session | None = None,
     *,
     data: bytes = (b"abcd" * 60 + b"\n") * 650,
+    paged: bool = False,
 ) -> Review:
     tree = Snapshot(
         mixed_tree().pin,
@@ -50,7 +53,7 @@ def fixture(
         project="orders",
         project_revision=1,
         name="Orders",
-        engine=ROUTE,
+        engine=V5 if paged else ROUTE,
         provider_id="p",
         provider_revision="r",
         selection=OPENAI_SOL,
@@ -74,7 +77,7 @@ def fixture(
     return Review(
         plan,
         {7: ReadContext(tree, files, scope, ReadLog(scope=scope, spans=()))},
-        saved or Session(version=4, scan=ref, request=request),
+        saved or Session(version=5 if paged else 4, scan=ref, request=request),
         Scratch(root),
     )
 
@@ -300,6 +303,43 @@ async def test_assessment_schema_reserves_a_valid_handoff(tmp_path: Path) -> Non
     saved = await explore(review, FunctionModel(respond))
     assert saved.finished and len(saved.receipts) == 993
     assert saved.closing == "assessment capacity"
+
+
+@pytest.mark.asyncio
+async def test_v5_admits_individual_reads_beyond_the_old_enum_limit(
+    tmp_path: Path,
+) -> None:
+    review = fixture(tmp_path / "scratch", paged=True)
+    for line in range(1, 497):
+        review.read(7, "data.txt", line, line)
+        review.read(7, "data.txt", line, line + 1)
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert len(str(messages)) < 8192
+        return ModelResponse(parts=[read(498), read(499)])
+
+    async def pause(saved: Session) -> bool:
+        return True
+
+    saved = await explore(review, FunctionModel(respond), acknowledge=pause)
+    assert len(saved.receipts) == 994 and not saved.closing
+    small = fixture(tmp_path / "small", window=10_000, paged=True)
+    with pytest.raises(OversizedRead, match="assessment capacity"):
+        small.read(7, "data.txt", 1, 128)
+    assert small.read(7, "data.txt", 1, 2) == "E1"
+
+
+def test_v5_sizes_escaped_wire_and_tools_without_assuming_a_model_window() -> None:
+    small = Window(Context(window=8192, source="discovered"), False)
+    assert small.limit == 7168
+    unknown = Window(Context(window=None, source="unknown"), True)
+    assert unknown.limit == 65_536 and unknown.context.window is None
+    raw = json.dumps({"input": '"' * 4096})
+    assert small.preflight(raw, {}, 10)[1] and small.overflow
+    assert not unknown.preflight(raw, {}, None)[1]
+    tools = [{"enum": [str(i) for i in range(1001)]}]
+    assert unknown.preflight(json.dumps(tools), {"tools": tools}, None)[1]
+    assert not unknown.overflow
 
 
 @pytest.mark.asyncio

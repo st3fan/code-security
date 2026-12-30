@@ -24,6 +24,7 @@ from codesec.reviewer_v2.conversation import Session as V2Session
 from codesec.reviewer_v3 import session as v3
 from codesec.reviewer_v4 import ROUTE as V4
 from codesec.reviewer_v4 import session as v4
+from codesec.reviewer_v5 import ROUTE as V5
 from codesec.snapshot import MAX_BYTES
 from codesec.storage import Database
 
@@ -67,7 +68,7 @@ class ProjectContext:
                     context,
                     refs,
                     mode=repo.source.mode,
-                    exact_gaps=self.plan.engine in (v3.ROUTE, V4),
+                    exact_gaps=self.plan.engine in (v3.ROUTE, V4, V5),
                 )
                 supplied = tuple(e.id for e in items)
                 evidence.update((e.id, e) for e in items)
@@ -119,18 +120,18 @@ async def read_project(
     request = job.plan.request
     if saved and (saved.scan != ref or saved.request != request):
         raise ValueError("Reading checkpoint belongs to a different project run")
-    if (plan.engine in (v3.ROUTE, V4)) != (root is not None) or (root and saved):
+    if (plan.engine in (v3.ROUTE, V4, V5)) != (root is not None) or (root and saved):
         raise ValueError("Mismatched project workspace")
     session = (
-        v4.Session(version=4, scan=ref, request=request)
-        if plan.engine == V4
+        v4.Session(version=5 if plan.engine == V5 else 4, scan=ref, request=request)
+        if plan.engine in (V4, V5)
         else v3.Session(version=3, scan=ref, request=request)
         if root
         else ProjectSession(version=2, scan=ref, request=request)
     )
     context = ProjectContext(ref, plan, {}, {}, session)
     fixed = "read" not in job.plan.stages
-    complete = plan.engine in (ROUTE, v3.ROUTE, V4)
+    complete = plan.engine in (ROUTE, v3.ROUTE, V4, V5)
     retained = 0
     ids: list[str] = []
     for repo in plan.repositories:

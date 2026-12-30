@@ -82,6 +82,7 @@ type Correction = Literal[
 type Narrowing = Literal[
     "Select a smaller range (500 lines maximum)",
     "Select a smaller range (32 KiB maximum)",
+    "Excerpt exceeds assessment capacity. Request fewer lines.",
     "Batch exceeds worker capacity. Split the work or reduce scratch I/O.",
     "Batch exceeds reader context. Request a smaller range or finish.",
     "Batch exceeds worker storage. Request fewer ranges or finish.",
@@ -163,13 +164,25 @@ def prompt(
     closing: bool = False,
 ) -> str:
     saved = review.session
+    # A V5 handoff needs a representative from every primary, not the full
+    # index. Older IDs remain available through recall after a yield.
+    recall: dict[str, list[object]] = {}
+    represented: set[int] = set()
+    for i, r in enumerate(saved.receipts, 1):
+        if (
+            saved.version == 5
+            and i <= len(saved.receipts) - 50
+            and r.repository_id in represented
+        ):
+            continue
+        recall[f"E{i}"] = [r.repository_id, r.span.path, r.span.start, r.span.end]
+        represented.add(r.repository_id)
+    if len(recall) < len(saved.receipts):
+        base.update(totalReceipts=len(saved.receipts), partialIndex=True)
     base.update(
         resumingWithEmptyScratch=bool(saved.calls),
         reconsideration=saved.reconsideration,
-        recall={
-            f"E{i}": [r.repository_id, r.span.path, r.span.start, r.span.end]
-            for i, r in enumerate(saved.receipts, 1)
-        },
+        recall=recall,
     )
     turn = saved.last_turn
     if not turn:
