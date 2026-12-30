@@ -151,6 +151,9 @@ _VALIDATORS = {tool.name: tool.function_schema.validator for tool in _TOOLS}
 _SCRIPT_SECONDS = 5
 _NESTED = 32
 _RETRIES = 3
+# Let progress() see the initial failure and all corrections in each phase.
+# The SDK counts per tool across phases; reconsider is available in both.
+_SDK_TOOL_RETRIES = 2 * (_RETRIES + 1)
 
 
 class Admission(AbstractCapability[Review]):
@@ -362,12 +365,19 @@ def progress(
 ) -> str:
     session = review.session
     recent, repeats, closing = session.recent, session.repeats, session.closing
+    retried = [p for p in parts if p.outcome == "retried"]
     corrections = (
-        session.corrections + 1
-        if review.narrow or not parts or any(p.outcome == "retried" for p in parts)
-        else 0
+        session.corrections + 1 if review.narrow or not parts or retried else 0
     )
-    if corrections > _RETRIES:
+    # Other successful tools can reset the turn counter without correcting
+    # this tool. Stop exploring on either bound, never accept a bad handoff.
+    if not was_closing and any(
+        p.tool_name != "final_result"
+        and (corrections > _RETRIES or (p.retry and (p.retry.attempt or 0) > _RETRIES))
+        for p in retried
+    ):
+        closing = closing or "tool corrections exhausted"
+    elif corrections > _RETRIES:
         if was_closing or not review.narrow:
             raise ProviderFailure(
                 f"V4 corrections exhausted: {review.narrow or 'invalid tool or handoff'}"
@@ -436,6 +446,7 @@ def reviewer(*, monty: bool = True) -> Agent[Review, Handoff]:
                 [
                     CodeMode(
                         tools=["analysis_text", "analysis_scratch"],
+                        max_retries=_SDK_TOOL_RETRIES,
                         max_tool_calls=_NESTED,
                         resource_limits={
                             "max_duration_seconds": _SCRIPT_SECONDS,
@@ -450,7 +461,7 @@ def reviewer(*, monty: bool = True) -> Agent[Review, Handoff]:
             Admission(),
         ],
         tools=_TOOLS,
-        retries=_RETRIES,
+        retries={"tools": _SDK_TOOL_RETRIES, "output": _RETRIES},
     )
     if monty:
         agent.tool(analysis_text)

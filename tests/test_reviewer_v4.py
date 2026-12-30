@@ -197,6 +197,73 @@ async def test_cancellation_between_tools_stops_the_batch(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["read_lines", "recall", "run_code", "reconsider"])
+async def test_exhausted_tool_corrections_leave_a_validated_exit(
+    tmp_path: Path, tool: str
+) -> None:
+    review = fixture(tmp_path / "scratch")
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        n = review.session.calls
+        if not n:
+            return ModelResponse(parts=[read(1)])
+        if n <= 4:
+            arguments = {
+                "read_lines": {"path": "data.txt"},
+                "recall": {"evidence_id": "E999"},
+                "run_code": {"code": f"missing_name_{n}()"},
+                "reconsider": {"gaps": ""},
+            }
+            return ModelResponse(parts=[ToolCallPart(tool, arguments[tool])])
+        assert review.session.closing == "tool corrections exhausted"
+        if n == 5:
+            assert {t.name for t in info.function_tools} == {"reconsider"}
+            return ModelResponse(
+                parts=[ToolCallPart("reconsider", {"gaps": "Partial"})]
+            )
+        assert n == 6 and not info.function_tools
+        return ModelResponse(parts=[finish(info)])
+
+    saved = await explore(review, FunctionModel(respond))
+    assert saved.finished and saved.calls == 7 and len(saved.receipts) == 1
+
+
+@pytest.mark.asyncio
+async def test_successful_reads_do_not_reset_another_tools_retries(
+    tmp_path: Path,
+) -> None:
+    review = fixture(tmp_path / "scratch")
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        n = review.session.calls
+        assert n < 8
+        if n % 2:
+            return ModelResponse(
+                parts=[ToolCallPart("recall", {"evidence_id": "E999"})]
+            )
+        return ModelResponse(parts=[read(n + 1)])
+
+    async def pause(saved: Session) -> bool:
+        return saved.closing is not None
+
+    saved = await explore(review, FunctionModel(respond), acknowledge=pause)
+    assert saved.closing == "tool corrections exhausted" and saved.calls == 8
+    assert [r.span.start for r in saved.receipts] == [1, 3, 5, 7]
+
+
+@pytest.mark.asyncio
+async def test_tool_corrections_cannot_replace_primary_evidence(tmp_path: Path) -> None:
+    review = fixture(tmp_path / "scratch")
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert review.session.calls < 4
+        return ModelResponse(parts=[read(9999)])
+
+    with pytest.raises(ProviderFailure, match="missing primary evidence"):
+        await explore(review, FunctionModel(respond))
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("last_input", "reason"), [(20000, "repeated results"), (26000, "reader context")]
 )
