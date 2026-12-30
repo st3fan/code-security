@@ -457,6 +457,10 @@ async def test_discovery_keeps_only_unambiguous_windows() -> None:
         ("d", None),
         ("e", None),
     ]
+    with pytest.raises(ValueError, match="discovery metadata"):
+        Provider.model_validate(
+            {**HOME.model_dump(), "source": "static", "models": [result.models[1]]}
+        )
 
 
 @pytest.mark.asyncio
