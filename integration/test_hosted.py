@@ -2375,6 +2375,74 @@ async def test_v5_corrects_multiple_outputs_from_the_last_checkpoint(
     assert "rejected" not in final and "Discard me?" not in str(final)
 
 
+async def test_v5_breaks_a_browsing_loop_without_forcing_a_finding(
+    db: Database,
+    v4_agent: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v5",
+        names=("web", "api"),
+        selection=ModelSelection("kimi", "kimi-k3.2-flash", "chat-strict"),
+        github_transport=clone_transport,
+    )
+    originals = {"ids": ["E1", "E2"]}
+    overview = {"view": "overview"}
+    # Alternate between the handoff and the same originals, then reverse their order.
+    v4_agent.calls.extend(
+        [
+            [("assess", {"next": originals})],
+            [("assess", {"next": overview})],
+            [("assess", {"next": originals})],
+            [("assess", {"next": overview})],
+            [("assess", {"next": {"ids": ["E2", "E1"]}})],
+            [("assess", {"next": {}, "question": "Check the scope again?"})],
+            [("assess", {"next": {}, "edits": [{**V5_NOTES[0], "kind": "question"}]})],
+            [("assess", {"next": originals, "edits": V5_NOTES[1:]})],
+            [("assess", {"next": {"view": "notebook"}})],
+            [V5_CLOSE],
+        ]
+    )
+    transport = httpx2.MockTransport(v4_agent.respond)
+    steps = HostedSteps(db, github=clone_transport, provider=transport)
+    await steps.run_stage(ref, job, "read")
+    for _ in range(7):
+        assert await steps.run_stage(ref, job, "assess", pause_at=0)
+    state = await execution(db, ref)
+    assert state and state.assessment_progress
+    assert (
+        state.assessment_progress.delivered == 2 and not state.assessment_progress.notes
+    )
+    assert await db.review_turns.count_documents({}) == 5
+    assert all(
+        a.usage and not a.turn_digest and a.rejection == OutputRule.FIRST_NOTE
+        for a in state.attempts[-2:]
+    )
+
+    replacement = HostedSteps(db, github=clone_transport, provider=transport)
+    await replacement.run_stage(ref, job, "assess")
+    state = await execution(db, ref)
+    assert state and state.completed == 2 and state.assessment_progress
+    assert state.assessment_progress.notes == 1 and not state.assessment_progress.cited
+    requests = v4_agent.requests[2:]
+    assert b"without progress" in requests[3].content
+    assert OutputRule.FIRST_NOTE.feedback.encode() not in requests[3].content
+    assert OutputRule.FIRST_NOTE.feedback.encode() in requests[5].content
+    page, *retries = [
+        json.loads(json.loads(r.content)["messages"][-1]["content"])
+        for r in requests[5:8]
+    ]
+    assert [row["id"] for row in page["rows"]] == ["E2", "E1"]
+    for retry in retries:
+        assert retry.pop("rejected") == OutputRule.FIRST_NOTE.feedback
+        assert retry == page
+    assert b"without progress" not in requests[8].content
+    assert OutputRule.FIRST_NOTE.feedback.encode() not in requests[8].content
+
+
 @pytest.mark.parametrize("sent", [False, True], ids=["local", "timeout"])
 async def test_v4_private_assumptions_dispatch_status(
     db: Database,

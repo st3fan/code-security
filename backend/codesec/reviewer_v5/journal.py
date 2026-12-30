@@ -17,12 +17,13 @@ from codesec.review import OutputRule, RejectedOutput, ReviewInput
 from codesec.review_contract import Stage
 from codesec.review_inputs import StorageLimit
 from codesec.reviewer_v4.session import Handoff
-from codesec.reviewer_v5.assessment import Notebook
+from codesec.reviewer_v5.assessment import Assess, Notebook
 from codesec.reviewer_v5.evidence import Archive, Window, wire_size
 from codesec.stages import REVIEW_RULES
 from codesec.storage import Database, Record
 from codesec.tool_provider import Connection
 
+STALL_LIMIT = 6
 _agent = Agent(name="reviewer_v5", instructions=REVIEW_RULES, retries=0)
 
 
@@ -144,9 +145,19 @@ class Journal:
     async def propose(
         self, slot: int, conn: Connection, window: Window, correction: str | None
     ) -> Turn:
-        if self.stalls >= 6:
+        if self.stalls >= STALL_LIMIT:
             raise ProviderFailure("V5 stopped after six turns without progress")
         work = self.work
+        task = work.task
+        require_note = isinstance(work, Notebook) and work.needs_first_note
+        if isinstance(work, Notebook) and self.stalls:
+            task += (
+                f"\n\nConsecutive turns without progress: {self.stalls}. The run stops at {STALL_LIMIT}. "
+                "New rows, saved edits and explained skips reset the count. "
+                "Revisiting the same rows with a new question does not."
+            )
+        if require_note:
+            task += f"\n\n{OutputRule.FIRST_NOTE.feedback}."
         rows = work.rows()
         count = len(window.page(rows))
         while True:
@@ -156,7 +167,7 @@ class Journal:
             try:
                 reply = await _agent.run(
                     json.dumps(body, ensure_ascii=False, separators=(",", ":")),
-                    instructions=work.task,
+                    instructions=task,
                     model=conn.model,
                     model_settings=conn.settings,
                     output_type=ToolOutput(work.output, name=work.stage),
@@ -183,4 +194,10 @@ class Journal:
                 ) from None
             if conn.usage is None:
                 raise ProviderFailure("V5 response has no token usage")
+            # Only new replies must satisfy this rule. Replay of accepted turns
+            # must still reconstruct notebooks that predate the warning.
+            if require_note and not (
+                isinstance(reply.output, Assess) and reply.output.has_conclusion
+            ):
+                raise RejectedOutput(OutputRule.FIRST_NOTE)
             return self.accept(slot, rows, count, reply.output)

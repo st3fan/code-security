@@ -70,6 +70,17 @@ class Assess(ScanValue):
     skips: tuple[Skip, ...] = ()
     reconsidered: bool = False
 
+    @property
+    def has_conclusion(self) -> bool:
+        return any(
+            edit.kind == "limitation"
+            or (
+                edit.kind in ("strength", "concern")
+                and any(link.supporting for link in edit.chapters)
+            )
+            for edit in self.edits
+        )
+
 
 class Notebook:
     stage: Literal["assess"] = "assess"
@@ -89,6 +100,7 @@ Use null noteId for a new entry, an active N ID to replace it, and supersedes to
         self.include: tuple[str, ...] = ()
         self.indexed: set[str] = set()
         self.delivered: set[str] = set()
+        self.reopened: set[str] = set()
         self.omissions: tuple[Omission, ...] = ()
         self.notes: dict[str, Edit] = {}
         self.serial = 0
@@ -122,6 +134,17 @@ Use null noteId for a new entry, an active N ID to replace it, and supersedes to
             for c in self.archive.source.coverage
             if c.mode == "scan" and c.supplied and self.delivered.isdisjoint(c.supplied)
         ]
+
+    @property
+    def needs_first_note(self) -> bool:
+        # Allow one reread for comparison, even after accounting for every ID.
+        return (
+            isinstance(self.query, Open)
+            and not self.notes
+            and self.reopened.issuperset(self.query.ids)
+            and not self.progress.pending
+            and not self.missing_primary
+        )
 
     def header(self) -> Record:
         entered = {
@@ -257,6 +280,7 @@ Use null noteId for a new entry, an active N ID to replace it, and supersedes to
         if isinstance(self.query, Index):
             book.indexed = self.indexed | ids
         elif isinstance(self.query, Open):
+            book.reopened = self.reopened | (ids & self.delivered)
             book.delivered = self.delivered | ids
             book.omissions = tuple(
                 skip.model_copy(update={"evidence_ids": remaining})
