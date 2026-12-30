@@ -1,4 +1,4 @@
-"""Offline V3 Agent runs through the real SDK and checked HTTP transport."""
+"""Offline reader Agent runs through the real SDK and checked HTTP transport."""
 
 import asyncio
 import json
@@ -23,6 +23,9 @@ from codesec.domain import (
 from codesec.projects import CombinedPlan, ProjectJob, ProviderFailure, Usage
 from codesec.reviewer_v3.provider import connection
 from codesec.reviewer_v3.session import ROUTE
+from codesec.reviewer_v4 import ROUTE as V4
+from codesec.reviewer_v4.context import Context
+from codesec.reviewer_v4.provider import connection as v4_connection
 
 KIMI = ModelSelection("kimi", "kimi-k3", "chat-strict")
 LOCAL = ModelSelection("homelab", "Example/Local-Q4", "chat-strict")
@@ -141,7 +144,7 @@ def keys(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CODESEC_DEBUG", "1")
 
 
-def job(selection: ModelSelection) -> ProjectJob:
+def job(selection: ModelSelection, context: Context | None = None) -> ProjectJob:
     return ProjectJob(
         plan=CombinedPlan(
             request=ProjectRequest(
@@ -154,7 +157,8 @@ def job(selection: ModelSelection) -> ProjectJob:
                     scope="full", provider=selection.provider, model=selection.model
                 ),
             ),
-            engine=ROUTE,
+            engine=V4 if context else ROUTE,
+            context=context,
             selection=selection,
             target=TRUSTED_TARGETS[selection.provider],
         )
@@ -369,6 +373,30 @@ async def test_only_frozen_v3_selection(changes: dict[str, object]) -> None:
 
 
 @pytest.mark.asyncio
+async def test_reader_connections_require_their_own_route_and_v4_context() -> None:
+    v4 = job(LOCAL, Context.resolve(LOCAL))
+    with pytest.raises(ProviderFailure, match="V3"):
+        async with connection(v4, None):
+            pytest.fail("Opened a V3 connection for V4")
+    missing = v4.model_copy(
+        update={"plan": v4.plan.model_copy(update={"context": None})}
+    )
+    for other in (job(LOCAL), missing):
+        with pytest.raises(ProviderFailure, match="V4"):
+            async with v4_connection(other, None):
+                pytest.fail("Opened a connection without a pinned V4 approval")
+
+
+@pytest.mark.asyncio
+async def test_v3_homelab_timeout_is_still_configured_on_reader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("codesec.reviewer_v3.provider.HOMELAB_REQUEST_TIMEOUT", 0.25)
+    async with connection(job(LOCAL), None) as conn:
+        assert conn.settings["request_timeout"] == 0.25
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "fault", ["key", "debug", "prompt", "tool_result", "model", "store"]
 )
@@ -565,3 +593,129 @@ async def test_invalid_tool_call_stops_before_execution(
             "secret": "arguments",
         }
         assert expected[fault] in problem
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selection", [LOCAL, OPENAI_SOL])
+@pytest.mark.parametrize("malformed", [False, True])
+async def test_v4_checks_all_six_calls_before_execution(
+    selection: ModelSelection, malformed: bool
+) -> None:
+    executed: list[str] = []
+    requests: list[httpx2.Request] = []
+
+    async def read_lines(path: str) -> str:
+        executed.append(path)
+        return path
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        if len(requests) > 1:
+            return reply(
+                selection, 7, name="final_result", arguments='{"evidence":"E1"}'
+            )
+        body = reply(selection, arguments='{"path":"1"}').json()
+        for i in range(2, 7):
+            arguments = "{" if malformed and i == 6 else json.dumps({"path": str(i)})
+            other = reply(selection, i, arguments=arguments).json()
+            if selection == OPENAI_SOL:
+                body["output"].append(other["output"][-1])
+            else:
+                body["choices"][0]["message"]["tool_calls"].extend(
+                    other["choices"][0]["message"]["tool_calls"]
+                )
+        return httpx2.Response(200, json=body)
+
+    agent = Agent(output_type=Answer, tools=[read_lines])
+    approved = job(selection, Context.resolve(selection))
+    async with v4_connection(approved, httpx2.MockTransport(respond)) as conn:
+        if malformed:
+            with pytest.raises(ProviderFailure, match="arguments"):
+                await agent.run(
+                    "review", model=conn.model, model_settings=conn.settings
+                )
+            assert conn.usage and conn.usage.completion_tokens == 1
+            assert not executed and len(requests) == 1
+            return
+        result = await agent.run(
+            "review", model=conn.model, model_settings=conn.settings
+        )
+        assert result.output == Answer(evidence="E1")
+        assert conn.usage and conn.usage.completion_tokens == 7
+    assert len(requests) == 2
+    assert executed == [str(i) for i in range(1, 7)]
+    followup = json.loads(requests[-1].content)
+    if selection == OPENAI_SOL:
+        ids = [
+            p["call_id"]
+            for p in followup["input"]
+            if p.get("type") == "function_call_output"
+        ]
+    else:
+        ids = [p["tool_call_id"] for p in followup["messages"] if p["role"] == "tool"]
+    assert ids == [f"call_{i}" for i in range(1, 7)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selection", [LOCAL, OPENAI_SOL])
+@pytest.mark.parametrize("window", [64, 4096])
+async def test_v4_context_preflight_includes_framing_and_reported_prefix(
+    selection: ModelSelection, window: int
+) -> None:
+    requests: list[httpx2.Request] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        body = reply(selection).json()
+        key = "input_tokens" if selection == OPENAI_SOL else "prompt_tokens"
+        # The reported prefix alone fits; adding the call and tool result does not.
+        body["usage"][key] = 3584
+        body["usage"]["total_tokens"] = 3585
+        return httpx2.Response(200, json=body)
+
+    approved = job(selection, Context(source="discovered", window=window))
+    async with v4_connection(approved, httpx2.MockTransport(respond)) as conn:
+        with pytest.raises(ProviderFailure, match="context limit"):
+            await Agent(output_type=Answer, tools=[read_lines]).run(
+                "review", model=conn.model, model_settings=conn.settings
+            )
+        assert conn.usage is None and not conn.model.http.attempts
+    assert len(requests) == (0 if window == 64 else 1)
+
+
+@pytest.mark.asyncio
+async def test_v4_new_prompt_ignores_previous_reported_count() -> None:
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        body = reply(LOCAL, name="final_result", arguments='{"evidence":"E1"}').json()
+        body["usage"].update(prompt_tokens=3584, total_tokens=3585)
+        return httpx2.Response(200, json=body)
+
+    approved = job(LOCAL, Context.resolve(LOCAL, 4096))
+    async with v4_connection(approved, httpx2.MockTransport(respond)) as conn:
+        agent = Agent(output_type=Answer)
+        for prompt in ("review", "new conversation with a different prefix"):
+            await agent.run(prompt, model=conn.model, model_settings=conn.settings)
+            assert conn.usage and conn.usage.prompt_tokens == 3584
+
+
+@pytest.mark.asyncio
+async def test_v4_provider_context_rejection_is_safe_when_window_unknown() -> None:
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            400,
+            json={
+                "error": {
+                    "code": "context_length_exceeded",
+                    "message": "private secret-github",
+                }
+            },
+        )
+
+    approved = job(LOCAL, Context.resolve(LOCAL))
+    async with v4_connection(approved, httpx2.MockTransport(respond)) as conn:
+        with pytest.raises(ProviderFailure, match="context window exceeded") as exc:
+            await Agent(output_type=Answer).run(
+                "review", model=conn.model, model_settings=conn.settings
+            )
+        assert "private" not in str(exc.value) and exc.value.__context__ is None
+        assert conn.usage is None

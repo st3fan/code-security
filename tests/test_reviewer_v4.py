@@ -1,0 +1,345 @@
+from pathlib import Path
+
+import pytest
+from bson import ObjectId
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelResponse,
+    ToolCallPart,
+    ToolReturnPart,
+)
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.usage import RequestUsage
+
+from codesec.citations import ReadContext
+from codesec.domain import OPENAI_SOL, TRUSTED_TARGETS, ScanRef
+from codesec.inventory import inventory
+from codesec.project_catalog import ProjectRepository
+from codesec.project_plan import ProjectPlan, RepositoryPlan
+from codesec.projects import ProviderFailure
+from codesec.reader import ReadLog
+from codesec.review import project_scope
+from codesec.reviewer_v4 import ROUTE
+from codesec.reviewer_v4.agent import explore
+from codesec.reviewer_v4.context import Context
+from codesec.reviewer_v4.session import Review, Session
+from codesec.snapshot import Snapshot
+from codesec.workspace import Scratch
+from examples.inventory import mixed_tree, regular
+
+
+def fixture(
+    root: Path,
+    window: int | None = 1_050_000,
+    saved: Session | None = None,
+    *,
+    data: bytes = (b"abcd" * 60 + b"\n") * 650,
+) -> Review:
+    tree = Snapshot(mixed_tree().pin, (regular("data.txt", data),))
+    files = inventory(tree)
+    plan = ProjectPlan(
+        project_id=ObjectId("a" * 24),
+        project="orders",
+        project_revision=1,
+        name="Orders",
+        engine=ROUTE,
+        provider_id="p",
+        provider_revision="r",
+        selection=OPENAI_SOL,
+        target=TRUSTED_TARGETS["openai"],
+        threat_ref=None,
+        context=Context(source="discovered" if window else "unknown", window=window),
+        repositories=(
+            RepositoryPlan(
+                source=ProjectRepository(
+                    repository=tree.pin.repository.name, repository_id=7, mode="scan"
+                ),
+                pin=tree.pin,
+                inventory_digest=files.digest,
+                branch="main",
+            ),
+        ),
+    )
+    request = plan.combined_job().plan.request
+    ref = ScanRef(run_id="example")
+    scope = project_scope(ref, request, tree.pin, "scan")
+    return Review(
+        plan,
+        {7: ReadContext(tree, files, scope, ReadLog(scope=scope, spans=()))},
+        saved or Session(version=4, scan=ref, request=request),
+        Scratch(root),
+    )
+
+
+def read(start: int, end: int | None = None) -> ToolCallPart:
+    return ToolCallPart(
+        "read_lines",
+        {"repository_id": 7, "path": "data.txt", "start": start, "end": end or start},
+    )
+
+
+def finish(info: AgentInfo) -> ToolCallPart:
+    return ToolCallPart(
+        info.output_tools[0].name,
+        {"summary": "Checked data", "evidenceIds": ["E1"], "limitations": "Partial"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_productive_batches_have_no_legacy_or_sdk_ceiling(tmp_path: Path) -> None:
+    review = fixture(tmp_path / "scratch")
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        n = review.session.calls
+        if n < 101:
+            return ModelResponse(parts=[read(n * 6 + i) for i in range(1, 7)])
+        if n == 101:
+            return ModelResponse(
+                parts=[ToolCallPart("reconsider", {"gaps": "Remainder"})]
+            )
+        assert n == 102
+        return ModelResponse(parts=[finish(info)])
+
+    saved = await explore(review, FunctionModel(respond), monty=False)
+    assert saved.finished and saved.calls == 103
+    assert [r.span.start for r in saved.receipts] == list(range(1, 607))
+    assert sum(len(text.encode()) for text in review.text.values()) > 128 * 1024
+
+
+@pytest.mark.asyncio
+async def test_batch_narrows_before_effects_and_keeps_ids(tmp_path: Path) -> None:
+    review = fixture(tmp_path / "scratch", 6000)
+    calls = [
+        ToolCallPart("scratch", {"action": "write", "name": "todo", "text": "private"}),
+        read(1),
+        read(2, 120),
+    ]
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not review.session.calls:
+            return ModelResponse(parts=calls, usage=RequestUsage(input_tokens=1000))
+        assert not review.text and review.scratch and not review.scratch.names()
+        parts = [p for p in messages[-1].parts if isinstance(p, ToolReturnPart)]
+        assert [p.tool_call_id for p in parts] == [p.tool_call_id for p in calls]
+        assert all("smaller" in str(p.content) for p in parts)
+        return ModelResponse(parts=[read(3)], usage=RequestUsage(input_tokens=2000))
+
+    async def pause(saved: Session) -> bool:
+        return saved.calls == 2
+
+    saved = await explore(review, FunctionModel(respond), acknowledge=pause)
+    assert [r.span.start for r in saved.receipts] == [3]
+
+
+@pytest.mark.asyncio
+async def test_overlapping_reads_and_scratch_cycles_close_across_resume(
+    tmp_path: Path,
+) -> None:
+    review = fixture(tmp_path / "scratch", None)
+
+    def repeat(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        n = review.session.calls
+        assert n < 8
+        if not n:
+            return ModelResponse(parts=[read(1, 10)])
+        if n % 2:
+            return ModelResponse(parts=[read(n)])
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    "scratch",
+                    {"action": "write", "name": "todo", "text": f"private-{n}"},
+                )
+            ]
+        )
+
+    async def pause(saved: Session) -> bool:
+        return saved.closing is not None
+
+    saved = await explore(review, FunctionModel(repeat), acknowledge=pause)
+    assert saved.closing == "repeated results" and review.coverage() == 10
+    encoded = saved.model_dump_json()
+    assert "private" not in encoded and "abcd" not in encoded
+    resumed = fixture(
+        tmp_path / "replacement", None, Session.model_validate_json(encoded)
+    )
+
+    def close(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        tools = {t.name for t in info.function_tools}
+        if not resumed.session.reconsideration:
+            assert tools == {"reconsider"}
+            return ModelResponse(
+                parts=[ToolCallPart("reconsider", {"gaps": "Partial"})]
+            )
+        assert not tools
+        return ModelResponse(parts=[finish(info)])
+
+    assert (await explore(resumed, FunctionModel(close))).finished
+
+
+@pytest.mark.asyncio
+async def test_cancellation_between_tools_stops_the_batch(tmp_path: Path) -> None:
+    review = fixture(tmp_path / "scratch")
+
+    async def cancel() -> None:
+        if review.text:
+            raise ProviderFailure("Inactive")
+
+    review.check_active = cancel
+    with pytest.raises(ProviderFailure, match="Inactive"):
+        await explore(
+            review,
+            FunctionModel(
+                lambda messages, info: ModelResponse(parts=[read(1), read(2)])
+            ),
+        )
+    assert list(review.text) == ["E1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["read_lines", "recall", "run_code", "reconsider"])
+async def test_exhausted_tool_corrections_leave_a_validated_exit(
+    tmp_path: Path, tool: str
+) -> None:
+    review = fixture(tmp_path / "scratch")
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        n = review.session.calls
+        if not n:
+            return ModelResponse(parts=[read(1)])
+        if n <= 4:
+            arguments = {
+                "read_lines": {"path": "data.txt"},
+                "recall": {"evidence_id": "E999"},
+                "run_code": {"code": f"missing_name_{n}()"},
+                "reconsider": {"gaps": ""},
+            }
+            return ModelResponse(parts=[ToolCallPart(tool, arguments[tool])])
+        assert review.session.closing == "tool corrections exhausted"
+        if n == 5:
+            assert {t.name for t in info.function_tools} == {"reconsider"}
+            return ModelResponse(
+                parts=[ToolCallPart("reconsider", {"gaps": "Partial"})]
+            )
+        assert n == 6 and not info.function_tools
+        return ModelResponse(parts=[finish(info)])
+
+    saved = await explore(review, FunctionModel(respond))
+    assert saved.finished and saved.calls == 7 and len(saved.receipts) == 1
+
+
+@pytest.mark.asyncio
+async def test_successful_reads_do_not_reset_another_tools_retries(
+    tmp_path: Path,
+) -> None:
+    review = fixture(tmp_path / "scratch")
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        n = review.session.calls
+        assert n < 8
+        if n % 2:
+            return ModelResponse(
+                parts=[ToolCallPart("recall", {"evidence_id": "E999"})]
+            )
+        return ModelResponse(parts=[read(n + 1)])
+
+    async def pause(saved: Session) -> bool:
+        return saved.closing is not None
+
+    saved = await explore(review, FunctionModel(respond), acknowledge=pause)
+    assert saved.closing == "tool corrections exhausted" and saved.calls == 8
+    assert [r.span.start for r in saved.receipts] == [1, 3, 5, 7]
+
+
+@pytest.mark.asyncio
+async def test_tool_corrections_cannot_replace_primary_evidence(tmp_path: Path) -> None:
+    review = fixture(tmp_path / "scratch")
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert review.session.calls < 4
+        return ModelResponse(parts=[read(9999)])
+
+    with pytest.raises(ProviderFailure, match="missing primary evidence"):
+        await explore(review, FunctionModel(respond))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("last_input", "reason"), [(20000, "repeated results"), (26000, "reader context")]
+)
+async def test_escaped_duplicate_returns_narrow_then_finish(
+    tmp_path: Path, last_input: int, reason: str
+) -> None:
+    # One JSON line fits. Two identical results must both be encoded on the wire.
+    data = b"[" + b'"a",' * 1500 + b'"b"]\n'
+    review = fixture(tmp_path / "scratch", 32768, data=data)
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        n = review.session.calls
+        if not n:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "scratch", {"action": "write", "name": "todo", "text": "note"}
+                    ),
+                    read(1),
+                    read(1),
+                ],
+                usage=RequestUsage(input_tokens=3500, output_tokens=300),
+            )
+        if n == 1:
+            assert not review.text and review.scratch and not review.scratch.names()
+            assert "smaller" in str(messages[-1])
+            return ModelResponse(parts=[read(1)], usage=RequestUsage(input_tokens=4100))
+        if not review.session.closing:
+            assert n <= 5 and len(review.text) == 1
+            return ModelResponse(
+                parts=[read(1), read(1)],
+                usage=RequestUsage(input_tokens=last_input if n == 5 else 20000),
+            )
+        if not review.session.reconsideration:
+            assert {t.name for t in info.function_tools} == {"reconsider"}
+            return ModelResponse(
+                parts=[ToolCallPart("reconsider", {"gaps": "partial"})]
+            )
+        return ModelResponse(parts=[finish(info)])
+
+    saved = await explore(review, FunctionModel(respond))
+    assert saved.finished and saved.closing == reason
+
+
+@pytest.mark.asyncio
+async def test_scratch_sizes_follow_order_on_small_models(tmp_path: Path) -> None:
+    review = fixture(tmp_path / "scratch", 32768)
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not review.session.calls:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "scratch",
+                        {"action": "write", "name": "todo", "text": "check docs"},
+                    ),
+                    ToolCallPart("scratch", {"action": "list"}),
+                    ToolCallPart("scratch", {"action": "read", "name": "todo"}),
+                ]
+            )
+        results = [
+            p.content for p in messages[-1].parts if isinstance(p, ToolReturnPart)
+        ]
+        if review.session.calls == 1:
+            assert results == ["ok", '["todo"]', "check docs"]
+            return ModelResponse(
+                parts=[
+                    ToolCallPart("scratch", {"action": "read", "name": "todo"}),
+                    ToolCallPart("scratch", {"action": "remove", "name": "todo"}),
+                    ToolCallPart("scratch", {"action": "list"}),
+                ]
+            )
+        assert results == ["check docs", "ok", "[]"]
+        return ModelResponse(parts=[read(1)])
+
+    async def pause(saved: Session) -> bool:
+        return bool(saved.receipts)
+
+    assert (await explore(review, FunctionModel(respond), acknowledge=pause)).calls == 3
