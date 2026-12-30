@@ -10,8 +10,8 @@ from codesec.domain import ProjectRequest, ScanRef, ScanValue
 from codesec.reader import Span, lines, source_files, span_for
 from codesec.review import Role, project_scope
 from codesec.review_contract import EnginePin, EngineRoute
-from codesec.reviewer_v3.workspace import Scratch
 from codesec.snapshot import Pin
+from codesec.workspace import Scratch
 
 ROUTE = EngineRoute(
     pin=EnginePin(id="conversation-v4-v3", build="1", contract=1),

@@ -25,6 +25,9 @@ DEFAULTS = Path(__file__).with_name("models.json")
 
 class Model(ScanValue):
     id: HostedModel
+    max_model_len: int | None = Field(
+        default=None, strict=True, gt=0, lt=2**53, exclude_if=lambda v: v is None
+    )
 
 
 class Provider(ProviderTarget):

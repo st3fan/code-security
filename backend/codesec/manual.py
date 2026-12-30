@@ -12,7 +12,7 @@ from pymongo.errors import DuplicateKeyError
 
 from codesec import catalog, project_catalog
 from codesec.discovery import discover, worker_configuration
-from codesec.domain import ModelSelection, Scan, ScanRef, supported_model, transition
+from codesec.domain import Scan, ScanRef, supported_model, transition
 from codesec.project_catalog import ProjectRepository
 from codesec.project_plan import ProjectChanged, load_plan, prepare, save_plan
 from codesec.projects import CATALOG, CweModel, Job, ProjectJob, ProviderFailure
@@ -124,7 +124,7 @@ def sharing_allowed(scope: str) -> bool:
 
 async def checked_model(
     db: Database, provider: catalog.SavedProvider, model: str
-) -> ModelSelection:
+) -> catalog.Model:
     if provider.problem:
         raise ProviderFailure(provider.problem)
     selection = supported_model(provider.name.lower(), model)
@@ -133,9 +133,10 @@ async def checked_model(
     models = (
         provider.models if provider.source == "static" else await discover(db, provider)
     )
-    if not any(entry.id == model for entry in models):
-        raise catalog.CatalogChanged
-    return selection
+    for entry in models:
+        if entry.id == model:
+            return entry
+    raise catalog.CatalogChanged
 
 
 def separate_destination(provider_id: str, classifier: CweModel | None) -> str | None:
@@ -270,7 +271,7 @@ async def enqueue(
         or threat_destination != provider.endpoint
     ):
         raise ProjectChanged
-    await checked_model(db, provider, model)
+    selected_model = await checked_model(db, provider, model)
 
     slot = {"_id": settings.id}
     projection = {
@@ -296,6 +297,9 @@ async def enqueue(
                 ENGINES[engine],
                 provider,
                 model,
+                discovered_window=selected_model.max_model_len
+                if provider.source == "dynamic"
+                else None,
                 share_threat=threat_destination is not None,
                 cwe_mcp_endpoint=(await worker_configuration(db)).endpoint,
             )

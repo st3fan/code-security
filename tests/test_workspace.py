@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from codesec.domain import ScanRef
-from codesec.reviewer_v3.workspace import MAX_FILE_BYTES, Scratch, workspace
+from codesec.workspace import MAX_FILE_BYTES, Scratch, workspace
 
 
 def test_scratch_is_scoped_and_disposable(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -17,7 +17,7 @@ from codesec.reader import ReadLog
 from codesec.review import project_scope
 from codesec.reviewer_v3.agent import explore
 from codesec.reviewer_v3.session import RepositoryInfo, Review, Session
-from codesec.reviewer_v3.workspace import Scratch
+from codesec.workspace import Scratch
 from examples.inventory import mixed_tree
 
 

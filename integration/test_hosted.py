@@ -65,13 +65,13 @@ from codesec.reviewer_v1.reading import AGENT_ENGINE, MAX_TURNS, ReadingIssue, S
 from codesec.reviewer_v2 import assessment as assessment_v2
 from codesec.reviewer_v2 import conversation as v2
 from codesec.reviewer_v3 import session as v3
-from codesec.reviewer_v3.workspace import Scratch
 from codesec.scripted import ACTION, CHECK, DRAFT, MODELS, RATING
 from codesec.snapshot import Pin, Snapshot
 from codesec.sol import SolCall
 from codesec.stages import FIXED_ENGINE, agent
 from codesec.storage import Database, create_scan, load_scan
 from codesec.usage import summarize
+from codesec.workspace import Scratch
 from examples import provider_contracts
 from examples.engine import DEFERRED, STAND_IN
 from examples.evaluation import gateway, live_readers, opencode, pilot, product

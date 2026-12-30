@@ -455,7 +455,7 @@ async def _batch(
         if clone_dir is None:
             files = await _files(client, pin, tree, rules, resume)
         else:
-            from codesec.reviewer_v3.clone import clone_files
+            from codesec.clone import clone_files
 
             files = await clone_files(client, clone_dir, pin, tree.tree, rules)
         return Snapshot(
