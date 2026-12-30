@@ -18,6 +18,7 @@ from codesec.domain import (
     ModelSelection,
     ProjectRequest,
     ProviderTarget,
+    ReasoningEffort,
     ScanConfig,
     ScanRef,
     ScanValue,
@@ -131,6 +132,7 @@ class ProjectPlan(ScanValue):
     provider_id: Identifier
     provider_revision: Identifier
     selection: ModelSelection
+    reasoning_effort: ReasoningEffort = None
     target: ProviderTarget
     threat_ref: InstanceOf[ObjectId] | None
     approved_threat_digest: str | None = Field(
@@ -173,6 +175,7 @@ class ProjectPlan(ScanValue):
                 scope="full",
                 provider=self.selection.provider,
                 model=self.selection.model,
+                reasoning_effort=self.reasoning_effort,
                 severity_scale=self.severity_scale,
             ),
         )
@@ -204,6 +207,7 @@ class ProjectPlan(ScanValue):
             and self.policy == job.plan.policy
             and self.severity_scale == job.plan.severity_scale
             and self.selection == job.plan.selection
+            and self.reasoning_effort == job.plan.reasoning_effort
             and self.target == job.plan.target
             and repo.pin == job.plan.pin
             and repo.source.rules == job.plan.rules
@@ -266,6 +270,7 @@ async def prepare(
     selection = supported_model(provider.name.lower(), model)
     if not selection or provider.problem:
         raise ValueError("Unapproved model selection")
+    effort = next((m.reasoning_effort for m in provider.models if m.id == model), None)
     repositories: list[RepositoryPlan] = []
     manifests: list[Inventory] = []
     complete = engine in (ROUTE, V3, V4)
@@ -332,6 +337,7 @@ async def prepare(
                     "development",
                     engine=engine,
                     selection=selection,
+                    reasoning_effort=effort,
                     target=provider.target,
                     cwe_mcp_endpoint=cwe_mcp_endpoint,
                 ),
@@ -350,6 +356,7 @@ async def prepare(
         provider_id=provider.id,
         provider_revision=provider.revision,
         selection=selection,
+        reasoning_effort=effort,
         target=provider.target,
         threat_ref=threat_ref,
         approved_threat_digest=digest,

@@ -493,6 +493,7 @@ async def test_provider_crud(
         {"models": ["bare"]},
         {"models": [{}]},
         {"models": [{"id": "X"}, {"id": "X"}]},
+        {"models": [{"id": "gpt-6.2-sol", "reasoningEffort": "high"}]},
         {"source": "dynamic"},
         {"maxConcurrentRequests": 0},
         {"maxConcurrentRequests": -1},
@@ -554,13 +555,14 @@ async def test_provider_limit_on_existing_dynamic_provider(
     assert result.json() in (await client.get(path)).json()["providers"]
 
 
-async def test_provider_limit_preserves_only_current_model_choices(
-    db: Database, client: AsyncClient
+@pytest.mark.parametrize("name", ["DeepSeek", "Kimi"])
+async def test_provider_tuning_preserves_only_current_model_choices(
+    db: Database, client: AsyncClient, name: str
 ) -> None:
     await catalog.initialize(db)
     path = "/v1/providers"
     info = (await client.get(path)).json()
-    item = next(p for p in info["providers"] if p["name"] == "DeepSeek")
+    item = next(p for p in info["providers"] if p["name"] == name)
     url = f"{path}/{item['id']}"
     changes = {
         "review": {
@@ -576,14 +578,26 @@ async def test_provider_limit_preserves_only_current_model_choices(
         await client.post(f"{path}/selections", headers=ORIGIN, json=changes)
     ).json()
     headers = ORIGIN | {"If-Match": f'"{item["revision"]}"'}
-    body = next(p for p in catalog.load_defaults() if p.name == "DeepSeek").model_dump()
-    body["maxConcurrentRequests"] = 4
+    body = next(p for p in catalog.load_defaults() if p.name == name).model_dump()
+    if name == "Kimi":
+        assert item["reasoningLevels"]["kimi-k3"] == ["low", "high", "max"]
+        for level in ("medium", "none"):
+            body["models"][0]["reasoningEffort"] = level
+            assert (
+                await client.put(url, headers=headers, json=body)
+            ).status_code == 422
+        body["models"][0]["reasoningEffort"] = "high"
+    else:
+        body["maxConcurrentRequests"] = 4
     updated = (await client.put(url, headers=headers, json=body)).json()
     assert updated["revision"] != item["revision"]
     assert (await client.put(url, headers=headers, json=body)).status_code == 412
     row = await db.providers.find_one({"_id": item["id"]})
-    assert row and row["maxConcurrentRequests"] == 4
+    assert row and row["maxConcurrentRequests"] == body["maxConcurrentRequests"]
     current = (await client.get(path)).json()
+    assert next(p for p in current["providers"] if p["id"] == item["id"])[
+        "models"
+    ] == list(body["models"])
     preference = current["reviewPreference"]
     assert (
         not preference["problem"]
@@ -602,10 +616,10 @@ async def test_provider_limit_preserves_only_current_model_choices(
     # Adding a model invalidates the pin, even if the selected model remains.
     # Older editors omit the limit; changing it later must not revive stale pins.
     headers["If-Match"] = f'"{updated["revision"]}"'
-    del body["maxConcurrentRequests"]
+    limit = body.pop("maxConcurrentRequests")
     body["models"] = [*item["models"], {"id": "another"}]
     changed = (await client.put(url, headers=headers, json=body)).json()
-    assert changed["maxConcurrentRequests"] == 4
+    assert changed["maxConcurrentRequests"] == limit
     headers["If-Match"] = f'"{changed["revision"]}"'
     body["maxConcurrentRequests"] = 2
     assert (await client.put(url, headers=headers, json=body)).status_code == 200

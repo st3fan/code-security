@@ -12,6 +12,15 @@ function unavailable(reasons, id) {
   return Object.hasOwn(reasons, id) ? reasons[id] || 'Unavailable' : null;
 }
 
+export function effortLabel(effort) {
+  if (!effort) return 'Provider default';
+  return effort === 'xhigh' ? 'XHigh' : effort[0].toUpperCase() + effort.slice(1);
+}
+
+function levels(provider, id) {
+  return Object.hasOwn(provider.reasoningLevels ?? {}, id) ? provider.reasoningLevels[id] : [];
+}
+
 function providerProblem(provider, discoveryEnabled) {
   if (provider.problem) return provider.problem;
   if (provider.source === 'dynamic' && !discoveryEnabled) return 'Model discovery is disabled on this server.';
@@ -110,7 +119,9 @@ export async function modelPicker(root, summary, select) {
     populatePicker(root, catalog, (record, model, message) => {
       summary.textContent = model ? `${record.name} · ${model}` : message ||
         (problem ? 'Default unavailable. Choose a model.' : 'Choose a model.');
-      select(record, model);
+      const effort = model && levels(record, model).length
+        ? effortLabel(record.models.find(m => m.id === model)?.reasoningEffort) : '';
+      select(record, model, effort);
       hint.replaceChildren();
       if (!model || problem) return;
       if (record.id === choice.providerId && model === choice.model) {
@@ -394,13 +405,29 @@ export function renderCatalog(catalog, icon, setAction, tab) {
 
   function editModel(provider, model) {
     const id = input(model?.id);
+    const effort = el('select', '');
+    const hint = el('small', '');
+    const field = el('label', '', 'Reasoning effort', effort, hint);
+    effort.onchange = () => {
+      hint.textContent = effort.value ? 'Higher effort can take longer and use more tokens. Applies to future runs only.' :
+        'The provider chooses the effort. No level is sent.';
+    };
+    id.oninput = () => {
+      const options = levels(provider, id.value);
+      field.hidden = !options.length;
+      effort.replaceChildren(new Option(effortLabel(), ''), ...options.map(value => new Option(effortLabel(value), value)));
+      effort.value = id.value === model?.id ? model.reasoningEffort ?? '' : '';
+      effort.onchange();
+    };
+    id.oninput();
     editor(model ? 'Edit model' : 'Add model', [el('p', '', provider.name),
-      el('label', '', 'Model ID', id, el('small', '', 'Use the exact, case-sensitive API ID.'))], () => {
+      el('label', '', 'Model ID', id, el('small', '', 'Use the exact, case-sensitive API ID.')), field], () => {
       if (!id.value || id.value.trim() !== id.value) throw new Error('Enter an ID without leading or trailing spaces.');
       if (provider.models.some(m => m !== model && m.id === id.value)) {
         throw new Error('This provider already has a model with that ID.');
       }
       const next = { id: id.value };
+      if (effort.value) next.reasoningEffort = effort.value;
       const models = model ? provider.models.map(m => m === model ? next : m) : [...provider.models, next];
       return request('PUT', provider, { ...settings(provider), models });
     });
@@ -423,6 +450,7 @@ export function renderCatalog(catalog, icon, setAction, tab) {
           () => request('PUT', provider, { ...settings(provider), models: models.filter(m => m !== model) }), { remove: true });
       }
       return el('li', 'spread model-entry', el('div', '', el('strong', '', modelLabel(id)), el('code', '', id),
+        levels(provider, id).length ? el('p', 'model-status', `Reasoning effort: ${effortLabel(model.reasoningEffort)}`) : null,
         reason ? el('p', 'model-warning', reason) : null),
       editable && !dynamic ? el('div', 'row',
         button('Edit', () => editModel(provider, model), `Edit model ${id} for ${name}`),

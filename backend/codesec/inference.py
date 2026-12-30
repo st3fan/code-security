@@ -63,7 +63,11 @@ def provider_for(
     if protocol not in _ADAPTERS:
         raise ProviderFailure("Unsupported hosted model selection")
     adapter = _ADAPTERS[protocol](
-        plan.budget, transport, selection=plan.selection, target=plan.target
+        plan.budget,
+        transport,
+        selection=plan.selection,
+        target=plan.target,
+        reasoning_effort=plan.request.config.reasoning_effort,
     )
     if isinstance(job, ProjectJob):
         adapter.context = job.plan.context

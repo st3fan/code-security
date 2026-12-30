@@ -10,10 +10,12 @@ from pymongo.collation import Collation
 from pymongo.errors import DuplicateKeyError
 
 from codesec.domain import (
+    REASONING_LEVELS,
     TRUSTED_TARGETS,
     HostedModel,
     Identifier,
     ProviderTarget,
+    ReasoningEffort,
     ScanValue,
     supported_model,
 )
@@ -28,6 +30,7 @@ class Model(ScanValue):
     max_model_len: int | None = Field(
         default=None, strict=True, gt=0, lt=2**53, exclude_if=lambda v: v is None
     )
+    reasoning_effort: ReasoningEffort = None
 
 
 class Provider(ProviderTarget):
@@ -64,7 +67,20 @@ class Provider(ProviderTarget):
             )
         if len({model.id for model in self.models}) != len(self.models):
             raise ValueError("Model IDs must be unique within a provider")
+        for model in self.models:
+            if (
+                model.reasoning_effort
+                and model.reasoning_effort
+                not in self.reasoning_levels.get(model.id, ())
+            ):
+                raise ValueError("Unsupported reasoning effort for this model")
         return self
+
+    @property
+    def reasoning_levels(self) -> dict[str, tuple[str, ...]]:
+        if self.source != "static" or self.problem:
+            return {}
+        return REASONING_LEVELS.get(self.name.lower(), {})
 
     @property
     def target(self) -> ProviderTarget:
@@ -99,6 +115,7 @@ class SavedProvider(Provider):
             **self.model_dump(),
             "problem": self.problem,
             "noApiCharge": no_api_charge,
+            "reasoningLevels": self.reasoning_levels,
             "unavailable": self.unavailable(self.models),
             "rates": {
                 item.id: rate_label(selection)
@@ -252,12 +269,15 @@ async def replace_provider(
         if not result.matched_count:
             raise CatalogChanged
 
-        # A limit edit changes the write revision, not the selected models.
-        limit_edit = {
-            "revision": updated.revision,
-            "max_concurrent_requests": updated.max_concurrent_requests,
+        # Limits and effort change the write revision, not the selected models.
+        settings = {
+            "revision": True,
+            "max_concurrent_requests": True,
+            "models": {"__all__": {"reasoning_effort"}},
         }
-        if previous.model_copy(update=limit_edit) != updated:
+        if previous.model_dump(exclude=settings) != updated.model_dump(
+            exclude=settings
+        ):
             return
         await db.model_settings.update_one(
             {

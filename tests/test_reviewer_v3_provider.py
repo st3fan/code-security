@@ -17,6 +17,7 @@ from codesec.domain import (
     TRUSTED_TARGETS,
     ModelSelection,
     ProjectRequest,
+    ReasoningEffort,
     ScanConfig,
     ScanValue,
 )
@@ -144,7 +145,12 @@ def keys(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CODESEC_DEBUG", "1")
 
 
-def job(selection: ModelSelection, context: Context | None = None) -> ProjectJob:
+def job(
+    selection: ModelSelection,
+    context: Context | None = None,
+    *,
+    effort: ReasoningEffort = None,
+) -> ProjectJob:
     return ProjectJob(
         plan=CombinedPlan(
             request=ProjectRequest(
@@ -154,7 +160,10 @@ def job(selection: ModelSelection, context: Context | None = None) -> ProjectJob
                 project_revision=1,
                 plan_digest="b" * 64,
                 config=ScanConfig(
-                    scope="full", provider=selection.provider, model=selection.model
+                    scope="full",
+                    provider=selection.provider,
+                    model=selection.model,
+                    reasoning_effort=effort,
                 ),
             ),
             engine=V4 if context else ROUTE,
@@ -303,7 +312,10 @@ async def test_agent_tools_correction_and_per_request_usage(
 
     agent = Agent(output_type=Answer, tools=[read_lines])
     attempts: list[Usage] = []
-    async with connection(job(selection), httpx2.MockTransport(respond)) as conn:
+    effort = "max" if selection == KIMI else None
+    async with connection(
+        job(selection, effort=effort), httpx2.MockTransport(respond)
+    ) as conn:
         assert conn.usage is None
         async with agent.iter(
             "review", model=conn.model, model_settings=conn.settings
@@ -338,6 +350,11 @@ async def test_agent_tools_correction_and_per_request_usage(
         assert b"secret-" not in request.content
         body = json.loads(request.content)
         assert body["model"] == selection.model
+        if selection == KIMI:
+            assert body["reasoning_effort"] == "max"
+        else:
+            assert "reasoning_effort" not in body
+        assert "effort" not in body.get("reasoning", {})
         assert body["parallel_tool_calls"] is True
         assert not body.get("stream")
         if selection == OPENAI_SOL:

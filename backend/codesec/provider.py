@@ -26,6 +26,7 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.messages import ModelResponse
 from pydantic_ai.models import Model, ModelRequestParameters
+from pydantic_ai.models.openai import OpenAIChatModelSettings
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ObjectJsonSchema
 
@@ -35,6 +36,7 @@ from codesec.domain import (
     HostedProtocol,
     ModelSelection,
     ProviderTarget,
+    ReasoningEffort,
     ScanValue,
     supported_model,
 )
@@ -48,6 +50,16 @@ if TYPE_CHECKING:
     from codesec.homelab import HomelabStream
 
 _TOKEN_NAMES = frozenset(target.token_env for target in TRUSTED_TARGETS.values())
+
+
+def with_reasoning_effort(
+    settings: ModelSettings, effort: ReasoningEffort
+) -> ModelSettings:
+    # Both Responses and Chat accept the exact provider-specific setting. The
+    # generic thinking option can map a requested effort to a different level.
+    if effort is None:
+        return settings
+    return OpenAIChatModelSettings(**settings, openai_reasoning_effort=effort)
 
 
 async def _drain(
@@ -142,6 +154,7 @@ class ProviderCall(ABC):
         *,
         selection: ModelSelection | None = None,
         target: ProviderTarget | None = None,
+        reasoning_effort: ReasoningEffort = None,
     ) -> None:
         selection = selection or self.default_selection
         if (
@@ -152,6 +165,7 @@ class ProviderCall(ABC):
         ):
             raise ProviderFailure("Unsupported hosted model selection")
         self.selection = selection
+        self.reasoning_effort = reasoning_effort
         self.target = TRUSTED_TARGETS[selection.provider]
         self.legacy = target is None
         if target is not None and target != self.target:
@@ -340,7 +354,9 @@ class ProviderCall(ABC):
                     model=model,
                     instructions=task,
                     output_type=result_type,
-                    model_settings=settings,
+                    model_settings=with_reasoning_effort(
+                        settings, self.reasoning_effort
+                    ),
                     usage_limits=limits,
                     event_stream_handler=_drain if self.stream else None,
                 )

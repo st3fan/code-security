@@ -21,6 +21,7 @@ from codesec.domain import (
     TRUSTED_TARGETS,
     ModelSelection,
     ProviderTarget,
+    ReasoningEffort,
     ScanRef,
     ScanValue,
 )
@@ -179,6 +180,7 @@ def call(
     *,
     approved: bool = True,
     legacy: bool = False,
+    effort: ReasoningEffort = None,
 ) -> HostedCall:
     tree = Snapshot(HELLO_WEB, (regular("README.md", b"approved excerpt"),))
     scope = Scope(scan=ScanRef(run_id="review"), reader="test", pin=HELLO_WEB)
@@ -188,6 +190,7 @@ def call(
         pin=HELLO_WEB,
         provider=selection.provider,
         model=selection.model,
+        reasoning_effort=effort,
         protocol=selection.protocol,
         target=None if legacy else TRUSTED_TARGETS[selection.provider],
         excerpts=(Excerpt(path=span.path, start=1, end=1),),
@@ -401,7 +404,8 @@ async def test_catalog_chat_uses_exact_model_native_schema_and_only_its_key(
         if selection == LOCAL
         else completion(selection.model)
     )
-    model = call(selection, requests, reply)
+    effort = "xhigh" if selection.model == "kimi-k3.2-flash" else None
+    model = call(selection, requests, reply, effort=effort)
     assert await model.infer(model.source, "Assess", AssessmentDraft) == DRAFT
     (request,) = requests
     endpoint = (
@@ -415,6 +419,10 @@ async def test_catalog_chat_uses_exact_model_native_schema_and_only_its_key(
     assert all(s.encode() not in request.content for s in secrets())
     body = json.loads(request.content)
     assert body["model"] == selection.model and body["max_completion_tokens"] == 1024
+    if effort:
+        assert body["reasoning_effort"] == "xhigh"
+    else:
+        assert "reasoning_effort" not in body
     assert "tools" not in body and "prompt_cache_options" not in body
     assert "approved excerpt" in str(body["messages"])
     assert body["response_format"]["type"] == "json_schema"

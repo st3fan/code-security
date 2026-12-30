@@ -225,6 +225,7 @@ async def read_approved(
             engine=plan.engine,
             selection=plan.selection,
             target=plan.target,
+            reasoning_effort=plan.reasoning_effort,
             severity_scale=plan.severity_scale,
             cwe_mcp_endpoint=plan.cwe_mcp_endpoint,
             cwe_version=plan.cwe_version,
