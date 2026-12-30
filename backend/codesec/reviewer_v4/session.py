@@ -13,6 +13,7 @@ from codesec.project_plan import ProjectPlan
 from codesec.reader import Span, lines, source_files, span_for, supplied_ranges
 from codesec.reader_resume import Turn
 from codesec.review import Evidence, Origin, project_scope
+from codesec.review_contract import ReadingFocus
 from codesec.reviewer_v4.context import estimate
 from codesec.workspace import Scratch
 
@@ -78,6 +79,7 @@ class Review:
         if not plan.context or plan.combined_job().plan.request != saved.request:
             raise ValueError("Missing or mismatched V4 approval")
         self.plan = plan
+        self.focus: ReadingFocus | None = None
         self.context = plan.context
         self.scratch = scratch
         # The workspace starts empty, including on resume. Never checkpoint it.

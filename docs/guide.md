@@ -129,6 +129,8 @@ All three engines reserve **Critical** for evidence of severe, direct exposure o
 
 **View coverage** shows any gaps. Bookmark any document or use **Export JSON** for the scan, its 15 verified records and hosted usage. Unpublished runs show their state, saved record count and available usage. The UI checks active runs every five seconds while visible.
 
+While a scan runs, **Review Progress** shows its stages and the three most recent updates. Times beside updates count from the start of the scan. Optional stages appear when they begin, so the number of stages can change. The bar does not estimate time remaining. Conversational V3 and V4 can name the topic they are reviewing when they save new evidence. An update describes activity, not a finding or a claim of coverage.
+
 **Run history** and the header on **Progress** show the review engine, provider and exact model ID for each run, even after catalog changes. Queued runs use the manual request until the worker saves its plan. Earlier **Conversational** runs appear as **Conversational V1** without changing their records. Older hosted plans without an engine ID used **Fixed V4**.
 
 **Duration** in **Run history** measures time from start to finish, excluding time in the queue. **Progress → Cost → By stage** shows how long each stage took, including retries and pauses between calls. These times need not add up to the run total because the worker also does work between stages, such as publishing the report. **Elapsed** updates while work is in progress. A dash means the run never started or the timing was unavailable. Older runs can show a total even when the worker did not record stage times.

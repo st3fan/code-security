@@ -54,6 +54,7 @@ from codesec.project_plan import ProjectChanged, ProjectPlan, RepositoryPlan
 from codesec.projects import (
     CATALOG,
     AttemptLog,
+    AttemptStage,
     Execution,
     ProviderFailure,
     execution,
@@ -197,8 +198,75 @@ class ThreatContext(ScanValue):
     status: ThreatStatus
 
 
+class ProgressUpdate(ScanValue):
+    at: AwareDatetime
+    message: str
+
+
+class ReviewProgress(ScanValue):
+    stages: list[AttemptStage]
+    current: AttemptStage | None
+    updates: list[ProgressUpdate]
+
+
+def running_progress(details: Execution) -> ReviewProgress:
+    messages: dict[AttemptStage, str] = {
+        "read": "Reading repository files",
+        "assess": "Assessing security controls against the evidence",
+        "observe": "Recording observations",
+        "assumptions": "Reviewing threat model assumptions",
+        "classify": "Classifying observations",
+        "consolidate": "Grouping related observations",
+        "cwe": "Mapping observations to CWE categories",
+        "report": "Writing the executive summary and recommendations",
+        "recheck": "Rechecking previous findings",
+    }
+    plan = details.job.plan.stages
+    timings = details.stage_timings
+    # Optional work isn't guaranteed even when configured (e.g. no findings).
+    stages = [stage for stage in messages if stage in plan or stage in timings]
+    current: AttemptStage | None = (
+        plan[details.completed] if details.completed < len(plan) else None
+    )
+    if (
+        current == "classify"
+        and (private := timings.get("assumptions"))
+        and not private.finished_at
+    ):
+        current = "assumptions"
+    # Mapping turns share one timing. A lost last turn may never record its
+    # finish, but the report can still start with unavailable mappings.
+    if current == "report" and "cwe" in timings and "report" not in timings:
+        current = "cwe"
+    if (
+        current is None
+        and (recheck := timings.get("recheck"))
+        and not recheck.finished_at
+    ):
+        current = "recheck"
+
+    updates = []
+    for item in details.reader_updates:
+        noun = "excerpt" if item.excerpts == 1 else "excerpts"
+        message = f"Saved {item.excerpts} evidence {noun}"
+        if item.focus:
+            message = f"Reviewing {item.focus} · {item.excerpts} evidence {noun} saved"
+        updates.append(ProgressUpdate(at=item.at, message=message))
+    for stage in reversed(stages):
+        if stage not in timings or (stage == "classify" and current == "assumptions"):
+            continue
+        updates.append(
+            ProgressUpdate(at=timings[stage].started_at, message=messages[stage])
+        )
+    updates.sort(key=lambda update: update.at, reverse=True)
+    return ReviewProgress(stages=stages, current=current, updates=updates[:3])
+
+
 class Review(ScanValue):
     scan: Scan
+    progress: ReviewProgress | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     finding_ids: dict[Identifier, Identifier] = Field(
         default_factory=dict, exclude_if=lambda v: not v
     )
@@ -1350,6 +1418,9 @@ async def review(
             finding_ids[str(row["observation"])] = str(row["finding"])
     return Review(
         scan=scan,
+        progress=running_progress(details)
+        if scan.state == "running" and details and not report
+        else None,
         finding_ids=finding_ids,
         waiting_for_provider=await capacity.waiting_for(db, ref)
         if scan.state == "running"

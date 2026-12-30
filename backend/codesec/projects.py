@@ -39,7 +39,7 @@ from codesec.inventory import Inventory, inventory
 from codesec.provider_http import HttpAttempt
 from codesec.reader import DEFAULT_LIMITS, lines, source_files
 from codesec.review import OutputRule
-from codesec.review_contract import EngineRoute, Stage
+from codesec.review_contract import EngineRoute, ReadingFocus, Stage
 from codesec.reviewer_v1.reading import MAX_TURNS, ReadingIssue
 from codesec.reviewer_v2.conversation import (
     ROUTE,
@@ -452,8 +452,17 @@ class StageTiming(ScanValue):
     finished_at: AwareDatetime | None = None
 
 
+class ReaderUpdate(ScanValue):
+    at: AwareDatetime
+    focus: ReadingFocus | None
+    excerpts: NonNegativeInt
+
+
 class Execution(AttemptLog):
     job: Job | ProjectJob
+    reader_updates: tuple[ReaderUpdate, ...] = Field(
+        default=(), max_length=3, exclude=True
+    )
     reader_context: ReaderContext | None = Field(
         default=None, exclude_if=lambda v: v is None
     )

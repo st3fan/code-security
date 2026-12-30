@@ -43,6 +43,7 @@ from codesec.projects import (
     Job,
     ProjectJob,
     ProviderFailure,
+    ReaderUpdate,
     Stage,
     StageTiming,
     execution,
@@ -456,6 +457,8 @@ class HostedSteps:
         runs = self.db.hosted_runs
         key = {"_id": ref.run_id, "completed": 0, "interrupted": {"$ne": True}}
         slot = review.session.calls
+        updates = current.reader_updates
+        excerpts = len(review.session.receipts)
         reserved = False
         connect = connection_v4 if isinstance(review, v4.Review) else connection
         version = f"V{review.session.version}"
@@ -489,7 +492,7 @@ class HostedSteps:
                     yield
 
             async def acknowledge(saved: v3.Session | v4.Session) -> bool:
-                nonlocal slot, reserved
+                nonlocal slot, reserved, updates, excerpts
                 if not reserved or saved.calls != slot + 1 or conn.usage is None:
                     raise ProviderFailure(f"Missing {version} request or usage")
                 attempt = Attempt(
@@ -501,6 +504,16 @@ class HostedSteps:
                     "completed": int(saved.finished),
                     "session": saved.model_dump(),
                 }
+                # Commit the activity only with the accepted turn. Never persist
+                # a tool argument other than the validated focus label here.
+                if len(saved.receipts) > excerpts:
+                    excerpts = len(saved.receipts)
+                    update = ReaderUpdate(
+                        at=datetime.now(UTC), focus=review.focus, excerpts=excerpts
+                    )
+                    updates = (update, *updates[:2])
+                    changes["readerUpdates"] = [u.model_dump() for u in updates]
+                review.focus = None
                 if isinstance(saved, v4.Session):
                     assert job.plan.context and conn.model.estimated_input is not None
                     changes["readerContext"] = ReaderContext(
@@ -905,6 +918,36 @@ class HostedSteps:
         ):
             return
         runs = self.db.hosted_runs
+        # Preparing evidence and waiting for capacity are part of the recheck.
+        # Preserve its first start on redelivery without reserving a paid call.
+        await runs.update_one(
+            {
+                "_id": ref.run_id,
+                "stageTimings.recheck": {"$exists": False},
+                "attempts.stage": {"$ne": "recheck"},
+            },
+            {"$set": {"stageTimings.recheck.startedAt": datetime.now(UTC)}},
+        )
+        await self._check_candidates(scan, job, assessment, context)
+        # Skipped candidates and a lost reservation also proceed to publication.
+        await runs.update_one(
+            {
+                "_id": ref.run_id,
+                "stageTimings.recheck.startedAt": {"$exists": True},
+                "stageTimings.recheck.finishedAt": None,
+            },
+            {"$set": {"stageTimings.recheck.finishedAt": datetime.now(UTC)}},
+        )
+
+    async def _check_candidates(
+        self,
+        scan: Scan,
+        job: Job | ProjectJob,
+        assessment: Assessment,
+        context: ReadContext | ProjectContext,
+    ) -> None:
+        ref = scan.ref
+        runs = self.db.hosted_runs
         key: Record = {
             "_id": ref.run_id,
             "completed": len(job.plan.stages),
@@ -937,10 +980,7 @@ class HostedSteps:
             # Even a lost acknowledgment consumes the single verification call.
             reserved = await runs.update_one(
                 {**key, f"attempts.{slot}": {"$exists": False}},
-                {
-                    "$push": {"attempts": reservation},
-                    "$set": {"stageTimings.recheck.startedAt": datetime.now(UTC)},
-                },
+                {"$push": {"attempts": reservation}},
             )
             if not reserved.matched_count:
                 return

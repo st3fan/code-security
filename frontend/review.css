@@ -496,6 +496,32 @@ dd a { margin-right: 16px; }
 .prose > * + :is(h3, h4, h5, h6) { margin-top: 1em; }
 dd .prose + .prose { margin-top: 6px; }
 
+.review-progress { container-type: inline-size; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.review-progress .spread { flex-wrap: wrap; color: var(--muted); font-size: 12px; }
+.review-progress h2 { color: var(--ink); }
+.review-progress footer { border-top: 1px solid var(--line); padding-top: 14px; }
+.stage-rail, .stage-updates { list-style: none; padding: 0; margin: 0; }
+.review-progress .stage-rail { display: flex; gap: 5px; margin: 24px 0; font-size: 12px; color: var(--muted); }
+.stage-rail li { flex: 1; text-align: center; min-width: max-content; }
+.stage-rail li::before { content: ''; display: block; height: 6px; border-radius: 5px; background: var(--track); margin-bottom: 8px; }
+.stage-rail .done { color: var(--green); }
+.stage-rail .done::before { background: var(--green); }
+.stage-rail [aria-current] { color: var(--link); font-weight: 650; }
+.stage-rail [aria-current]::before { background: var(--purple); }
+.stage-updates li { display: flex; align-items: baseline; gap: 13px; padding: 9px 6px; }
+.stage-updates li::before { content: ''; flex: none; width: 8px; height: 8px; border-radius: 50%; background: #b8c0d4; }
+.stage-updates li:first-child::before { background: var(--purple); box-shadow: 0 0 0 4px #e4e1ff; }
+.stage-updates li + li { color: var(--muted); font-size: 13px; }
+.stage-updates time { margin-left: auto; white-space: nowrap; color: var(--muted); font-size: 12px; }
+.waiting .stage-rail [aria-current] { color: #925b0b; }
+.waiting .stage-rail [aria-current]::before, .waiting .stage-updates li:first-child::before { background: #b77912; box-shadow: none; }
+@container (max-width: 700px) {
+  .review-progress .stage-rail { position: relative; margin: 16px 0; }
+  .stage-rail span { position: absolute; clip-path: inset(50%); inset-inline: 0; }
+  .stage-rail [aria-current] { padding-bottom: 18px; }
+  .stage-rail [aria-current] span { clip-path: none; }
+}
+
 .cost-note, .stats span, .cost-table thead, .run small, .cost-table small {
   color: var(--muted); font-size: 12px; font-weight: 500;
 }
