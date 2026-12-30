@@ -13,6 +13,7 @@ from codesec.citations import ReadContext
 from codesec.domain import ProjectRequest, ScanRef
 from codesec.fixtures import REQUEST
 from codesec.inventory import inventory
+from codesec.projects import ProviderFailure
 from codesec.reader import ReadLog
 from codesec.review import project_scope
 from codesec.reviewer_v3.agent import explore
@@ -57,7 +58,7 @@ async def test_agent_checks_computed_leads_against_source_and_resumes(
 
     async def save(session: Session) -> bool:
         saved.append(session)
-        return session.calls == 3
+        return session.calls >= 3
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         last = str(messages[-1])
@@ -116,6 +117,7 @@ async def test_agent_checks_computed_leads_against_source_and_resumes(
                 assert (
                     "resumingWithEmptyScratch" in last
                     and "private reminder" not in last
+                    and "Omit email" in last
                 )
                 call = ToolCallPart("recall", {"evidence_id": "E1"})
             case 4:
@@ -136,16 +138,42 @@ async def test_agent_checks_computed_leads_against_source_and_resumes(
     assert not saved[1].receipts and not pending.finished
     encoded = pending.model_dump_json()
     assert "private reminder" not in encoded and "Omit email" not in encoded
-    resumed = fixture(tmp_path / "second", Session.model_validate_json(encoded))
-    finished = await explore(resumed, model, acknowledge=save)
-    assert finished.finished and finished.calls == 7
+
+    while not pending.finished:
+        resumed = fixture(
+            tmp_path / str(pending.calls), Session.model_validate_json(encoded)
+        )
+        pending = await explore(resumed, model, acknowledge=save)
+        encoded = pending.model_dump_json()
+        assert "Omit email" not in encoded and "E2" not in encoded
+    assert pending.calls == 7 and "lastTurn" not in encoded
     assert resumed.text == {"E1": "# Omit email."}
-    assert finished.receipts == pending.receipts
+    assert pending.receipts == saved[2].receipts
     with pytest.raises(ValueError, match="receipts"):
         fixture(
             tmp_path / "third",
             Session.model_validate_json(encoded.replace('"start":2', '"start":1')),
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["recall", "final_result"])
+async def test_resume_does_not_refill_retry_budget(tmp_path: Path, tool: str) -> None:
+    def invalid(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart(tool, {"bad": "private"})])
+
+    async def pause(session: Session) -> bool:
+        return True
+
+    model = FunctionModel(invalid)
+    saved = None
+    for i in range(3):
+        saved = await explore(
+            fixture(tmp_path / str(i), saved), model, acknowledge=pause
+        )
+        assert "private" not in saved.model_dump_json()
+    with pytest.raises(ProviderFailure, match="corrections exhausted"):
+        await explore(fixture(tmp_path / "last", saved), model, acknowledge=pause)
 
 
 @pytest.mark.asyncio

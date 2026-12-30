@@ -8,6 +8,7 @@ from pydantic import Field, NonNegativeInt, PositiveInt
 from codesec.citations import ReadContext
 from codesec.domain import ProjectRequest, ScanRef, ScanValue
 from codesec.reader import Span, lines, source_files, span_for
+from codesec.reader_resume import Turn
 from codesec.review import Role, project_scope
 from codesec.review_contract import EnginePin, EngineRoute
 from codesec.snapshot import Pin
@@ -49,6 +50,7 @@ class Session(ScanValue):
     scan: ScanRef
     request: ProjectRequest
     calls: NonNegativeInt = 0
+    last_turn: Turn | None = Field(default=None, exclude_if=lambda v: v is None)
     receipts: tuple[Receipt, ...] = Field(default=(), max_length=MAX_EXCERPTS)
     reconsideration: Brief | None = None
     handoff: Handoff | None = None
