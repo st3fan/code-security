@@ -83,6 +83,10 @@ from codesec.reviewer_v2.reader import Reader
 from codesec.reviewer_v3 import session as v3
 from codesec.reviewer_v3.agent import explore
 from codesec.reviewer_v3.provider import connection
+from codesec.reviewer_v4 import ROUTE as V4
+from codesec.reviewer_v4 import session as v4
+from codesec.reviewer_v4.agent import explore as explore_v4
+from codesec.reviewer_v4.provider import connection as connection_v4
 from codesec.snapshot import MAX_BYTES, RepositoryUnavailable, SnapshotLimit, snapshot
 from codesec.stages import FIXED_ENGINE, agent
 from codesec.storage import (
@@ -345,19 +349,26 @@ class HostedSteps:
             raise TypeError("Unexpected project checkpoint")
         return await read_approved(ref, job.plan, self.github, session=session)
 
-    async def _v3_project(
+    async def _agent_project(
         self, ref: ScanRef, current: Execution, saved: object, pause_at: float | None
     ) -> ProjectContext:
         job = current.job
         if not isinstance(job, ProjectJob):
-            raise ProviderFailure("V3 requires an approved project")
+            raise ProviderFailure("Agent requires an approved project")
         reading = current.completed == 0
         prior = [a for a in current.attempts if a.stage == "read"]
-        session = (
-            v3.Session.model_validate(saved)
-            if saved is not None
-            else v3.Session(version=3, scan=ref, request=job.plan.request)
-        )
+        if job.plan.engine == V4:
+            session = (
+                v4.Session.model_validate(saved)
+                if saved is not None
+                else v4.Session(version=4, scan=ref, request=job.plan.request)
+            )
+        else:
+            session = (
+                v3.Session.model_validate(saved)
+                if saved is not None
+                else v3.Session(version=3, scan=ref, request=job.plan.request)
+            )
         if (
             session.scan != ref
             or session.request != job.plan.request
@@ -367,26 +378,33 @@ class HostedSteps:
             or current.attempts[: len(prior)] != tuple(prior)
             or (reading and len(prior) != len(current.attempts))
         ):
-            raise ProviderFailure("Reading attempt has no matching V3 checkpoint")
+            raise ProviderFailure(
+                f"Reading attempt has no matching V{session.version} checkpoint"
+            )
         with workspace(ref if reading else None) as root:
             project = await read_project(
                 self.db, ref, job, self.github, None, root=root
             )
-            review = v3.Review(
-                tuple(
-                    v3.RepositoryInfo(
-                        repository_id=r.source.repository_id,
-                        name=r.source.repository,
-                        mode=r.source.mode,
-                        pin=r.pin,
-                        problem=r.problem,
-                    )
-                    for r in project.plan.repositories
-                ),
-                project.reads,
-                session,
-                Scratch(root / "scratch") if reading else None,
-            )
+            scratch = Scratch(root / "scratch") if reading else None
+            if isinstance(session, v4.Session):
+                review = v4.Review(project.plan, project.reads, session, scratch)
+                review.check_active = partial(self._check_dispatch, ref)
+            else:
+                review = v3.Review(
+                    tuple(
+                        v3.RepositoryInfo(
+                            repository_id=r.source.repository_id,
+                            name=r.source.repository,
+                            mode=r.source.mode,
+                            pin=r.pin,
+                            problem=r.problem,
+                        )
+                        for r in project.plan.repositories
+                    ),
+                    project.reads,
+                    session,
+                    scratch,
+                )
             if reading:
                 await self._explore(ref, current, review, pause_at)
             project.reads = review.reads
@@ -397,7 +415,7 @@ class HostedSteps:
         self,
         ref: ScanRef,
         current: Execution,
-        review: v3.Review,
+        review: v3.Review | v4.Review,
         pause_at: float | None,
     ) -> None:
         job = current.job
@@ -406,7 +424,9 @@ class HostedSteps:
         key = {"_id": ref.run_id, "completed": 0, "interrupted": {"$ne": True}}
         slot = review.session.calls
         reserved = False
-        async with connection(job, self.provider) as conn:
+        connect = connection_v4 if isinstance(review, v4.Review) else connection
+        version = f"V{review.session.version}"
+        async with connect(job, self.provider) as conn:
             conn.model.http.before_dispatch = partial(self._check_dispatch, ref)
 
             @asynccontextmanager
@@ -430,10 +450,10 @@ class HostedSteps:
                     reserved = True
                     yield
 
-            async def acknowledge(saved: v3.Session) -> bool:
+            async def acknowledge(saved: v3.Session | v4.Session) -> bool:
                 nonlocal slot, reserved
                 if not reserved or saved.calls != slot + 1 or conn.usage is None:
-                    raise ProviderFailure("Missing V3 request or usage")
+                    raise ProviderFailure(f"Missing {version} request or usage")
                 attempt = Attempt(
                     stage="read",
                     usage=conn.usage,
@@ -455,12 +475,21 @@ class HostedSteps:
                     {"$set": changes},
                 )
                 if not result.matched_count:
-                    raise ProviderFailure("Stale or interrupted V3 request")
+                    raise ProviderFailure(f"Stale or interrupted {version} request")
                 reserved = False
                 slot += 1
                 return pause_at is not None and monotonic() >= pause_at
 
             try:
+                if isinstance(review, v4.Review):
+                    await explore_v4(
+                        review,
+                        conn.model,
+                        settings=conn.settings,
+                        reserve=reserve,
+                        acknowledge=acknowledge,
+                    )
+                    return
                 await explore(
                     review,
                     conn.model,
@@ -475,15 +504,15 @@ class HostedSteps:
                     case ModelRequestTimeout() | ModelTimeoutError():
                         problem = "Provider request timed out"
                     case OutputRetriesExceeded():
-                        problem = "V3 handoff validation corrections exhausted"
+                        problem = f"{version} handoff validation corrections exhausted"
                     case ToolRetriesExceeded():
-                        problem = "V3 tool argument or execution corrections exhausted"
+                        problem = f"{version} tool argument or execution corrections exhausted"
                     case UsageLimitExceeded():
-                        problem = "V3 request, token or tool-call limit reached"
+                        problem = f"{version} request, token or tool-call limit reached"
                     case UnexpectedModelBehavior():
-                        problem = "V3 framework rejected the model response"
+                        problem = f"{version} framework rejected the model response"
                     case _:
-                        problem = "V3 unexpected tool or framework failure"
+                        problem = f"{version} unexpected tool or framework failure"
                 raise ProviderFailure(problem) from None
             finally:
                 # Keep billable usage even on invalid output. Never credit failed tools.
@@ -546,8 +575,8 @@ class HostedSteps:
         plan = job.plan
         plan.check_selection()
         route = plan.engine or FIXED_ENGINE.route
-        # V3 owns its Agent loop and hands verified evidence to the five V4 stages.
-        downstream = FIXED_ENGINE.route if route == v3.ROUTE else route
+        # Both tool readers hand verified evidence to the five structured stages.
+        downstream = FIXED_ENGINE.route if route in (v3.ROUTE, V4) else route
         engine = self.engines.get(downstream.pin)
         if engine is None or engine.route != downstream:
             raise ProviderFailure("Review requires its original engine build and route")
@@ -556,7 +585,7 @@ class HostedSteps:
         simulated = self.provider is not None
         runs = self.db.hosted_runs.with_options(codec_options=_UTC)
         key = {"_id": ref.run_id}
-        file_backed = route == v3.ROUTE or (
+        file_backed = route in (v3.ROUTE, V4) or (
             plan.policy is not None and plan.policy.file_backed
         )
         if index == 0:
@@ -637,8 +666,8 @@ class HostedSteps:
                 reader = None
                 input_ref = None
                 project = None
-                if route == v3.ROUTE:
-                    project = await self._v3_project(
+                if route in (v3.ROUTE, V4):
+                    project = await self._agent_project(
                         ref, current, saved_session, pause_at
                     )
                     if stage == "read":
@@ -1186,7 +1215,7 @@ class HostedSteps:
         ):
             return
         scan = await load_scan(self.db, ref)
-        file_backed = plan.engine == v3.ROUTE or (
+        file_backed = plan.engine in (v3.ROUTE, V4) or (
             plan.policy is not None and plan.policy.file_backed
         )
         if file_backed:

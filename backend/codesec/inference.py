@@ -44,6 +44,8 @@ from codesec.reviewer_v2.assessment import Round, assessment_round
 from codesec.reviewer_v2.conversation import ROUTE, SAMPLED_ROUTE, LimitReached, Policy
 from codesec.reviewer_v2.reader import Reader, Window
 from codesec.reviewer_v3 import session as v3
+from codesec.reviewer_v4 import ROUTE as V4
+from codesec.reviewer_v4 import session as v4
 from codesec.sol import SolCall
 from codesec.stages import agent
 
@@ -212,14 +214,15 @@ class HostedCall:
                 self._source = context.source()
         elif plan.engine in (ROUTE, SAMPLED_ROUTE) or self.policy is not None:
             raise ValueError("Expected a V2 reader")
-        elif plan.engine == v3.ROUTE:
+        elif plan.engine in (v3.ROUTE, V4):
             if (
                 not isinstance(context, ProjectContext)
                 or context.plan.combined_job() != job
-                or not isinstance(context.session, v3.Session)
+                or not isinstance(context.session, (v3.Session, v4.Session))
+                or (plan.engine == V4) != isinstance(context.session, v4.Session)
                 or not context.session.handoff
             ):
-                raise ValueError("Expected a complete V3 project handoff")
+                raise ValueError("Expected a complete matching project handoff")
             self._source = context.source()
             self.register = context.session.handoff.model_dump_json()
         elif isinstance(context, ProjectContext):

@@ -22,6 +22,8 @@ from codesec.reviewer_v1.project import ProjectSession, answer
 from codesec.reviewer_v2.conversation import ROUTE
 from codesec.reviewer_v2.conversation import Session as V2Session
 from codesec.reviewer_v3 import session as v3
+from codesec.reviewer_v4 import ROUTE as V4
+from codesec.reviewer_v4 import session as v4
 from codesec.snapshot import MAX_BYTES
 from codesec.storage import Database
 
@@ -32,7 +34,7 @@ class ProjectContext:
     plan: ProjectPlan
     inventories: dict[int, Inventory]
     reads: dict[int, ReadContext]
-    session: ProjectSession | V2Session | v3.Session
+    session: ProjectSession | V2Session | v3.Session | v4.Session
 
     def evidence(self) -> tuple[tuple[Evidence, ...], tuple[RepositoryCoverage, ...]]:
         # Number in delivery order, even when a conversation returns to an earlier repo.
@@ -65,7 +67,7 @@ class ProjectContext:
                     context,
                     refs,
                     mode=repo.source.mode,
-                    exact_gaps=self.plan.engine == v3.ROUTE,
+                    exact_gaps=self.plan.engine in (v3.ROUTE, V4),
                 )
                 supplied = tuple(e.id for e in items)
                 evidence.update((e.id, e) for e in items)
@@ -117,16 +119,18 @@ async def read_project(
     request = job.plan.request
     if saved and (saved.scan != ref or saved.request != request):
         raise ValueError("Reading checkpoint belongs to a different project run")
-    if (plan.engine == v3.ROUTE) != (root is not None) or (root and saved):
+    if (plan.engine in (v3.ROUTE, V4)) != (root is not None) or (root and saved):
         raise ValueError("Mismatched project workspace")
     session = (
-        v3.Session(version=3, scan=ref, request=request)
+        v4.Session(version=4, scan=ref, request=request)
+        if plan.engine == V4
+        else v3.Session(version=3, scan=ref, request=request)
         if root
         else ProjectSession(version=2, scan=ref, request=request)
     )
     context = ProjectContext(ref, plan, {}, {}, session)
     fixed = "read" not in job.plan.stages
-    complete = plan.engine in (ROUTE, v3.ROUTE)
+    complete = plan.engine in (ROUTE, v3.ROUTE, V4)
     retained = 0
     ids: list[str] = []
     for repo in plan.repositories:

@@ -24,6 +24,7 @@ with workflow.unsafe.imports_passed_through():
     from codesec.projects import Job, ProjectJob, Stage
     from codesec.reviewer_v2.conversation import ROUTE
     from codesec.reviewer_v3.session import ROUTE as V3
+    from codesec.reviewer_v4 import ROUTE as V4
 
 TIMEOUT_PROBLEMS = {
     TimeoutType.HEARTBEAT: "Review activity heartbeat timed out",
@@ -56,7 +57,7 @@ class HostedActivities:
     ) -> bool | None | Literal["waiting"]:
         pause_at = None
         if (job.plan.engine == ROUTE and stage in ("read", "assess")) or (
-            job.plan.engine == V3 and stage == "read"
+            job.plan.engine in (V3, V4) and stage == "read"
         ):
             # Yield between acknowledged calls, leaving room for one slow request
             # (up to 15 minutes on Homelab). Only the continuation flag leaves here.
