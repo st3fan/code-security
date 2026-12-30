@@ -11,6 +11,7 @@ from codesec.citations import ReadContext
 from codesec.domain import ProjectRequest, ScanRef, ScanValue
 from codesec.project_plan import ProjectPlan
 from codesec.reader import Span, lines, source_files, span_for, supplied_ranges
+from codesec.reader_resume import Turn
 from codesec.review import Evidence, Origin, project_scope
 from codesec.reviewer_v4.context import estimate
 from codesec.workspace import Scratch
@@ -38,6 +39,7 @@ class Session(ScanValue):
     scan: ScanRef
     request: ProjectRequest
     calls: NonNegativeInt = 0
+    last_turn: Turn | None = Field(default=None, exclude_if=lambda v: v is None)
     receipts: tuple[Receipt, ...] = ()
     closing: (
         Literal[

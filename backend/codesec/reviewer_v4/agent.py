@@ -16,6 +16,7 @@ from pydantic_ai.capabilities.abstract import ValidatedToolArgs, WrapToolExecute
 from pydantic_ai.messages import (
     ModelResponse,
     ToolCallPart,
+    ToolReturn,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -24,6 +25,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness import CodeMode
 
+from codesec import reader_resume
 from codesec.projects import ProviderFailure
 from codesec.reader import DEFAULT_LIMITS, Limits, Matches, SourceReader
 from codesec.reviewer_v4.context import estimate
@@ -44,23 +46,28 @@ async def list_files(
     repository_id: int,
     prefix: str = "",
     offset: NonNegativeInt = 0,
-) -> list[str]:
+) -> ToolReturn[list[str]]:
     """List up to 50 approved paths starting with prefix. Advance offset for another page."""
     files = ctx.deps.files.get(repository_id)
     if files is None:
         raise ModelRetry("Choose a readable repository ID")
-    return sorted(p for p in files if p.startswith(prefix))[offset : offset + 50]
+    return reader_resume.listing(files, repository_id, prefix, offset)
 
 
-async def search(ctx: RunContext[Review], repository_id: int, literal: str) -> Matches:
+async def search(
+    ctx: RunContext[Review], repository_id: int, literal: str
+) -> ToolReturn[Matches]:
     """Find the first 30 locations of a literal on one line. Read lines for evidence."""
     read = ctx.deps.reads.get(repository_id)
     if read is None:
         raise ModelRetry("Choose a readable repository ID")
     try:
-        return await SourceReader(
+        matches = await SourceReader(
             read.snapshot, read.inventory, read.expected, Limits(results=30)
         ).search(literal)
+        return reader_resume.search_results(
+            ctx.deps.files[repository_id], repository_id, matches
+        )
     except ValueError:
         raise ModelRetry("Use a single line of 1–256 characters") from None
 
@@ -388,16 +395,18 @@ def progress(
 ) -> str:
     session = review.session
     recent, repeats, closing = session.recent, session.repeats, session.closing
-    retried = [p for p in parts if p.outcome == "retried"]
+    turn = reader_resume.checkpoint(session.last_turn, parts, narrowed=review.narrow)
+    if turn.retries.get("final_result", 0) > _RETRIES:
+        raise ProviderFailure("V4 handoff validation corrections exhausted")
     corrections = (
-        session.corrections + 1 if review.narrow or not parts or retried else 0
+        session.corrections + 1 if review.narrow or not parts or turn.corrections else 0
     )
     # Other successful tools can reset the turn counter without correcting
     # this tool. Stop exploring on either bound, never accept a bad handoff.
     if not was_closing and any(
-        p.tool_name != "final_result"
-        and (corrections > _RETRIES or (p.retry and (p.retry.attempt or 0) > _RETRIES))
-        for p in retried
+        name != "final_result"
+        and (corrections > _RETRIES or turn.retries[name] > _RETRIES)
+        for name in turn.corrections
     ):
         closing = closing or "tool corrections exhausted"
     elif corrections > _RETRIES:
@@ -439,6 +448,7 @@ def progress(
             "repeats": repeats,
             "recent": recent,
             "corrections": corrections,
+            "last_turn": turn,
         }
     )
     if closing:
@@ -516,7 +526,8 @@ async def explore(
         raise ValueError("Closed V4 review")
     if review.missing - review.primary_reserve.keys():
         raise ProviderFailure("V4 cannot obtain nonblank evidence from every primary")
-    prompt = json.dumps(
+    prompt = reader_resume.prompt(
+        review,
         {
             "repositories": [
                 {
@@ -534,13 +545,11 @@ async def explore(
             "contextWindow": review.context.window,
             "closing": saved.closing,
             "repeatedResults": saved.repeats,
-            "resumingWithEmptyScratch": bool(saved.calls),
-            "reconsideration": saved.reconsideration,
-            "recall": {
-                f"E{i}": [r.repository_id, r.span.path, r.span.start, r.span.end]
-                for i, r in enumerate(saved.receipts, 1)
-            },
-        }
+        },
+        input_limit=review.context.room(
+            0, min(4096, (review.context.window or 32768) // 8)
+        ),
+        closing=bool(saved.closing),
     )
     # A turn can contain several calls, but they share scratch and assign E IDs in order.
     with agent.parallel_tool_call_execution_mode("sequential"):
@@ -586,6 +595,7 @@ async def explore(
                     review.session = review.session.model_copy(
                         update={
                             "calls": review.session.calls + 1,
+                            "last_turn": None if result else review.session.last_turn,
                             "handoff": result.output if result else None,
                         }
                     )

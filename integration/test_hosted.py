@@ -1857,7 +1857,13 @@ async def test_agent_worker_reopens_pins_and_keeps_scratch_out_of_history(
     )
     assert not agent.cwe_calls  # No canonical observations to classify.
     assert summarize(state).totals.total_tokens == 444 * len(agent.requests)
-    assert b"resumingWithEmptyScratch" in agent.requests[1].content
+    resumed = agent.requests[1].content
+    assert (
+        b"resumingWithEmptyScratch" in resumed and b"Disposable reminder" not in resumed
+    )
+    assert b"Exports omit email addresses." in resumed
+    assert b"Export checks: column order only." in resumed
+    assert b"lastTurn" not in history
     if engine == "conversation-v4-v4":
         assert (
             state.reader_context
@@ -2076,29 +2082,36 @@ async def test_v4_bson_pressure_preserves_usage_without_evidence_credit(
     assert len(state.attempts) == 1 and state.attempts[0].usage
 
 
-async def test_v3_homelab_lists_both_repositories_then_reports_invalid_reply(
+@pytest.mark.parametrize("engine", ["conversation-v4-v3", "conversation-v4-v4"])
+async def test_homelab_lists_both_repositories_then_reports_invalid_reply(
     db: Database,
     provider: Double,
     monkeypatch: pytest.MonkeyPatch,
     clone_transport: httpx2.MockTransport,
+    engine: ManualEngine,
 ) -> None:
     monkeypatch.setenv("CODESEC_DEBUG", "1")
     local = ModelSelection("homelab", "MacStudio/Local", "chat-strict")
     ref, job = await queued_project(
         db,
         monkeypatch,
-        "conversation-v4-v3",
+        engine,
         selection=local,
         names=("web", "api"),
         github_transport=clone_transport,
     )
 
-    def respond(request: httpx2.Request) -> httpx2.Response:
+    async def respond(request: httpx2.Request) -> httpx2.Response:
         provider.requests.append(request)
         body = json.loads(request.content)
         assert body["parallel_tool_calls"] is True
         assert body["tool_choice"] == "required"
         if len(provider.requests) == 1:
+            if engine == "conversation-v4-v4":
+                # Another project queues before the first response releases its slot.
+                with pytest.raises(capacity.CapacityWait):
+                    async with capacity.request_slot(db, REF, "homelab"):
+                        pytest.fail("Concurrent dispatch")
             data = provider.chat_api(
                 local.model, "Private narration", stream=False
             ).json()
@@ -2121,14 +2134,28 @@ async def test_v3_homelab_lists_both_repositories_then_reports_invalid_reply(
     steps = HostedSteps(
         db, github=clone_transport, provider=httpx2.MockTransport(respond)
     )
+    if engine == "conversation-v4-v4":
+        with pytest.raises(capacity.CapacityWait):
+            await steps.run_stage(ref, job, "read")
+        async with capacity.request_slot(db, REF, "homelab"):
+            with pytest.raises(capacity.CapacityWait):
+                await steps.run_stage(ref, job, "read")
+        paused = await execution(db, ref)
+        assert paused and len(paused.attempts) == len(provider.requests) == 1
     with pytest.raises(ProviderFailure, match="0 tool calls"):
         await steps.run(ref, job)
     state = await execution(db, ref)
     assert state and state.problem and "finish_reason=stop" in state.problem
     assert len(state.attempts) == len(provider.requests) == 2
     results = json.loads(provider.requests[1].content)["messages"][-2:]
-    assert [p["tool_call_id"] for p in results] == ["list_11", "list_12"]
-    assert all(json.loads(p["content"]) == ["policy.txt"] for p in results)
+    if engine == "conversation-v4-v4":
+        pages = json.loads(results[-1]["content"])["lastTurn"]["navigation"]
+        assert [p["repositoryId"] for p in pages] == [11, 12]
+        assert all(p["paths"] == ["policy.txt"] for p in pages)
+        assert b"Private narration" not in provider.requests[1].content
+    else:
+        assert [p["tool_call_id"] for p in results] == ["list_11", "list_12"]
+        assert all(json.loads(p["content"]) == ["policy.txt"] for p in results)
     assert all(a.usage and a.usage.completion_tokens == 123 for a in state.attempts)
     assert not state.completed
     saved = await db.hosted_runs.find_one({"_id": ref.run_id})

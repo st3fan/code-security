@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -7,6 +8,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     ToolCallPart,
     ToolReturnPart,
+    UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
@@ -89,6 +91,94 @@ def finish(info: AgentInfo) -> ToolCallPart:
         info.output_tools[0].name,
         {"summary": "Checked data", "evidenceIds": ["E1"], "limitations": "Partial"},
     )
+
+
+@pytest.mark.asyncio
+async def test_resume_rebuilds_only_last_turn_from_pinned_files(tmp_path: Path) -> None:
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        part = messages[0].parts[0]
+        assert isinstance(part, UserPromptPart) and isinstance(part.content, str)
+        prompt = json.loads(part.content)
+        if not review.session.calls:
+            assert "lastTurn" not in prompt
+            return ModelResponse(
+                parts=[
+                    ToolCallPart("list_files", {"repository_id": 7, "offset": 1}),
+                    ToolCallPart("search", {"repository_id": 7, "literal": "gamma"}),
+                    ToolCallPart("search", {"repository_id": 7, "literal": "absent"}),
+                    ToolCallPart("recall", {"evidence_id": "private-invalid"}),
+                    ToolCallPart(
+                        "scratch",
+                        {"action": "write", "name": "todo", "text": "private-note"},
+                    ),
+                ]
+            )
+        last = prompt["lastTurn"]
+        assert "private" not in part.content
+        match review.session.calls:
+            case 1:
+                assert last["navigation"][0]["paths"] == ["index.txt"]
+                assert last["navigation"][1]["hits"] == [["index.txt", 3]]
+                assert last["navigation"][2]["hits"] == []
+                assert "Unknown evidence ID" in part.content
+                assert last["missingPrimary"] == [7]
+                return ModelResponse(parts=[read(1, 501)])
+            case 2:
+                assert "500 lines maximum" in last["batch"]
+                assert "index.txt" not in part.content
+                return ModelResponse(parts=[read(1)])
+            case 3:
+                assert last["evidence"] == {"E1": "abcd" * 60}
+                assert last["missingPrimary"] == []
+                return ModelResponse(
+                    parts=[ToolCallPart("reconsider", {"gaps": "Partial"})]
+                )
+            case _:
+                assert last["unreadFiles"] == {"7": 1}
+                return ModelResponse(parts=[finish(info)])
+
+    async def pause(session: Session) -> bool:
+        return True
+
+    saved = None
+    for i in range(5):
+        review = fixture(tmp_path / str(i), saved=saved)
+        result = await explore(review, FunctionModel(respond), acknowledge=pause)
+        encoded = result.model_dump_json()
+        assert all(
+            s not in encoded
+            for s in ("private", "index.txt", "gamma", "absent", "abcd" * 60)
+        )
+        saved = Session.model_validate_json(encoded)
+    assert saved and saved.finished and len(saved.receipts) == 1
+
+
+@pytest.mark.asyncio
+async def test_resume_bounds_escaped_text_without_losing_receipts(
+    tmp_path: Path,
+) -> None:
+    data = b'"' * 2200 + b"\nshort\n"
+    review = fixture(tmp_path / "first", 32768, data=data)
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not review.session.calls:
+            return ModelResponse(parts=[read(1), read(2)])
+        part = messages[0].parts[0]
+        assert isinstance(part, UserPromptPart) and isinstance(part.content, str)
+        prompt = json.loads(part.content)
+        assert set(prompt["recall"]) == {"E1", "E2"}
+        assert prompt["lastTurn"]["evidence"] == {"E2": "short"}
+        assert "omitted" in prompt["lastTurn"]
+        return ModelResponse(parts=[ToolCallPart("reconsider", {"gaps": "Partial"})])
+
+    async def pause(session: Session) -> bool:
+        return True
+
+    model = FunctionModel(respond)
+    saved = await explore(review, model, acknowledge=pause)
+    assert len(saved.receipts) == 2
+    review = fixture(tmp_path / "second", 32768, saved, data=data)
+    assert (await explore(review, model, acknowledge=pause)).receipts == saved.receipts
 
 
 @pytest.mark.asyncio
@@ -325,8 +415,10 @@ async def test_successful_reads_do_not_reset_another_tools_retries(
         return ModelResponse(parts=[read(n + 1)])
 
     async def pause(saved: Session) -> bool:
-        return saved.closing is not None
+        return saved.calls == 6 or saved.closing is not None
 
+    saved = await explore(review, FunctionModel(respond), acknowledge=pause)
+    review = fixture(tmp_path / "replacement", saved=saved)
     saved = await explore(review, FunctionModel(respond), acknowledge=pause)
     assert saved.closing == "tool corrections exhausted" and saved.calls == 8
     assert [r.span.start for r in saved.receipts] == [1, 3, 5, 7]

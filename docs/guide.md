@@ -377,6 +377,14 @@ V4 checks that all verified evidence can go to assessment, including excerpts om
 
 The reader closes exploration under context pressure, after repeated results without new coverage, or when a tool still fails after three corrections. It keeps verified reads, reconsiders gaps if needed and requests a separate handoff. Closing survives worker replacement. Missing primary evidence, an invalid handoff or a required stage that cannot fit prevents publication. A completed review still lists unread lines.
 
+### Resuming a V3 or V4 review
+
+When another review needs the same provider, the worker releases its slot between requests. Waiting adds no model attempt. After a wait, scheduled pause or worker replacement, the reader can use the last turn’s file listings, search locations, verified excerpts and correction feedback without asking the model to repeat that turn.
+
+MongoDB keeps only the latest turn’s navigation references, evidence IDs, fixed feedback and retry state alongside the existing checkpoint. The worker rebuilds paths and excerpts from the approved commit. It can restore up to 16 pages and 256 distinct excerpt references per turn, with up to 64 KiB of escaped context and less for small known windows. The reader sees when results were omitted. These limits do not restrict what the original turn can read or what reaches assessment. Scratch, analysis output and conversation history do not survive a pause.
+
+**Upgrade all workers together.** Drain or stop older workers before starting updated ones on the same queue. New workers can read older checkpoints but cannot reconstruct an earlier turn that was never recorded. Older workers reject the new checkpoint field. Completed reports need no migration.
+
 ### Conversational V3
 
 V3 is a manual project engine, including for a single repository. Install Git on both the API and worker hosts, or rebuild the Compose image. The API opens the public commits at submission and the worker reopens them at each stage. They use GitHub REST for metadata and anonymous Git protocol v2 for shallow, bare clones. They request trees first and then the blobs selected by the file rules, with no per-file downloads or unfiltered fallback. The worker verifies the inventory before using a clone. The combined source limit is 32 MiB.

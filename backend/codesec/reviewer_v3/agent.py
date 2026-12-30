@@ -7,11 +7,13 @@ from typing import Literal
 
 from pydantic import NonNegativeInt, PositiveInt
 from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
-from pydantic_ai.messages import ToolReturnPart
+from pydantic_ai.messages import ToolReturn, ToolReturnPart
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness import CodeMode
 
+from codesec import reader_resume
+from codesec.projects import ProviderFailure
 from codesec.reader import Limits, Matches, SourceReader
 from codesec.reviewer_v3.session import (
     MAX_CALLS_PER_TURN,
@@ -33,23 +35,28 @@ async def list_files(
     repository_id: int,
     prefix: str = "",
     offset: NonNegativeInt = 0,
-) -> list[str]:
+) -> ToolReturn[list[str]]:
     """List up to 50 approved paths starting with prefix. Advance offset for another page."""
     files = ctx.deps.files.get(repository_id)
     if files is None:
         raise ModelRetry("Choose a readable repository ID")
-    return sorted(p for p in files if p.startswith(prefix))[offset : offset + 50]
+    return reader_resume.listing(files, repository_id, prefix, offset)
 
 
-async def search(ctx: RunContext[Review], repository_id: int, literal: str) -> Matches:
+async def search(
+    ctx: RunContext[Review], repository_id: int, literal: str
+) -> ToolReturn[Matches]:
     """Find the first 30 locations of a literal on one line. Read lines for evidence."""
     read = ctx.deps.reads.get(repository_id)
     if read is None:
         raise ModelRetry("Choose a readable repository ID")
     try:
-        return await SourceReader(
+        matches = await SourceReader(
             read.snapshot, read.inventory, read.expected, Limits(results=30)
         ).search(literal)
+        return reader_resume.search_results(
+            ctx.deps.files[repository_id], repository_id, matches
+        )
     except ValueError:
         raise ModelRetry("Use a single line of 1–256 characters") from None
 
@@ -176,7 +183,8 @@ async def explore(
     saved = review.session
     if saved.finished or saved.calls >= 100:
         raise ValueError("Closed or exhausted V3 review")
-    prompt = json.dumps(
+    prompt = reader_resume.prompt(
+        review,
         {
             "repositories": [
                 {
@@ -187,13 +195,7 @@ async def explore(
             ],
             "requestsRemaining": 100 - saved.calls,
             "evidenceBytesRemaining": review.remaining,
-            "resumingWithEmptyScratch": bool(saved.calls),
-            "reconsideration": saved.reconsideration,
-            "recall": {
-                f"E{i}": [r.repository_id, r.span.path, r.span.start, r.span.end]
-                for i, r in enumerate(saved.receipts, 1)
-            },
-        }
+        },
     )
     # A turn can contain several calls, but they share scratch and assign E IDs in order.
     with agent.parallel_tool_call_execution_mode("sequential"):
@@ -217,9 +219,28 @@ async def explore(
                     continue
                 if pending:
                     result = run.result
+                    turn = None
+                    if agent.is_model_request_node(node):
+                        turn = reader_resume.checkpoint(
+                            review.session.last_turn,
+                            [
+                                p
+                                for p in node.request.parts
+                                if isinstance(p, ToolReturnPart)
+                            ],
+                        )
+                        if turn.retries.get("final_result", 0) > 3:
+                            raise ProviderFailure(
+                                "V3 handoff validation corrections exhausted"
+                            )
+                        if any(count > 3 for count in turn.retries.values()):
+                            raise ProviderFailure(
+                                "V3 tool argument or execution corrections exhausted"
+                            )
                     review.session = review.session.model_copy(
                         update={
                             "calls": review.session.calls + 1,
+                            "last_turn": turn,
                             "handoff": result.output if result else None,
                         }
                     )
