@@ -403,10 +403,10 @@ With Git and local MongoDB, run `uv run --locked pytest -q -s integration/test_h
 
 | Five stages after reading | Calls sent | Peak input estimate | Total input | Scripted output | Local time | Result |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| Kimi K3.1 Pro, V4 | 5 | 1,036,469 | 5,178,013 | 1,099 | 1.41 s | Proposed a report |
-| Kimi K3.1 Pro, V5 | 31 | 65,071 | 1,500,107 | 3,248 | 5.08 s | Published 15 records |
-| GPT 6.2 Sol, V4 | 0 | 1,036,483 projected | 0 | 0 | 0.28 s | Exceeded the input limit before dispatch |
-| GPT 6.2 Sol, V5 | 31 | 65,071 | 1,498,947 | 3,248 | 4.80 s | Published 15 records |
+| Kimi K3.1 Pro, V4 | 5 | 1,036,469 | 5,178,013 | 1,099 | 1.46 s | Proposed a report |
+| Kimi K3.1 Pro, V5 | 31 | 65,072 | 1,500,138 | 3,248 | 5.82 s | Published 15 records |
+| GPT 6.2 Sol, V4 | 0 | 1,036,483 projected | 0 | 0 | 0.32 s | Exceeded the input limit before dispatch |
+| GPT 6.2 Sol, V5 | 31 | 65,072 | 1,498,978 | 3,248 | 5.33 s | Published 15 records |
 
 One local run per row. Inputs estimate tokens in serialized requests. Outputs estimate only the scripted JSON answers or tool arguments. V4 runs the adapters directly; V5 includes source checks, MongoDB writes and publication. The scripts test delivery and reconciliation. **Live latency, billable tokens, cost and review quality remain unknown.**
 
@@ -418,8 +418,8 @@ The separate reader comparison proposed the same six batches of calls, yielding 
 
 | Reader | V4 peak / total input | V4 time | V5 peak / total input | V5 time |
 | --- | ---: | ---: | ---: | ---: |
-| Kimi K3.1 Pro | 50,893 / 173,205 | 2.80 s | 43,191 / 181,711 | 3.64 s |
-| GPT 6.2 Sol | 50,852 / 172,959 | 2.95 s | 43,150 / 181,465 | 3.75 s |
+| Kimi K3.1 Pro | 50,893 / 173,205 | 3.64 s | 43,191 / 181,711 | 3.93 s |
+| GPT 6.2 Sol | 50,852 / 172,959 | 3.18 s | 43,150 / 181,465 | 4.32 s |
 
 ### Conversational V4
 
@@ -840,7 +840,9 @@ The [DeepSeek adapter](../backend/codesec/deepseek.py) uses Pydantic AI's `ToolO
 
 In V1 and V2, DeepSeek can still propose several actions in one [reading turn](#how-the-optional-reading-phase-works). If the reply is complete, every call is well formed and usage is within budget, the worker discards all the actions and records the usage. It asks for a single replacement from the same checkpoint if a correction remains. Multiple calls in report stages stop that stage. V3 through V5 use a [separate tool adapter](../backend/codesec/tool_provider.py) that accepts batches while reading.
 
-In V5, each subsequent request accepts one typed response with edits and the next page to retrieve. The worker checks references locally rather than enumerating every ID in the schema. It allows up to three corrections per turn and stops after six consecutive turns without progress.
+**V5 disables parallel calls for all five stages after reading.** Each turn asks for one tool call with the page's edits and the next page to retrieve. The worker checks references locally rather than enumerating every ID in the schema.
+
+If a complete reply reports usage and contains several well-formed calls to the expected tool, the worker records the usage and rejects the whole reply as `multiple_calls`. It saves no edits and gives no delivery credit. It requests one replacement from the last checkpoint, subject to the same three corrections per turn. A malformed batch, refusal or missing usage stops the run. V5 also stops after six consecutive turns without progress.
 
 Each fixed stage lists the IDs the model can reference: evidence for assessment, register entries for observation, observations for classification and consolidation, and only canonical observations for reporting. Python still rejects inconsistent proposals. For example, a strict tool can return the same allowed evidence ID twice.
 

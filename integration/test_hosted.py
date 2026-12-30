@@ -2328,6 +2328,9 @@ async def test_v5_large_frozen_comparison(
     assert all(a.usage for a in state.attempts) and len(state.attempts) == len(
         scripted.requests
     )
+    for attempt, request in zip(state.attempts, scripted.requests, strict=True):
+        parallel = json.loads(request.content)["parallel_tool_calls"]
+        assert parallel is (attempt.stage == "read")
     assert any(
         OutputRule.PAGE.feedback.encode() in r.content for r in scripted.requests
     )
