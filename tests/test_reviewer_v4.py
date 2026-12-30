@@ -197,7 +197,12 @@ async def test_cancellation_between_tools_stops_the_batch(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
-async def test_escaped_duplicate_returns_narrow_then_finish(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("last_input", "reason"), [(20000, "repeated results"), (26000, "reader context")]
+)
+async def test_escaped_duplicate_returns_narrow_then_finish(
+    tmp_path: Path, last_input: int, reason: str
+) -> None:
     # One JSON line fits. Two identical results must both be encoded on the wire.
     data = b"[" + b'"a",' * 1500 + b'"b"]\n'
     review = fixture(tmp_path / "scratch", 32768, data=data)
@@ -222,7 +227,8 @@ async def test_escaped_duplicate_returns_narrow_then_finish(tmp_path: Path) -> N
         if not review.session.closing:
             assert n <= 5 and len(review.text) == 1
             return ModelResponse(
-                parts=[read(1), read(1)], usage=RequestUsage(input_tokens=20000)
+                parts=[read(1), read(1)],
+                usage=RequestUsage(input_tokens=last_input if n == 5 else 20000),
             )
         if not review.session.reconsideration:
             assert {t.name for t in info.function_tools} == {"reconsider"}
@@ -232,7 +238,7 @@ async def test_escaped_duplicate_returns_narrow_then_finish(tmp_path: Path) -> N
         return ModelResponse(parts=[finish(info)])
 
     saved = await explore(review, FunctionModel(respond))
-    assert saved.finished and saved.closing == "repeated results"
+    assert saved.finished and saved.closing == reason
 
 
 @pytest.mark.asyncio
