@@ -2276,7 +2276,6 @@ async def test_v5_large_frozen_comparison(
                 elif len(opened) < len(delivered):
                     edit["next"] = {"ids": delivered[len(opened) :]}
                 else:
-                    edit["next"] = {"view": "notebook"}
                     edit["edits"] = [
                         *V5_NOTES,
                         {
@@ -2292,7 +2291,8 @@ async def test_v5_large_frozen_comparison(
                         },
                     ]
             else:
-                edit["reconsidered"] = True
+                assert view == "review"
+                edit = {"decision": "more"} if page["more"] else V5_CLOSE[1]
         elif stage == "observe" and counts[stage] == 1:
             pass  # Premature close: the next serialized request includes correction.
         elif page["more"]:
