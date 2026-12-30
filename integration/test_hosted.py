@@ -1723,8 +1723,22 @@ class AgentDouble(Double):
         if index >= len(self.calls):
             return await super().respond(request)
         self.requests.append(request)
-        tools = {t["name"] for t in json.loads(request.content)["tools"]}
+        payload = json.loads(request.content)
+        tools = {t.get("function", t)["name"] for t in payload["tools"]}
         assert all(name in tools for name, _ in self.calls[index])
+        if "messages" in payload:
+            data = self.chat_api(payload["model"], "", stream=False).json()
+            choice = data["choices"][0]
+            choice["finish_reason"] = "tool_calls"
+            choice["message"]["tool_calls"] = [
+                {
+                    "type": "function",
+                    "id": f"call_{index}_{i}",
+                    "function": {"name": name, "arguments": json.dumps(args)},
+                }
+                for i, (name, args) in enumerate(self.calls[index])
+            ]
+            return httpx2.Response(200, json=data)
         data = self.responses_api("").json()
         data["output"] = [
             {
@@ -2224,7 +2238,9 @@ async def test_v5_replays_a_group_skip_and_acknowledges_only_the_opened_member(
     assert row and "checkpoint" not in row and "wording" not in str(row)
 
 
-@pytest.mark.parametrize("fault", ["uncertain", "cancel", "tamper", "stall", "reject"])
+@pytest.mark.parametrize(
+    "fault", ["uncertain", "cancel", "tamper", "stall", "reject", "malformed"]
+)
 async def test_v5_does_not_credit_unconfirmed_assessment_turns(
     db: Database,
     v4_agent: AgentDouble,
@@ -2272,8 +2288,17 @@ async def test_v5_does_not_credit_unconfirmed_assessment_turns(
         with pytest.raises(ProviderFailure, match="no matching V5 checkpoint"):
             await steps.run_stage(ref, job, "assess")
         assert len(v4_agent.requests) == 4
+    elif fault == "malformed":
+        v4_agent.calls.append([("assess", {"next": {}}), ("assess", {"next": 7})])
+        with pytest.raises(ProviderFailure, match="arguments"):
+            await steps.run_stage(ref, job, "assess")
+        state = await execution(db, ref)
+        assert state and state.attempts[-1].rejection is None
+        assert len(v4_agent.requests) == 4
     elif fault == "reject":
-        v4_agent.calls.extend([[V5_CLOSE]] * 5)
+        # A multi-call reply shares the turn's existing correction allowance.
+        v4_agent.calls.append([V5_CLOSE])
+        v4_agent.calls.extend([[("assess", {"next": {}})] * 2] * 4)
         with pytest.raises(ProviderFailure, match="Three corrections exhausted"):
             await steps.run_stage(ref, job, "assess")
         assert len(v4_agent.requests) == 7
@@ -2290,6 +2315,64 @@ async def test_v5_does_not_credit_unconfirmed_assessment_turns(
     assert not (await load_scan(db, ref)).documents
     with pytest.raises(ValueError if fault == "cancel" else ProviderFailure):
         await steps.run_stage(ref, job, "assess")
+
+
+@pytest.mark.parametrize(
+    "selection", [OPENAI_SOL, ModelSelection("kimi", "kimi-k3.2-flash", "chat-strict")]
+)
+async def test_v5_corrects_multiple_outputs_from_the_last_checkpoint(
+    db: Database,
+    v4_agent: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    selection: ModelSelection,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v5",
+        names=("web", "api"),
+        selection=selection,
+        github_transport=clone_transport,
+    )
+    v4_agent.calls.extend(
+        [
+            [("assess", {"next": {"ids": ["E1", "E2"]}})],
+            [
+                ("assess", {"next": {}, "edits": V5_NOTES[:1]}),
+                ("assess", {"next": {}, "edits": V5_NOTES[1:]}),
+                ("assess", {"next": {"view": "gaps"}, "question": "Discard me?"}),
+            ],
+            [("assess", {"next": {"view": "notebook"}, "edits": V5_NOTES})],
+            [V5_CLOSE],
+        ]
+    )
+    transport = httpx2.MockTransport(v4_agent.respond)
+    steps = HostedSteps(db, github=clone_transport, provider=transport)
+    await steps.run_stage(ref, job, "read")
+    assert await steps.run_stage(ref, job, "assess", pause_at=0)
+    assert await steps.run_stage(ref, job, "assess", pause_at=0)
+    state = await execution(db, ref)
+    assert state and state.assessment_progress
+    rejected = state.attempts[-1]
+    assert rejected.rejection == OutputRule.MULTIPLE_CALLS and not rejected.turn_digest
+    assert rejected.usage and rejected.usage.prompt_tokens == 321
+    assert state.assessment_progress.delivered == state.assessment_progress.notes == 0
+    assert await db.review_turns.count_documents({}) == 1
+
+    replacement = HostedSteps(db, github=clone_transport, provider=transport)
+    await replacement.run_stage(ref, job, "assess")
+    state = await execution(db, ref)
+    assert state and state.completed == 2 and state.assessment_progress
+    assert state.assessment_progress.delivered == state.assessment_progress.notes == 2
+    assert len(state.attempts) == len(v4_agent.requests) == 6
+    requests = [json.loads(r.content) for r in v4_agent.requests]
+    assert [r["parallel_tool_calls"] for r in requests] == [True] * 2 + [False] * 4
+    field = "input" if selection == OPENAI_SOL else "messages"
+    page, retry, final = [json.loads(r[field][-1]["content"]) for r in requests[3:]]
+    assert "exactly one tool call" in retry.pop("rejected")
+    assert retry == page
+    assert "rejected" not in final and "Discard me?" not in str(final)
 
 
 @pytest.mark.parametrize("sent", [False, True], ids=["local", "timeout"])

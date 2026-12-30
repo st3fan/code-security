@@ -39,6 +39,7 @@ class OutputRule(StrEnum):
     """Persist the code independently of the wording sent to the model."""
 
     SCHEMA = auto()
+    MULTIPLE_CALLS = auto()
     REPEATED_ID = auto()
     UNKNOWN_EVIDENCE = auto()
     DELIVERY = auto()
@@ -68,6 +69,7 @@ class OutputRule(StrEnum):
 
 _FEEDBACK = {
     OutputRule.SCHEMA: "Return all required fields with the types in the output schema",
+    OutputRule.MULTIPLE_CALLS: "All calls from this turn were discarded. Return exactly one tool call with all edits for this page",
     OutputRule.REPEATED_ID: "Repeated ID: use each ID only once in its list",
     OutputRule.UNKNOWN_EVIDENCE: "Use only supplied evidence IDs in each section",
     OutputRule.DELIVERY: "Cite only original excerpts delivered to assessment, including on this page. Open other IDs first",

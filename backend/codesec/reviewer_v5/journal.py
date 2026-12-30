@@ -162,6 +162,8 @@ class Journal:
                     output_type=ToolOutput(work.output, name=work.stage),
                     usage_limits=UsageLimits(request_limit=1),
                 )
+            except RejectedOutput:
+                raise
             except ProviderFailure:
                 if not window.overflow or conn.model.http.attempts or count <= 1:
                     raise
