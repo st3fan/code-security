@@ -97,6 +97,10 @@ async def analysis_text(
         raise ModelRetry(str(exc)) from None
 
 
+def _scratch_size(text: str) -> tuple[int, int]:
+    return len(text.encode()), estimate(json.dumps(text, ensure_ascii=False))
+
+
 async def scratch(
     ctx: RunContext[Review],
     action: Literal["list", "read", "write", "remove"],
@@ -115,8 +119,10 @@ async def scratch(
                 return files.read(name)
             case "write":
                 files.write(name, text)
+                ctx.deps.scratch_sizes[name] = _scratch_size(text)
             case "remove":
                 files.remove(name)
+                ctx.deps.scratch_sizes.pop(name, None)
         return "ok"
     except OSError, ValueError:
         raise ModelRetry(
@@ -185,9 +191,61 @@ class Admission(AbstractCapability[Review]):
 
 async def admit(review: Review, response: ModelResponse) -> str | None:
     """Preview reads on immutable logs. Never open scratch or run a script here."""
+    calls = response.tool_calls
+    reserve = min(4096, (review.context.window or 32768) // 8)
+    # The next prompt replays the assistant's calls as JSON, including the
+    # encoded argument strings. Reported output alone can omit this framing.
+    replay = estimate(
+        json.dumps(
+            [
+                {
+                    "type": "function_call",
+                    "call_id": c.tool_call_id,
+                    "name": c.tool_name,
+                    "arguments": c.args_as_json_str(),
+                }
+                for c in calls
+            ],
+            ensure_ascii=False,
+        )
+    )
+    room = review.context.room(
+        response.usage.input_tokens + max(response.usage.output_tokens, replay), reserve
+    )
+    closing = review.session.closing
+    if room is not None and not closing and room < reserve + 512:
+        closing = "reader context"
+    review.session = review.session.model_copy(update={"closing": closing})
+
+    # A tool's result string is nested inside a second JSON envelope on both
+    # protocols. Count every return, even if several reuse the same receipt.
+    framing = 64 + sum(
+        estimate(
+            json.dumps(
+                {
+                    "type": "function_call_output",
+                    "call_id": c.tool_call_id,
+                    "output": "",
+                },
+                ensure_ascii=False,
+            )
+        )
+        + 1
+        for c in calls
+    )
+
+    def narrow(reason: str) -> str:
+        if room is not None:
+            remaining = room - framing - len(calls) * estimate(json.dumps(reason))
+            if remaining < 0:
+                raise ProviderFailure("V4 reader context cannot fit batch correction")
+            review.session = review.session.model_copy(update={"room": remaining})
+        return reason
+
     proposed = copy(review)
     proposed.reads = review.reads.copy()
     proposed.text = review.text.copy()
+    scratch_files = review.scratch_sizes.copy()
     size = work = script_seconds = io = 0
     # Plan a full snapshot scan per second against the reader's existing
     # deadline. Scripts can also read a source file per nested suspension.
@@ -196,11 +254,11 @@ async def admit(review: Review, response: ModelResponse) -> str | None:
         (len(data) for files in review.files.values() for data in files.values()),
         default=0,
     )
-    tokens = 0
-    for call in response.tool_calls:
+    tokens = framing
+    for call in calls:
         await asyncio.sleep(0)
-        tokens += 32 + estimate(call.tool_call_id)
         result = 0
+        content: object | None = None
         try:
             if call.tool_name == "run_code":
                 script_seconds += _SCRIPT_SECONDS
@@ -212,24 +270,19 @@ async def admit(review: Review, response: ModelResponse) -> str | None:
                 key = args.get("repository_id")
                 files = review.files.get(key, {})
                 match call.tool_name:
-                    case "read_lines":
-                        work += len(files.get(args["path"], b""))
-                        eid = proposed.read(
-                            key, args["path"], args["start"], args["end"]
-                        )
-                        text = json.dumps(proposed.text[eid], ensure_ascii=False)
-                        size += len(text.encode())
-                        tokens += estimate(text)
-                    case "recall":
-                        text = json.dumps(
-                            proposed.text[args["evidence_id"]], ensure_ascii=False
-                        )
-                        size += len(text.encode())
-                        tokens += estimate(text)
+                    case "read_lines" | "recall":
+                        if call.tool_name == "read_lines":
+                            work += len(files.get(args["path"], b""))
+                            eid = proposed.read(
+                                key, args["path"], args["start"], args["end"]
+                            )
+                        else:
+                            eid = args["evidence_id"]
+                        content = {"id": eid, "text": proposed.text[eid]}
                     case "list_files":
                         paths = sorted(p for p in files if p.startswith(args["prefix"]))
                         start = args["offset"]
-                        result = len(json.dumps(paths[start : start + 50]).encode())
+                        content = paths[start : start + 50]
                         work += sum(len(p) for p in files)
                     case "search":
                         work += sum(map(len, files.values()))
@@ -241,20 +294,45 @@ async def admit(review: Review, response: ModelResponse) -> str | None:
                             ),
                         )
                     case "scratch":
+                        name = args["name"]
                         if args["action"] == "read":
-                            result = MAX_FILE_BYTES
-                            io += result
+                            if script_seconds:
+                                result = MAX_FILE_BYTES
+                                io += result
+                            else:
+                                length, cost = scratch_files[name]
+                                size += length
+                                tokens += cost
+                                io += length
                         elif args["action"] == "write":
-                            io += len(args["text"].encode())
+                            length, cost = _scratch_size(args["text"])
+                            io += length
+                            if length <= MAX_FILE_BYTES and (
+                                name in scratch_files or len(scratch_files) < MAX_FILES
+                            ):
+                                scratch_files[name] = length, cost
+                            content = "ok"
+                        elif args["action"] == "remove":
+                            scratch_files.pop(name, None)
+                            content = "ok"
                         elif args["action"] == "list":
-                            result = MAX_FILES * (128 * 6 + 4)
+                            if script_seconds:
+                                result = MAX_FILES * (128 * 6 + 4)
+                            else:
+                                content = json.dumps(sorted(scratch_files))
                     case "reconsider":
                         result = 32 * len(review.files)
         except OversizedRead as exc:
-            return str(exc)
+            return narrow(str(exc))
         except ValueError, KeyError:
             # Leave bad individual arguments to normal typed tool correction.
             result = 512 + len(call.args_as_json_str().encode())
+        if content is not None:
+            text = ToolReturnPart(
+                call.tool_name, content, call.tool_call_id
+            ).model_response_str()
+            size += len(text.encode())
+            tokens += estimate(json.dumps(text, ensure_ascii=False))
         size += result
         tokens += result
         if (
@@ -263,33 +341,20 @@ async def admit(review: Review, response: ModelResponse) -> str | None:
             or script_seconds > DEFAULT_LIMITS.seconds
             or (review.scratch and io > review.scratch.remaining)
         ):
-            return (
+            return narrow(
                 "Batch exceeds worker capacity. Split the work or reduce scratch I/O."
             )
-    reserve = min(4096, (review.context.window or 32768) // 8)
-    room = review.context.room(
-        response.usage.input_tokens + response.usage.output_tokens, reserve
-    )
     if room is not None:
-        # Keep space for reconsideration and a separate handoff, even after
-        # returning a narrowing message for each of the provider's call IDs.
-        closing = review.session.closing
-        if not closing and room < reserve + 512:
-            closing = "reader context"
-        review.session = review.session.model_copy(
-            update={"room": max(0, room), "closing": closing}
-        )
         exploring = any(
-            c.tool_name not in ("reconsider", "final_result")
-            for c in response.tool_calls
+            c.tool_name not in ("reconsider", "final_result") for c in calls
         )
         primary_room = sum(review.primary_reserve[k] for k in proposed.missing)
         if (
             exploring and (closing or tokens + primary_room + reserve + 512 > room)
-        ) or (tokens > room and response.tool_calls[0].tool_name != "final_result"):
-            if room < sum(64 + estimate(c.tool_call_id) for c in response.tool_calls):
-                raise ProviderFailure("V4 reader context cannot fit batch correction")
-            return "Batch exceeds reader context. Request a smaller range or finish."
+        ) or (tokens > room and calls[0].tool_name != "final_result"):
+            return narrow(
+                "Batch exceeds reader context. Request a smaller range or finish."
+            )
         review.session = review.session.model_copy(
             update={"room": max(0, room - tokens)}
         )
@@ -299,13 +364,15 @@ async def admit(review: Review, response: ModelResponse) -> str | None:
                 raise ProviderFailure(
                     f"assess: {problem}; required evidence cannot fit"
                 )
-            return f"{problem}. Request fewer or shorter ranges."
+            return narrow(f"{problem}. Request fewer or shorter ranges.")
         if review.fits_worker and not review.fits_worker(proposed.session):
             if not review.fits_worker(review.session):
                 review.session = review.session.model_copy(
                     update={"closing": "worker capacity"}
                 )
-            return "Batch exceeds worker storage. Request fewer ranges or finish."
+            return narrow(
+                "Batch exceeds worker storage. Request fewer ranges or finish."
+            )
         if not proposed.missing and assessment_problem(proposed, extra=1):
             review.session = review.session.model_copy(
                 update={"closing": "assessment capacity"}
@@ -321,7 +388,11 @@ def progress(review: Review, parts: list[ToolReturnPart], before: int) -> str:
         if review.narrow or not parts or any(p.outcome == "retried" for p in parts)
         else 0
     )
-    if corrections > _RETRIES:
+    if corrections > _RETRIES and review.narrow and not session.closing:
+        # Exhausted exploration is not a failed handoff. Give closing its own
+        # bounded corrections, but never bypass the primary evidence check.
+        closing, corrections = "repeated results", 0
+    elif corrections > _RETRIES:
         raise ProviderFailure(
             f"V4 corrections exhausted: {review.narrow or 'invalid tool or handoff'}"
         )
