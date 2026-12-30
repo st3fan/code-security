@@ -152,8 +152,7 @@ async def observe(assessment: Assessment, model: StageModel) -> Observations:
     )
 
 
-async def classify(observations: Observations, model: StageModel) -> Classified:
-    source = observations.assessment.source
+def rating_instructions(source: ReviewInput) -> str:
     task = (
         "Rate every observation independently using its cited evidence. Explain type, "
         "impact in the intended deployment, confidence, engineering value and effort. "
@@ -173,6 +172,13 @@ async def classify(observations: Observations, model: StageModel) -> Classified:
             "depends on unverified sharing settings is at most high. Keep severity "
             "independent of confidence, engineering value, effort and priority."
         )
+    return task
+
+
+async def classify(observations: Observations, model: StageModel) -> Classified:
+    source = observations.assessment.source
+    task = rating_instructions(source)
+    if source.request.config.severity_scale == "five-level":
         draft = await _propose(
             model, observations, source, task, FiveLevelClassificationDraft
         )
@@ -199,18 +205,23 @@ async def consolidate(classified: Classified, model: StageModel) -> Consolidated
     return draft.bind(classified)
 
 
+REPORT_TASK = (
+    "Give each canonical observation a next step and a distinct priority, lowest "
+    "number first. Explain benefits, prerequisites and priorities. Write the "
+    "summary field for leadership in short Markdown paragraphs separated by "
+    "blank lines. Lead with the main takeaway. Cover scope, strengths, decisions "
+    "and gaps even with no actions. Use bullets for multiple decisions, bold for "
+    "key phrases and backticks for identifiers. Leave the heading, counts and "
+    "validation to the host."
+)
+
+
 async def report(consolidated: Consolidated, model: StageModel) -> ReportProposal:
     draft = await _propose(
         model,
         canonical_set(consolidated),
         consolidated.classified.observations.assessment.source,
-        "Give each canonical observation a next step and a distinct priority, lowest "
-        "number first. Explain benefits, prerequisites and priorities. Write the "
-        "summary field for leadership in short Markdown paragraphs separated by "
-        "blank lines. Lead with the main takeaway. Cover scope, strengths, decisions "
-        "and gaps even with no actions. Use bullets for multiple decisions, bold for "
-        "key phrases and backticks for identifiers. Leave the heading, counts and "
-        "validation to the host.",
+        REPORT_TASK,
         ReportDraft,
     )
     return draft.bind(consolidated)

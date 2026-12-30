@@ -12,13 +12,21 @@ from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.common import MAX_BSON_SIZE
 
 from codesec.domain import Identifier, ScanValue
-from codesec.projects import Execution, ProviderFailure
-from codesec.review import OutputRule, RejectedOutput, ReviewInput
+from codesec.projects import Assumptions, Execution, ProviderFailure
+from codesec.review import (
+    Consolidated,
+    Observations,
+    OutputRule,
+    RejectedOutput,
+    ReportProposal,
+    ReviewInput,
+)
 from codesec.review_contract import Stage
-from codesec.review_inputs import StorageLimit
 from codesec.reviewer_v4.session import Handoff
+from codesec.reviewer_v5 import ROUTE
 from codesec.reviewer_v5.assessment import Notebook
 from codesec.reviewer_v5.evidence import Archive, Window, wire_size
+from codesec.reviewer_v5.reporting import Reporting
 from codesec.stages import REVIEW_RULES
 from codesec.storage import Database, Record
 from codesec.tool_provider import Connection
@@ -34,10 +42,14 @@ class Key(ScanValue):
 class Turn(ScanValue):
     key: Key = Field(alias="_id")
     storage_version: Literal["1"] = "1"
-    stage: Stage
+    stage: Stage | Literal["assumptions"]
     count: NonNegativeInt
     page_digest: str
     edit: Record
+
+    def model_post_init(self, context: object) -> None:
+        if len(BSON.encode(self.model_dump())) > MAX_BSON_SIZE:
+            raise ProviderFailure("V5 turn exceeds the BSON storage limit")
 
     @property
     def digest(self) -> str:
@@ -57,9 +69,49 @@ class Turn(ScanValue):
 class Journal:
     def __init__(self, source: ReviewInput, handoff: Handoff) -> None:
         self.ref = source.scan
-        self.work = Notebook(Archive(source), handoff)
+        self.work: Notebook | Reporting = Notebook(Archive(source), handoff)
+        self.assumptions: Assumptions | None = None
         self.stalls = 0
-        self.furthest: dict[str, int] = {}
+        self.seen: set[bytes] = set()
+
+    @property
+    def book(self) -> Notebook:
+        return self.work if isinstance(self.work, Notebook) else self.work.book
+
+    def _advance(self) -> None:
+        result = self.work.result
+        if result is None or isinstance(result, ReportProposal):
+            raise ValueError("Invalid V5 stage transition")
+        self.work = Reporting(self.book, result, self.assumptions)
+        self.stalls = 0
+        self.seen.clear()
+
+    def interpret(self, slot: int, links: Assumptions) -> Turn:
+        # Retain the typed links that classification saw, not the private text.
+        # The run's public links will later point at canonical observations.
+        if (
+            self.assumptions is not None
+            or not isinstance(self.work, Reporting)
+            or not isinstance(self.work.previous, Observations)
+            or self.work.cursor
+            or self.work.edits
+            or not self.work.items
+            or any(link.observation_id not in self.work.items for link in links.links)
+        ):
+            raise ValueError("Unexpected V5 assumptions")
+        observations = self.work.previous
+        turn = Turn(
+            key=Key(run_id=self.ref.run_id, slot=slot),
+            stage="assumptions",
+            count=len(observations.items),
+            page_digest=sha256(
+                observations.model_dump_json(include={"items"}).encode()
+            ).hexdigest(),
+            edit=links.model_dump(mode="json"),
+        )
+        self.assumptions = links
+        self.work = Reporting(self.book, observations, links)
+        return turn
 
     @classmethod
     async def restore(
@@ -78,7 +130,19 @@ class Journal:
         for slot, attempt in enumerate(current.attempts):
             if attempt.stage == "read":
                 continue
-            if attempt.stage != journal.work.stage or journal.work.result is not None:
+            result = journal.work.result
+            if (attempt.stage == "cwe" and isinstance(result, Consolidated)) or (
+                attempt.stage == "recheck" and isinstance(result, ReportProposal)
+            ):
+                continue  # Separate, at-most-once checkpoints.
+            if result is not None:
+                journal._advance()
+            if attempt.stage == "assumptions":
+                if not attempt.usage or not attempt.turn_digest or attempt.rejection:
+                    raise ProviderFailure(
+                        "Private request has no checkpoint. Refusing to resend."
+                    )
+            elif attempt.stage != journal.work.stage:
                 raise ValueError("Unexpected stage in V5 ledger")
             if not attempt.usage or bool(attempt.turn_digest) == bool(
                 attempt.rejection
@@ -93,15 +157,25 @@ class Journal:
                 run_id=source.scan.run_id, slot=slot
             ):
                 raise ValueError("V5 turn differs from ledger")
-            edit = journal.work.output.model_validate(saved.edit)
-            if journal.accept(slot, journal.work.rows(), saved.count, edit) != saved:
+            if attempt.stage == "assumptions":
+                restored = journal.interpret(
+                    slot, Assumptions.model_validate(saved.edit)
+                )
+            else:
+                edit = journal.work.output.model_validate(saved.edit)
+                restored = journal.accept(slot, journal.work.rows(), saved.count, edit)
+            if restored != saved:
                 raise ValueError("V5 page differs from checkpoint")
-            progress = journal.work.progress
+            progress = journal.book.progress
+        if stage != journal.work.stage and journal.work.result is not None:
+            journal._advance()
         if (
             await anext(turns, None) is not None
             or progress != current.assessment_progress
+            or journal.assumptions != current.assumptions
             or stage != journal.work.stage
-            or current.completed != 1 + int(journal.work.result is not None)
+            or current.completed
+            != ROUTE.stages.index(stage) + int(journal.work.result is not None)
         ):
             raise ValueError("Inconsistent V5 checkpoint")
         return journal
@@ -121,23 +195,28 @@ class Journal:
             ).hexdigest(),
             edit=edit.model_dump(mode="json"),
         )
-        if len(BSON.encode(turn.model_dump())) > MAX_BSON_SIZE:
-            raise StorageLimit("V5 turn exceeds the BSON storage limit")
         before = self.work
-        after = before.accept(sent, count < len(rows), edit)
-        # A new cursor is useful only if it reaches new data. A changed
-        # question, repeated opens and navigation cycles cannot run forever.
-        view = str(before.header()["view"])
-        end = before.offset + count
-        advanced = (
-            end > self.furthest.get(view, 0)
-            or after.delivered != before.delivered
-            or after.indexed != before.indexed
-            or after.omissions != before.omissions
-            or after.notes != before.notes
+        if isinstance(before, Notebook):
+            after = before.accept(sent, count < len(rows), edit)
+            changed = (
+                after.delivered != before.delivered
+                or after.indexed != before.indexed
+                or after.omissions != before.omissions
+                or after.notes != before.notes
+            )
+        else:
+            after = before.accept(sent, count < len(rows), edit)
+            changed = after.edits != before.edits or after.summary != before.summary
+            if isinstance(after.result, Consolidated) and self.assumptions:
+                self.assumptions = self.assumptions.canonical(after.result.aliases)
+        # A lookup at offset zero can expose new decisions. A larger offset
+        # into an empty page or a permutation of old rows is not progress.
+        prior = len(self.seen)
+        self.seen.update(
+            sha256(json.dumps(row, ensure_ascii=False).encode()).digest()
+            for row in sent
         )
-        self.furthest[view] = max(end, self.furthest.get(view, 0))
-        self.stalls = 0 if advanced else self.stalls + 1
+        self.stalls = 0 if changed or len(self.seen) > prior else self.stalls + 1
         self.work = after
         return turn
 

@@ -63,7 +63,7 @@ from codesec.publication import (
     start_review,
 )
 from codesec.reader import DEFAULT_LIMITS, Limits, ReadLog, Scope, SourceReader
-from codesec.report import Register
+from codesec.report import Register, assessment_documents
 from codesec.review import (
     Assessment,
     Consolidated,
@@ -103,6 +103,7 @@ from codesec.reviewer_v4.provider import connection as connection_v4
 from codesec.reviewer_v5 import ROUTE as V5
 from codesec.reviewer_v5.evidence import Window
 from codesec.reviewer_v5.journal import Journal
+from codesec.reviewer_v5.reporting import Reporting
 from codesec.snapshot import MAX_BYTES, RepositoryUnavailable, SnapshotLimit, snapshot
 from codesec.stages import FIXED_ENGINE, agent
 from codesec.storage import (
@@ -707,6 +708,45 @@ class HostedSteps:
                 raise ValueError("Checkpoint differs from the saved register")
         return link
 
+    async def _v5_journal(
+        self, scan: Scan, current: Execution, saved_session: object, stage: Stage
+    ) -> Journal:
+        session = v4.Session.model_validate(saved_session)
+        link = current.input_ref
+        if (
+            not link
+            or link.run_id != scan.run_id
+            or session.version != 5
+            or not session.handoff
+            or session.scan != scan.ref
+            or session.request != scan.request
+            or current.job.plan.request != scan.request
+        ):
+            raise ValueError("Missing V5 reader checkpoint")
+        if stage == "assess":
+            source = await load_input(self.db, link)
+        else:
+            saved = tuple(
+                [
+                    await read_record(self.db, ref, expected_input=link)
+                    for ref in scan.documents
+                ]
+            )
+            if not saved or not isinstance(saved[-1].content, Register):
+                raise ValueError("Missing V5 assessment register")
+            source = saved[-1].content.source
+        if source.scan != scan.ref or source.request != scan.request:
+            raise ValueError("V5 evidence belongs to a different review")
+        journal = await Journal.restore(
+            self.db, source, session.handoff, current, stage
+        )
+        if stage != "assess" and (
+            not journal.book.result
+            or assessment_documents(journal.book.result) != saved
+        ):
+            raise ValueError("V5 journal differs from the saved assessment")
+        return journal
+
     async def run_stage(
         self,
         ref: ScanRef,
@@ -722,9 +762,6 @@ class HostedSteps:
         plan = job.plan
         plan.check_selection()
         route = plan.engine or FIXED_ENGINE.route
-        # V5 is not selectable until its bounded stages are installed.
-        if route == V5 and stage not in ("read", "assess"):
-            raise ProviderFailure("V5 reporting is unavailable")
         downstream = FIXED_ENGINE.route if route in (v3.ROUTE, V4, V5) else route
         engine = self.engines.get(downstream.pin)
         if engine is None or engine.route != downstream:
@@ -882,24 +919,15 @@ class HostedSteps:
                         ProjectSession if isinstance(job, ProjectJob) else Session
                     ).model_validate(saved_session)
                 if route == V5:
-                    if (
-                        checkpoint is not None
-                        or not project
-                        or not isinstance(project.session, v4.Session)
-                        or not project.session.handoff
-                    ):
-                        raise ValueError(
-                            "Expected the V5 reader handoff and turn journal"
-                        )
+                    if checkpoint is not None or not project:
+                        raise ValueError("Expected a V5 turn journal")
                     input_ref = current.input_ref
-                    journal = await Journal.restore(
-                        self.db,
-                        project.source(),
-                        project.session.handoff,
-                        current,
-                        stage,
+                    journal = await self._v5_journal(
+                        scan, current, project.session, stage
                     )
                     checkpoint = journal.work.result
+                    if checkpoint is None and isinstance(journal.work, Reporting):
+                        checkpoint = journal.work.previous
                 elif file_backed and current.completed >= 2:
                     # Keep the exact compact row for sizing the next write.
                     checkpoint = deepcopy(checkpoint)
@@ -1269,7 +1297,9 @@ class HostedSteps:
             # Claim this exact slot before I/O, including on Activity redelivery.
             reservation = Attempt(stage=purpose).model_dump()
             worker_limit = (
-                f"{purpose}: {_WORKER_LIMIT}" if plan.engine == V4 else _WORKER_LIMIT
+                f"{purpose}: {_WORKER_LIMIT}"
+                if plan.engine in (V4, V5)
+                else _WORKER_LIMIT
             )
             if worker is not None and not _stage_attempt(worker, slot, reservation, {}):
                 raise StorageLimit(worker_limit)
@@ -1297,7 +1327,10 @@ class HostedSteps:
                     result = journal.work.result
                 elif private:
                     try:
-                        result = await model.interpret(*private)
+                        links = await model.interpret(*private)
+                        if journal:
+                            turn = journal.interpret(slot, links)
+                        result = links
                     except ProviderFailure as exc:
                         if plan.engine in (V4, V5):
                             raise ProviderFailure(f"assumptions: {exc}") from None
@@ -1360,14 +1393,14 @@ class HostedSteps:
                     turn_digest=turn.digest if turn else None,
                 )
                 changes: Record = {}
-                if turn:
+                if isinstance(result, Assumptions):
+                    changes.update(assumptions=result.model_dump())
+                elif turn:
                     assert journal
                     changes.update(
                         completed=index + int(result is not None),
-                        assessmentProgress=journal.work.progress.model_dump(),
+                        assessmentProgress=journal.book.progress.model_dump(),
                     )
-                elif isinstance(result, Assumptions):
-                    changes.update(assumptions=result.model_dump())
                 elif isinstance(result, Session | ProjectSession | v2.Session):
                     changes.update(
                         completed=index + int(result.finished),
@@ -1388,10 +1421,10 @@ class HostedSteps:
                     changes.update(completed=index + 1, checkpoint=payload)
                     if reader and isinstance(result, Assessment):
                         changes.update(session=reader.session.model_dump())
-                    if isinstance(result, Consolidated) and assumptions:
-                        changes["assumptions"] = assumptions.canonical(
-                            result.aliases
-                        ).model_dump()
+                if isinstance(result, Consolidated) and assumptions:
+                    changes["assumptions"] = assumptions.canonical(
+                        result.aliases
+                    ).model_dump()
                 if reader and reader.full and "session" in changes:
                     changes["reading"] = reader.progress().model_dump()
                 acknowledged = attempt.model_dump()
@@ -1449,16 +1482,32 @@ class HostedSteps:
 
     async def cwe_ids(self, ref: ScanRef) -> list[str]:
         row = await self.db.hosted_runs.find_one(
-            {"_id": ref.run_id, "checkpoint.classified": {"$exists": True}},
-            {"checkpoint": 1},
+            {
+                "_id": ref.run_id,
+                "$or": [
+                    {"checkpoint.classified": {"$exists": True}},
+                    {
+                        "job.plan.engine.pin.id": V5.pin.id,
+                        "completed": V5.stages.index("report"),
+                    },
+                ],
+            },
+            {"checkpoint": 1, "session": 1},
         )
         if not row:
             return []
-        if "inputRef" in _assessment_record(row["checkpoint"]):
-            await self._expand_checkpoint(
-                await load_scan(self.db, ref), row["checkpoint"]
+        checkpoint = row.get("checkpoint")
+        if checkpoint is None:
+            current = await execution(self.db, ref)
+            if not current or current.interrupted or current.job.plan.engine != V5:
+                return []
+            journal = await self._v5_journal(
+                await load_scan(self.db, ref), current, row["session"], "consolidate"
             )
-        stage = Consolidated.model_validate(row["checkpoint"])
+            checkpoint = journal.work.result
+        elif "inputRef" in _assessment_record(checkpoint):
+            await self._expand_checkpoint(await load_scan(self.db, ref), checkpoint)
+        stage = Consolidated.model_validate(checkpoint)
         return [item.id for item in canonical_set(stage).items]
 
     async def cwe_turn(self, ref: ScanRef, observation_id: str) -> None:
@@ -1470,7 +1519,7 @@ class HostedSteps:
         state.pop("session", None)
         state.pop("verification", None)
         mappings = state.pop("cwe", {})
-        checkpoint = state.pop("checkpoint")
+        checkpoint = state.pop("checkpoint", None)
         current = Execution.model_validate(state)
         job = current.job
         plan = job.plan
@@ -1484,10 +1533,15 @@ class HostedSteps:
         ):
             return
         scan = await load_scan(self.db, ref)
-        file_backed = plan.engine in (v3.ROUTE, V4) or (
+        file_backed = plan.engine in (v3.ROUTE, V4, V5) or (
             plan.policy is not None and plan.policy.file_backed
         )
-        if file_backed:
+        if plan.engine == V5:
+            journal = await self._v5_journal(
+                scan, current, row["session"], "consolidate"
+            )
+            checkpoint = journal.work.result
+        elif file_backed:
             checkpoint = deepcopy(checkpoint)
             await self._expand_checkpoint(scan, checkpoint)
         canonical = canonical_set(Consolidated.model_validate(checkpoint))

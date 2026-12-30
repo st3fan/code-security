@@ -249,6 +249,7 @@ class ProjectFindings(ScanValue):
                 )
 
         gaps = {c.repository_id for c in source.coverage if c.gaps}
+        gaps.update(skip.repository_id for skip in register.omissions)
         if source.provenance and source.missing:
             gaps.add(source.provenance.reads.scope.pin.repository_id)
         for proof in verified:

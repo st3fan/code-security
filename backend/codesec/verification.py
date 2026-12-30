@@ -161,7 +161,7 @@ async def candidates(
     if plans.get(scan.run_id) != current:
         return []
     items = tuple(head.finding(key) for key, head in heads.items())
-    results = check(items, source, plans, runs)
+    results = check(items, source, assessment.omissions, plans, runs)
     anchors = Anchor.from_source(source)
     # Fresh concerns on the same files take precedence, even when wording or
     # identity changed. Never let the verifier overrule independent discovery.
@@ -204,9 +204,10 @@ async def candidates(
         try:
             if not documents or documents[0].ref.run_id != ref.run_id:
                 documents = await load_report(db, ref)
-            [old] = [
-                d.content.source for d in documents if isinstance(d.content, Register)
+            [register] = [
+                d.content for d in documents if isinstance(d.content, Register)
             ]
+            old = register.source
             [obs] = [
                 i.observation
                 for d in documents
@@ -220,6 +221,7 @@ async def candidates(
                 not _bound(old, prior)
                 or obs.deployment_dependent is not False
                 or any(c.gaps and c.repository_id in repositories for c in old.coverage)
+                or any(s.repository_id in repositories for s in register.omissions)
             ):
                 continue
             # Require a changed primary blob, not a different excerpt or a new
