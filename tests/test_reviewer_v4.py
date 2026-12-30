@@ -29,11 +29,13 @@ from examples.inventory import mixed_tree, regular
 
 
 def fixture(
-    root: Path, window: int | None = 1_050_000, saved: Session | None = None
+    root: Path,
+    window: int | None = 1_050_000,
+    saved: Session | None = None,
+    *,
+    data: bytes = (b"abcd" * 60 + b"\n") * 650,
 ) -> Review:
-    tree = Snapshot(
-        mixed_tree().pin, (regular("data.txt", (b"abcd" * 60 + b"\n") * 650),)
-    )
+    tree = Snapshot(mixed_tree().pin, (regular("data.txt", data),))
     files = inventory(tree)
     plan = ProjectPlan(
         project_id=ObjectId("a" * 24),
@@ -192,3 +194,79 @@ async def test_cancellation_between_tools_stops_the_batch(tmp_path: Path) -> Non
             ),
         )
     assert list(review.text) == ["E1"]
+
+
+@pytest.mark.asyncio
+async def test_escaped_duplicate_returns_narrow_then_finish(tmp_path: Path) -> None:
+    # One JSON line fits. Two identical results must both be encoded on the wire.
+    data = b"[" + b'"a",' * 1500 + b'"b"]\n'
+    review = fixture(tmp_path / "scratch", 32768, data=data)
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        n = review.session.calls
+        if not n:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "scratch", {"action": "write", "name": "todo", "text": "note"}
+                    ),
+                    read(1),
+                    read(1),
+                ],
+                usage=RequestUsage(input_tokens=3500, output_tokens=300),
+            )
+        if n == 1:
+            assert not review.text and review.scratch and not review.scratch.names()
+            assert "smaller" in str(messages[-1])
+            return ModelResponse(parts=[read(1)], usage=RequestUsage(input_tokens=4100))
+        if not review.session.closing:
+            assert n <= 5 and len(review.text) == 1
+            return ModelResponse(
+                parts=[read(1), read(1)], usage=RequestUsage(input_tokens=20000)
+            )
+        if not review.session.reconsideration:
+            assert {t.name for t in info.function_tools} == {"reconsider"}
+            return ModelResponse(
+                parts=[ToolCallPart("reconsider", {"gaps": "partial"})]
+            )
+        return ModelResponse(parts=[finish(info)])
+
+    saved = await explore(review, FunctionModel(respond))
+    assert saved.finished and saved.closing == "repeated results"
+
+
+@pytest.mark.asyncio
+async def test_scratch_sizes_follow_order_on_small_models(tmp_path: Path) -> None:
+    review = fixture(tmp_path / "scratch", 32768)
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not review.session.calls:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "scratch",
+                        {"action": "write", "name": "todo", "text": "check docs"},
+                    ),
+                    ToolCallPart("scratch", {"action": "list"}),
+                    ToolCallPart("scratch", {"action": "read", "name": "todo"}),
+                ]
+            )
+        results = [
+            p.content for p in messages[-1].parts if isinstance(p, ToolReturnPart)
+        ]
+        if review.session.calls == 1:
+            assert results == ["ok", '["todo"]', "check docs"]
+            return ModelResponse(
+                parts=[
+                    ToolCallPart("scratch", {"action": "read", "name": "todo"}),
+                    ToolCallPart("scratch", {"action": "remove", "name": "todo"}),
+                    ToolCallPart("scratch", {"action": "list"}),
+                ]
+            )
+        assert results == ["check docs", "ok", "[]"]
+        return ModelResponse(parts=[read(1)])
+
+    async def pause(saved: Session) -> bool:
+        return bool(saved.receipts)
+
+    assert (await explore(review, FunctionModel(respond), acknowledge=pause)).calls == 3

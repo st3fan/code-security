@@ -71,6 +71,8 @@ class Review:
         self.plan = plan
         self.context = plan.context
         self.scratch = scratch
+        # The workspace starts empty, including on resume. Never checkpoint it.
+        self.scratch_sizes: dict[str, tuple[int, int]] = {}
         self.reads = reads.copy()
         self.files: dict[int, dict[str, bytes]] = {}
         self.text: dict[str, str] = {}
