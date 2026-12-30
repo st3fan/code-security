@@ -228,9 +228,22 @@ def running_progress(details: Execution) -> ReviewProgress:
     current: AttemptStage | None = (
         plan[details.completed] if details.completed < len(plan) else None
     )
-    for stage in ("assumptions", "cwe", "recheck"):
-        if stage in timings and timings[stage].finished_at is None:
-            current = stage
+    if (
+        current == "classify"
+        and (private := timings.get("assumptions"))
+        and not private.finished_at
+    ):
+        current = "assumptions"
+    # Mapping turns share one timing. A lost last turn may never record its
+    # finish, but the report can still start with unavailable mappings.
+    if current == "report" and "cwe" in timings and "report" not in timings:
+        current = "cwe"
+    if (
+        current is None
+        and (recheck := timings.get("recheck"))
+        and not recheck.finished_at
+    ):
+        current = "recheck"
 
     updates = []
     for item in details.reader_updates:

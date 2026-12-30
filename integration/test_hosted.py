@@ -22,7 +22,7 @@ from temporalio.client import Client, WorkflowFailureError
 from temporalio.worker import Replayer
 
 from codesec import capacity, catalog, cwe_mcp, project_catalog, provider_http
-from codesec.api import Review, app, database, threat_context
+from codesec.api import Review, app, database, review, threat_context
 from codesec.discovery import manual_queue
 from codesec.domain import (
     DEEPSEEK_FLASH,
@@ -3222,6 +3222,24 @@ async def test_recheck_requires_new_primary_evidence_and_survives_replay(
     steps = HostedSteps(db, github=transport, provider=httpx2.MockTransport(respond))
     for stage in next_job.plan.stages[:-1]:
         await steps.run_stage(second, next_job, stage)
+    if case == "fixed":
+        # The report can finish before the recheck obtains a provider slot.
+        with monkeypatch.context() as busy:
+
+            async def queued(*args: object, **kwargs: object) -> None:
+                raise capacity.CapacityWait
+
+            busy.setattr("codesec.hosted.verification.candidates", queued)
+            with pytest.raises(capacity.CapacityWait):
+                await steps.run_stage(second, next_job, "report")
+        async with capacity.request_slot(db, REF, next_job.plan.selection.provider):
+            with pytest.raises(capacity.CapacityWait):
+                await steps.run_stage(second, next_job, "report")
+            waiting = await review(second.run_id, db)
+            assert waiting.waiting_for_provider == next_job.plan.selection.provider
+            assert waiting.progress and waiting.progress.current == "recheck"
+            assert waiting.progress.stages[-1] == "recheck"
+            assert len(agent.requests) == 8
     # Lose the worker after the final provider acknowledgment, before publication.
     with monkeypatch.context() as fault:
 
@@ -3231,6 +3249,8 @@ async def test_recheck_requires_new_primary_evidence_and_survives_replay(
         fault.setattr("codesec.hosted.publish_review", crash)
         with pytest.raises(ConnectionError):
             await steps.run_stage(second, next_job, "report")
+    publishing = await review(second.run_id, db)
+    assert publishing.progress and publishing.progress.current is None
     assert await db.findings.find_one({"_id": key}) == original
     if case == "stale":
         await db.findings.update_one({"_id": key}, {"$inc": {"version": 1}})
@@ -6709,9 +6729,16 @@ async def test_cwe_cannot_block_report_or_resend_lost_attempt(
         provider.cwe_failure = "block"
         task = asyncio.create_task(steps.cwe_turn(ref, "OBS-001"))
         await asyncio.wait_for(provider.blocked.wait(), timeout=5)
+        mapping = await review(ref.run_id, db)
+        assert mapping.progress and mapping.progress.current == "cwe"
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+        async with capacity.request_slot(db, REF, job.plan.selection.provider):
+            with pytest.raises(capacity.CapacityWait):
+                await steps.run_stage(ref, job, "report")
+            writing = await review(ref.run_id, db)
+            assert writing.progress and writing.progress.current == "report"
     else:
         await steps.cwe_turn(ref, "OBS-001")
     provider.cwe_failure = None

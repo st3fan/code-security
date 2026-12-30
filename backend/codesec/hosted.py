@@ -918,6 +918,36 @@ class HostedSteps:
         ):
             return
         runs = self.db.hosted_runs
+        # Preparing evidence and waiting for capacity are part of the recheck.
+        # Preserve its first start on redelivery without reserving a paid call.
+        await runs.update_one(
+            {
+                "_id": ref.run_id,
+                "stageTimings.recheck": {"$exists": False},
+                "attempts.stage": {"$ne": "recheck"},
+            },
+            {"$set": {"stageTimings.recheck.startedAt": datetime.now(UTC)}},
+        )
+        await self._check_candidates(scan, job, assessment, context)
+        # Skipped candidates and a lost reservation also proceed to publication.
+        await runs.update_one(
+            {
+                "_id": ref.run_id,
+                "stageTimings.recheck.startedAt": {"$exists": True},
+                "stageTimings.recheck.finishedAt": None,
+            },
+            {"$set": {"stageTimings.recheck.finishedAt": datetime.now(UTC)}},
+        )
+
+    async def _check_candidates(
+        self,
+        scan: Scan,
+        job: Job | ProjectJob,
+        assessment: Assessment,
+        context: ReadContext | ProjectContext,
+    ) -> None:
+        ref = scan.ref
+        runs = self.db.hosted_runs
         key: Record = {
             "_id": ref.run_id,
             "completed": len(job.plan.stages),
@@ -950,10 +980,7 @@ class HostedSteps:
             # Even a lost acknowledgment consumes the single verification call.
             reserved = await runs.update_one(
                 {**key, f"attempts.{slot}": {"$exists": False}},
-                {
-                    "$push": {"attempts": reservation},
-                    "$set": {"stageTimings.recheck.startedAt": datetime.now(UTC)},
-                },
+                {"$push": {"attempts": reservation}},
             )
             if not reserved.matched_count:
                 return
