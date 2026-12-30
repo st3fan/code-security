@@ -261,11 +261,12 @@
   check(!advanced.open && !model.checkVisibility() && summary.textContent.includes(model.value), 'model controls start collapsed');
   const v3 = find('[name="engine"][value="conversation-v4-v3"]');
   const v4 = find('[name="engine"][value="conversation-v4-v4"]');
-  check(v3.checked && !v4.checkVisibility() && find('#run-engine').innerText === 'Conversational V3', 'V3 by default');
+  const v5 = find('[name="engine"][value="conversation-v4-v5"]');
+  check(v3.checked && !v4.checkVisibility() && !v5.checkVisibility() && find('#run-engine').innerText === 'Conversational V3', 'V3 by default');
   const effort = find('#run-effort strong');
   check(effort.checkVisibility() && effort.textContent === 'Provider default', 'effort visible with Advanced closed');
   summary.click();
-  check(v4.checkVisibility() && provider.checkVisibility() && model.checkVisibility(), 'Advanced reveals engine and model controls');
+  check(v4.checkVisibility() && v5.checkVisibility() && provider.checkVisibility() && model.checkVisibility(), 'Advanced reveals engine and model controls');
   check(model.options[1].text !== model.options[2].text && provider.options[4].disabled, 'collisions and unsupported providers');
   const consent = find('#run-threat input');
   check(!consent.checked && find('#run-threat').textContent.includes(openai.endpoint), 'explicit disclosure, off by default');
@@ -320,11 +321,24 @@
   find('#cancel-run').click();
   await turn();
 
+  find('#new-run').click();
+  await turn();
+  summary.click();
+  find('#run-threat input').click();
+  v5.click();
+  check(!find('#run-threat input').checked && find('#run-engine').innerText === 'Conversational V5', 'V5 resets consent');
+  queue.click();
+  await turn();
+  const paged = JSON.parse(writes.at(-1).body);
+  check(paged.engine === 'conversation-v4-v5' && !paged.threatDestination, 'V5 queues without sharing private text');
+  find('#cancel-run').click();
+  await turn();
+
   cweConfig = invalid;
   providers = [restricted];
   find('#new-run').click();
   await turn();
-  check(v3.checked && v4.matches(':enabled') && find('#run-engine').innerText === 'Conversational V3', 'V4 is for one run only');
+  check(v3.checked && v4.matches(':enabled') && v5.matches(':enabled') && find('#run-engine').innerText === 'Conversational V3', 'engine overrides are for one run only');
   const [other, otherModel] = document.querySelectorAll('#run-picker select');
   check(!other.value && !otherModel.value && queue.disabled && !advanced.open && summary.textContent.includes('unavailable'),
     'explain a missing default without substituting a model');
@@ -629,6 +643,39 @@
     'published progress separates primary lines, context, assessment delivery and distinct chapter citations');
   await navigate('/projects/p/runs/published/observations');
   check(find('.cwe-mapping').textContent.includes('No CWE candidates') && !find('.cwe-mapping a'), 'no candidates is not a match or service failure');
+
+  const assessmentValues = () => [...document.querySelectorAll('.assessment-stats strong')].map(node => node.textContent).join('|');
+  const originalReport = readingRun.report;
+  debug = true;
+  readingRun.engine = 'conversation-v4-v5';
+  readingRun.execution = { job: { plan: {} }, attempts: [saved, { ...saved, stage: 'assess', turnDigest: 'saved' }],
+    readerContext: { excerpts: 4 }, inputRef: { runId: 'active-v5' } };
+  readingRun.scan = { ...readingRun.scan, runId: 'active-v5', state: 'running' };
+  readingRun.report = null;
+  await navigate('/projects/p/runs/active-v5/progress');
+  check(assessmentValues() === '0|0|4|0', 'sealing the reader credits no assessment delivery');
+  readingRun.execution.assessmentProgress = { delivered: 2, skipped: 1, pending: 1, cited: 1, notes: 3 };
+  readingRun.scan.state = 'failed';
+  readingRun.execution.problem = 'assess: Provider request timed out';
+  await navigate('/projects/p/runs/active-v5/progress');
+  check(assessmentValues() === '2|1|1|1' && find('main').textContent.includes(readingRun.execution.problem), 'failure preserves confirmed counts');
+  await navigate('/projects/p/runs/active-v5/debug/calls/assess/1');
+  const turnDetails = find('[data-key="calls/assess/1"][open]');
+  check(turnDetails.textContent.includes('Accepted') && !turnDetails.querySelector('details'), 'saved V5 pages have no raw conversation controls');
+  debug = false;
+  readingRun.scan = { ...readingRun.scan, runId: 'published', state: 'complete' };
+  readingRun.execution.inputRef.runId = 'published';
+  delete readingRun.execution.problem;
+  Object.assign(readingRun.execution.assessmentProgress, { delivered: 3, pending: 0 });
+  readingRun.report = originalReport;
+  const gap = { repositoryId: 10, evidenceIds: ['E2'], reason: 'Example only.', limitation: 'No check for <img>.' };
+  originalReport.find(doc => doc.ref.key === '00-progress').content.omissions = [gap];
+  await navigate('/projects/p/runs/published');
+  check(find('.notes').textContent.includes(`Assessment skipped 1 excerpt. ${gap.limitation}`) && !find('main img'), 'summary preserves skips as text');
+  await navigate('/projects/p/runs/published/progress');
+  check(assessmentValues() === '3|1|0|1' && delivery().Reason === gap.reason && delivery()['Still unknown'] === gap.limitation &&
+    find('.scope-repo .evidence code').textContent === 'E2' && find('main').textContent.includes('3 to reader · 2 to assessment · 1 cited') &&
+    find('main').textContent.includes('src/blank: empty or whitespace only'), 'explained skips and unread source stay separate');
 
   const readerValues = () => [...document.querySelectorAll('.reader-stats strong')].map(node => node.textContent).join('|');
   const readerContext = { window: null, latestInput: null, estimatedRoom: null, excerpts: 0, closing: null };

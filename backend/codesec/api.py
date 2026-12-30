@@ -1051,7 +1051,7 @@ async def project_findings(
         run_id=marker.run_id,
         scope_changed=scope_changed(project, scan, scopes.get(scan.run_id)),
         unassessed=len(coverage.unassessed) if coverage else None,
-        gaps=len(coverage.missing) if coverage else None,
+        gaps=len(coverage.missing) + len(coverage.omissions) if coverage else None,
         open_counts=SeverityCounts.from_heads(list(heads.values())),
         items=items,
         events=events,

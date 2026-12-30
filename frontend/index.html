@@ -31,7 +31,9 @@
         <legend>Review engine</legend>
         <label><input type="radio" name="engine" value="conversation-v4-v3" checked>Conversational V3</label>
         <label><input type="radio" name="engine" value="conversation-v4-v4">Conversational V4</label>
+        <label><input type="radio" name="engine" value="conversation-v4-v5" aria-describedby="v5-note">Conversational V5</label>
       </fieldset>
+      <p class="model-status" id="v5-note">V5 reviews excerpts in batches and explains skips. It keeps the original text of every verified excerpt for the life of the project, even if the run stops. Extra requests can raise costs.</p>
       <fieldset id="run-picker" aria-label="Review model"></fieldset>
     </details>
     <div id="run-effort" class="spread" role="status" hidden><span class="model-status">Reasoning effort</span><strong></strong></div>

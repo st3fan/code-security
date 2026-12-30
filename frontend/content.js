@@ -213,6 +213,7 @@ export function engineName(id) {
   if (id === 'conversation-v4-v2') return 'Conversational V2';
   if (id === 'conversation-v4-v3') return 'Conversational V3';
   if (id === 'conversation-v4-v4') return 'Conversational V4';
+  if (id === 'conversation-v4-v5') return 'Conversational V5';
   return id;
 }
 
@@ -241,7 +242,7 @@ export const repositoryProblems = {
   'no-source': 'No usable source in the selected files.',
 };
 
-export function coverageGaps({ missing, unassessed }, source) {
+export function coverageGaps({ missing, unassessed, omissions = [] }, source) {
   // Inventory gaps contain literal repository paths, even when they resemble Markdown.
   const literal = source.provenance || source.coverage;
   const items = missing.map(gap => {
@@ -251,6 +252,10 @@ export function coverageGaps({ missing, unassessed }, source) {
     }
     return el('li', '', literal ? gap : prose(gap, 4));
   });
+  for (const { evidenceIds, limitation } of omissions) {
+    const count = evidenceIds.length;
+    items.push(el('li', '', `Assessment skipped ${count} excerpt${count === 1 ? '' : 's'}. ${limitation}`));
+  }
   if (unassessed.length) {
     const names = unassessed.map(key => key.slice(3).replaceAll('-', ' '));
     items.push(el('li', '', `No evidence for ${names.join(', ')}.`));
