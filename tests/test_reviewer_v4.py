@@ -114,7 +114,8 @@ async def test_productive_batches_have_no_legacy_or_sdk_ceiling(tmp_path: Path) 
 
 @pytest.mark.asyncio
 async def test_distinct_search_results_can_lead_to_new_evidence(tmp_path: Path) -> None:
-    review = fixture(tmp_path / "scratch")
+    # A long first line must not reserve the entire window before navigation.
+    review = fixture(tmp_path / "scratch", 32768, data=b"{}" * 14500 + b"\nshort\n")
     terms = ["alpha", "beta", "gamma", "delta", "epsilon"]
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -126,13 +127,33 @@ async def test_distinct_search_results_can_lead_to_new_evidence(tmp_path: Path) 
                 ]
             )
         assert "index.txt" in str(messages[-1])
-        return ModelResponse(parts=[read(1)])
+        return ModelResponse(parts=[read(2)])
 
     async def pause(saved: Session) -> bool:
         return bool(saved.receipts)
 
     saved = await explore(review, FunctionModel(respond), acknowledge=pause)
     assert saved.calls == 6 and not saved.closing
+    assert review.text == {"E1": "short"}
+
+
+@pytest.mark.asyncio
+async def test_oversized_range_updates_room_before_closing(tmp_path: Path) -> None:
+    review = fixture(tmp_path / "scratch", 32768)
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not review.session.calls:
+            return ModelResponse(parts=[read(1)], usage=RequestUsage(input_tokens=4000))
+        return ModelResponse(
+            parts=[read(2, 502)], usage=RequestUsage(input_tokens=26000)
+        )
+
+    async def pause(saved: Session) -> bool:
+        return saved.calls == 2
+
+    saved = await explore(review, FunctionModel(respond), acknowledge=pause)
+    assert saved.closing == "reader context" and len(saved.receipts) == 1
+    assert saved.room is not None and 0 < saved.room < 3000
 
 
 @pytest.mark.asyncio

@@ -14,7 +14,7 @@ from zipfile import ZipFile
 import httpx2
 import pytest
 import pytest_asyncio
-from bson import ObjectId
+from bson import BSON, ObjectId
 from jsonschema import Draft202012Validator
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
 from temporalio import activity
@@ -22,7 +22,7 @@ from temporalio.client import Client, WorkflowFailureError
 from temporalio.worker import Replayer
 
 from codesec import capacity, catalog, cwe_mcp, project_catalog, provider_http
-from codesec.api import Review, app, database
+from codesec.api import Review, app, database, threat_context
 from codesec.discovery import manual_queue
 from codesec.domain import (
     DEEPSEEK_FLASH,
@@ -1908,6 +1908,130 @@ async def test_v4_preflights_actual_structured_requests(provider: Double) -> Non
             selected=OPENAI_SOL,
         )
     assert len(provider.requests) == 1
+
+
+async def test_v4_reader_context_rejection_counts_no_dispatch(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v4",
+        names=("web",),
+        github_transport=clone_transport,
+    )
+    steps = HostedSteps(
+        db, github=clone_transport, provider=httpx2.MockTransport(provider.respond)
+    )
+    monkeypatch.setattr(Context, "room", lambda self, inputs, output: -1)
+    with pytest.raises(ProviderFailure, match="context limit"):
+        await steps.run_stage(ref, job, "read")
+    state = await execution(db, ref)
+    assert state and state.completed == 0
+    assert not provider.requests
+    assert summarize(state).totals.cost.attempts == 0
+
+
+@pytest.fixture
+def v4_agent(provider: Double) -> AgentDouble:
+    handoff = {
+        "summary": "Compare exports with the checklist.",
+        "limitations": "No test results.",
+        "evidenceIds": ["E1", "E2"],
+    }
+    return AgentDouble(
+        [
+            [v3_read(11), v3_read(12), ("reconsider", {"gaps": "No test results."})],
+            [("final_result", handoff)],
+        ]
+    )
+
+
+@pytest.mark.parametrize("sent", [False, True], ids=["local", "timeout"])
+async def test_v4_private_assumptions_dispatch_status(
+    db: Database,
+    v4_agent: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    sent: bool,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v4",
+        share=True,
+        names=("web", "api"),
+        github_transport=clone_transport,
+    )
+    steps = HostedSteps(
+        db, github=clone_transport, provider=httpx2.MockTransport(v4_agent.respond)
+    )
+    for stage in ("read", "assess", "observe"):
+        await steps.run_stage(ref, job, stage)
+    if sent:
+        v4_agent.failure = "timeout"
+    else:
+        monkeypatch.setattr(Context, "room", lambda self, inputs, output: -1)
+    with pytest.raises(ProviderFailure) as error:
+        await steps.run_stage(ref, job, "classify")
+    state = await execution(db, ref)
+    assert state and state.completed == 3 and state.problem == str(error.value)
+    assert len(v4_agent.requests) == (5 if sent else 4)
+    assert any(b"Private threat text" in r.content for r in v4_agent.requests) == sent
+    context = threat_context(await load_plan(db, ref), state)
+    assert context.status == ("uncertain" if sent else "authorized")
+    assert summarize(state).totals.cost.attempts == len(v4_agent.requests)
+    if sent:
+        with pytest.raises(ProviderFailure, match="Refusing to resend"):
+            await steps.run_stage(ref, job, "classify")
+        assert len(v4_agent.requests) == 5
+    else:
+        assert state.problem.startswith("assumptions:")
+        assert "context limit" in state.problem
+
+
+@pytest.mark.parametrize("overflow", ["input", "checkpoint"])
+async def test_v4_assessment_storage_failure_preserves_stage_and_usage(
+    db: Database,
+    v4_agent: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    overflow: str,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v4",
+        names=("web", "api"),
+        github_transport=clone_transport,
+    )
+    steps = HostedSteps(
+        db, github=clone_transport, provider=httpx2.MockTransport(v4_agent.respond)
+    )
+    await steps.run_stage(ref, job, "read")
+    if overflow == "input":
+        monkeypatch.setattr("codesec.review_inputs.MAX_BSON_SIZE", 1024)
+        expected = 2  # The immutable header is known before dispatch.
+    else:
+        row = await db.hosted_runs.find_one({"_id": ref.run_id})
+        assert row
+        # Leave the worker's safety margin and space to reserve, not to save the reply.
+        monkeypatch.setattr(
+            "codesec.hosted.MAX_BSON_SIZE", len(BSON.encode(row)) + 4096 + 256
+        )
+        expected = 3
+    with pytest.raises(ProviderFailure, match="^assess: .*BSON") as error:
+        await steps.run_stage(ref, job, "assess")
+    assert len(v4_agent.requests) == expected
+    state = await execution(db, ref)
+    assert state and state.completed == 1 and state.problem == str(error.value)
+    totals = summarize(state).totals
+    assert totals.cost.attempts == totals.reported_attempts == expected
+    assert totals.total_tokens == expected * 444
+    assert not await db.review_inputs.find_one({"_id": ref.run_id})
 
 
 async def test_v4_bson_pressure_preserves_usage_without_evidence_credit(

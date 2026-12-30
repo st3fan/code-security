@@ -106,25 +106,27 @@ class Review:
             self.files[key] = source_files(read.snapshot, read.inventory)
             if repo.source.mode == "scan":
                 self.primary.add(key)
-                # Size a real one-line option without creating a receipt or
-                # sending any text. A project can contain whitespace-only files.
+                # Pick a small real option across the repository. A minified
+                # first line must not consume the whole navigation budget.
+                best: tuple[int, str, bytes] | None = None
                 for path, data in self.files[key].items():
-                    line = next(
-                        (
-                            s
-                            for s in lines(data)
-                            if len(s) <= 32768 and s.decode().strip()
-                        ),
-                        None,
+                    path_size = len(path.encode())
+                    if best and path_size + 1 >= best[0]:
+                        continue
+                    for line in lines(data):
+                        size = path_size + len(line)
+                        if len(line) > 32768 or (best and size >= best[0]):
+                            continue
+                        if line.decode().strip():
+                            best = size, path, line
+                if best:
+                    wire = json.dumps(
+                        [best[1], best[2].decode(), repo.pin.model_dump()],
+                        ensure_ascii=False,
                     )
-                    if line:
-                        self.primary_reserve[key] = 256 + estimate(
-                            json.dumps(
-                                [path, line.decode(), repo.pin.model_dump()],
-                                ensure_ascii=False,
-                            )
-                        )
-                        break
+                    self.primary_reserve[key] = 256 + estimate(
+                        json.dumps(wire, ensure_ascii=False)
+                    )
         if not self.primary or self.files.keys() != self.reads.keys():
             raise ValueError("Invalid V4 repository scope")
         self.session = saved.model_copy(update={"receipts": (), "handoff": None})
