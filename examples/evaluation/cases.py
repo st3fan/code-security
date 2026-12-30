@@ -19,7 +19,7 @@ from codesec.scripted import ACTION, CHECK, DRAFT, RATING
 from codesec.snapshot import Snapshot
 from examples.assessment import example_source, example_tree
 
-REVISION = "exports-v2"
+REVISION = "exports-v3"
 
 
 @dataclass(frozen=True)

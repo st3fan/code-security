@@ -116,6 +116,7 @@ RATING = RatingDraft(
     engineering_value="high",
     effort="small",
     rationale="One extra check guards the policy. No failure was observed.",
+    tags=("test-coverage",),
 )
 ACTION = ActionDraft(
     priority=1,

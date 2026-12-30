@@ -341,8 +341,23 @@ main > * { max-width: 1220px; margin-inline: auto; }
 :is(.raw, .observations-list) summary::-webkit-details-marker { display: none; }
 :is(.raw, .observations-list) summary:hover { color: var(--link); }
 .raw summary small { margin-left: auto; color: var(--muted); font-weight: 500; text-align: right; }
-:is(.raw, .observations-list) summary .icon { color: var(--purple); transform: rotate(-90deg); }
-:is(.raw, .observations-list) details[open] > summary .icon { transform: none; }
+:is(.raw, .observations-list) summary .down { color: var(--purple); transform: rotate(-90deg); }
+:is(.raw, .observations-list) details[open] > summary .down { transform: none; }
+.observation-filters, .tag-choices { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.observation-filters { font-size: 13px; color: var(--muted); gap: 10px 14px; }
+.observation-filters select { width: auto; appearance: auto; padding: 0 8px; }
+.tag-choices .button { padding: 0 10px; gap: 6px; justify-content: center; }
+.tag-choices .icon { width: 16px; height: 16px; color: #727e96; }
+.tag-choices .tick { color: inherit; background: none; padding: 0; }
+.tag-choices [aria-pressed=true] { color: var(--link); background: #eeedff; border-color: #968ff9; }
+.tag-choices [aria-pressed=true]:hover { background: #e3e1ff; border-color: var(--purple); }
+.observation-filters a { margin-left: auto; }
+.observation-tag {
+  display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; padding: 2px 8px;
+  font-size: 12px; font-weight: 500; border-radius: 6px; color: #465169; background: #f4f6fa; border: 1px solid var(--line);
+}
+.observation-tag .icon { width: 13px; height: 13px; color: #687590; }
+.observation-title .row { margin-top: 6px; gap: 6px; }
 .observations-list .spread { flex-wrap: wrap; }
 .observations-list .order { color: var(--muted); font-size: 12px; }
 .observations-list details { border-top: 1px solid var(--line); }
@@ -605,6 +620,9 @@ dd .prose + .prose { margin-top: 6px; }
   .settings-tabs { justify-content: space-between; gap: 6px; font-size: 13px; }
   .settings-tabs a { padding-inline: 0; }
   .settings-tabs .icon { display: none; }
+  .tag-choices { display: grid; grid-template-columns: repeat(2, 1fr); width: 100%; }
+  .tag-choices .button { padding: 0 4px; height: 42px; }
+  .observation-filters > span { order: 1; width: 100%; }
   .observations-list summary { display: grid; grid-template-columns: 1fr auto; gap: 6px; }
   .observations-list .chip { grid-area: 1 / 1; margin: 0; justify-self: start; }
   .observations-list .down { grid-area: 1 / 2 / 3; }

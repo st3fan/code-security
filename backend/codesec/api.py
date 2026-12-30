@@ -61,6 +61,7 @@ from codesec.projects import (
 from codesec.publication import _manifest, load_report, read_record
 from codesec.rechecks import Inconclusive
 from codesec.report import Index, Progress, ReportDocument, Summary
+from codesec.review import ObservationTag
 from codesec.stages import FIXED_ENGINE
 from codesec.storage import (
     _UTC,
@@ -862,6 +863,7 @@ async def project_summaries(db: DB) -> list[ProjectSummary]:
 class FindingRow(ScanValue):
     id: Identifier
     title: str | None
+    tags: tuple[ObservationTag, ...]
     first_seen: Sighting
     last_seen: Sighting
     resolution: Resolution | None
@@ -954,12 +956,28 @@ async def project_findings(
     indexes = await sealed_entries(
         db, [s for key, s in scans.items() if key in seen], "11-observation-index"
     )
-    titles = {
-        (run, item.observation.id): item.observation.title
+    observations = {
+        (run, item.observation.id): item
         for run, doc in indexes.items()
         if isinstance(doc.content, Index)
         for item in doc.content.items
     }
+    items = []
+    for key, head in selected.items():
+        last = head.last_seen
+        entry = observations.get((last.run_id, last.observation_id))
+        items.append(
+            FindingRow(
+                id=key,
+                title=entry.observation.title if entry else None,
+                tags=entry.rating.tags if entry else (),
+                first_seen=head.first_seen,
+                last_seen=last,
+                resolution=head.resolution,
+                possible_matches=head.possible_matches,
+                inconclusive=inconclusive[key],
+            )
+        )
     return FindingsView(
         start_run_id=marker.start_run_id,
         run_id=marker.run_id,
@@ -967,18 +985,7 @@ async def project_findings(
         unassessed=len(coverage.unassessed) if coverage else None,
         gaps=len(coverage.missing) if coverage else None,
         open_counts=SeverityCounts.from_heads(list(heads.values())),
-        items=[
-            FindingRow(
-                id=key,
-                title=titles.get((h.last_seen.run_id, h.last_seen.observation_id)),
-                first_seen=h.first_seen,
-                last_seen=h.last_seen,
-                resolution=h.resolution,
-                possible_matches=h.possible_matches,
-                inconclusive=inconclusive[key],
-            )
-            for key, h in selected.items()
-        ],
+        items=items,
         events=events,
     )
 

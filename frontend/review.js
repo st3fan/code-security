@@ -4,7 +4,7 @@ import { modelPicker, renderCatalog } from './models.js';
 import { cweConfiguration, editableMapping, effectiveCwe } from './cwe.js';
 import { renderProjects, repositoryList } from './projects.js';
 import { renderQueue } from './queue.js';
-import { findingPath, historyPath, parsePath, projectPath, runPath } from './routes.js';
+import { findingPath, historyPath, observationQuery, observationTags, parsePath, projectPath, runPath } from './routes.js';
 
 const main = document.querySelector('main');
 const nav = document.querySelector('nav');
@@ -47,6 +47,7 @@ const paths = {
   queue: 'M3 5h18M3 12h8M3 19h6M22 16a5 5 0 1 1-10 0 5 5 0 1 1 10 0M17 13v3l2 1',
   models: 'm12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10',
   plus: 'M12 5v14M5 12h14',
+  tag: 'M3 3h9l10 10-9 9L3 12zM9 8a1 1 0 1 1-2 0 1 1 0 0 1 2 0',
   summary: 'M4 3h6v7H4zM14 3h6v4h-6zM4 14h6v7H4zM14 11h6v10h-6z',
   observations: 'M2 12Q12-3 22 12 12 27 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0',
   groups: 'm2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5',
@@ -432,6 +433,41 @@ function threatCard(scan, context, assumptions, observationId) {
       `Section ${item.section} · ${effects[item.effect]}`)));
 }
 
+function tagLabels(tags) {
+  return Object.entries(observationTags).filter(([key]) => tags?.includes(key))
+    .map(([, name]) => el('span', 'observation-tag', icon('tag'), name));
+}
+
+function matchesFilters(severity, tags) {
+  return (!page.severity || severity === page.severity) && page.tags.every(tag => tags?.includes(tag));
+}
+
+function observationFilters(base, levels) {
+  const { severity, tags } = page;
+  const choices = el('div', 'tag-choices');
+  choices.setAttribute('role', 'group');
+  choices.setAttribute('aria-label', 'Match all selected tags');
+  for (const [key, name] of Object.entries(observationTags)) {
+    const active = tags.includes(key);
+    const button = el('button', 'button', icon(active ? 'tick' : 'plus'), name);
+    button.id = `tag-${key}`;
+    button.setAttribute('aria-pressed', String(active));
+    button.onclick = () => {
+      const next = page.tags.includes(key) ? page.tags.filter(tag => tag !== key) : [...page.tags, key];
+      navigate(base + observationQuery(page.severity, next));
+    };
+    choices.append(button);
+  }
+  const select = el('select', '', new Option('All severities', ''), levels.map(level => new Option(label(level), level)));
+  select.id = 'observation-severity';
+  select.setAttribute('aria-label', 'Filter by severity');
+  select.value = severity || '';
+  select.onchange = () => navigate(base + observationQuery(select.value, page.tags));
+  return el('div', 'observation-filters', choices, select,
+    tags.length > 1 ? el('span', '', tags.length === 2 ? 'Matching both tags' : 'Matching all tags') : null,
+    severity || tags.length ? link(base, 'Clear filters') : null);
+}
+
 function renderReport({ report, scan, usage, engine, projectScope, threatContext, execution, local, findingIds }) {
   const assumptions = execution?.assumptions;
   const docs = Object.fromEntries(report.map(doc => [doc.ref.key, doc.content]));
@@ -445,8 +481,8 @@ function renderReport({ report, scan, usage, engine, projectScope, threatContext
   const ordered = backlog.recommendations.map(rec => ({ ...byId.get(rec.observationId), rec }));
   const levels = ['high', 'medium', 'low', 'informational'];
   if (scan.request.config.severityScale === 'five-level') levels.unshift('critical');
-  const severity = page.severity;
-  const filter = levels.includes(severity) ? `?severity=${severity}` : '';
+  const { severity, tags } = page;
+  const filter = observationQuery(levels.includes(severity) ? severity : null, tags);
   const currentSection = route === 'recommendations' ? 'observations' : route;
   const assessed = key => !progress.unassessed.includes(key);
   let caption = 'Document not found';
@@ -456,7 +492,7 @@ function renderReport({ report, scan, usage, engine, projectScope, threatContext
     for (const [key, name, suffix] of entries) {
       const prefix = chapters.includes(key) ? el('small', '', key.slice(0, 2)) : icon(key);
       const a = reviewLink(key, prefix, name, typeof suffix === 'number' ? el('b', '', suffix) : suffix);
-      if (key === currentSection && !filter) {
+      if (key === currentSection && !severity) {
         a.setAttribute('aria-current', 'page');
         caption = name;
       }
@@ -471,7 +507,7 @@ function renderReport({ report, scan, usage, engine, projectScope, threatContext
   }
   for (const level of levels) {
     const count = ordered.filter(item => item.rating.severity === level).length;
-    const a = reviewLink(`observations?severity=${level}`, el('span', `dot ${level}`), label(level), el('b', '', count));
+    const a = reviewLink(`observations${observationQuery(level, tags)}`, el('span', `dot ${level}`), label(level), el('b', '', count));
     if (severity === level) a.setAttribute('aria-current', 'page');
     filters.append(a);
   }
@@ -487,7 +523,8 @@ function renderReport({ report, scan, usage, engine, projectScope, threatContext
 
   const parents = route === 'summary' ? [] : [reviewLink('summary', 'Review')];
   let detail;
-  if (filter) caption = `${label(severity)} observations`;
+  if (levels.includes(severity)) caption = `${label(severity)} observations`;
+  if (tags.length) caption = 'Filtered observations';
   if (currentSection === 'observations' && id) {
     parents.push(reviewLink(`observations${filter}`, caption));
     const alias = index.relationships.find(link => link.kind === 'duplicate-of' && link.source === id);
@@ -500,7 +537,7 @@ function renderReport({ report, scan, usage, engine, projectScope, threatContext
   const evidence = ids => evidenceList(references, ids);
 
   function action({ observation, rating, cwe }) {
-    return el('article', 'action', el('div', 'row', observationLink(observation.id), chip(rating.severity)),
+    return el('article', 'action', el('div', 'row', observationLink(observation.id), chip(rating.severity), tagLabels(rating.tags)),
       el('h3', '', reviewLink(`observations/${observation.id}`, inline(observation.title), icon('arrow'))),
       cweLabel(cwe), prose(observation.recommendation, 4));
   }
@@ -524,24 +561,28 @@ function renderReport({ report, scan, usage, engine, projectScope, threatContext
 
   function observations() {
     const all = more('observations', 'View all observations');
-    if (severity && !filter) return card(title('Observations'), text('This review does not support that severity.'), all);
-    const heading = filter ? `${label(severity)} observations` : 'Observations';
+    if (severity && !levels.includes(severity)) return card(title('Observations'), text('This review does not support that severity.'), all);
+    const heading = severity ? `${label(severity)} observations` : 'Observations';
     if (!ordered.length) return card(title(heading), text('No observations recorded. Check what the review covered.'),
       el('div', 'row', more('summary', 'Executive summary'), more('progress', 'View coverage')));
-    const items = severity ? ordered.filter(item => item.rating.severity === severity) : ordered;
-    if (!items.length) return card(title(heading), text(`No ${severity} observations in this review.`), all);
+    const controls = tags.length || ordered.some(item => item.rating.tags?.length)
+      ? observationFilters(`${runPath(page.slug, page.run)}/observations`, levels) : null;
+    const items = ordered.filter(({ rating }) => matchesFilters(rating.severity, rating.tags));
+    if (!items.length) return card(title(heading), controls,
+      text(tags.length ? 'No observations match these filters.' : `No ${severity} observations in this review.`), controls ? null : all);
     const rows = items.map(({ observation: o, rating: r, rec, groupId, cwe }) =>
-      el('details', '', el('summary', '', el('span', 'observation-title', inline(o.title), cweLabel(cwe)), chip(r.severity), icon('down')),
+      el('details', '', el('summary', '', el('span', 'observation-title', inline(o.title), cweLabel(cwe),
+        r.tags?.length ? el('span', 'row', tagLabels(r.tags)) : null), chip(r.severity), icon('down')),
         fields({ Observation: prose(o.current), 'CWE mapping': cweMapping(cwe), 'Recommended next step': prose(rec.nextStep),
           Group: groupId && reviewLink('groups', groupId) }),
         more(`observations/${o.id}${filter}`, `View ${o.id} and evidence`)));
     if (rows.length <= 3) rows[0].open = true;
     const list = el('section', 'card observations-list',
-      el('div', 'spread', title(heading), el('span', 'order', 'In priority order')),
+      el('div', 'spread', title(`${heading} (${items.length})`), el('span', 'order', 'In priority order')), controls,
       severity === 'critical' ? text('Critical is reserved for severe, direct exposure of a critical asset in the intended deployment.') : null,
       severity === 'informational' ? text('No direct security impact was established.') : null,
-      rows, severity ? all : null);
-    if (severity || !index.relationships.length) return list;
+      rows, severity && !controls ? all : null);
+    if (filter || !index.relationships.length) return list;
     return [list, card(title('Relationships'), summary.duplicates ? text(`Duplicates: ${summary.duplicates}`) : null,
       index.relationships.map(r =>
         el('div', '', `${r.source} ${label(r.kind)} ${r.target}: `, prose(r.rationale))))];
@@ -550,7 +591,7 @@ function renderReport({ report, scan, usage, engine, projectScope, threatContext
   function observationDetail({ observation: o, rating: r, rec, groupId, related, dependsOn, cwe }) {
     const entries = register.entries.filter(entry => o.registerIds.includes(entry.id));
     const finding = findingIds?.[o.id];
-    return [card(el('div', 'row', chip(r.severity),
+    return [card(el('div', 'row', chip(r.severity), tagLabels(r.tags),
       scan.finishedAt ? reviewLink('summary', 'Seen ', scanTime(scan.finishedAt)) : null,
       finding ? link(findingPath(page.slug, finding), 'View project finding', icon('arrow')) : null),
       title(inline(o.title)), cweLabel(cwe), prose(r.rationale), fields({
@@ -1015,7 +1056,7 @@ function eventLink(event) {
 
 function findingStatus(item, runId) {
   const { resolution, lastSeen, possibleMatches } = item;
-  return el('div', 'row', chip(lastSeen.severity),
+  return el('div', 'row', chip(lastSeen.severity), tagLabels(item.tags),
     resolution ? el('span', 'chip complete', icon('tick'), `Resolved · ${label(resolution.reason)}`) :
       Object.hasOwn(item.inconclusive, runId) ? el('span', 'chip cancelling', 'Inconclusive recheck') :
       lastSeen.runId !== runId ? el('span', 'chip cancelling', 'Not rechecked') : null,
@@ -1029,8 +1070,9 @@ function findingDates({ firstSeen, lastSeen, resolution }) {
 }
 
 function renderFindings(view, runs) {
-  const { slug, severity, finding } = page;
+  const { slug, severity, tags, finding } = page;
   const base = projectPath(slug);
+  const filter = observationQuery(severity, tags);
   const latest = runs[0];
   const completed = runs.filter(s => scanStatus(s) === 'complete' && s.finishedAt)
     .sort((a, b) => Date.parse(b.finishedAt) - Date.parse(a.finishedAt))[0];
@@ -1044,7 +1086,7 @@ function renderFindings(view, runs) {
   if (!severity && !finding) all.setAttribute('aria-current', 'page');
   if (counts) {
     nav.append(el('div', 'severities', Object.entries(counts).map(([level, count]) => {
-      const a = link(`${base}?severity=${level}`, el('span', `dot ${level}`), label(level), el('b', '', count));
+      const a = link(base + observationQuery(level, tags), el('span', `dot ${level}`), label(level), el('b', '', count));
       if (severity === level) a.setAttribute('aria-current', 'page');
       return a;
     })));
@@ -1053,7 +1095,7 @@ function renderFindings(view, runs) {
   if (finding) {
     const [item] = view.items;
     main.replaceChildren(el('h1', '', inline(item.title ?? 'Observation unavailable')), findingDetail(view, item, runs));
-    breadcrumbs('Finding', ...(severity && Object.hasOwn(counts, severity) ? [link(`${base}?severity=${severity}`, label(severity))] : []));
+    breadcrumbs('Finding', ...(filter ? [link(base + filter, tags.length ? 'Filtered observations' : label(severity))] : []));
     return;
   }
   const heading = el('div', 'heading', el('div', 'row', el('h1', '', 'Observations'), counts ? el('span', 'chip', `${total} open`) : null));
@@ -1078,19 +1120,21 @@ function renderFindings(view, runs) {
     }));
     if (view.scopeChanged) activity.append(text('Project scope changed since this scan.'));
     const levels = Object.keys(counts);
-    const open = view.items.filter(i => !i.resolution && (!severity || i.lastSeen.severity === severity));
+    const controls = tags.length || view.items.some(i => i.tags?.length) ? observationFilters(base, levels) : null;
+    const open = view.items.filter(i => !i.resolution && matchesFilters(i.lastSeen.severity, i.tags));
     const resolved = view.items.filter(i => i.resolution);
     const row = item => el('article', 'action', findingStatus(item, view.runId),
-      el('h3', '', link(findingPath(slug, item.id) + (severity ? `?severity=${severity}` : ''),
+      el('h3', '', link(findingPath(slug, item.id) + filter,
         inline(item.title ?? `${item.lastSeen.observationId} · Title unavailable`), icon('arrow'))), findingDates(item));
     open.sort((a, b) => levels.indexOf(a.lastSeen.severity) - levels.indexOf(b.lastSeen.severity) ||
       Date.parse(b.lastSeen.at) - Date.parse(a.lastSeen.at));
     resolved.sort((a, b) => Date.parse(b.resolution.at) - Date.parse(a.resolution.at));
     const caption = severity && levels.includes(severity) ? `Open · ${label(severity)}` : 'Open';
+    if (controls) list.append(controls);
     list.append(card(title(`${caption} (${open.length})`), open.length ? open.map(row) :
-      text(severity ? 'No open findings match this filter.' : 'No open findings. Check what the scan covered.'),
-      severity ? link(base, 'View all observations') : null));
-    if (!severity && resolved.length) list.append(card(title(`Resolved (${resolved.length})`), resolved.map(row)));
+      text(filter ? 'No open findings match these filters.' : 'No open findings. Check what the scan covered.'),
+      severity && !controls ? link(base, 'View all observations') : null));
+    if (!filter && resolved.length) list.append(card(title(`Resolved (${resolved.length})`), resolved.map(row)));
   } else {
     list.append(card(title(latest ? 'Findings unavailable' : 'Awaiting first scan'),
       text('Tracking starts with a completed review that has usable pinned evidence.')));
@@ -1173,6 +1217,7 @@ let generation = 0;
 
 async function load() {
   const request = ++generation;
+  const filterId = document.activeElement.closest('.observation-filters') && document.activeElement.id;
   clearTimeout(timer);
   main.classList.toggle('home', !!page.home);
   document.querySelector('.project').hidden = !page.slug;
@@ -1291,6 +1336,7 @@ async function load() {
     main.replaceChildren(card(title(page.home ? 'Projects unavailable' : 'Review unavailable'), text(error.message), retryLink));
   } finally {
     menu.hidden = !nav.childElementCount;
+    if (request === generation && filterId) document.getElementById(filterId)?.focus({ preventScroll: true });
     if (request === generation && polling && !document.hidden) timer = setTimeout(load, retry);
   }
 }
@@ -1302,12 +1348,14 @@ function replacePath(path) {
 
 function showPath(path) {
   const switchingTabs = document.activeElement.closest('.settings-tabs');
+  const filtering = document.activeElement.closest('.observation-filters') && document.activeElement.id;
   page = parsePath(path);
   if (dialog.open) dialog.close();
   toggleMenu(false);
-  window.scrollTo(0, 0);
+  if (!filtering) window.scrollTo(0, 0);
   polling = false;
   load();
+  if (filtering) return;
   const target = switchingTabs && main.querySelector('.settings-tabs [aria-current]');
   (target || main).focus({ preventScroll: true });
 }

@@ -139,6 +139,11 @@
       rating: { severity, type: 'control-gap', confidence: 'high', engineeringValue: 'low', effort: 'small' },
       groupId: i < 2 ? 'G1' : null, related: [], dependsOn: [],
     }));
+    if (runId === 'saved') {
+      items[0].rating.tags = ['ci-cd'];
+      items[1].rating.tags = ['hardening'];
+      items[2].rating.tags = ['ci-cd', 'hardening'];
+    }
     const recommendations = (empty ? [] : [3, 2, 1, 4]).map(i => ({ observationId: `OBS-00${i}`,
       nextStep: `Step ${i}`, benefit: 'Repeatability', priorityReason: 'Prerequisite' }));
     const relationships = empty ? [] : [{ kind: 'duplicate-of', source: 'OBS-005', target: 'OBS-001', rationale: 'Same issue' }];
@@ -689,6 +694,28 @@
   find('nav a[href$="/observations"]').click();
   await turn();
   check(path === list && titles() === 'Item 3,Item 2,Item 1,Item 4', 'clear filter');
+  find('#tag-ci-cd').click();
+  await turn();
+  check(titles() === 'Item 3,Item 1', 'tag matches once in priority order');
+  find('#tag-hardening').click();
+  await turn();
+  check(titles() === 'Item 3' && counts() === '4,1,2,0,1', 'match both tags without changing totals');
+  change(find('#observation-severity'), 'high');
+  await turn();
+  check(!titles() && find('main').textContent.includes('No observations match'), 'empty intersection');
+  find('nav a[href*="severity=medium"]').click();
+  await turn();
+  const filtered = `${list}?severity=medium&tag=ci-cd&tag=hardening`;
+  check(path === filtered && titles() === 'Item 3', 'severity retains both tags');
+  find('details > a').click();
+  await turn();
+  check(document.querySelectorAll('main .observation-tag').length === 2, 'both tags on detail');
+  find('.breadcrumbs a[href*="tag=ci-cd"]').click();
+  await turn();
+  check(path === filtered && titles() === 'Item 3', 'return to tagged observations');
+  find('.observation-filters a').click();
+  await turn();
+  check(path === list && titles() === 'Item 3,Item 2,Item 1,Item 4', 'restore untagged observations');
   await navigate('/projects/p/runs/empty/observations');
   check(counts() === '0,0,0,0,0' && find('main a[href$="/progress"]') && find('main a[href$="/empty"]'), 'empty review retains coverage and summary');
 
@@ -775,13 +802,20 @@
   const seen = { runId: 'critical', observationId: 'OBS-001', severity: 'critical', at: '2026-12-11T00:00:00Z', evidenceIds: ['E1'] };
   const fixed = { runId: 'empty', reason: 'fixed', at: '2026-12-12T00:00:00Z', explanation: 'Checked again.', evidenceIds: ['E1'] };
   runs.splice(0, runs.length, ...[fixed, seen].map(e => ({ ...runs[0], runId: e.runId, state: 'complete', finishedAt: e.at })));
-  const item = { id: findingId, firstSeen: seen, lastSeen: seen, title: 'Item 1', possibleMatches: [], inconclusive: {} };
+  const item = { id: findingId, firstSeen: seen, lastSeen: seen, title: 'Item 1', tags: ['security'], possibleMatches: [], inconclusive: {} };
   findings = { openCounts: { ...zero, critical: 1 }, startRunId: 'critical', runId: 'empty', unassessed: 1, gaps: 2,
     items: [item], events: [seen] };
   find('tbody a').click();
   await turn();
   check(path === '/projects/p' && counts() === '1 open,1,0,0,0,0' && find('main').textContent.includes('Not rechecked') &&
     find('#new-run').hidden && find('aside').textContent.includes('6 of 7'), 'archived project retains earlier unchecked findings');
+  find('#tag-security').click();
+  await turn();
+  check(find('.action .observation-tag').textContent === 'Security', 'last seen tag survives a missed scan');
+  find('.action h3 a').click();
+  await turn();
+  check(find('.findings .observation-tag').textContent === 'Security' &&
+    find('.breadcrumbs a[href$="?tag=security"]'), 'project finding retains tag and filtered return path');
   item.resolution = fixed;
   findings.openCounts = zero;
   findings.events.push(fixed);

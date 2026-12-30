@@ -157,7 +157,12 @@ async def classify(observations: Observations, model: StageModel) -> Classified:
     task = (
         "Rate every observation independently using its cited evidence. Explain type, "
         "impact in the intended deployment, confidence, engineering value and effort. "
-        "Use informational when no direct security impact is established."
+        "Use informational when no direct security impact is established. "
+        "Keep one primary type. In tags list each applicable topic once, or [] if none fit: "
+        "security for an evidenced weakness or missing required control, ci-cd for "
+        "build, integration, release or deployment pipelines, test-coverage for missing "
+        "or incomplete test assertions, hardening for defense in depth. A missing "
+        "test alone warrants test-coverage, not security."
     )
     if source.request.config.severity_scale == "five-level":
         task += (
