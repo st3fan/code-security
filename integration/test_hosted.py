@@ -1784,6 +1784,8 @@ async def test_agent_worker_reopens_pins_and_keeps_scratch_out_of_history(
     failures: list[list[V3Call]] = []
     if engine == "conversation-v4-v4":
         failures = [[("run_code", {"code": f"missing_name_{i}()"})] for i in range(4)]
+    first_read = v3_read(11)
+    first_read[1]["focus"] = "data handling"
     agent = AgentDouble(
         [
             [
@@ -1793,7 +1795,7 @@ async def test_agent_worker_reopens_pins_and_keeps_scratch_out_of_history(
                     "scratch",
                     {"action": "write", "name": "TODO", "text": "Disposable reminder"},
                 ),
-                v3_read(11),
+                first_read,
                 v3_read(12),
             ],
             [v3_read(13, 2), ("reconsider", {"gaps": "No deployment evidence."})],
@@ -1822,6 +1824,17 @@ async def test_agent_worker_reopens_pins_and_keeps_scratch_out_of_history(
     assert len(agent.requests) == 1
     paused = await execution(db, ref)
     assert paused and paused.stage_timings["read"].finished_at is None
+    monkeypatch.setitem(app.dependency_overrides, database, lambda: db)
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=app), base_url="http://127.0.0.1:8080"
+    ) as api:
+        progress = (await api.get(f"/v1/runs/{ref.run_id}")).json()["progress"]
+        assert progress["stages"] == list(job.plan.stages)
+        assert progress["current"] == "read"
+        assert [u["message"] for u in progress["updates"]] == [
+            "Reviewing data handling · 2 evidence excerpts saved",
+            "Reading repository files",
+        ]
     saved = await db.hosted_runs.find_one({"_id": ref.run_id})
     assert saved
     if engine == "conversation-v4-v4":
@@ -1856,6 +1869,10 @@ async def test_agent_worker_reopens_pins_and_keeps_scratch_out_of_history(
         )
     state = await execution(db, ref)
     assert state and len(state.attempts) == len(agent.requests) == len(agent.outputs)
+    assert [(u.focus, u.excerpts) for u in state.reader_updates] == [
+        (None, 3),
+        ("data handling", 2),
+    ]
     reading = state.stage_timings["read"]
     assert reading.started_at == paused.stage_timings["read"].started_at
     assert (
@@ -4547,6 +4564,7 @@ async def test_offline_provider_and_api(
     assert RATING.rationale in response.text
     review = Review.model_validate_json(response.content)
     assert entry["engine"] == review.engine == "fixed-v4"
+    assert review.progress is None
     assert review.report and len(review.report) == 15
     assert entry["state"] == review.scan.state == "complete"
     register = review.report[7].content
@@ -4618,6 +4636,9 @@ async def test_history_and_export_use_saved_estimates(
         for name, cost in costs.items():
             result = (await client.get(f"/v1/runs/{name}")).json()
             assert result["report"] is None
+            assert result["progress"]["stages"] == list(STAGES)
+            assert result["progress"]["current"] == "observe"
+            assert bool(result["progress"]["updates"]) == (name != "older")
             assert ("stageTimings" in result["execution"]) == (name != "older")
             totals = result["usage"]["totals"]
             assert totals["cost"] == cost and totals["reportedAttempts"] == 1

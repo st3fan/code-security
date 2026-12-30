@@ -10,6 +10,18 @@ from codesec.domain import Identifier, ScanValue
 from codesec.review import Assessment, ReportProposal, ReviewInput
 
 type Stage = Literal["read", "assess", "observe", "classify", "consolidate", "report"]
+type ReadingFocus = Literal[
+    "authentication and sessions",
+    "access controls",
+    "input validation",
+    "data handling",
+    "dependencies",
+    "build and release workflows",
+    "deployment settings",
+    "tests",
+    "documentation",
+    "other controls",
+]
 
 
 class EnginePin(ScanValue):

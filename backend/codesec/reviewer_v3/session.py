@@ -10,7 +10,7 @@ from codesec.domain import ProjectRequest, ScanRef, ScanValue
 from codesec.reader import Span, lines, source_files, span_for
 from codesec.reader_resume import Turn
 from codesec.review import Role, project_scope
-from codesec.review_contract import EnginePin, EngineRoute
+from codesec.review_contract import EnginePin, EngineRoute, ReadingFocus
 from codesec.snapshot import Pin
 from codesec.workspace import Scratch
 
@@ -73,6 +73,7 @@ class Review:
         scratch: Scratch | None,
     ) -> None:
         self.repositories = repositories
+        self.focus: ReadingFocus | None = None
         self.scratch = scratch
         self.reads = reads.copy()
         self.files: dict[int, dict[str, bytes]] = {}

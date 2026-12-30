@@ -15,6 +15,7 @@ from pydantic_ai_harness import CodeMode
 from codesec import reader_resume
 from codesec.projects import ProviderFailure
 from codesec.reader import Limits, Matches, SourceReader
+from codesec.review_contract import ReadingFocus
 from codesec.reviewer_v3.session import (
     MAX_CALLS_PER_TURN,
     Brief,
@@ -67,12 +68,18 @@ async def read_lines(
     path: str,
     start: PositiveInt,
     end: PositiveInt,
+    focus: ReadingFocus | None = None,
 ) -> dict[str, str]:
-    """Read up to 500 inclusive, one-based lines. Returns an E ID and exact text."""
+    """Read up to 500 inclusive, one-based lines. Returns an E ID and exact text.
+
+    Set focus on the first read of each new topic to update the user's progress panel.
+    """
     try:
         key = ctx.deps.read(repository_id, path, start, end)
     except ValueError as exc:
         raise ModelRetry(str(exc)) from None
+    if focus:
+        ctx.deps.focus = focus
     return await recall(ctx, key)
 
 

@@ -943,12 +943,38 @@ function readingRejections(execution) {
     el('div', 'rejection', text(reason), el('p', 'row', calls.map(call => el('span', '', call))))));
 }
 
-function progressMessage({ scan, execution, waitingForProvider }, status) {
-  const names = { homelab: 'Homelab', openai: 'OpenAI', deepseek: 'DeepSeek', kimi: 'Kimi' };
-  if (status === 'running' && waitingForProvider) {
-    return [title(`Waiting for ${names[waitingForProvider] ?? waitingForProvider} capacity`),
-      text('This review will resume automatically when a request slot opens. Waiting does not use a model attempt.')];
+const providerNames = { homelab: 'Homelab', openai: 'OpenAI', deepseek: 'DeepSeek', kimi: 'Kimi' };
+
+function runningProgress({ scan, progress, waitingForProvider }, records) {
+  function offset(at) {
+    const seconds = Math.max(0, Math.floor((at - Date.parse(scan.startedAt)) / 1000));
+    return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
   }
+  const { stages, current, updates } = progress ?? { stages: [], updates: [] };
+  const index = current === null ? stages.length : stages.indexOf(current);
+  const phase = !progress ? null : current === null ? 'Publishing' : `Stage ${index + 1} of ${stages.length}`;
+  const elapsed = scan.startedAt ? `${offset(Date.now())} elapsed` : null;
+  const rail = stages.map((stage, i) => {
+    const step = el('li', i < index ? 'done' : '', el('span', '', i < index ? '✓ ' : '', label(stage)));
+    if (i === index) step.setAttribute('aria-current', 'step');
+    return step;
+  });
+  const history = updates.slice(0, waitingForProvider ? 2 : 3).map(({ at, message }) =>
+    el('li', '', el('span', '', message), scan.startedAt ? el('time', '', offset(Date.parse(at))) : null));
+  if (waitingForProvider) {
+    const name = providerNames[waitingForProvider] ?? waitingForProvider;
+    history.unshift(el('li', '', `Waiting for ${name} capacity`));
+  } else if (!history.length) {
+    history.push(el('li', '', progress ? 'Waiting for the first update.' : 'Waiting for the first review checkpoint.'));
+  }
+  return el('section', `card review-progress${waitingForProvider ? ' waiting' : ''}`,
+    el('div', 'spread', title('Review Progress'), el('span', '', [phase, elapsed].filter(Boolean).join(' · '))),
+    rail.length ? el('ol', 'stage-rail', rail) : null, el('ol', 'stage-updates', history),
+    waitingForProvider ? text('This review will resume automatically when a request slot opens. Waiting does not use a model attempt.') : null,
+    el('footer', 'spread', el('span', '', records), el('span', '', 'Checks every 5 seconds')));
+}
+
+function progressMessage({ scan, execution }, status) {
   if (status === 'cancelling') return [title('Waiting for the scan to stop'),
     text('Cancellation requested. You can start another scan for this project once the worker confirms it has stopped.')];
   if (status === 'cancelled-before-start') return [title('Cancelled before start'), text('The worker did not start this scan.')];
@@ -980,13 +1006,13 @@ function progressMessage({ scan, execution, waitingForProvider }, status) {
     }
     const provider = last === 'cwe' && execution.job.plan.cweModel
       ? execution.job.plan.cweModel.selection[0] : scan.request.config.provider;
-    const name = names[provider] ?? provider;
+    const name = providerNames[provider] ?? provider;
     return [heading,
       text(`The gateway timed out waiting for ${name} to respond. The model may still be processing the request.`),
       text('Check the inference server’s load and the gateway timeout settings, or choose a faster model for a new run.')];
   }
   const message = {
-    queued: 'Queued. Waiting for the review worker.', running: 'Waiting for the review to finish.',
+    queued: 'Queued. Waiting for the review worker.', running: 'Review Progress',
     failed: 'The scan failed before publication.',
     skipped: 'The scan was skipped.', complete: 'This scan has no published report.',
   };
@@ -1024,10 +1050,13 @@ function renderReview(review) {
     if (review.local === null) main.append(text('Local CWE changes could not be loaded. Showing the original report. Reload to retry.'));
     renderReport(review);
   } else if (!debug) {
-    main.append(el('div', 'stack', card(progressMessage(review, status),
-      scan.state === 'queued' && manual ? text('If the run stays queued, check Temporal and the review worker.') : null,
-      text(`Run ${scan.runId} · ${scan.documents.length} saved records`),
-      active(scan) ? text('Checking for updates every 5 seconds.') : link(historyPath(page.slug), 'Run history', icon('arrow'))),
+    const records = `Run ${scan.runId} · ${scan.documents.length} saved records`;
+    const panel = status === 'running' && (!execution?.problem || review.waitingForProvider)
+      ? runningProgress(review, records)
+      : card(progressMessage(review, status),
+        scan.state === 'queued' && manual ? text('If the run stays queued, check Temporal and the review worker.') : null,
+        text(records), active(scan) ? text('Checking for updates every 5 seconds.') : link(historyPath(page.slug), 'Run history', icon('arrow')));
+    main.append(el('div', 'stack', panel,
       readingCard(scan, projectScope, execution?.reading), readingRejections(execution),
       threatCard(scan, threatContext, execution?.assumptions), scopeCard(projectScope),
       readerContextCard(execution), costCard(scan, usage, execution)));

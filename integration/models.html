@@ -636,17 +636,42 @@
     execution: { job: { plan: {} }, attempts: [], readerContext } };
   const progress = '/projects/p/runs/active-v4/progress';
   await navigate(progress);
+  check(!find('.stage-rail') && find('.review-progress').textContent.includes('first review checkpoint'),
+    'no guessed stage before the first checkpoint');
   check(readerValues() === 'Not reported|Unknown|Unknown|0' && find('main').textContent.includes('Waiting for the first model request'),
     'unknown capacity and missing usage are not zero');
   Object.assign(readerContext, { window: 8192, latestInput: 6500, estimatedRoom: 0, excerpts: 23, closing: 'reader context' });
   readingRun.execution.attempts = [saved, saved];
+  readingRun.progress = { stages: ['read', 'assess', 'cwe', 'report', 'recheck'], current: 'assess', updates: [
+    { at: '2026-01-01T00:05:38Z', message: 'Assessing security controls' },
+    { at: '2026-01-01T00:05:10Z', message: 'Saved 23 evidence excerpts' },
+    { at: '2026-01-01T00:03:00Z', message: 'Started reading the repository' },
+  ] };
   const usage = { ...reviewUsage, reportedAttempts: 2, inputTokens: 11000, outputTokens: 500, totalTokens: 11500,
     cost: { attempts: 2, pricedAttempts: 2, estimatedNanodollars: 35000000 } };
   readingRun.usage = { totals: usage, stages: { read: usage } };
   await navigate(progress);
+  check(find('.review-progress').textContent.includes('Stage 2 of 5') && find('.review-progress').textContent.includes('elapsed') &&
+    find('.stage-rail .done').textContent === '✓ Read' && find('.stage-rail [aria-current]').textContent === 'Assess' &&
+    find('.stage-rail li:last-child').textContent === 'Recheck', 'progress follows the actual scan stages');
+  check([...document.querySelectorAll('.stage-updates time')].map(node => node.textContent).join('|') === '2:38|2:10|0:00' &&
+    find('.stage-updates li').textContent.includes('Assessing security controls'), 'latest activity first, relative to scan start');
   check(readerValues() === '6,500|8,192|0|23' && find('.reader-stats').textContent.includes('Estimated room') &&
     find('main').textContent.includes('Closing reason: reader context') && find('.cost-stats').textContent.includes('11,000'),
     'reported input and estimated room are independent of cumulative usage');
+  readingRun.waitingForProvider = 'openai';
+  await navigate(progress);
+  check(find('.stage-updates li').textContent === 'Waiting for OpenAI capacity' && !find('.stage-updates li:first-child time') &&
+    document.querySelectorAll('.stage-updates time').length === 2, 'wait takes priority without inventing a timestamp');
+  delete readingRun.waitingForProvider;
+  readingRun.progress.current = null;
+  await navigate(progress);
+  check(find('.review-progress').textContent.includes('Publishing') && document.querySelectorAll('.stage-rail .done').length === 5 &&
+    !find('.stage-rail [aria-current]'), 'publishing after all stages');
+  readingRun.scan.cancelRequestedAt = '2026-01-01T00:06:00Z';
+  await navigate(progress);
+  check(!find('.review-progress') && find('main').textContent.includes('Cancellation requested'), 'cancellation supersedes progress');
+  delete readingRun.scan.cancelRequestedAt;
   readingRun.scan.state = 'failed';
   readingRun.execution.problem = 'V4 reader context: missing primary evidence';
   debug = true;
