@@ -43,6 +43,7 @@ class Session(ScanValue):
         Literal[
             "reader context",
             "repeated results",
+            "tool corrections exhausted",
             "assessment capacity",
             "worker capacity",
         ]
