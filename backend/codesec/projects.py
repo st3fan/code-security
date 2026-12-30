@@ -435,6 +435,9 @@ type AttemptStage = Stage | Literal["assumptions", "cwe", "recheck"]
 class Attempt(ScanValue):
     stage: AttemptStage
     usage: Usage | None = None
+    turn_digest: str | None = Field(
+        default=None, pattern="^[0-9a-f]{64}$", exclude_if=lambda v: v is None
+    )
     http_attempts: tuple[HttpAttempt, ...] = Field(
         default=(), max_length=3, exclude_if=lambda v: not v
     )
@@ -460,9 +463,20 @@ class ReaderUpdate(ScanValue):
     excerpts: NonNegativeInt
 
 
+class AssessmentProgress(ScanValue):
+    delivered: NonNegativeInt
+    skipped: NonNegativeInt
+    pending: NonNegativeInt
+    cited: NonNegativeInt
+    notes: NonNegativeInt
+
+
 class Execution(AttemptLog):
     job: Job | ProjectJob
     input_ref: InputRef | None = Field(default=None, exclude_if=lambda v: v is None)
+    assessment_progress: AssessmentProgress | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     reader_updates: tuple[ReaderUpdate, ...] = Field(
         default=(), max_length=3, exclude=True
     )

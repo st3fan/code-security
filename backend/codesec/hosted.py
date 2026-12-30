@@ -24,7 +24,8 @@ from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.common import MAX_BSON_SIZE
 from pymongo.errors import ConnectionFailure, PyMongoError
 
-from codesec import capacity, cwe_mcp, project_catalog, verification
+from codesec import capacity, cwe_mcp, project_catalog, tool_provider, verification
+from codesec.chat import HOMELAB_REQUEST_TIMEOUT
 from codesec.citations import ReadContext
 from codesec.cwe_result import CweResult
 from codesec.debug import save_captures
@@ -100,6 +101,8 @@ from codesec.reviewer_v4.agent import explore as explore_v4
 from codesec.reviewer_v4.context import ReaderContext
 from codesec.reviewer_v4.provider import connection as connection_v4
 from codesec.reviewer_v5 import ROUTE as V5
+from codesec.reviewer_v5.evidence import Window
+from codesec.reviewer_v5.journal import Journal
 from codesec.snapshot import MAX_BYTES, RepositoryUnavailable, SnapshotLimit, snapshot
 from codesec.stages import FIXED_ENGINE, agent
 from codesec.storage import (
@@ -281,7 +284,7 @@ def _correction(
     # A reservation after a rejection counts even if its worker disappeared.
     prior = [a for a in attempts if a.stage == stage]
     rejected = [a.rejection for a in prior if a.rejection is not None]
-    if stage == "read" or (stage == "assess" and plan.policy):
+    if plan.engine == V5 or stage == "read" or (stage == "assess" and plan.policy):
         if (
             (stage == "read" and len(prior) != len(attempts))
             or len(prior) - len(rejected) != turns
@@ -294,7 +297,7 @@ def _correction(
             )
         if not prior or prior[-1].rejection is None:
             return None
-        if plan.engine == v2.ROUTE:
+        if plan.engine in (v2.ROUTE, V5):
             # Bound retries of this particular batch or recall. A corrected
             # response on an earlier batch cannot exhaust a later batch's retries.
             rejected = []
@@ -427,6 +430,9 @@ class HostedSteps:
                 )
                 await self.db.review_input_files.create_index(
                     [("_id.runId", 1), ("excerpts.id", 1)], unique=True
+                )
+                await self.db.review_turns.create_index(
+                    [("_id.runId", 1), ("_id.slot", 1)], unique=True
                 )
             elif not current.input_ref or current.input_ref.run_id != ref.run_id:
                 raise ValueError("Missing sealed evidence")
@@ -717,8 +723,8 @@ class HostedSteps:
         plan.check_selection()
         route = plan.engine or FIXED_ENGINE.route
         # V5 is not selectable until its bounded stages are installed.
-        if route == V5 and stage != "read":
-            raise ProviderFailure("V5 assessment is unavailable")
+        if route == V5 and stage not in ("read", "assess"):
+            raise ProviderFailure("V5 reporting is unavailable")
         downstream = FIXED_ENGINE.route if route in (v3.ROUTE, V4, V5) else route
         engine = self.engines.get(downstream.pin)
         if engine is None or engine.route != downstream:
@@ -817,6 +823,7 @@ class HostedSteps:
                 reader = None
                 input_ref = None
                 project = None
+                journal = None
                 if route in (v3.ROUTE, V4, V5):
                     project = await self._agent_project(
                         ref, current, saved_session, pause_at, row
@@ -874,7 +881,26 @@ class HostedSteps:
                     session = (
                         ProjectSession if isinstance(job, ProjectJob) else Session
                     ).model_validate(saved_session)
-                if file_backed and current.completed >= 2:
+                if route == V5:
+                    if (
+                        checkpoint is not None
+                        or not project
+                        or not isinstance(project.session, v4.Session)
+                        or not project.session.handoff
+                    ):
+                        raise ValueError(
+                            "Expected the V5 reader handoff and turn journal"
+                        )
+                    input_ref = current.input_ref
+                    journal = await Journal.restore(
+                        self.db,
+                        project.source(),
+                        project.session.handoff,
+                        current,
+                        stage,
+                    )
+                    checkpoint = journal.work.result
+                elif file_backed and current.completed >= 2:
                     # Keep the exact compact row for sizing the next write.
                     checkpoint = deepcopy(checkpoint)
                     input_ref = await self._expand_checkpoint(
@@ -906,6 +932,7 @@ class HostedSteps:
                         row if file_backed else None,
                         input_ref,
                         project,
+                        journal,
                     )
                     if advanced is None:
                         return True
@@ -1149,6 +1176,7 @@ class HostedSteps:
         worker: Record | None,
         input_ref: InputRef | None,
         project: ProjectContext | None,
+        journal: Journal | None,
     ) -> tuple[ScanValue, ReadContext | ProjectContext, InputRef | None] | None:
         job = current.job
         plan = job.plan
@@ -1166,6 +1194,10 @@ class HostedSteps:
                     reader.session.history
                     if stage == "read"
                     else reader.session.assessment
+                )
+            if journal:
+                turns = sum(
+                    a.stage == stage and a.turn_digest is not None for a in attempts
                 )
             correction = _correction(stage, attempts, plan, turns)
             read_limit = None
@@ -1200,21 +1232,38 @@ class HostedSteps:
             )
             purpose: AttemptStage = "assumptions" if private else stage
             calls = sum(a.stage == stage for a in attempts)
-            model = HostedCall(
-                job,
-                reader or context,
-                self.provider,
-                approved=partial(self._approved, ref, job),
-                correction=correction,
-                read_limit=read_limit,
-                session=session,
-                assumptions=assumptions,
-                calls=calls,
-            )
-            model.adapter.http.before_dispatch = partial(self._check_dispatch, ref)
+            if journal and not private:
+                assert isinstance(job, ProjectJob) and job.plan.context
+                window = Window(job.plan.context, plan.selection.provider == "openai")
+                model = await request.enter_async_context(
+                    tool_provider.connection(
+                        job,
+                        self.provider,
+                        reader="V5",
+                        homelab_timeout=HOMELAB_REQUEST_TIMEOUT,
+                        max_calls=1,
+                        preflight=window.preflight,
+                    )
+                )
+                http = model.model.http
+            else:
+                model = HostedCall(
+                    job,
+                    reader or context,
+                    self.provider,
+                    approved=partial(self._approved, ref, job),
+                    correction=correction,
+                    read_limit=read_limit,
+                    session=session,
+                    assumptions=assumptions,
+                    calls=calls,
+                )
+                http = model.adapter.http
+            http.before_dispatch = partial(self._check_dispatch, ref)
             if plan.engine == V4 and stage == "assess":
                 # The immutable input is stored separately from the worker row.
                 # Check its header and file records before paying for assessment.
+                assert isinstance(model, HostedCall)
                 input_ref = InputRef.for_source(model.source)
                 input_records(model.source, input_ref)
             # Claim this exact slot before I/O, including on Activity redelivery.
@@ -1240,12 +1289,17 @@ class HostedSteps:
                 raise ProviderFailure("Attempt already reserved or stage advanced")
             rejection = None
             result = None
+            turn = None
             try:
-                if private:
+                if isinstance(model, tool_provider.Connection):
+                    assert journal
+                    turn = await journal.propose(slot, model, window, correction)
+                    result = journal.work.result
+                elif private:
                     try:
                         result = await model.interpret(*private)
                     except ProviderFailure as exc:
-                        if plan.engine == V4:
+                        if plan.engine in (V4, V5):
                             raise ProviderFailure(f"assumptions: {exc}") from None
                         raise
                     except ValueError, RejectedOutput:
@@ -1298,12 +1352,21 @@ class HostedSteps:
                 attempt = Attempt(
                     stage=purpose,
                     usage=model.usage,
-                    http_attempts=model.adapter.http.diagnostics,
+                    http_attempts=http.diagnostics,
                     rejection=rejection,
-                    reading_issue=model.adapter.reading_issue,
+                    reading_issue=model.adapter.reading_issue
+                    if isinstance(model, HostedCall)
+                    else None,
+                    turn_digest=turn.digest if turn else None,
                 )
                 changes: Record = {}
-                if isinstance(result, Assumptions):
+                if turn:
+                    assert journal
+                    changes.update(
+                        completed=index + int(result is not None),
+                        assessmentProgress=journal.work.progress.model_dump(),
+                    )
+                elif isinstance(result, Assumptions):
                     changes.update(assumptions=result.model_dump())
                 elif isinstance(result, Session | ProjectSession | v2.Session):
                     changes.update(
@@ -1336,6 +1399,9 @@ class HostedSteps:
                     worker, slot, acknowledged, changes
                 ):
                     changes = {"interrupted": True, "problem": worker_limit}
+                    if turn:
+                        turn = None
+                        attempt = attempt.model_copy(update={"turn_digest": None})
                 if "assumptions" in changes and private:
                     # Private interpretation precedes classification in this Activity.
                     finished = datetime.now(UTC)
@@ -1348,18 +1414,21 @@ class HostedSteps:
                     changes[f"stageTimings.{stage}.finishedAt"] = datetime.now(UTC)
                 # Only the latest reservation may acknowledge work. Save its usage
                 # and checkpoint together, even if the worker dies before publication.
-                updated = await runs.update_one(
-                    {
-                        **key,
-                        f"attempts.{slot}.stage": purpose,
-                        f"attempts.{slot + 1}": {"$exists": False},
-                    },
-                    _attempt_update(job, model.adapter.http, slot, attempt, changes),
-                )
-                if updated.matched_count and model.adapter.captures:
-                    await save_captures(self.db, ref, slot, model.adapter.captures)
-            if not updated.matched_count:
-                raise ProviderFailure("Stale or interrupted attempt")
+                guard: Record = {
+                    **key,
+                    f"attempts.{slot}.stage": purpose,
+                    f"attempts.{slot}.usage": None,
+                    f"attempts.{slot + 1}": {"$exists": False},
+                }
+                update = _attempt_update(job, http, slot, attempt, changes)
+                if turn:
+                    await turn.commit(self.db, guard, update)
+                else:
+                    updated = await runs.update_one(guard, update)
+                    if not updated.matched_count:
+                        raise ProviderFailure("Stale or interrupted attempt")
+                    if isinstance(model, HostedCall) and model.adapter.captures:
+                        await save_captures(self.db, ref, slot, model.adapter.captures)
             if "interrupted" in changes:
                 raise StorageLimit(worker_limit)
             if isinstance(result, Assumptions):

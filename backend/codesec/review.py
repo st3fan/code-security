@@ -41,6 +41,11 @@ class OutputRule(StrEnum):
     SCHEMA = auto()
     REPEATED_ID = auto()
     UNKNOWN_EVIDENCE = auto()
+    DELIVERY = auto()
+    SKIP = auto()
+    COVERAGE = auto()
+    RECONSIDER = auto()
+    PAGE = auto()
     READING_ACTION = auto()
     NOTE_EDIT = auto()
     SELECTION = auto()
@@ -65,6 +70,11 @@ _FEEDBACK = {
     OutputRule.SCHEMA: "Return all required fields with the types in the output schema",
     OutputRule.REPEATED_ID: "Repeated ID: use each ID only once in its list",
     OutputRule.UNKNOWN_EVIDENCE: "Use only supplied evidence IDs in each section",
+    OutputRule.DELIVERY: "Cite only original excerpts delivered to assessment, including on this page. Open other IDs first",
+    OutputRule.SKIP: "Skip pending IDs seen in the index. Use IDs or exact indexed paths in one repository, with a reason and a remaining unknown",
+    OutputRule.COVERAGE: "Open an original from every readable scan repository and open or explicitly skip each remaining ID",
+    OutputRule.RECONSIDER: "Resolve questions or turn them into limitations. Reconsider contradictions and omissions on a separate turn after the last change",
+    OutputRule.PAGE: "Request a valid page. Use more only when this view has remaining rows",
     OutputRule.READING_ACTION: "Choose an allowed action in the current phase and a listed repository, eligible range or known E ID",
     OutputRule.NOTE_EDIT: "Add with a null noteId or change an active note once. Cite previously delivered E IDs for statements",
     OutputRule.SELECTION: "Select known E IDs once each, with evidence from every readable scan repository",
@@ -304,10 +314,20 @@ class RegisterEntry(Concern):
     id: Identifier
 
 
+class Omission(ScanValue):
+    """Collected by the reader, explicitly left out of assessment."""
+
+    repository_id: PositiveInt
+    evidence_ids: tuple[Identifier, ...] = Field(min_length=1)
+    reason: Text
+    limitation: Text
+
+
 class Assessment(ScanValue):
     source: ReviewInput
     sections: Sections
     register_entries: tuple[RegisterEntry, ...] = Field(alias="register")
+    omissions: tuple[Omission, ...] = Field(default=(), exclude_if=lambda v: not v)
 
     @property
     def primary_entries(self) -> set[str]:
@@ -321,6 +341,20 @@ class Assessment(ScanValue):
     @model_validator(mode="after")
     def check_evidence(self) -> Self:
         known = {e.id for e in self.source.evidence}
+        if self.omissions:
+            by_repo = {c.repository_id: set(c.supplied) for c in self.source.coverage}
+            for skip in self.omissions:
+                ids = _unique(skip.evidence_ids)
+                if not ids <= known or not ids <= by_repo.get(
+                    skip.repository_id, set()
+                ):
+                    raise RejectedOutput(OutputRule.SKIP)
+                known -= ids
+            if any(
+                c.mode == "scan" and c.supplied and known.isdisjoint(c.supplied)
+                for c in self.source.coverage
+            ):
+                raise RejectedOutput(OutputRule.COVERAGE)
         chapters = _unique(tuple(s.chapter for s in self.sections))
         for section in self.sections:
             if not _unique(section.evidence_ids) <= known:
@@ -345,7 +379,9 @@ class Assessment(ScanValue):
         return self
 
 
-def assemble_assessment(source: ReviewInput, draft: AssessmentDraft) -> Assessment:
+def assemble_assessment(
+    source: ReviewInput, draft: AssessmentDraft, *, omissions: tuple[Omission, ...] = ()
+) -> Assessment:
     chapters: tuple[Chapter, ...] = get_args(Chapter.__value__)
     citations: dict[Chapter, dict[str, None]] = {c: {} for c in chapters}
     gaps: dict[Chapter, list[str]] = {c: [] for c in chapters}
@@ -388,6 +424,7 @@ def assemble_assessment(source: ReviewInput, draft: AssessmentDraft) -> Assessme
             for c in chapters
         ),
         register_entries=tuple(entries),
+        omissions=omissions,
     )
 
 

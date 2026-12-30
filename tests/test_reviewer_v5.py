@@ -1,0 +1,126 @@
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from codesec.project_review import ProjectContext
+from codesec.review import RejectedOutput
+from codesec.reviewer_v4.session import Handoff
+from codesec.reviewer_v5.assessment import Assess, Browse, Edit, Notebook, Skip, Support
+from codesec.reviewer_v5.evidence import Archive, Index, Open
+from codesec.scripted import DRAFT
+from tests.test_reviewer_v4 import fixture
+
+
+@pytest.fixture
+def notebook(tmp_path: Path) -> Notebook:
+    review = fixture(tmp_path / "scratch", paged=True)
+    review.read(7, "index.txt", 1, 2)
+    review.read(7, "data.txt", 3, 3)
+    review.read(7, "index.txt", 2, 4)
+    handoff = Handoff(
+        summary="One lead.", limitations="No runtime results.", evidence_ids=["E1"]
+    )
+    context = ProjectContext(
+        review.session.scan,
+        review.plan,
+        {7: review.reads[7].inventory},
+        review.reads,
+        review.session.model_copy(update={"handoff": handoff}),
+    )
+    return Notebook(Archive(context.source()), handoff)
+
+
+SKIP = Skip(
+    repository_id=7,
+    reason="The example establishes the conflict.",
+    limitation="Whether tests check the default is unknown.",
+    ids=("E2",),
+)
+CLOSE = Assess(next=None, reconsidered=True)
+
+
+def test_unseen_group_and_missing_primary_are_not_coverage(notebook: Notebook) -> None:
+    with pytest.raises(ValidationError):
+        Skip.model_validate({**SKIP.model_dump(), "reason": " "})
+    with pytest.raises(ValidationError):
+        Skip.model_validate(SKIP.model_dump(exclude={"limitation"}))
+    book = notebook.accept(notebook.rows(), False, Assess(next=Index()))
+    group = SKIP.model_copy(update={"ids": (), "paths": ("index.txt",)})
+    turn = Assess(skips=(group,), next="more")
+    with pytest.raises(RejectedOutput, match="Skip pending"):
+        book.accept(book.rows()[:2], True, turn)  # second overlapping range unseen
+    assert not book.indexed and not book.skipped
+    with pytest.raises(RejectedOutput, match="every readable"):
+        book.accept(book.rows(), False, CLOSE)
+    with pytest.raises(RejectedOutput, match="Skip pending"):
+        book.accept(
+            book.rows(),
+            False,
+            Assess(skips=(SKIP.model_copy(update={"repository_id": 8}),), next=Index()),
+        )
+    book = book.accept(
+        book.rows(), False, Assess(skips=(group, SKIP), next=Browse(view="skips"))
+    )
+    assert book.progress.pending == 0 and book.progress.skipped == 3
+    with pytest.raises(RejectedOutput, match="every readable"):
+        book.accept(book.rows(), False, CLOSE)
+
+
+def test_sparse_handoff_revision_and_explained_skip(notebook: Notebook) -> None:
+    leads = [row["lead"] for row in notebook.rows() if "lead" in row]
+    assert leads == ["E1"]
+    book = notebook.accept(notebook.rows(), False, Assess(next=Index()))
+    assert [row["id"] for row in book.rows()] == ["E1", "E2", "E3"]
+    book = book.accept(
+        book.rows(), False, Assess(skips=(SKIP,), next=Open(ids=("E1", "E3")))
+    )
+    question = Edit(
+        kind="question",
+        statement="Do the examples agree?",
+        chapters=(Support(chapter="04-security-controls", supporting=("E1",)),),
+    )
+    book = book.accept(book.rows()[:1], True, Assess(next="more", edits=(question,)))
+    assert (
+        book.progress.delivered == 1 and book.rows()[0]["text"] == "beta\ngamma\ndelta"
+    )
+    for stale in ("E2", "E42"):
+        wrong = question.model_copy(
+            update={
+                "chapters": (
+                    Support(chapter="04-security-controls", supporting=(stale,)),
+                )
+            }
+        )
+        with pytest.raises(RejectedOutput, match="delivered"):
+            book.accept(book.rows(), False, Assess(next=Index(), edits=(wrong,)))
+        assert book.delivered == {"E1"}
+    book = book.accept(book.rows(), False, Assess(next=Browse(view="notebook")))
+    with pytest.raises(RejectedOutput, match="Resolve questions"):
+        book.accept(book.rows(), False, CLOSE)
+    revise = Edit(
+        note_id="N1",
+        kind="concern",
+        statement="The two examples disagree.",
+        chapters=(
+            Support(
+                chapter="04-security-controls", supporting=("E1",), conflicting=("E3",)
+            ),
+        ),
+    )
+    limits = Edit(
+        kind="limitation",
+        statement="Examples only.",
+        chapters=tuple(Support(chapter=l.chapter) for l in DRAFT.limitations),
+    )
+    book = book.accept(
+        book.rows(), False, Assess(next=Browse(view="notebook"), edits=(revise, limits))
+    )
+    assert book.notes["N1"].chapters[0].conflicting == ("E3",)
+    with pytest.raises(RejectedOutput, match="Reconsider"):
+        book.accept(book.rows(), False, Assess(next=None))
+    result = book.accept(book.rows(), False, CLOSE).result
+    assert result and result.register_entries[0].evidence_ids == ("E1", "E3")
+    assert result.omissions[0].evidence_ids == ("E2",)
+    assert result.omissions[0].limitation == SKIP.limitation
+    assert result.source == notebook.archive.source

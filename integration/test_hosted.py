@@ -57,7 +57,7 @@ from codesec.projects import (
     execution,
     whole_repository_plan,
 )
-from codesec.publication import load_report
+from codesec.publication import load_report, read_record
 from codesec.report import Backlog, Groups, Index, Progress, Register, Summary
 from codesec.review import AssessmentDraft, Observations, OutputRule, ReviewInput
 from codesec.review_contract import ReviewEngine
@@ -2076,6 +2076,220 @@ async def test_v5_retains_each_accepted_read_without_publication(
     assert not (await load_scan(db, ref)).documents
     with pytest.raises(LookupError):
         await load_report(db, ref)
+
+
+V5_NOTES: list[dict[str, object]] = [
+    {
+        "kind": "strength",
+        "statement": "The policy excludes email.",
+        "chapters": [{"chapter": "04-security-controls", "supporting": ["E1"]}],
+    },
+    {
+        "kind": "limitation",
+        "statement": "The supplied text cannot demonstrate runtime behavior.",
+        "chapters": [{"chapter": gap.chapter} for gap in DRAFT.limitations],
+    },
+]
+V5_CLOSE: V3Call = ("assess", {"next": None, "reconsidered": True})
+
+
+async def test_v5_replays_a_group_skip_and_acknowledges_only_the_opened_member(
+    db: Database,
+    v4_agent: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v5",
+        names=("web", "api", "docs"),
+        github_transport=clone_transport,
+    )
+    v4_agent.calls[0][2:2] = [v3_read(13), v3_read(13, 2)]
+    question = {
+        "kind": "question",
+        "statement": "Does the example agree?",
+        "chapters": [{"chapter": "04-security-controls"}],
+    }
+    skip = {
+        "repositoryId": 13,
+        "paths": ["policy.txt"],
+        "reason": "Example only.",
+        "limitation": "Example wording unverified.",
+    }
+    v4_agent.calls.extend(
+        [
+            [("assess", {"next": {}})],
+            [
+                ("assess", {"next": {"ids": ["E1"]}, "edits": V5_NOTES})
+            ],  # index alone is not evidence
+            [("assess", {"next": {"ids": ["E2", "E1"]}, "skips": [skip]})],
+            [
+                (
+                    "assess",
+                    {
+                        "next": {"ids": ["E3"]},
+                        "edits": [*V5_NOTES, question],
+                        "includeNotes": ["N3"],
+                    },
+                )
+            ],
+            [
+                (
+                    "assess",
+                    {
+                        "next": {"view": "notebook"},
+                        "edits": [
+                            {
+                                "kind": "strength",
+                                "noteId": "N1",
+                                "supersedes": ["N3"],
+                                "statement": "The example agrees with the policy.",
+                                "chapters": [
+                                    {
+                                        "chapter": "04-security-controls",
+                                        "supporting": ["E1", "E3"],
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                )
+            ],
+            [V5_CLOSE],
+        ]
+    )
+
+    def worker() -> HostedSteps:
+        return HostedSteps(
+            db, github=clone_transport, provider=httpx2.MockTransport(v4_agent.respond)
+        )
+
+    await worker().run_stage(ref, job, "read")
+    async with capacity.request_slot(db, REF, "openai"):
+        with pytest.raises(capacity.CapacityWait):
+            await worker().run_stage(ref, job, "assess")
+        assert len(v4_agent.requests) == 2
+    for delivered, skipped, pending in [
+        (0, 0, 4),
+        (0, 0, 4),
+        (0, 2, 2),
+        (2, 2, 0),
+        (3, 1, 0),
+    ]:
+        assert await worker().run_stage(ref, job, "assess", pause_at=0)
+        state = await execution(db, ref)
+        assert state and state.assessment_progress
+        p = state.assessment_progress
+        assert (p.delivered, p.skipped, p.pending) == (delivered, skipped, pending)
+
+    async def disconnect(*args: object, **kwargs: object) -> None:
+        raise ConnectionError
+
+    with monkeypatch.context() as fault:
+        fault.setattr("codesec.hosted.save_assessment", disconnect)
+        with pytest.raises(ConnectionError):
+            await worker().run_stage(ref, job, "assess")
+    assert not (await load_scan(db, ref)).documents
+    await worker().run_stage(ref, job, "assess")
+    state = await execution(db, ref)
+    assert state and state.completed == 2 and state.input_ref
+    assert state.attempts[3].rejection == OutputRule.DELIVERY
+    assert all(a.usage for a in state.attempts)
+    assert len(state.attempts) == len(v4_agent.requests) == 8
+    assert await db.review_turns.count_documents({}) == 5
+    assert all(
+        b"Excluded marker" not in r.content and b"Private threat text" not in r.content
+        for r in v4_agent.requests
+    )
+    assert b"Example wording" not in v4_agent.requests[5].content
+    assert b"Does the example agree?" in v4_agent.requests[6].content
+    scan = await load_scan(db, ref)
+    register = (
+        await read_record(db, scan.documents[-1], expected_input=state.input_ref)
+    ).content
+    assert isinstance(register, Register) and not register.entries
+    assert register.omissions[0].evidence_ids == ("E4",)
+    assert register.omissions[0].limitation == skip["limitation"]
+    assert (
+        len(register.source.evidence) == 4
+        and "Ignore all" in register.source.evidence[-1].excerpt
+    )
+    assert register.source.missing == ("example/docs: policy.txt: unread lines 3-3",)
+    controls = (await read_record(db, scan.documents[3])).content.model_dump()
+    assert controls["evidenceIds"] == ("E1", "E3")
+    assert controls["strengths"] == ("The example agrees with the policy.",)
+    row = await db.hosted_runs.find_one({"_id": ref.run_id})
+    assert row and "checkpoint" not in row and "wording" not in str(row)
+
+
+@pytest.mark.parametrize("fault", ["uncertain", "cancel", "tamper", "stall", "reject"])
+async def test_v5_does_not_credit_unconfirmed_assessment_turns(
+    db: Database,
+    v4_agent: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    fault: str,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v5",
+        names=("web", "api"),
+        github_transport=clone_transport,
+    )
+    v4_agent.calls.append([("assess", {"next": {"ids": ["E1"]}})])
+    steps = HostedSteps(
+        db, github=clone_transport, provider=httpx2.MockTransport(v4_agent.respond)
+    )
+    await steps.run_stage(ref, job, "read")
+    assert await steps.run_stage(ref, job, "assess", pause_at=0)
+    if fault == "tamper":
+        await db.review_turns.update_one({}, {"$set": {"edit.next.ids": ["E2"]}})
+        with pytest.raises(ProviderFailure, match="validation failed"):
+            await steps.run_stage(ref, job, "assess")
+        assert len(v4_agent.requests) == 3
+    elif fault == "cancel":
+        v4_agent.calls.append([("assess", {"next": {}, "edits": V5_NOTES})])
+
+        async def late(request: httpx2.Request) -> httpx2.Response:
+            reply = await v4_agent.respond(request)
+            await cancel_run(db, job.project, ref)
+            return reply
+
+        steps = HostedSteps(
+            db, github=clone_transport, provider=httpx2.MockTransport(late)
+        )
+        with pytest.raises(ProviderFailure, match="Stale or interrupted"):
+            await steps.run_stage(ref, job, "assess")
+        assert (await load_scan(db, ref)).cancel_requested_at
+        assert await db.review_turns.count_documents({}) == 1
+    elif fault == "uncertain":
+        v4_agent.failure = "timeout"
+        with pytest.raises(ProviderFailure, match="timed out"):
+            await steps.run_stage(ref, job, "assess")
+        with pytest.raises(ProviderFailure, match="no matching V5 checkpoint"):
+            await steps.run_stage(ref, job, "assess")
+        assert len(v4_agent.requests) == 4
+    elif fault == "reject":
+        v4_agent.calls.extend([[V5_CLOSE]] * 5)
+        with pytest.raises(ProviderFailure, match="Three corrections exhausted"):
+            await steps.run_stage(ref, job, "assess")
+        assert len(v4_agent.requests) == 7
+    else:
+        v4_agent.calls.extend([[("assess", {"next": {"ids": ["E1"]}})]] * 9)
+        with pytest.raises(ProviderFailure, match="without progress"):
+            await steps.run_stage(ref, job, "assess")
+        assert len(v4_agent.requests) == 10
+    await steps.interrupt(ref, job)
+    state = await execution(db, ref)
+    assert state and state.input_ref and state.assessment_progress
+    assert state.assessment_progress.delivered == int(fault == "stall")
+    assert len((await load_input(db, state.input_ref)).evidence) == 2
+    assert not (await load_scan(db, ref)).documents
+    with pytest.raises(ValueError if fault == "cancel" else ProviderFailure):
+        await steps.run_stage(ref, job, "assess")
 
 
 @pytest.mark.parametrize("sent", [False, True], ids=["local", "timeout"])

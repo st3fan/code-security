@@ -1,0 +1,184 @@
+"""Replay validated V5 edits, never model requests or conversation history."""
+
+import json
+from hashlib import sha256
+from typing import Literal
+
+from bson import BSON
+from pydantic import Field, NonNegativeInt
+from pydantic_ai import Agent, ToolOutput, UsageLimits
+from pydantic_ai.exceptions import OutputRetriesExceeded
+from pymongo.asynchronous.client_session import AsyncClientSession
+from pymongo.common import MAX_BSON_SIZE
+
+from codesec.domain import Identifier, ScanValue
+from codesec.projects import Execution, ProviderFailure
+from codesec.review import OutputRule, RejectedOutput, ReviewInput
+from codesec.review_contract import Stage
+from codesec.review_inputs import StorageLimit
+from codesec.reviewer_v4.session import Handoff
+from codesec.reviewer_v5.assessment import Notebook
+from codesec.reviewer_v5.evidence import Archive, Window, wire_size
+from codesec.stages import REVIEW_RULES
+from codesec.storage import Database, Record
+from codesec.tool_provider import Connection
+
+_agent = Agent(name="reviewer_v5", instructions=REVIEW_RULES, retries=0)
+
+
+class Key(ScanValue):
+    run_id: Identifier
+    slot: NonNegativeInt
+
+
+class Turn(ScanValue):
+    key: Key = Field(alias="_id")
+    storage_version: Literal["1"] = "1"
+    stage: Stage
+    count: NonNegativeInt
+    page_digest: str
+    edit: Record
+
+    @property
+    def digest(self) -> str:
+        return sha256(self.model_dump_json().encode()).hexdigest()
+
+    async def commit(self, db: Database, guard: Record, update: Record) -> None:
+        async def save(session: AsyncClientSession) -> None:
+            result = await db.hosted_runs.update_one(guard, update, session=session)
+            if not result.matched_count:
+                raise ProviderFailure("Stale or interrupted V5 turn")
+            await db.review_turns.insert_one(self.model_dump(), session=session)
+
+        async with db.client.start_session() as session:
+            await session.with_transaction(save)
+
+
+class Journal:
+    def __init__(self, source: ReviewInput, handoff: Handoff) -> None:
+        self.ref = source.scan
+        self.work = Notebook(Archive(source), handoff)
+        self.stalls = 0
+        self.furthest: dict[str, int] = {}
+
+    @classmethod
+    async def restore(
+        cls,
+        db: Database,
+        source: ReviewInput,
+        handoff: Handoff,
+        current: Execution,
+        stage: Stage,
+    ) -> Journal:
+        journal = cls(source, handoff)
+        turns = db.review_turns.find({"_id.runId": source.scan.run_id}).sort(
+            "_id.slot", 1
+        )
+        progress = None
+        for slot, attempt in enumerate(current.attempts):
+            if attempt.stage == "read":
+                continue
+            if attempt.stage != journal.work.stage or journal.work.result is not None:
+                raise ValueError("Unexpected stage in V5 ledger")
+            if not attempt.usage or bool(attempt.turn_digest) == bool(
+                attempt.rejection
+            ):
+                raise ProviderFailure(
+                    f"{attempt.stage}: Attempt has no matching V5 checkpoint"
+                )
+            if attempt.rejection:
+                continue
+            saved = Turn.model_validate(await anext(turns, None))
+            if saved.digest != attempt.turn_digest or saved.key != Key(
+                run_id=source.scan.run_id, slot=slot
+            ):
+                raise ValueError("V5 turn differs from ledger")
+            edit = journal.work.output.model_validate(saved.edit)
+            if journal.accept(slot, journal.work.rows(), saved.count, edit) != saved:
+                raise ValueError("V5 page differs from checkpoint")
+            progress = journal.work.progress
+        if (
+            await anext(turns, None) is not None
+            or progress != current.assessment_progress
+            or stage != journal.work.stage
+            or current.completed != 1 + int(journal.work.result is not None)
+        ):
+            raise ValueError("Inconsistent V5 checkpoint")
+        return journal
+
+    def accept(
+        self, slot: int, rows: list[Record], count: int, edit: ScanValue
+    ) -> Turn:
+        if count > len(rows) or (not count and rows):
+            raise ValueError("Invalid V5 page length")
+        sent = rows[:count]
+        turn = Turn(
+            key=Key(run_id=self.ref.run_id, slot=slot),
+            stage=self.work.stage,
+            count=count,
+            page_digest=sha256(
+                json.dumps(sent, ensure_ascii=False).encode()
+            ).hexdigest(),
+            edit=edit.model_dump(mode="json"),
+        )
+        if len(BSON.encode(turn.model_dump())) > MAX_BSON_SIZE:
+            raise StorageLimit("V5 turn exceeds the BSON storage limit")
+        before = self.work
+        after = before.accept(sent, count < len(rows), edit)
+        # A new cursor is useful only if it reaches new data. A changed
+        # question, repeated opens and navigation cycles cannot run forever.
+        view = str(before.header()["view"])
+        end = before.offset + count
+        advanced = (
+            end > self.furthest.get(view, 0)
+            or after.delivered != before.delivered
+            or after.indexed != before.indexed
+            or after.omissions != before.omissions
+            or after.notes != before.notes
+        )
+        self.furthest[view] = max(end, self.furthest.get(view, 0))
+        self.stalls = 0 if advanced else self.stalls + 1
+        self.work = after
+        return turn
+
+    async def propose(
+        self, slot: int, conn: Connection, window: Window, correction: str | None
+    ) -> Turn:
+        if self.stalls >= 6:
+            raise ProviderFailure("V5 stopped after six turns without progress")
+        work = self.work
+        rows = work.rows()
+        count = len(window.page(rows))
+        while True:
+            body = {**work.header(), "rows": rows[:count], "more": count < len(rows)}
+            if correction:
+                body["rejected"] = correction
+            try:
+                reply = await _agent.run(
+                    json.dumps(body, ensure_ascii=False, separators=(",", ":")),
+                    instructions=work.task,
+                    model=conn.model,
+                    model_settings=conn.settings,
+                    output_type=ToolOutput(work.output, name=work.stage),
+                    usage_limits=UsageLimits(request_limit=1),
+                )
+            except ProviderFailure:
+                if not window.overflow or conn.model.http.attempts or count <= 1:
+                    raise
+                # Only an undispatched local size check may shrink the page.
+                excess = (conn.model.estimated_input or window.limit) - window.limit
+                while excess >= 0 and count > 1:
+                    count -= 1
+                    excess -= wire_size(rows[count])
+                continue
+            except OutputRetriesExceeded as exc:
+                if conn.usage and exc.last_cause == "validation_error":
+                    raise RejectedOutput(OutputRule.SCHEMA) from None
+                raise ProviderFailure("Invalid V5 tool response") from None
+            except Exception:  # noqa: BLE001 - framework errors may include model text
+                raise ProviderFailure(
+                    "Unexpected V5 tool or framework failure"
+                ) from None
+            if conn.usage is None:
+                raise ProviderFailure("V5 response has no token usage")
+            return self.accept(slot, rows, count, reply.output)
