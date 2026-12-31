@@ -11,7 +11,7 @@ from codesec.citations import ReadContext
 from codesec.domain import ProjectRequest, ScanRef, ScanValue
 from codesec.project_plan import ProjectPlan
 from codesec.reader import Span, lines, source_files, span_for, supplied_ranges
-from codesec.reader_resume import Turn
+from codesec.reader_resume import Turn, validate_handoff
 from codesec.review import Evidence, Origin, project_scope
 from codesec.review_contract import ReadingFocus
 from codesec.reviewer_v4 import ROUTE
@@ -100,6 +100,7 @@ class Review:
         self.check_active: Callable[[], Awaitable[None]] | None = None
         self.narrow: str | None = None
         self.primary: set[int] = set()
+        self.omitted_primary: tuple[int, ...] = ()
         for repo in plan.repositories:
             if repo.problem:
                 continue
@@ -149,7 +150,7 @@ class Review:
             raise ValueError("V4 receipts differ from approved source")
         self.session = saved
         if saved.handoff:
-            self.validate(saved.handoff)
+            validate_handoff(self, saved.handoff.evidence_ids)
 
     @property
     def missing(self) -> set[int]:
@@ -229,14 +230,3 @@ class Review:
         wire = evidence.model_dump_json(exclude={"origin": {"span_id"}})
         self.evidence_tokens += estimate(json.dumps(wire, ensure_ascii=False)) + 1
         return evidence_id
-
-    def validate(self, handoff: Handoff) -> None:
-        if not self.session.reconsideration:
-            raise ValueError("Reconsider gaps after the last read before finishing")
-        ids = set(handoff.evidence_ids)
-        if len(ids) != len(handoff.evidence_ids) or not ids <= self.text.keys():
-            raise ValueError("Use distinct E IDs returned by read_lines")
-        if self.primary - {
-            self.session.receipts[int(i[1:]) - 1].repository_id for i in ids
-        }:
-            raise ValueError("Include evidence from every readable scan repository")

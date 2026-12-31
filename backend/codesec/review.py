@@ -59,6 +59,8 @@ class OutputRule(StrEnum):
     REVIEW_DECISION = auto()
     EVIDENCE_PROGRESS = auto()
     DRAFT_PROGRESS = auto()
+    CHOOSE_EVIDENCE = auto()
+    CHAPTER_PROGRESS = auto()
     QUESTION_PROGRESS = auto()
     FIRST_NOTE = auto()
     REPORT_BATCH = auto()
@@ -89,7 +91,7 @@ class OutputRule(StrEnum):
 
 _FEEDBACK = {
     OutputRule.SCHEMA: "Return all required fields with the types in the output schema",
-    OutputRule.MULTIPLE_CALLS: "All calls from this turn were discarded. Return exactly one tool call with all edits for this page",
+    OutputRule.MULTIPLE_CALLS: "All calls from this turn were discarded. Return exactly one tool call for this page",
     OutputRule.REPEATED_ID: "Repeated ID: use each ID only once in its list",
     OutputRule.UNKNOWN_EVIDENCE: "Use only supplied evidence IDs in each section",
     OutputRule.DELIVERY: "Cite only original excerpts delivered to assessment, including on this page. Open other IDs first",
@@ -108,7 +110,9 @@ _FEEDBACK = {
     OutputRule.ASSESS_SKIP: "Return skips as an array. Each skip needs a positive integer repositoryId, either ids or paths, and nonblank reason and limitation text of at most 2048 characters each",
     OutputRule.REVIEW_DECISION: "Set decision to more, finish or revise. Use a boolean for reconsidered. Only revise allows edits",
     OutputRule.EVIDENCE_PROGRESS: "Select listed IDs to open in next.ids or explain a skip for a listed pending ID. If only skipped IDs are shown, reopen one to cover a missing primary repository",
-    OutputRule.DRAFT_PROGRESS: "In edits, cover an unaddressed chapter or resolve a listed question by noteId. Cite supporting E IDs for a strength or concern, or record a limitation stating what remains unknown. Keep completed chapters covered",
+    OutputRule.DRAFT_PROGRESS: "Cover a missing chapter or resolve an open question by noteId. Cite supporting E IDs for a strength or concern, or record a limitation stating what remains unknown. Keep completed chapters covered",
+    OutputRule.CHOOSE_EVIDENCE: 'Set action to an object with ids (1 to 256 distinct delivered E IDs) to reread, "more" if the index has another page, or one edit that resolves target now',
+    OutputRule.CHAPTER_PROGRESS: 'While more is true, return {"edits":[]}. On the last page add one edit for target.chapter with null noteId and empty supersedes. Cite supporting E IDs for a strength or concern, or record a limitation stating what remains unknown',
     OutputRule.QUESTION_PROGRESS: 'Return only edits for target.noteId, with supersedes empty. While more is true, send {"edits":[]} or update the question. On the last page replace it with one strength or concern citing supporting E IDs, or a limitation stating what remains unknown',
     OutputRule.FIRST_NOTE: "You have seen these originals at least twice. In edits, save a strength or concern with a supporting E ID, or a limitation stating what remains unknown. No finding is required",
     OutputRule.REPORT_BATCH: "Edit assigned IDs or revise prior decisions. Set finish false while more pages or later batches remain. The worker advances automatically",

@@ -28,14 +28,18 @@ from codesec.review import (
 from codesec.review_contract import Stage
 from codesec.reviewer_v4.session import Handoff
 from codesec.reviewer_v5 import ROUTE
-from codesec.reviewer_v5.assessment import Assess, LegacyAssess, Notebook
+from codesec.reviewer_v5.assessment import (
+    Assess,
+    Choose,
+    LegacyAssess,
+    Notebook,
+    TurnVersion,
+)
 from codesec.reviewer_v5.evidence import Archive, Open, Window, wire_size
 from codesec.reviewer_v5.reporting import Reporting
 from codesec.stages import REVIEW_RULES
 from codesec.storage import Database, Record
 from codesec.tool_provider import Connection
-
-type TurnVersion = Literal["1", "2", "3"]
 
 STALL_LIMIT = 6
 _agent = Agent(name="reviewer_v5", instructions=REVIEW_RULES, retries=0)
@@ -80,10 +84,21 @@ class Journal:
         self.assumptions: Assumptions | None = None
         self.stalls = 0
         self.seen: set[bytes] = set()
+        self._redirect: tuple[TurnVersion, bool] | None = None
 
     @property
     def book(self) -> Notebook:
         return self.work if isinstance(self.work, Notebook) else self.work.book
+
+    def _prepare_page(self, *, historical: bool = False) -> None:
+        # Wait until we know whether the next page was already accepted. Replay
+        # its original redirect, but give a resumed worker today's recovery task.
+        if self._redirect:
+            version, continuing = self._redirect
+            self.book.redirect(
+                version=version if historical else "4", continuing=continuing
+            )
+            self._redirect = None
 
     def _advance(self) -> None:
         result = self.work.result
@@ -163,6 +178,7 @@ class Journal:
                 run_id=source.scan.run_id, slot=slot
             ):
                 raise ValueError("V5 turn differs from ledger")
+            journal._prepare_page(historical=saved.storage_version != "4")
             if attempt.stage == "assumptions":
                 restored = journal.interpret(
                     slot, Assumptions.model_validate(saved.edit)
@@ -196,6 +212,7 @@ class Journal:
             if restored != saved:
                 raise ValueError("V5 page differs from checkpoint")
             progress = journal.book.progress
+        journal._prepare_page()
         if stage != journal.work.stage and journal.work.result is not None:
             journal._advance()
         if (
@@ -234,9 +251,7 @@ class Journal:
         before = self.work
         continuing = False
         if isinstance(before, Notebook):
-            after = before.accept(
-                sent, count < len(rows), edit, automatic=version != "1"
-            )
+            after = before.accept(sent, count < len(rows), edit, version=version)
             continuing = (
                 version != "1" and isinstance(before.query, Open) and count < len(rows)
             )
@@ -247,7 +262,8 @@ class Journal:
                 or after.notes != before.notes
                 or after.reviewed > before.reviewed
                 # The worker can advance through familiar rows to deliver a new
-                # original or finish a bounded question. Free browsing still stalls.
+                # original or finish a bounded task. Free browsing still stalls.
+                or isinstance(edit, Choose)
                 or (continuing and (after.opening_new or after.resolving is not None))
             )
         else:
@@ -268,10 +284,8 @@ class Journal:
             for row in sent
         )
         self.stalls = 0 if changed or len(self.seen) > prior else self.stalls + 1
-        # V1 followed the model's cursor. V2 redirected a stalled reread to
-        # the notebook alone. Replay the page that each worker actually sent.
-        if isinstance(after, Notebook) and version != "1" and self.stalls >= 2:
-            after.redirect(focus=version == "3", continuing=continuing)
+        if isinstance(after, Notebook) and self.stalls >= 2:
+            self._redirect = version, continuing
         self.work = after
         return turn
 
@@ -281,7 +295,7 @@ class Journal:
         if self.stalls >= STALL_LIMIT:
             raise ProviderFailure("V5 stopped after six turns without progress")
         work = self.work
-        task = work.task
+        task = f"{work.task}\n\nReturn exactly one tool call for this page. Multiple calls are discarded together."
         require_note = isinstance(work, Notebook) and work.needs_first_note
         if isinstance(work, Notebook) and self.stalls:
             task += (
@@ -343,7 +357,9 @@ class Journal:
                 raise RejectedOutput(OutputRule.FIRST_NOTE)
             version: TurnVersion = "1"
             if work.stage == "assess":
-                version = "3"
+                version = "4"
             elif work.stage == "consolidate":
                 version = "2"
-            return self.accept(slot, rows, count, reply.output, version=version)
+            turn = self.accept(slot, rows, count, reply.output, version=version)
+            self._prepare_page()
+            return turn

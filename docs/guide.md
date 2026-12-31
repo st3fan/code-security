@@ -401,11 +401,11 @@ Once reading finishes, the worker verifies and seals the input. One [assessor](.
 
 **With a partial notebook, two turns without progress prompt a specific task.** The worker honors a selection of new originals first. Otherwise it shows pending IDs and requires the assessor to open some or explain a skip. If the assessor skipped an entire readable primary, it must reopen an original from that repository. Browsing elsewhere triggers an `evidence_progress` correction.
 
-Once the evidence is accounted for, a stalled assessor must address a missing chapter or resolve an open question. Repeating a completed chapter or trading one gap for another triggers a `draft_progress` correction.
+**Once the evidence is accounted for, the worker focuses on one open question or the first missing chapter.** It keeps the requested originals. If the assessor asked for a different view, the worker shows a paged index of delivered originals, even for a question with no linked IDs. The assessor can decide immediately, advance through the index or select one set of excerpts to reread. It cannot restart the index or select skipped material during this task.
 
-**If the assessor requested a reread, the worker keeps the open question with the selected originals.** Each page shows the same target note. The assessor can update that question as it reads. On the last page it must replace the question with a supported strength or concern, or a limitation explaining what remains unknown. Asking to browse or answering a different question triggers a `question_progress` correction.
+Each page keeps the target and a short working question. The assessor can update the question as it reads. On the last page it must answer the target question or cover the target chapter with a supported strength or concern, or a limitation explaining what remains unknown. It cannot retire other notes to do so. Older attempts marked `draft_progress` predate this focused choice.
 
-For recognized assessment format errors, the worker saves a fixed code and tells the assessor which field to correct. For example, `assess_question` gives the 256-character limit for `question`. Unrecognized errors use `schema`. Corrections survive worker restarts without storing rejected replies or validation messages. The worker allows three corrections per turn and stops after six consecutive turns without progress.
+Every V5 request after reading asks for exactly one output call, including when the correction changes. For recognized assessment format errors, the worker saves a fixed code and tells the assessor which field to correct. For example, `assess_question` gives the 256-character limit for `question`. Unrecognized errors use `schema`. Corrections survive worker restarts without storing rejected replies or validation messages. The worker allows three corrections per turn and stops after six consecutive turns without progress.
 
 **The worker finishes the current selection before starting final review.** To reach review, the assessor must account for every ID, receive an original from each readable primary, address all seven chapters and resolve open questions or record limitations. The worker then shows the current notes, explained skips and unread ranges in bounded pages, even if the assessor asked for the index again.
 
@@ -461,13 +461,15 @@ V4 checks that all verified evidence can go to assessment, including excerpts om
 
 The reader closes exploration under context pressure, after repeated results without new coverage, or when a tool still fails after three corrections. It keeps verified reads, reconsiders gaps if needed and requests a separate handoff. Closing survives worker replacement. Missing primary evidence, an invalid handoff or a required stage that cannot fit prevents publication. A completed review still lists unread lines.
 
-### Resuming a V3 or V4 review
+### Resuming a V3, V4 or V5 reader
 
 When another review needs the same provider, the worker releases its slot between requests. Waiting adds no model attempt. After a wait, scheduled pause or worker replacement, the reader can use the last turn’s file listings, search locations, verified excerpts and correction feedback without asking the model to repeat that turn.
 
-MongoDB keeps only the latest turn’s navigation references, evidence IDs, fixed feedback and retry state alongside the existing checkpoint. The worker rebuilds paths and excerpts from the approved commit. It can restore up to 16 pages and 256 distinct excerpt references per turn, with up to 64 KiB of escaped context and less for small known windows. The reader sees when results were omitted. These limits do not restrict what the original turn can read or what reaches assessment. Scratch, analysis output and conversation history do not survive a pause.
+**Reading and selecting evidence are separate requirements.** When the reader reconsiders gaps, the worker shows verified E IDs for each required primary. It distinguishes repositories with no reads (`missingPrimary`) from those left out of a proposed handoff (`omittedPrimary`). The choices include the first read per primary and any of its reads among the latest 50 receipts. The reader can select older verified IDs too. Context is optional and cannot replace a primary.
 
-**Upgrade all workers together.** Drain or stop older workers before starting updated ones on the same queue. New workers can read older checkpoints but cannot reconstruct an earlier turn that was never recorded. Older workers reject the new checkpoint field. Completed reports need no migration.
+MongoDB keeps only the latest turn’s navigation references, evidence IDs, omitted primary IDs, fixed feedback and retry state alongside the existing checkpoint. The worker rebuilds paths and excerpts from the approved commit. It can restore up to 16 pages and 256 distinct excerpt references per turn, with up to 64 KiB of escaped context and less for small known windows. The reader sees when results were omitted. These limits do not restrict what the original turn can read or what reaches assessment. Rejected handoffs, scratch, analysis output and conversation history do not survive a pause.
+
+**Upgrade all workers together.** Drain or stop older workers before starting updated ones on the same queue. New workers can read older checkpoints but cannot identify which primary an earlier handoff omitted if that detail was never recorded. Older workers reject the new checkpoint field and V5 assessment turn version. Completed reports need no migration.
 
 ### Conversational V3
 

@@ -144,14 +144,11 @@ async def scratch(
         ) from None
 
 
-async def reconsider(ctx: RunContext[Review], gaps: Brief) -> dict[str, int]:
-    """Record unresolved questions and get counts of eligible files with no reads by repository."""
+async def reconsider(ctx: RunContext[Review], gaps: Brief) -> dict[str, object]:
+    """Record gaps after the last read. Get unread file counts and evidence choices for each required repository."""
     review = ctx.deps
     review.session = review.session.model_copy(update={"reconsideration": gaps})
-    return {
-        str(key): len(files.keys() - {s.path for s in review.reads[key].log.spans})
-        for key, files in review.files.items()
-    }
+    return reader_resume.handoff_guidance(review)
 
 
 _TOOLS = [
@@ -340,7 +337,7 @@ async def admit(review: Review, response: ModelResponse) -> str | None:
                             else:
                                 content = json.dumps(sorted(scratch_files))
                     case "reconsider":
-                        result = 32 * len(review.files)
+                        content = reader_resume.handoff_guidance(proposed)
         except OversizedRead as exc:
             return narrow(str(exc))
         except ValueError, KeyError:
@@ -405,7 +402,7 @@ def progress(
 ) -> str:
     session = review.session
     recent, repeats, closing = session.recent, session.repeats, session.closing
-    turn = reader_resume.checkpoint(session.last_turn, parts, narrowed=review.narrow)
+    turn = reader_resume.checkpoint(review, parts, narrowed=review.narrow)
     if turn.retries.get("final_result", 0) > _RETRIES:
         raise ProviderFailure(
             f"V{session.version} handoff validation corrections exhausted"
@@ -517,7 +514,7 @@ def reviewer(*, monty: bool = True) -> Agent[Review, Handoff]:
     @agent.output_validator
     def validate(ctx: RunContext[Review], result: Handoff) -> Handoff:
         try:
-            ctx.deps.validate(result)
+            reader_resume.validate_handoff(ctx.deps, result.evidence_ids)
         except ValueError as exc:
             raise ModelRetry(str(exc)) from None
         return result
