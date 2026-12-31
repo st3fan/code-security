@@ -177,6 +177,7 @@ class ProviderCall(ABC):
         self.captures: dict[Part, Capture] = {}
         self.http = ProviderHTTP(
             transport,
+            provider=selection.provider,
             retry=budget == "development",
             secrets=secrets(),
         )

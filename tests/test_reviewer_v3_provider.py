@@ -89,6 +89,57 @@ async def test_5xx_backoff_is_bounded_and_keeps_safe_details(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "selection,kind,after,delays",
+    [
+        (KIMI, "rate_limit_reached_error", "9", [9, 4]),
+        (KIMI, "engine_overloaded_error", "invalid", [2, 4]),
+        (KIMI, "rate_limit_reached_error", "86400", []),
+        (KIMI, "exceeded_current_quota_error", "9", []),
+        (KIMI, "unknown", "9", []),
+        (LOCAL, "rate_limit_reached_error", "9", []),
+    ],
+)
+async def test_kimi_throttling_shares_the_5xx_limit_and_request_deadline(
+    selection: ModelSelection,
+    kind: str,
+    after: str,
+    delays: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    sent: list[bytes] = []
+    waits: list[float] = []
+
+    async def backoff(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(provider_http, "sleep", backoff)
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request.content)
+        if len(sent) == 2:
+            return httpx2.Response(503)
+        return httpx2.Response(
+            429,
+            headers={"Retry-After": after},
+            json={"error": {"type": kind, "message": "secret-kimi"}},
+        )
+
+    async with connection(job(selection), httpx2.MockTransport(respond)) as conn:
+        with pytest.raises(ProviderFailure, match="HTTP 429") as error:
+            await Agent(output_type=Answer).run(
+                "review", model=conn.model, model_settings=conn.settings
+            )
+        assert waits == delays
+        assert sent == [sent[0]] * (len(delays) + 1)
+        saved = conn.model.http.diagnostics
+        assert [a.status for a in saved] == ([429, 503, 429] if delays else [429])
+        assert conn.usage is None
+        assert "secret-kimi" not in str(error.value) + str(saved) + caplog.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("selection", [LOCAL, KIMI, OPENAI_SOL, DEEPSEEK_FLASH])
 @pytest.mark.parametrize(
     "fault", ["timeout", "cancel", "deadline", "redirect", "rate", "client-error"]

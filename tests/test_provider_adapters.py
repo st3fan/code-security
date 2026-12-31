@@ -3,6 +3,8 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from email.utils import formatdate
+from time import time
 
 import anyio
 import httpx2
@@ -335,6 +337,48 @@ async def test_homelab_stream_retries_only_explicit_5xx_within_development_budge
                 agent, "{}", ["E1"], "Assess", AssessmentDraft, selected=LOCAL
             )
     assert calls == (3 if development else 1)
+
+
+@pytest.mark.asyncio
+async def test_kimi_development_request_honours_retry_after_and_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: list[bytes] = []
+    delays: list[float] = []
+    retry_at = int(time()) + 30
+
+    async def backoff(seconds: float) -> None:
+        delays.append(seconds)
+
+    monkeypatch.setattr(provider_http, "sleep", backoff)
+
+    async def overload() -> AsyncIterator[bytes]:
+        yield b'{"error":{"type":"engine_'
+        yield b'overloaded_error","message":"secret-github"}}'
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request.content)
+        if len(sent) < 3:
+            after = formatdate(retry_at, usegmt=True) if len(sent) == 1 else "1"
+            return httpx2.Response(
+                429, headers={"retry-after": after}, content=overload()
+            )
+        return completion(KIMI.model)
+
+    adapter = ChatCall(
+        "development",
+        httpx2.MockTransport(respond),
+        selection=KIMI,
+        target=TRUSTED_TARGETS["kimi"],
+    )
+    result = await adapter.generate(
+        agent, "{}", ["E1"], "Assess", AssessmentDraft, selected=KIMI
+    )
+    assert result == DRAFT and adapter.usage and adapter.usage.prompt_tokens == 4
+    assert sent == [sent[0]] * 3
+    assert [a.status for a in adapter.http.diagnostics] == [429, 429, 200]
+    assert retry_at - time() <= delays[0] <= 30 and delays[1:] == [4]
+    assert "secret-github" not in str(adapter.captures) + str(adapter.http.diagnostics)
 
 
 @pytest.mark.asyncio
@@ -953,6 +997,10 @@ async def test_multiple_reader_calls_must_be_complete_and_accounted_for(
         (
             httpx2.Response(307, headers={"location": "https://other.invalid"}),
             "HTTP 307",
+        ),
+        (
+            httpx2.Response(429, json={"error": {"type": "rate_limit_reached_error"}}),
+            "HTTP 429",
         ),
         (
             httpx2.Response(
