@@ -458,6 +458,7 @@ def provider(monkeypatch: pytest.MonkeyPatch) -> Double:
     monkeypatch.setenv("LLM_MODEL_OPENAI", "gpt-6.2-sol")
     monkeypatch.setenv("LLM_API_KEY_OPENAI", SOL_SECRET)
     monkeypatch.setenv("LLM_API_KEY_KIMI", "fake-kimi-credential")
+    monkeypatch.setenv("LLM_API_KEY_XAI", "fake-xai-credential")
     monkeypatch.setenv(HOME.token_env, "fake-homelab-credential")
     monkeypatch.setenv("LLM_API_KEY", "unused-legacy-key")
     monkeypatch.setenv("OPENAI_API_KEY", "unused-sdk-key")
