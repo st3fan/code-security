@@ -65,8 +65,8 @@
     cost: { attempts: 2, pricedAttempts: 2, simulated: true, estimatedNanodollars: 0 } };
   const usage = { totals, stages: { cwe: totals } };
   const providers = [
-    { id: 'offline', revision: 'rev-1', name: 'OpenAI', endpoint: 'https://example.invalid/v1',
-      source: 'static', models: [{ id: 'gpt-6.2-sol' }, { id: 'mini' }], unavailable: {}, rates: { mini: '$2 per million tokens' } },
+    { id: 'offline', revision: 'rev-1', name: 'Kimi', endpoint: 'https://example.invalid/v1',
+      source: 'static', models: [{ id: 'kimi-k3.2-flash' }, { id: 'mini' }], unavailable: {}, rates: { mini: '$2 per million tokens' } },
     { id: 'home', revision: 'rev-3', name: 'Homelab', endpoint: 'https://home.example.invalid/v1',
       source: 'static', models: [{ id: 'local' }], unavailable: {}, noApiCharge: true },
   ];
@@ -249,7 +249,7 @@
     check(!queue.disabled && !find('#confirm-run').textContent.includes('CWE'), 'ready without CWE controls');
     queue.click();
     await turn();
-    check(writes[0].engine === 'conversation-v4-v3' && !writes[0].threatDestination && queue.hidden, 'V3 queues without private sharing');
+    check(writes[0].engine === 'conversation-v4-v5' && !writes[0].threatDestination && queue.hidden, 'V5 queues without private sharing');
     find('#cancel-run').click();
     await turn();
     await navigate('/projects/missing/runs');

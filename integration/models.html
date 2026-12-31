@@ -211,7 +211,7 @@
   check([...document.querySelectorAll('.settings-tabs a')].map(a => a.textContent).join() === 'Projects,Providers,Models,CWE MCP,OIDC', 'settings tabs');
   check(find('nav:empty') && !find('.breadcrumbs') && ['#menu', '.project', '#history', '#new-run', '#active-run'].every(s => find(s).hidden),
     'settings clear the sidebar, picker and run actions');
-  check(find('.review-default code').textContent === 'gpt-6.2-sol' && !find('.model-settings').textContent.includes('CWE') &&
+  check(find('.review-default code').textContent === 'kimi-k3.2-flash' && !find('.model-settings').textContent.includes('CWE') &&
     !find('main button, main select, .provider') && !reads.includes(cweUrl), 'only the review default is shown in Models');
   const beforeSettings = reads.length;
   find('.settings-tabs a[href="/configuration/cwe"]').click();
@@ -260,18 +260,18 @@
     value => find('#run-details').textContent.includes(value)), 'confirm the entire project scope');
   const [provider, model] = document.querySelectorAll('#run-picker select');
   const queue = find('#queue-run');
-  check(provider.value === openai.id && model.value === 'gpt-6.2-sol' && !queue.disabled, 'preferred pair');
+  check(provider.value === restricted.id && model.value === 'kimi-k3.2-flash' && !queue.disabled, 'preferred pair');
   const advanced = find('#run-advanced');
   const summary = advanced.querySelector('summary');
   check(!advanced.open && !model.checkVisibility() && summary.textContent.includes(model.value), 'model controls start collapsed');
-  const v3 = find('[name="engine"][value="conversation-v4-v3"]');
-  const v4 = find('[name="engine"][value="conversation-v4-v4"]');
-  const v5 = find('[name="engine"][value="conversation-v4-v5"]');
-  check(v3.checked && !v4.checkVisibility() && !v5.checkVisibility() && find('#run-engine').innerText === 'Conversational V3', 'V3 by default');
+  check(!find('[name=engine]') && find('#v5-note').checkVisibility() && find('#run-engine').innerText === 'Conversational V5', 'V5 disclosure without engine controls');
   const effort = find('#run-effort strong');
-  check(effort.checkVisibility() && effort.textContent === 'Provider default', 'effort visible with Advanced closed');
+  check(effort.checkVisibility() && effort.textContent === 'XHigh', 'effort visible with Advanced closed');
   summary.click();
-  check(v4.checkVisibility() && v5.checkVisibility() && provider.checkVisibility() && model.checkVisibility(), 'Advanced reveals engine and model controls');
+  check(provider.checkVisibility() && model.checkVisibility(), 'Advanced reveals model controls');
+  change(provider, openai.id);
+  change(model, 'gpt-6.2-sol');
+  check(effort.textContent === 'Provider default', 'model override updates effort');
   check(model.options[1].text !== model.options[2].text && provider.options[4].disabled, 'collisions and unsupported providers');
   const consent = find('#run-threat input');
   check(!consent.checked && find('#run-threat').textContent.includes(openai.endpoint), 'explicit disclosure, off by default');
@@ -283,8 +283,6 @@
   change(provider, dynamic.id);
   check(!consent.checked && find('#run-threat').hidden, 'provider change resets consent');
   check(model.disabled && queue.disabled, 'loading clears selection');
-  v4.click();
-  check(queue.disabled && !find('#run-threat input').checked, 'engine changes cannot bypass discovery');
   change(provider, restricted.id);
   discover(response({ models: [{ id: 'stale' }] }));
   await turn();
@@ -303,61 +301,55 @@
     'private sharing identifies the exact destination');
   summary.click();
   check(!advanced.open && summary.textContent.includes(exact) && consent.checkVisibility() &&
-    find('#run-engine').innerText === 'Conversational V4', 'collapsed override keeps engine and consent visible');
+    find('#run-engine').innerText === 'Conversational V5', 'collapsed override keeps engine and consent visible');
   consent.click();
   retrySubmission = true;
   queue.click();
   await turn();
   retrySubmission = false;
   const lost = writes.at(-1);
-  check(queue.textContent === 'Retry' && v3.matches(':disabled') && model.matches(':disabled'), 'retry freezes the choices');
-  v3.click();
+  check(queue.textContent === 'Retry' && provider.matches(':disabled') && model.matches(':disabled'), 'retry freezes the choices');
   queue.click();
   await turn();
   const run = writes.at(-1);
   const payload = JSON.parse(run.body);
   check(run !== lost && run.body === lost.body && run.headers['Idempotency-Key'] === lost.headers['Idempotency-Key'],
-    'retry repeats the exact V4 request');
+    'retry repeats the exact V5 request');
   check(!Object.keys(payload).some(k => k.startsWith('cwe')), 'worker selects the mapping destination');
   check(payload.threatDestination === dynamic.endpoint && consent.disabled, 'bind consent to the selected destination');
   check(payload.projectRevision === 3 && payload.confirmedScope === 'p@approved', 'confirmation uses the project scope shown');
   check(run.headers['If-Match'] === '"rev-A"' && run.headers['Idempotency-Key'] && payload.model === exact &&
-    payload.providerId === dynamic.id && payload.engine === 'conversation-v4-v4' && queue.hidden, 'pinned request and stale response');
+    payload.providerId === dynamic.id && payload.engine === 'conversation-v4-v5' && queue.hidden, 'pinned request and stale response');
   find('#cancel-run').click();
   await turn();
 
   find('#new-run').click();
   await turn();
-  summary.click();
-  find('#run-threat input').click();
-  v5.click();
-  check(!find('#run-threat input').checked && find('#run-engine').innerText === 'Conversational V5', 'V5 resets consent');
   queue.click();
   await turn();
   const paged = JSON.parse(writes.at(-1).body);
-  check(paged.engine === 'conversation-v4-v5' && !paged.threatDestination, 'V5 queues without sharing private text');
+  check(paged.model === 'kimi-k3.2-flash' && paged.engine === 'conversation-v4-v5' && !paged.threatDestination, 'V5 queues without sharing private text');
   find('#cancel-run').click();
   await turn();
 
   cweConfig = invalid;
-  providers = [restricted];
+  providers = [openai];
   find('#new-run').click();
   await turn();
-  check(v3.checked && v4.matches(':enabled') && v5.matches(':enabled') && find('#run-engine').innerText === 'Conversational V3', 'engine overrides are for one run only');
   const [other, otherModel] = document.querySelectorAll('#run-picker select');
   check(!other.value && !otherModel.value && queue.disabled && !advanced.open && summary.textContent.includes('unavailable'),
     'explain a missing default without substituting a model');
   summary.click();
-  change(other, restricted.id);
-  change(otherModel, 'kimi-k3.2-flash');
-  check(effort.checkVisibility() && effort.textContent === 'XHigh', 'use the selected model’s effort');
+  change(other, openai.id);
+  change(otherModel, 'gpt-6.2-sol');
+  check(effort.checkVisibility() && effort.textContent === 'Provider default', 'use the selected model’s effort');
   check(!queue.disabled && !reads.slice(beforeRuns).includes(cweUrl), 'New run never requests CWE settings');
   queue.click();
   await turn();
   const defaultRun = writes.at(-1);
-  check(JSON.parse(defaultRun.body).model === 'kimi-k3.2-flash', 'send the selected Flash model');
+  check(JSON.parse(defaultRun.body).model === 'gpt-6.2-sol', 'send the selected GPT model');
   check(!('threatDestination' in JSON.parse(defaultRun.body)), 'never carry consent into another run');
-  check(JSON.parse(defaultRun.body).engine === 'conversation-v4-v3', 'a replacement model still uses V3');
+  check(JSON.parse(defaultRun.body).engine === 'conversation-v4-v5', 'a replacement model still uses V5');
   find('#cancel-run').click();
 
   cweConfig = unconfigured;
@@ -512,14 +504,14 @@
   queue.click();
   await turn();
   const override = JSON.parse(writes.at(-1).body);
-  check(override.engine === 'conversation-v4-v3' && override.model === 'gpt_6.2_sol' && reviewPreference.choice.model === exact,
-    'model changes and late discovery preserve V3 and the model default');
+  check(override.engine === 'conversation-v4-v5' && override.model === 'gpt_6.2_sol' && reviewPreference.choice.model === exact,
+    'model changes and late discovery preserve V5 and the model default');
   find('#cancel-run').click();
   await turn();
-  providers = [openai, { ...dynamic, revision: 'changed' }];
+  providers = [openai, restricted, { ...dynamic, revision: 'changed' }];
   await navigate('/projects/p/runs/new');
   check(queue.disabled && !find('#run-picker select').value && find('#run-picker .notice').textContent.includes(exact),
-    'stale default never falls back to OpenAI');
+    'stale default never falls back to Kimi');
   find('#cancel-run').click();
   await turn();
   await navigate('/configuration/models');
@@ -527,7 +519,7 @@
   find('.review-default .model-link').click();
   find('.model-actions .primary').click();
   await turn();
-  check(reviewPreference.choice === null && find('.review-default label:last-child select').value === 'gpt-6.2-sol', 'reset to built-in default');
+  check(reviewPreference.choice === null && find('.review-default label:last-child select').value === 'kimi-k3.2-flash', 'reset to built-in default');
   project.enabled = false;
   providers = [];
 

@@ -19,7 +19,6 @@ const activeRun = document.querySelector('#active-run');
 const dialog = document.querySelector('#confirm-run');
 const picker = document.querySelector('#run-picker');
 const advanced = document.querySelector('#run-advanced');
-const engines = document.querySelector('#run-engines');
 const engineLabel = document.querySelector('#run-engine');
 const cancelRun = document.querySelector('#cancel-run');
 const queueRun = document.querySelector('#queue-run');
@@ -711,16 +710,12 @@ function confirmRun() {
   const enabled = manual.enabled && !!repositories?.length;
   document.querySelector('#run-title').textContent = enabled ? 'New run' : 'Manual runs unavailable';
   const details = document.querySelector('#run-details');
-  engineLabel.hidden = advanced.hidden = !enabled;
+  const engine = 'conversation-v4-v5';
+  engineLabel.hidden = document.querySelector('#v5-note').hidden = advanced.hidden = !enabled;
   advanced.open = false;
   if (enabled) {
-    engines.disabled = picker.disabled = false;
-    engines.querySelector('[checked]').checked = true;
-    engines.onchange = () => {
-      consent.checked = false;
-      engineLabel.replaceChildren(icon('engine'), engineName(engines.querySelector(':checked').value));
-    };
-    engines.onchange();
+    picker.disabled = false;
+    engineLabel.replaceChildren(icon('engine'), engineName(engine));
     const [repo] = repositories;
     if (repositories.length === 1 && !repo.include.length && !repo.exclude.length) {
       details.replaceChildren(el('div', 'run-repo', icon('repo'), el('div', '', el('strong', '', repo.repository),
@@ -760,8 +755,7 @@ function confirmRun() {
   const key = crypto.randomUUID();
   queueRun.onclick = async () => {
     const { providerId, revision, model, endpoint } = selection;
-    const engine = engines.querySelector(':checked').value;
-    consent.disabled = engines.disabled = picker.disabled = cancelRun.disabled = queueRun.disabled = true;
+    consent.disabled = picker.disabled = cancelRun.disabled = queueRun.disabled = true;
     const threatDestination = threatModel === 'optional' && consent.checked ? endpoint : undefined;
     queueRun.textContent = 'Preparing…';
     runStatus.hidden = false;
