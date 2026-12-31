@@ -7,7 +7,7 @@ Each repository review produces [13 standard documents](12-standard-review-docum
 
 ## Docker Compose
 
-Follow the [README](../README.md) with Docker Desktop on Apple Silicon or Docker Engine and the Compose plugin on x86-64 Linux. You can **leave `.env` out entirely** to browse. On a fresh install, **Awaiting first scan** means there are no saved reviews. Startup does not queue a review.
+Follow the [README](../README.md) with Docker Desktop on Apple Silicon or Docker Engine and the Compose plugin on x86-64 Linux. Without `.env`, a fresh install starts empty. The example file sets `CODESEC_EXAMPLE_PROJECTS=1` to add two projects. No key is needed to browse. **Awaiting first scan** means there are no saved reviews. Startup does not queue a review.
 
 The checkout builds one local image for the API and worker. For a standalone build, run `docker build .`. To include a commit link in the UI, run `CODESEC_REVISION=$(git describe --tags --always --long --abbrev=40 --match 'v[0-9]*') docker compose up --build -d --wait` instead of the short checkout command.
 
@@ -111,17 +111,17 @@ On a project or scan, select tags to narrow the observation list. **CI/CD** and 
 | Page | Browser path |
 | --- | --- |
 | Scan queue across projects | `/queue` |
-| Project observations | `/projects/omlx-gateway` |
-| Open High findings | `/projects/omlx-gateway?severity=high` |
-| Pipeline hardening | `/projects/omlx-gateway?tag=ci-cd&tag=hardening` |
-| Finding and history | `/projects/omlx-gateway/findings/{finding-id}` |
-| Run history | `/projects/omlx-gateway/runs` |
-| New run dialog | `/projects/omlx-gateway/runs/new` |
-| Executive summary | `/projects/omlx-gateway/runs/{id}` |
-| Progress | `/projects/omlx-gateway/runs/{id}/progress` |
-| Medium observations | `/projects/omlx-gateway/runs/{id}/observations?severity=medium` |
-| Observation | `/projects/omlx-gateway/runs/{id}/observations/OBS-001` |
-| Assessment chapter | `/projects/omlx-gateway/runs/{id}/chapters/05-dependencies` |
+| Project observations | `/projects/bad-frontend` |
+| Open High findings | `/projects/bad-frontend?severity=high` |
+| Pipeline hardening | `/projects/bad-frontend?tag=ci-cd&tag=hardening` |
+| Finding and history | `/projects/bad-frontend/findings/{finding-id}` |
+| Run history | `/projects/bad-frontend/runs` |
+| New run dialog | `/projects/bad-frontend/runs/new` |
+| Executive summary | `/projects/bad-frontend/runs/{id}` |
+| Progress | `/projects/bad-frontend/runs/{id}/progress` |
+| Medium observations | `/projects/bad-frontend/runs/{id}/observations?severity=medium` |
+| Observation | `/projects/bad-frontend/runs/{id}/observations/OBS-001` |
+| Assessment chapter | `/projects/bad-frontend/runs/{id}/chapters/05-dependencies` |
 
 The browser omits the project prefix from generated run IDs. The API and JSON exports keep the full IDs. Replace old query-string and hash bookmarks with links from **Run history**.
 
@@ -129,7 +129,9 @@ Use the **Global settings** gear in the top right to open **Projects** (`/config
 
 The read-only **OIDC** tab shows a development mode banner instead of configuration values. This local version has no sign-in. Anyone who can reach it has all application permissions, including editing Projects, Providers, Models and eligible observations' CWE mappings, and reading saved DEBUG data. Keep the service on trusted loopback only. The server still checks public access and credential destinations. OIDC configuration and secrets remain server-managed.
 
-The API and hosted worker seed an empty MongoDB `projects` collection from [projects.json](../backend/codesec/projects.json) without contacting GitHub. The five projects are omlx-gateway, bad-project (bad-backend and bad-frontend), eero-mcp, SoloID and cwe-mcp. Restarting preserves edits and archived projects. The project selector shows display names. Links and the API’s `id` use permanent slugs such as `omlx-gateway`. Archived projects remain accessible through existing links. Back up `projects` with the runs: the generated MongoDB IDs tie each review to its project, even when two projects share a repository.
+Only `CODESEC_EXAMPLE_PROJECTS=1` tells the API and worker to add `st3fan/bad-frontend` and `st3fan/bad-backend` as separate projects from [projects.json](../backend/codesec/projects.json), without contacting GitHub. They do this only when the MongoDB `projects` collection is empty. Changing the flag never removes or replaces saved projects, including archived ones. Use **Global settings → Projects** to manage an existing catalog.
+
+The project selector shows display names. Links and the API’s `id` use permanent slugs such as `bad-frontend`. Archived projects remain accessible through existing links. Back up `projects` with the runs: the generated MongoDB IDs tie each review to its project, even when two projects share a repository.
 
 **Back up `finding_tracking`, `findings`, `finding_events`, `fix_verifications` and `project_plans` with those runs.** At startup the hosted worker initializes each untracked project from its latest valid completed report with pinned evidence. Earlier reports and their CWE corrections stay untouched. A valid report with no observations starts tracking at zero. Without a usable report, the project has no baseline. The first tracked sighting may be later than the first occurrence in the code.
 

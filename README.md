@@ -2,7 +2,9 @@
 
 Code Security is an open-source experiment in AI-powered security code reviews using frontier and open-weight models. Run it on a trusted machine: everyone with access has full permissions.
 
-To run reviews, copy [`.env.example`](.env.example) to `.env` beside `compose.yaml` before starting. Uncomment `LLM_API_KEY_KIMI` or `LLM_API_KEY_DEEPSEEK` and replace the placeholder with your API key. Kimi is the default. For DeepSeek, select a DeepSeek model in **Global settings → Models** after startup. Skip `.env` to browse.
+Copy [`.env.example`](.env.example) to `.env` beside `compose.yaml` before starting. Keep `CODESEC_EXAMPLE_PROJECTS=1` for two example projects or set it to `0` to start empty.
+
+To run reviews, uncomment `LLM_API_KEY_KIMI` or `LLM_API_KEY_DEEPSEEK` and replace the placeholder with your API key. Kimi is the default. For DeepSeek, select a DeepSeek model in **Global settings → Models** after startup.
 
 ## Running with Docker Compose (Building)
 

@@ -7,6 +7,7 @@ image=ghcr.io/st3fan/code-security:$CODESEC_VERSION
 standalone=$(mktemp -d)
 cp compose.release.yaml "$standalone/compose.yaml"
 export COMPOSE_DISABLE_ENV_FILE=1
+export CODESEC_EXAMPLE_PROJECTS=1
 export COMPOSE_PROJECT_NAME=codesec-build-$$
 export COMPOSE_FILE=$PWD/compose.yaml
 trap 'docker compose logs --tail 50 api worker' ERR
@@ -14,9 +15,9 @@ trap 'docker compose down -v; rm -r "$standalone"' EXIT
 
 check_install() {
     docker compose up -d --wait --wait-timeout 180 "$@"
-    local url=http://127.0.0.1:8080/v1 slug before after
-    slug=$(curl -fsS "$url/projects" | jq -er '.[0].id')
-    curl -fsS "$url/projects/$slug/runs" | jq -e '. == []'
+    local url=http://127.0.0.1:8080/v1 before after
+    curl -fsS "$url/projects" | jq -e 'map(.id) | sort == ["bad-backend", "bad-frontend"]'
+    curl -fsS "$url/projects/bad-frontend/runs" | jq -e '. == []'
 
     # Re-seeding an empty volume would give the same slugs but new object IDs.
     local query='db.projects.find().sort({_id: 1}).next()._id.toString()'
@@ -25,7 +26,7 @@ check_install() {
     docker compose up -d --wait --wait-timeout 180
     after=$(docker compose exec -T mongo mongosh codesec_example --quiet --eval "$query")
     [[ -n $before && $before == "$after" ]]
-    curl -fsS "$url/projects/$slug/runs" | jq -e '. == []'
+    curl -fsS "$url/projects/bad-backend/runs" | jq -e '. == []'
 }
 
 check_install --build

@@ -167,8 +167,16 @@ async def test_browser_deep_links_are_read_only_and_scoped_to_ui_paths(
 
 
 async def test_project_seed_is_atomic_and_archived_slugs_stay_reserved(
-    db: Database, tmp_path: Path
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.delenv("CODESEC_EXAMPLE_PROJECTS", raising=False)
+    await project_catalog.initialize(db)
+    for value in ("0", "true"):
+        monkeypatch.setenv("CODESEC_EXAMPLE_PROJECTS", value)
+        await project_catalog.initialize(db)
+    assert await db.projects.count_documents({}) == 0
+
+    monkeypatch.setenv("CODESEC_EXAMPLE_PROJECTS", "1")
     invalid = tmp_path / "invalid.json"
     seed = project_catalog.DEFAULTS.read_text().rstrip()[:-1]
     invalid.write_text(seed + ', {"slug":"Invalid"}]')
@@ -177,13 +185,7 @@ async def test_project_seed_is_atomic_and_archived_slugs_stay_reserved(
     assert await db.projects.count_documents({}) == 0
     await asyncio.gather(*(project_catalog.initialize(db) for _ in range(4)))
     rows = await db.projects.find().sort("_id").to_list()
-    assert [row["slug"] for row in rows] == [
-        "omlx-gateway",
-        "bad-project",
-        "eero-mcp",
-        "soloid",
-        "cwe-mcp",
-    ]
+    assert [row["slug"] for row in rows] == ["bad-frontend", "bad-backend"]
     assert [
         [
             (repo.repository, repo.repository_id, repo.mode)
@@ -191,14 +193,8 @@ async def test_project_seed_is_atomic_and_archived_slugs_stay_reserved(
         ]
         for row in rows
     ] == [
-        [("st3fan/omlx-gateway", 1503344359, "scan")],
-        [
-            ("st3fan/bad-backend", 1509345206, "scan"),
-            ("st3fan/bad-frontend", 1509345510, "scan"),
-        ],
-        [("st3fan/eero-mcp", 1494184622, "scan")],
-        [("st3fan/SoloID", 1474530860, "scan")],
-        [("st3fan/cwe-mcp", 1512832491, "scan")],
+        [("st3fan/bad-frontend", 1509345510, "scan")],
+        [("st3fan/bad-backend", 1509345206, "scan")],
     ]
     for row in rows:
         assert isinstance(row["_id"], ObjectId)

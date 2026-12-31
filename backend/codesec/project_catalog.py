@@ -1,6 +1,7 @@
 """Local project settings and ownership of historical runs."""
 
 import asyncio
+import os
 from pathlib import Path
 from typing import Annotated, Literal, Self
 
@@ -217,6 +218,8 @@ async def initialize(db: Database, path: Path = DEFAULTS) -> None:
         [("state", 1), ("requestedAt", 1), ("_id", 1)],
         partialFilterExpression={"state": {"$in": ["queued", "running"]}},
     )
+    if os.getenv("CODESEC_EXAMPLE_PROJECTS") != "1":
+        return
 
     async def seed(session: AsyncClientSession) -> None:
         if await db.projects.find_one({}, {"_id": 1}, session=session):
