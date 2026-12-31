@@ -103,6 +103,11 @@
       return response({ ...project, threatModel: '**Local** ![Image](https://example.invalid/test.png)' });
     }
     if (url === '/v1/projects/p/runs' && !options.method) return response(runs);
+    if (url === '/v1/queue') {
+      const active = { ...readingRun.scan, project: 'p', name: 'Project P', progress: readingRun.progress,
+        waitingForProvider: readingRun.waitingForProvider, startedAt: new Date(Date.now() - 125000).toISOString() };
+      return response([active, { ...active, state: 'queued', runId: 'queued', startedAt: null, progress: null, waitingForProvider: null }]);
+    }
     if (url === '/v1/projects/p/findings' || url === `/v1/projects/p/findings?finding=${findingId}`) return response(findings);
     if (url === '/v1/runs/old?project=p') return response({ scan: runs[0], engine: runs[0].engine, report: null, execution: {
       job: { plan: { budget: 'development' } }, ...failureDetails,
@@ -663,6 +668,12 @@
   await navigate(progress);
   check(find('.stage-updates li').textContent === 'Waiting for OpenAI capacity' && !find('.stage-updates li:first-child time') &&
     document.querySelectorAll('.stage-updates time').length === 2, 'wait takes priority without inventing a timestamp');
+  await navigate('/queue');
+  const activeRow = find('.queue-scan');
+  check(activeRow.textContent.includes('Stage 2 of 5') && activeRow.textContent.includes('2m 5s elapsed') &&
+    activeRow.textContent.includes('Waiting for OpenAI capacity') && !activeRow.textContent.includes('Assessing security controls') &&
+    activeRow.querySelector('[aria-current=step]').textContent === 'Assess', 'queue shows stage, run duration and provider wait');
+  check(!find('.queue-group:last-child .stage-rail') && !find('.queue-group:last-child .elapsed'), 'queued scans have no progress yet');
   delete readingRun.waitingForProvider;
   readingRun.progress.current = null;
   await navigate(progress);

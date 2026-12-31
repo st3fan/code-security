@@ -5556,6 +5556,7 @@ async def test_history_and_export_use_saved_estimates(
         transport=httpx2.ASGITransport(app=app), base_url="http://127.0.0.1:8080"
     ) as client:
         entries = (await client.get("/v1/projects/handbook/runs")).json()
+        queue = {row["runId"]: row for row in (await client.get("/v1/queue")).json()}
         costs = {row["runId"]: row["cost"] for row in entries}
         assert costs["priced"]["estimatedNanodollars"] == 118_863
         assert costs["older"]["estimatedNanodollars"] is None
@@ -5571,6 +5572,9 @@ async def test_history_and_export_use_saved_estimates(
             assert result["progress"]["stages"] == list(STAGES)
             assert result["progress"]["current"] == "observe"
             assert bool(result["progress"]["updates"]) == (name != "older")
+            assert queue[name]["progress"] == result["progress"]
+            assert queue[name]["startedAt"] == result["scan"]["startedAt"]
+            assert "execution" not in queue[name]
             assert ("stageTimings" in result["execution"]) == (name != "older")
             totals = result["usage"]["totals"]
             assert totals["cost"] == cost and totals["reportedAttempts"] == 1
