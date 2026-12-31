@@ -27,6 +27,8 @@ from codesec.stages import REVIEW_RULES
 from codesec.storage import Database, Record
 from codesec.tool_provider import Connection
 
+type TurnVersion = Literal["1", "2", "3"]
+
 STALL_LIMIT = 6
 _agent = Agent(name="reviewer_v5", instructions=REVIEW_RULES, retries=0)
 
@@ -38,7 +40,7 @@ class Key(ScanValue):
 
 class Turn(ScanValue):
     key: Key = Field(alias="_id")
-    storage_version: Literal["1", "2"] = "1"
+    storage_version: TurnVersion = "1"
     stage: Stage
     count: NonNegativeInt
     page_digest: str
@@ -130,7 +132,7 @@ class Journal:
         count: int,
         edit: ScanValue,
         *,
-        version: Literal["1", "2"],
+        version: TurnVersion,
     ) -> Turn:
         if count > len(rows) or (not count and rows):
             raise ValueError("Invalid V5 page length")
@@ -148,9 +150,9 @@ class Journal:
         if len(BSON.encode(turn.model_dump())) > MAX_BSON_SIZE:
             raise StorageLimit("V5 turn exceeds the BSON storage limit")
         before = self.work
-        after = before.accept(sent, count < len(rows), edit, automatic=version == "2")
+        after = before.accept(sent, count < len(rows), edit, automatic=version != "1")
         continuing = (
-            version == "2" and isinstance(before.query, Open) and count < len(rows)
+            version != "1" and isinstance(before.query, Open) and count < len(rows)
         )
         changed = (
             after.delivered != before.delivered
@@ -158,9 +160,9 @@ class Journal:
             or after.omissions != before.omissions
             or after.notes != before.notes
             or after.reviewed > before.reviewed
-            # The worker may have to page through familiar rows to deliver a
-            # new original. A batch of rereads alone still counts as a stall.
-            or (continuing and after.opening_new)
+            # The worker can advance through familiar rows to deliver a new
+            # original or finish a bounded question. Free browsing still stalls.
+            or (continuing and (after.opening_new or after.resolving is not None))
         )
         # A lookup at offset zero can expose new decisions. A larger offset
         # into an empty page or a permutation of old rows is not progress.
@@ -170,10 +172,10 @@ class Journal:
             for row in sent
         )
         self.stalls = 0 if changed or len(self.seen) > prior else self.stalls + 1
-        # Version 1 followed the model's cursor even across split selections
-        # and stalls. Rebuild that exact history before guiding new turns.
-        if version == "2" and self.stalls >= 2 and not continuing:
-            after.redirect()
+        # V1 followed the model's cursor. V2 redirected a stalled reread to
+        # the notebook alone. Replay the page that each worker actually sent.
+        if version != "1" and self.stalls >= 2:
+            after.redirect(focus=version == "3", continuing=continuing)
         self.work = after
         return turn
 
@@ -224,7 +226,12 @@ class Journal:
                 raise ProviderFailure("Provider request timed out") from None
             except OutputRetriesExceeded as exc:
                 if conn.usage and exc.last_cause == "validation_error":
-                    raise RejectedOutput(OutputRule.SCHEMA) from None
+                    rule = (
+                        work.schema_rule(exc.__cause__)
+                        if isinstance(work, Notebook)
+                        else OutputRule.SCHEMA
+                    )
+                    raise RejectedOutput(rule) from None
                 raise ProviderFailure("Invalid V5 tool response") from None
             except Exception:  # noqa: BLE001 - framework errors may include model text
                 raise ProviderFailure(
@@ -238,4 +245,4 @@ class Journal:
                 isinstance(reply.output, Assess) and reply.output.has_conclusion
             ):
                 raise RejectedOutput(OutputRule.FIRST_NOTE)
-            return self.accept(slot, rows, count, reply.output, version="2")
+            return self.accept(slot, rows, count, reply.output, version="3")

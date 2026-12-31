@@ -4,7 +4,7 @@ from collections.abc import Iterator
 from copy import copy
 from typing import Annotated, Literal, get_args
 
-from pydantic import Field, NonNegativeInt, PositiveInt, StrictBool
+from pydantic import Field, NonNegativeInt, PositiveInt, StrictBool, ValidationError
 
 from codesec.domain import ScanValue
 from codesec.projects import AssessmentProgress
@@ -89,6 +89,10 @@ class LegacyAssess(Assess):
     reconsidered: bool
 
 
+class Resolve(ScanValue):
+    edits: tuple[Edit, ...] = Field(max_length=1)
+
+
 class Review(ScanValue):
     decision: Literal["more", "finish", "revise"]
     edits: tuple[Edit, ...] = ()
@@ -120,7 +124,9 @@ class Notebook:
         self.offset = 0
         self.question: str | None = None
         self.include: tuple[str, ...] = ()
+        self.requested_notes: tuple[str, ...] = ()
         self.recovery: OutputRule | None = None
+        self.resolving: str | None = None
         self.indexed: set[str] = set()
         self.delivered: set[str] = set()
         self.reopened: set[str] = set()
@@ -132,11 +138,57 @@ class Notebook:
         self.result: Assessment | None = None
 
     @property
-    def output(self) -> type[Assess | Review]:
+    def output(self) -> type[Assess | Resolve | Review]:
+        if self.resolving:
+            return Resolve
         return Review if self.draft else Assess
+
+    def schema_rule(self, cause: BaseException | None) -> OutputRule:
+        # Only fixed codes cross the SDK boundary. Even a field name can be model text.
+        while cause is not None and not isinstance(cause, ValidationError):
+            cause = cause.__cause__
+        if cause is None:
+            return OutputRule.SCHEMA
+        rule = OutputRule.SCHEMA
+        for error in cause.errors(
+            include_input=False, include_context=False, include_url=False
+        ):
+            loc = error["loc"]
+            if self.resolving and loc in (("edits",), ("next",), ("decision",)):
+                return OutputRule.QUESTION_PROGRESS
+            if error["type"] == "extra_forbidden":
+                continue
+            match loc:
+                # The next union reports every alternative. Missing Open.ids on
+                # an invalid index or view doesn't mean the model tried to open IDs.
+                case ("next", "Open", "ids", *_) if error["type"] != "missing":
+                    return OutputRule.ASSESS_IDS
+                case ("next", *_):
+                    rule = OutputRule.ASSESS_NEXT
+                case ("question",):
+                    return OutputRule.ASSESS_QUESTION
+                case ("includeNotes", *_) | ("edits", _, "noteId" | "supersedes", *_):
+                    return OutputRule.ASSESS_NOTES
+                case ("edits", _, "chapters", *_):
+                    return OutputRule.ASSESS_CHAPTERS
+                case ("edits", *_):
+                    return OutputRule.ASSESS_EDIT
+                case ("skips", *_):
+                    return OutputRule.ASSESS_SKIP
+                case ("decision" | "reconsidered",):
+                    return OutputRule.REVIEW_DECISION
+        return rule
 
     @property
     def task(self) -> str:
+        if self.resolving:
+            return (
+                "Resolve the question in target. The worker pages through the requested "
+                "originals in order. Each page starts fresh, so keep useful evidence "
+                "and contradictions in the question as needed. Only delivered originals "
+                "are citable. Context can qualify a decision but cannot originate it. "
+                f"{OutputRule.QUESTION_PROGRESS.feedback}."
+            )
         if self.recovery == OutputRule.EVIDENCE_PROGRESS:
             return (
                 f"Account for outstanding evidence. {self.recovery.feedback}. "
@@ -157,14 +209,30 @@ class Notebook:
             self.query.ids
         )
 
-    def redirect(self) -> None:
+    def redirect(self, *, focus: bool = False, continuing: bool = False) -> None:
         # The last turn may have selected new originals without seeing them yet.
         if self.draft or not self.notes or self.opening_new:
+            return
+        outstanding = self.progress.pending or self.missing_primary
+        if (
+            focus
+            and not outstanding
+            and isinstance(self.query, Open)
+            and (questions := self.questions)
+        ):
+            # The requested question may have been paged out of include.
+            # Repeat it in the header on every remaining page.
+            self.resolving = next(
+                (k for k in self.requested_notes if k in questions), questions[0]
+            )
+            self.include = tuple(k for k in self.include if k != self.resolving)
+            return
+        if continuing:
             return
         self.offset = 0
         self.include = ()
         self.question = None
-        if self.progress.pending or self.missing_primary:
+        if outstanding:
             self.query = Index()
             self.recovery = OutputRule.EVIDENCE_PROGRESS
         else:
@@ -231,6 +299,13 @@ class Notebook:
         return [c for c in get_args(Chapter.__value__) if c not in entered]
 
     def header(self) -> Record:
+        if self.resolving:
+            return {
+                "view": "resolve",
+                "target": self.notes[self.resolving].model_dump(),
+                "question": self.question,
+                "coverage": self.progress.model_dump(),
+            }
         if self.draft:
             return {
                 "view": "review",
@@ -406,6 +481,29 @@ class Notebook:
                     book.question = None
             return book
 
+        if isinstance(turn, Resolve):
+            if not more and not turn.edits:
+                raise RejectedOutput(OutputRule.QUESTION_PROGRESS)
+            for edit in turn.edits:
+                if (
+                    edit.note_id != self.resolving
+                    or edit.supersedes
+                    or (more and edit.kind != "question")
+                    or (not more and not edit.conclusions)
+                ):
+                    raise RejectedOutput(OutputRule.QUESTION_PROGRESS)
+            book._edit(turn.edits)
+            if more:
+                book.offset += len(sent)
+            else:
+                book.resolving = None
+                book.query = Index()
+                book.offset = 0
+                book.include = book.questions
+                book.question = None
+                book.draft = book._candidate(required=False)
+            return book
+
         assert isinstance(turn, Assess)
         ids = {str(row["id"]) for row in sent if "id" in row}
         if isinstance(self.query, Index):
@@ -496,6 +594,7 @@ class Notebook:
         else:
             if isinstance(turn.next, Open):
                 self.archive.open(turn.next)  # validate before committing the cursor
+                book.requested_notes = turn.include_notes
             if not set(turn.include_notes) <= book.notes.keys() or len(
                 set(turn.include_notes)
             ) != len(turn.include_notes):

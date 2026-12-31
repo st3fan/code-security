@@ -2434,6 +2434,66 @@ async def test_v5_corrects_multiple_outputs_from_the_last_checkpoint(
     assert "rejected" not in final and "Discard me?" not in str(final)
 
 
+@pytest.mark.parametrize(
+    "selection",
+    [OPENAI_SOL, ModelSelection("homelab", "MacStudio/Local", "chat-strict")],
+)
+async def test_v5_corrects_assessment_fields_without_replaying_rejected_content(
+    db: Database,
+    v4_agent: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    selection: ModelSelection,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v5",
+        names=("web", "api"),
+        selection=selection,
+        github_transport=clone_transport,
+    )
+    marker = "untrusted-reply-marker"
+    invalid = {**V5_NOTES[0], "statement": marker, "chapters": []}
+    v4_agent.calls.extend(
+        [
+            [("assess", {})],
+            [("assess", {"next": {"ids": [2]}})],
+            [("assess", {"next": {}, "question": marker * 20})],
+            [("assess", {"next": {"ids": ["E1", "E2"]}, "question": "q" * 256})],
+            [("assess", {"next": None, "edits": [invalid]})],
+            [("assess", {"next": None, marker: marker})],
+            [("assess", {"next": None, "edits": V5_NOTES})],
+            [V5_CLOSE],
+        ]
+    )
+    transport = httpx2.MockTransport(v4_agent.respond)
+    await HostedSteps(db, github=clone_transport, provider=transport).run_stage(
+        ref, job, "read"
+    )
+    for _ in v4_agent.calls[2:]:
+        worker = HostedSteps(db, github=clone_transport, provider=transport)
+        await worker.run_stage(ref, job, "assess", pause_at=0)
+    field = "input" if selection == OPENAI_SOL else "messages"
+    pages = [
+        json.loads(json.loads(r.content)[field][-1]["content"])
+        for r in v4_agent.requests[2:]
+    ]
+    for index, name in [(1, "next"), (2, "next.ids"), (3, "question"), (5, "chapters")]:
+        assert name in pages[index]["rejected"]
+    assert "256" in pages[3]["rejected"]
+    assert pages[6]["rejected"] == OutputRule.SCHEMA.feedback
+    assert pages[4]["question"] == "q" * 256 and "rejected" not in pages[4]
+    assert all(marker.encode() not in r.content for r in v4_agent.requests)
+    assert marker not in str(await db.hosted_runs.find_one({"_id": ref.run_id}))
+    turns = await db.review_turns.find().to_list()
+    assert len(turns) == 3 and marker not in str(turns)
+    state = await execution(db, ref)
+    assert state and state.completed == 2
+    rejected = [a for a in state.attempts if a.rejection]
+    assert len(rejected) == 5 and all(a.usage and not a.turn_digest for a in rejected)
+
+
 async def test_v5_breaks_a_browsing_loop_without_forcing_a_finding(
     db: Database,
     v4_agent: AgentDouble,
@@ -2668,6 +2728,107 @@ async def test_v5_redirects_a_stalled_partial_notebook_to_outstanding_work(
 
 
 @pytest.mark.parametrize(
+    "selection",
+    [OPENAI_SOL, ModelSelection("homelab", "MacStudio/Local", "chat-strict")],
+)
+async def test_v5_keeps_requested_originals_with_a_stalled_question(
+    db: Database,
+    v4_agent: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    selection: ModelSelection,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v5",
+        names=("web", "api"),
+        selection=selection,
+        github_transport=clone_transport,
+    )
+    question = {
+        "kind": "question",
+        "statement": "Is the policy tested?",
+        "chapters": [{"chapter": "07-test-coverage"}],
+    }
+    other = {**question, "statement": "Are the checks automated?"}
+    reread: dict[str, object] = {
+        "next": {"ids": ["E2", "E1"]},
+        "includeNotes": ["N4"],
+        "question": "Compare checklist and policy.",
+        "edits": [],
+    }
+    answer = {
+        **question,
+        "kind": "limitation",
+        "noteId": "N4",
+        "statement": "The checklist does not establish that email omission is tested.",
+    }
+    separate = {**answer, "noteId": "N3", "statement": "No automation was shown."}
+    v4_agent.calls.extend(
+        [
+            [("assess", {"next": {"ids": ["E1", "E2"]}})],
+            [("assess", {"next": {}, "edits": V5_NOTES})],
+            [("assess", {"decision": "revise", "edits": [other, question]})],
+            [("assess", {"next": {"view": "overview"}})],
+            [("assess", reread)],
+            [("assess", {"next": "more"})],  # N4 alone, before either excerpt.
+            [("assess", {"edits": []})],
+            [("assess", reread)],
+            [("assess", {"edits": [separate]})],
+            [("assess", {"edits": [{**answer, "kind": "question"}]})],
+            [("assess", {"edits": [answer]})],
+            [("assess", {"next": None, "edits": [separate]})],
+            [("assess", {"decision": "finish"})],
+            [V5_CLOSE],
+        ]
+    )
+    transport = httpx2.MockTransport(v4_agent.respond)
+
+    def worker() -> HostedSteps:
+        return HostedSteps(db, github=clone_transport, provider=transport)
+
+    await worker().run_stage(ref, job, "read")
+    for _ in range(5):
+        assert await worker().run_stage(ref, job, "assess", pause_at=0)
+    monkeypatch.setattr(
+        Window,
+        "page",
+        lambda self, rows: rows[:1] if rows and "text" in rows[-1] else rows,
+    )
+    assert await worker().run_stage(ref, job, "assess", pause_at=0)
+    field = "input" if selection == OPENAI_SOL else "messages"
+    for key, more in [("E2", True), ("E1", False)]:
+        assert await worker().run_stage(ref, job, "assess", pause_at=0)
+        body = json.loads(v4_agent.requests[-1].content)
+        page = json.loads(body[field][-1]["content"])
+        assert page["question"] == reread["question"]
+        assert page["target"]["noteId"] == "N4"
+        assert page["target"]["statement"] == question["statement"]
+        [row] = page["rows"]
+        assert row["id"] == key and row["text"] and page["more"] == more
+        [tool] = body["tools"]
+        schema = tool.get("function", tool)["parameters"]
+        assert schema["required"] == ["edits"] and "next" not in schema["properties"]
+    for _ in range(5):
+        assert await worker().run_stage(ref, job, "assess", pause_at=0)
+    assert not (await load_scan(db, ref)).documents
+    await worker().run_stage(ref, job, "assess")
+    for request in v4_agent.requests[10:13]:
+        retry = json.loads(json.loads(request.content)[field][-1]["content"])
+        assert "noteId" in retry.pop("rejected") and retry == page
+    state = await execution(db, ref)
+    assert state and state.completed == 2 and state.assessment_progress
+    p = state.assessment_progress
+    assert (p.delivered, p.cited, p.notes) == (2, 1, 4)
+    assert state.attempts[-2].rejection == OutputRule.RECONSIDER
+    assert len(state.attempts) == len(v4_agent.requests) == len(v4_agent.calls)
+    scan = await load_scan(db, ref)
+    chapter = (await read_record(db, scan.documents[6])).content.model_dump()
+    assert answer["statement"] in chapter["limitations"]
+
+
+@pytest.mark.parametrize(
     "selection", [OPENAI_SOL, ModelSelection("kimi", "kimi-k3.2-flash", "chat-strict")]
 )
 async def test_v5_reviews_a_complete_notebook_before_browsing_again(
@@ -2718,7 +2879,7 @@ async def test_v5_reviews_a_complete_notebook_before_browsing_again(
         assert await worker().run_stage(ref, job, "assess", pause_at=0)
     state = await execution(db, ref)
     assert state and state.assessment_progress and state.assessment_progress.notes == 2
-    assert state.attempts[-1].rejection == OutputRule.SCHEMA
+    assert state.attempts[-1].rejection == OutputRule.REVIEW_DECISION
     assert not state.attempts[-1].turn_digest
     assert not (await load_scan(db, ref)).documents
 
@@ -2736,7 +2897,7 @@ async def test_v5_reviews_a_complete_notebook_before_browsing_again(
     ]
     assert first["view"] == "review" and not first["more"]
     assert [row["noteId"] for row in first["rows"]] == ["N1", "N2"]
-    assert retry.pop("rejected") and retry == first
+    assert "decision" in retry.pop("rejected") and retry == first
     assert index["openQuestions"] == 1 and index["rows"][0]["noteId"] == "N3"
     assert opened["view"] == "open" and opened["rows"][-1]["id"] == "E2"
     assert (
