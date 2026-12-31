@@ -39,10 +39,28 @@ class OutputRule(StrEnum):
     """Persist the code independently of the wording sent to the model."""
 
     SCHEMA = auto()
+    MULTIPLE_CALLS = auto()
     REPEATED_ID = auto()
     UNKNOWN_EVIDENCE = auto()
+    DELIVERY = auto()
+    SKIP = auto()
+    COVERAGE = auto()
+    RECONSIDER = auto()
+    PAGE = auto()
     READING_ACTION = auto()
     NOTE_EDIT = auto()
+    ASSESS_NEXT = auto()
+    ASSESS_IDS = auto()
+    ASSESS_QUESTION = auto()
+    ASSESS_NOTES = auto()
+    ASSESS_EDIT = auto()
+    ASSESS_CHAPTERS = auto()
+    ASSESS_SKIP = auto()
+    REVIEW_DECISION = auto()
+    EVIDENCE_PROGRESS = auto()
+    DRAFT_PROGRESS = auto()
+    QUESTION_PROGRESS = auto()
+    FIRST_NOTE = auto()
     SELECTION = auto()
     UNASSESSED = auto()
     CHAPTER_EVIDENCE = auto()
@@ -63,10 +81,28 @@ class OutputRule(StrEnum):
 
 _FEEDBACK = {
     OutputRule.SCHEMA: "Return all required fields with the types in the output schema",
+    OutputRule.MULTIPLE_CALLS: "All calls from this turn were discarded. Return exactly one tool call with all edits for this page",
     OutputRule.REPEATED_ID: "Repeated ID: use each ID only once in its list",
     OutputRule.UNKNOWN_EVIDENCE: "Use only supplied evidence IDs in each section",
+    OutputRule.DELIVERY: "Cite only original excerpts delivered to assessment, including on this page. Open other IDs first",
+    OutputRule.SKIP: "Skip pending IDs seen in the index. Use IDs or exact indexed paths in one repository, with a reason and a remaining unknown",
+    OutputRule.COVERAGE: "Open an original from every readable scan repository and open or explicitly skip each remaining ID",
+    OutputRule.RECONSIDER: "Resolve questions or turn them into limitations. Reconsider contradictions and omissions. Finish only on the last page with reconsidered true and no edits, or revise with a changed note",
+    OutputRule.PAGE: "Request a valid page. Use more only when this view has remaining rows",
     OutputRule.READING_ACTION: "Choose an allowed action in the current phase and a listed repository, eligible range or known E ID",
     OutputRule.NOTE_EDIT: "Add with a null noteId or change an active note once. Cite previously delivered E IDs for statements",
+    OutputRule.ASSESS_NEXT: 'Include next. Use {} for the index, an object with ids or view for another page, "more" to continue or null to request review',
+    OutputRule.ASSESS_IDS: 'Set next.ids to an array of 1 to 256 distinct E ID strings from the index, for example ["E1"]',
+    OutputRule.ASSESS_QUESTION: "Set question to null or nonblank text of at most 256 characters",
+    OutputRule.ASSESS_NOTES: 'Use N ID strings such as "N1" for noteId and in the includeNotes and supersedes arrays',
+    OutputRule.ASSESS_EDIT: "Return edits as an array. Each edit needs kind (strength, concern, limitation or question), statement and chapters. Use nonblank text of at most 2048 characters for statement and any limitation",
+    OutputRule.ASSESS_CHAPTERS: "Give each edit a chapters array of 1 to 7 entries. Each needs a chapter name from the schema. Use arrays of E ID strings for supporting and conflicting",
+    OutputRule.ASSESS_SKIP: "Return skips as an array. Each skip needs a positive integer repositoryId, either ids or paths, and nonblank reason and limitation text of at most 2048 characters each",
+    OutputRule.REVIEW_DECISION: "Set decision to more, finish or revise. Use a boolean for reconsidered. Only revise allows edits",
+    OutputRule.EVIDENCE_PROGRESS: "Select listed IDs to open in next.ids or explain a skip for a listed pending ID. If only skipped IDs are shown, reopen one to cover a missing primary repository",
+    OutputRule.DRAFT_PROGRESS: "In edits, cover an unaddressed chapter or resolve a listed question by noteId. Cite supporting E IDs for a strength or concern, or record a limitation stating what remains unknown. Keep completed chapters covered",
+    OutputRule.QUESTION_PROGRESS: 'Return only edits for target.noteId, with supersedes empty. While more is true, send {"edits":[]} or update the question. On the last page replace it with one strength or concern citing supporting E IDs, or a limitation stating what remains unknown',
+    OutputRule.FIRST_NOTE: "You have seen these originals at least twice. In edits, save a strength or concern with a supporting E ID, or a limitation stating what remains unknown. No finding is required",
     OutputRule.SELECTION: "Select known E IDs once each, with evidence from every readable scan repository",
     OutputRule.UNASSESSED: "An unassessed section needs a limitation, not claims",
     OutputRule.CHAPTER_EVIDENCE: "A concern cannot cite evidence outside its chapters",
@@ -304,10 +340,20 @@ class RegisterEntry(Concern):
     id: Identifier
 
 
+class Omission(ScanValue):
+    """Collected by the reader, explicitly left out of assessment."""
+
+    repository_id: PositiveInt
+    evidence_ids: tuple[Identifier, ...] = Field(min_length=1)
+    reason: Text
+    limitation: Text
+
+
 class Assessment(ScanValue):
     source: ReviewInput
     sections: Sections
     register_entries: tuple[RegisterEntry, ...] = Field(alias="register")
+    omissions: tuple[Omission, ...] = Field(default=(), exclude_if=lambda v: not v)
 
     @property
     def primary_entries(self) -> set[str]:
@@ -321,6 +367,20 @@ class Assessment(ScanValue):
     @model_validator(mode="after")
     def check_evidence(self) -> Self:
         known = {e.id for e in self.source.evidence}
+        if self.omissions:
+            by_repo = {c.repository_id: set(c.supplied) for c in self.source.coverage}
+            for skip in self.omissions:
+                ids = _unique(skip.evidence_ids)
+                if not ids <= known or not ids <= by_repo.get(
+                    skip.repository_id, set()
+                ):
+                    raise RejectedOutput(OutputRule.SKIP)
+                known -= ids
+            if any(
+                c.mode == "scan" and c.supplied and known.isdisjoint(c.supplied)
+                for c in self.source.coverage
+            ):
+                raise RejectedOutput(OutputRule.COVERAGE)
         chapters = _unique(tuple(s.chapter for s in self.sections))
         for section in self.sections:
             if not _unique(section.evidence_ids) <= known:
@@ -345,7 +405,9 @@ class Assessment(ScanValue):
         return self
 
 
-def assemble_assessment(source: ReviewInput, draft: AssessmentDraft) -> Assessment:
+def assemble_assessment(
+    source: ReviewInput, draft: AssessmentDraft, *, omissions: tuple[Omission, ...] = ()
+) -> Assessment:
     chapters: tuple[Chapter, ...] = get_args(Chapter.__value__)
     citations: dict[Chapter, dict[str, None]] = {c: {} for c in chapters}
     gaps: dict[Chapter, list[str]] = {c: [] for c in chapters}
@@ -388,6 +450,7 @@ def assemble_assessment(source: ReviewInput, draft: AssessmentDraft) -> Assessme
             for c in chapters
         ),
         register_entries=tuple(entries),
+        omissions=omissions,
     )
 
 

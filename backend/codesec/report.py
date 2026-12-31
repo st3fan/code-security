@@ -14,6 +14,7 @@ from codesec.review import (
     Exclusion,
     GroupProposal,
     Observation,
+    Omission,
     Rating,
     Recommendation,
     RegisterEntry,
@@ -28,6 +29,7 @@ from codesec.review import (
 class Register(ScanValue):
     source: ReviewInput
     entries: tuple[RegisterEntry, ...]
+    omissions: tuple[Omission, ...] = Field(default=(), exclude_if=lambda v: not v)
 
 
 class Progress(ScanValue):
@@ -39,6 +41,7 @@ class Progress(ScanValue):
     unassessed: tuple[Chapter, ...]
     missing: tuple[str, ...]
     next_step: str | None
+    omissions: tuple[Omission, ...] = Field(default=(), exclude_if=lambda v: not v)
 
 
 class Backlog(ScanValue):
@@ -151,7 +154,11 @@ def assessment_documents(assessment: Assessment) -> tuple[ReportDocument, ...]:
         _document(
             ref,
             "observation-register",
-            Register(source=assessment.source, entries=assessment.register_entries),
+            Register(
+                source=assessment.source,
+                entries=assessment.register_entries,
+                omissions=assessment.omissions,
+            ),
         ),
     )
 
@@ -229,8 +236,11 @@ def _progress(original: Assessment, *, legacy: bool = False) -> Progress:
         outcome=outcome,
         unassessed=gaps,
         missing=missing,
+        omissions=original.omissions,
         next_step="Supply the missing evidence and reassess the listed gaps."
         if gaps or missing
+        else "Review the limitations of the skipped excerpts."
+        if original.omissions
         else None,
     )
 

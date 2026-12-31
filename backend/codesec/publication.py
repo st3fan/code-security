@@ -5,7 +5,9 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from hashlib import sha256
 
+from bson import BSON
 from pymongo.asynchronous.client_session import AsyncClientSession
+from pymongo.common import MAX_BSON_SIZE
 from pymongo.errors import DuplicateKeyError
 
 from codesec import finding_store, project_catalog
@@ -30,7 +32,7 @@ from codesec.report import (
     validate_documents,
 )
 from codesec.review import Assessment, ReportProposal, ReviewInput, Section
-from codesec.review_inputs import InputRef, input_records, load_input
+from codesec.review_inputs import InputRef, StorageLimit, input_records, load_input
 from codesec.reviewer_v5 import ROUTE as V5
 from codesec.storage import (
     _UTC,
@@ -101,14 +103,12 @@ async def _insert(
             payload["content"]["inputRef"] = input_ref.model_dump()
         else:
             payload = doc.model_dump()
-        await db[_collection(doc.ref.key)].insert_one(
-            {
-                "_id": _document_key(doc.ref),
-                "storageVersion": _VERSION,
-                **payload,
-            },
-            session=session,
-        )
+        record = {"_id": _document_key(doc.ref), "storageVersion": _VERSION, **payload}
+        if len(BSON.encode(record)) > MAX_BSON_SIZE:
+            raise StorageLimit(
+                f"Report record {doc.ref.key} exceeds the BSON storage limit"
+            )
+        await db[_collection(doc.ref.key)].insert_one(record, session=session)
     return scan
 
 
@@ -223,6 +223,7 @@ def _assessment(scan: Scan, docs: tuple[ReportDocument, ...]) -> Assessment:
         source=registers[0].source,
         sections=tuple(d.content for d in docs if isinstance(d.content, Section)),
         register_entries=registers[0].entries,
+        omissions=registers[0].omissions,
     )
 
 
