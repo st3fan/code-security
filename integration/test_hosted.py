@@ -12,6 +12,7 @@ from typing import Literal
 from uuid import uuid4
 from zipfile import ZipFile
 
+import anyio
 import httpx2
 import pytest
 import pytest_asyncio
@@ -2016,6 +2017,48 @@ def v4_agent(provider: Double) -> AgentDouble:
     )
 
 
+@pytest.mark.parametrize(
+    "engine,model,expected",
+    [
+        ("conversation-v4-v4", "kimi-k3.2-flash", [300, 300, 900]),
+        ("conversation-v4-v5", "kimi-k3.2-flash", [900, 900, 900]),
+        ("conversation-v4-v5", "kimi-k3", [300, 300, 300]),
+    ],
+)
+async def test_kimi_reader_and_assessment_deadlines(
+    db: Database,
+    v4_agent: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    engine: ManualEngine | Literal["conversation-v4-v5"],
+    model: str,
+    expected: list[int],
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        engine,
+        selection=ModelSelection("kimi", model, "chat-strict"),
+        names=("web", "api"),
+        github_transport=clone_transport,
+    )
+    deadlines: list[float] = []
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        deadlines.append(anyio.current_effective_deadline() - anyio.current_time())
+        return await v4_agent.respond(request)
+
+    steps = HostedSteps(
+        db, github=clone_transport, provider=httpx2.MockTransport(respond)
+    )
+    await steps.run_stage(ref, job, "read")
+    v4_agent.failure = "timeout"
+    with pytest.raises(ProviderFailure, match="^assess: Provider request timed out$"):
+        await steps.run_stage(ref, job, "assess")
+    assert [r.extensions["timeout"]["read"] for r in v4_agent.requests] == expected
+    assert deadlines == pytest.approx(expected, abs=2)
+
+
 @pytest.mark.parametrize("stop", ["cancel", "corrupt", "seal"])
 async def test_v5_retains_each_accepted_read_without_publication(
     db: Database,
@@ -2239,7 +2282,8 @@ async def test_v5_replays_a_group_skip_and_acknowledges_only_the_opened_member(
 
 
 @pytest.mark.parametrize(
-    "fault", ["uncertain", "cancel", "tamper", "stall", "reject", "malformed"]
+    "fault",
+    ["uncertain", "deadline", "cancel", "tamper", "stall", "reject", "malformed"],
 )
 async def test_v5_does_not_credit_unconfirmed_assessment_turns(
     db: Database,
@@ -2252,6 +2296,9 @@ async def test_v5_does_not_credit_unconfirmed_assessment_turns(
         db,
         monkeypatch,
         "conversation-v4-v5",
+        selection=ModelSelection("homelab", "MacStudio/Local", "chat-strict")
+        if fault == "deadline"
+        else OPENAI_SOL,
         names=("web", "api"),
         github_transport=clone_transport,
     )
@@ -2281,10 +2328,22 @@ async def test_v5_does_not_credit_unconfirmed_assessment_turns(
             await steps.run_stage(ref, job, "assess")
         assert (await load_scan(db, ref)).cancel_requested_at
         assert await db.review_turns.count_documents({}) == 1
-    elif fault == "uncertain":
-        v4_agent.failure = "timeout"
-        with pytest.raises(ProviderFailure, match="timed out"):
-            await steps.run_stage(ref, job, "assess")
+    elif fault in ("uncertain", "deadline"):
+        # Let the SDK's outer deadline expire while the transport is still waiting.
+        if fault == "deadline":
+            monkeypatch.setattr("codesec.hosted.HOMELAB_REQUEST_TIMEOUT", 0.2)
+            v4_agent.failure = "block"
+        else:
+            v4_agent.failure = "timeout"
+        async with asyncio.timeout(5):
+            with pytest.raises(
+                ProviderFailure, match="^assess: Provider request timed out$"
+            ):
+                await steps.run_stage(ref, job, "assess")
+        state = await execution(db, ref)
+        assert state and state.problem == "assess: Provider request timed out"
+        assert state.attempts[-1].usage is None and not state.attempts[-1].rejection
+        assert await db.review_turns.count_documents({}) == 1
         with pytest.raises(ProviderFailure, match="no matching V5 checkpoint"):
             await steps.run_stage(ref, job, "assess")
         assert len(v4_agent.requests) == 4

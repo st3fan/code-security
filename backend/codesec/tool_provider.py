@@ -29,6 +29,7 @@ from codesec.projects import ProjectJob, ProviderFailure, Usage
 from codesec.provider import credential, secrets, with_reasoning_effort
 from codesec.provider_http import ProviderHTTP
 from codesec.review import OutputRule, RejectedOutput
+from codesec.reviewer_v5 import ROUTE as V5
 
 type _Calls = list[tuple[str, str, str]]
 type Preflight = Callable[[str, dict[str, object], int | None], tuple[int, str | None]]
@@ -381,7 +382,10 @@ async def connection(
     if any(secret in selection.model for secret in secrets()):
         raise ProviderFailure("Missing or unsafe provider credential")
     timeout = 60 if selection.provider == "deepseek" else 300
-    if selection.provider == "kimi" and selection.model == "kimi-k3.1-pro":
+    if selection.provider == "kimi" and (
+        selection.model == "kimi-k3.1-pro"
+        or (job.plan.engine == V5 and selection.model == "kimi-k3.2-flash")
+    ):
         timeout = 900
     settings: ModelSettings = {
         "parallel_tool_calls": single_output is None,

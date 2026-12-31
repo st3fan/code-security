@@ -7,7 +7,11 @@ from typing import Literal
 from bson import BSON
 from pydantic import Field, NonNegativeInt
 from pydantic_ai import Agent, ToolOutput, UsageLimits
-from pydantic_ai.exceptions import OutputRetriesExceeded
+from pydantic_ai.exceptions import (
+    ModelRequestTimeout,
+    ModelTimeoutError,
+    OutputRetriesExceeded,
+)
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.common import MAX_BSON_SIZE
 
@@ -215,6 +219,9 @@ class Journal:
                     count -= 1
                     excess -= wire_size(rows[count])
                 continue
+            except ModelRequestTimeout, ModelTimeoutError:
+                # The agent can expire the request outside the HTTP adapter.
+                raise ProviderFailure("Provider request timed out") from None
             except OutputRetriesExceeded as exc:
                 if conn.usage and exc.last_cause == "validation_error":
                     raise RejectedOutput(OutputRule.SCHEMA) from None
