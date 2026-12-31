@@ -31,6 +31,7 @@ from codesec.report import (
 )
 from codesec.review import Assessment, ReportProposal, ReviewInput, Section
 from codesec.review_inputs import InputRef, input_records, load_input
+from codesec.reviewer_v5 import ROUTE as V5
 from codesec.storage import (
     _UTC,
     _VERSION,
@@ -148,7 +149,12 @@ async def save_assessment(
 ) -> tuple[DocumentRef, ...]:
     _check_source(assessment.source, context)
     docs = assessment_documents(assessment)
-    records = input_records(assessment.source, input_ref) if input_ref else None
+    sealed = isinstance(context, ProjectContext) and context.plan.engine == V5
+    records = (
+        input_records(assessment.source, input_ref)
+        if input_ref and not sealed
+        else None
+    )
     if records:
         await db.review_input_files.create_index(
             [("_id.runId", 1), ("excerpts.id", 1)], unique=True
@@ -167,6 +173,20 @@ async def save_assessment(
         scan = await load_scan(db, ref, session=session)
         if assessment.source.scan != ref or assessment.source.request != scan.request:
             raise ValueError("Assessment belongs to another scan")
+        if sealed and (
+            not input_ref
+            or not await db.hosted_runs.find_one(
+                {
+                    "_id": ref.run_id,
+                    "inputRef": input_ref.model_dump(),
+                    "job.plan.engine": V5.model_dump(),
+                },
+                {"_id": 1},
+                session=session,
+            )
+            or await load_input(db, input_ref, session) != assessment.source
+        ):
+            raise ValueError("Assessment requires the original sealed input")
         if scan.documents:
             await verify(scan, session)
             return

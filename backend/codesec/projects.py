@@ -40,6 +40,7 @@ from codesec.provider_http import HttpAttempt
 from codesec.reader import DEFAULT_LIMITS, lines, source_files
 from codesec.review import OutputRule
 from codesec.review_contract import EngineRoute, ReadingFocus, Stage
+from codesec.review_inputs import InputRef
 from codesec.reviewer_v1.reading import MAX_TURNS, ReadingIssue
 from codesec.reviewer_v2.conversation import (
     ROUTE,
@@ -50,6 +51,7 @@ from codesec.reviewer_v2.conversation import (
 )
 from codesec.reviewer_v4 import ROUTE as V4
 from codesec.reviewer_v4.context import Context, ReaderContext
+from codesec.reviewer_v5 import ROUTE as V5
 from codesec.snapshot import MAX_READS, MAX_TREE_ENTRIES, Pin, Snapshot
 from codesec.storage import _UTC, Database, _payload
 
@@ -358,8 +360,8 @@ class CombinedPlan(ScanValue):
 
     @model_validator(mode="after")
     def check_cwe(self) -> Self:
-        if (self.engine == V4) != (self.context is not None):
-            raise ValueError("Only Conversational V4 requires a context profile")
+        if (self.engine in (V4, V5)) != (self.context is not None):
+            raise ValueError("Only Conversational V4 and V5 require a context profile")
         if self.cwe_mcp_endpoint is not None and self.cwe_version is not None:
             raise ValueError("Cannot combine legacy CWE classification with MCP")
         if self.cwe_model is not None and not self.cwe_version:
@@ -460,6 +462,7 @@ class ReaderUpdate(ScanValue):
 
 class Execution(AttemptLog):
     job: Job | ProjectJob
+    input_ref: InputRef | None = Field(default=None, exclude_if=lambda v: v is None)
     reader_updates: tuple[ReaderUpdate, ...] = Field(
         default=(), max_length=3, exclude=True
     )

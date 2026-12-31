@@ -20,7 +20,9 @@ from pydantic_ai.exceptions import (
     UnexpectedModelBehavior,
     UsageLimitExceeded,
 )
+from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.common import MAX_BSON_SIZE
+from pymongo.errors import ConnectionFailure, PyMongoError
 
 from codesec import capacity, cwe_mcp, project_catalog, verification
 from codesec.citations import ReadContext
@@ -70,7 +72,14 @@ from codesec.review import (
     canonical_set,
 )
 from codesec.review_contract import ReviewEngine
-from codesec.review_inputs import InputRef, StorageLimit, input_records
+from codesec.review_inputs import (
+    InputRef,
+    StorageLimit,
+    append_receipts,
+    input_records,
+    load_input,
+    load_receipts,
+)
 from codesec.reviewer_v1.project import ProjectSession, answer
 from codesec.reviewer_v1.reading import (
     AGENT_ENGINE,
@@ -90,6 +99,7 @@ from codesec.reviewer_v4 import session as v4
 from codesec.reviewer_v4.agent import explore as explore_v4
 from codesec.reviewer_v4.context import ReaderContext
 from codesec.reviewer_v4.provider import connection as connection_v4
+from codesec.reviewer_v5 import ROUTE as V5
 from codesec.snapshot import MAX_BYTES, RepositoryUnavailable, SnapshotLimit, snapshot
 from codesec.stages import FIXED_ENGINE, agent
 from codesec.storage import (
@@ -172,7 +182,7 @@ def _attempt_update(
 ) -> Record:
     # Only the holder of the last reservation can prove it never dispatched.
     # Diagnostics omit successful HTTP calls, so use the transport's raw log.
-    if job.plan.engine == V4 and not http.attempts and attempt.usage is None:
+    if job.plan.engine in (V4, V5) and not http.attempts and attempt.usage is None:
         return {"$pop": {"attempts": 1}, **({"$set": changes} if changes else {})}
     return {"$set": {**changes, f"attempts.{slot}": attempt.model_dump()}}
 
@@ -380,11 +390,14 @@ class HostedSteps:
             raise ProviderFailure("Agent requires an approved project")
         reading = current.completed == 0
         prior = [a for a in current.attempts if a.stage == "read"]
-        if job.plan.engine == V4:
+        paged = job.plan.engine == V5
+        if job.plan.engine in (V4, V5):
             session = (
                 v4.Session.model_validate(saved)
                 if saved is not None
-                else v4.Session(version=4, scan=ref, request=job.plan.request)
+                else v4.Session(
+                    version=5 if paged else 4, scan=ref, request=job.plan.request
+                )
             )
         else:
             session = (
@@ -404,6 +417,21 @@ class HostedSteps:
             raise ProviderFailure(
                 f"Reading attempt has no matching V{session.version} checkpoint"
             )
+        if paged:
+            assert isinstance(session, v4.Session)
+            if reading:
+                if current.input_ref:
+                    raise ValueError("Unexpected early seal")
+                await load_receipts(
+                    self.db, ref, await load_plan(self.db, ref), session
+                )
+                await self.db.review_input_files.create_index(
+                    [("_id.runId", 1), ("excerpts.id", 1)], unique=True
+                )
+            elif not current.input_ref or current.input_ref.run_id != ref.run_id:
+                raise ValueError("Missing sealed evidence")
+            else:
+                await load_input(self.db, current.input_ref)
         with workspace(ref if reading else None) as root:
             project = await read_project(
                 self.db, ref, job, self.github, None, root=root
@@ -439,9 +467,15 @@ class HostedSteps:
                     scratch,
                 )
             if reading:
-                await self._explore(ref, current, review, pause_at, row)
+                await self._explore(ref, current, review, pause_at, row, project)
             project.reads = review.reads
             project.session = review.session
+            if (
+                paged
+                and not reading
+                and InputRef.for_source(project.source()) != current.input_ref
+            ):
+                raise ValueError("Sealed evidence differs from approved reads")
             return project
 
     async def _explore(
@@ -451,6 +485,7 @@ class HostedSteps:
         review: v3.Review | v4.Review,
         pause_at: float | None,
         row: Record,
+        project: ProjectContext,
     ) -> None:
         job = current.job
         assert isinstance(job, ProjectJob)
@@ -504,6 +539,15 @@ class HostedSteps:
                     "completed": int(saved.finished),
                     "session": saved.model_dump(),
                 }
+                previous = excerpts
+                seal = None
+                if saved.version == 5 and saved.finished:
+                    source = replace(
+                        project, session=saved, reads=review.reads
+                    ).source()
+                    seal = InputRef.for_source(source)
+                    header, _ = input_records(source, seal)
+                    changes["inputRef"] = seal.model_dump()
                 # Commit the activity only with the accepted turn. Never persist
                 # a tool argument other than the validated focus label here.
                 if len(saved.receipts) > excerpts:
@@ -530,16 +574,34 @@ class HostedSteps:
                 changes[f"attempts.{slot}"] = attempt.model_dump()
                 if saved.finished and "read" in current.stage_timings:
                     changes["stageTimings.read.finishedAt"] = datetime.now(UTC)
-                result = await runs.update_one(
-                    {
-                        **key,
-                        f"attempts.{slot}.usage": None,
-                        f"attempts.{slot + 1}": {"$exists": False},
-                    },
-                    {"$set": changes},
-                )
-                if not result.matched_count:
-                    raise ProviderFailure(f"Stale or interrupted {version} request")
+
+                async def commit(session: AsyncClientSession | None) -> None:
+                    result = await runs.update_one(
+                        {
+                            **key,
+                            f"attempts.{slot}.stage": "read",
+                            f"attempts.{slot}.usage": None,
+                            f"attempts.{slot + 1}": {"$exists": False},
+                        },
+                        {"$set": changes},
+                        session=session,
+                    )
+                    if not result.matched_count:
+                        raise ProviderFailure(f"Stale or interrupted {version} request")
+                    if session:
+                        assert isinstance(review, v4.Review)
+                        await append_receipts(self.db, review, previous, session)
+                        if seal:
+                            await self.db.review_inputs.insert_one(
+                                header, session=session
+                            )
+                            await load_input(self.db, seal, session)
+
+                if saved.version == 5:
+                    async with self.db.client.start_session() as session:
+                        await session.with_transaction(commit)
+                else:
+                    await commit(None)
                 reserved = False
                 slot += 1
                 return pause_at is not None and monotonic() >= pause_at
@@ -565,6 +627,15 @@ class HostedSteps:
                 raise
             except Exception as exc:  # noqa: BLE001 - never expose framework inputs
                 match exc:
+                    case PyMongoError() if job.plan.engine == V5 and (
+                        isinstance(exc, ConnectionFailure)
+                        or exc.has_error_label("UnknownTransactionCommitResult")
+                    ):
+                        # Let Temporal reload the receipts. A missing checkpoint
+                        # still blocks replay of the reserved model request.
+                        raise ConnectionError(
+                            "Could not confirm the V5 reader checkpoint"
+                        ) from None
                     case ModelRequestTimeout() | ModelTimeoutError():
                         problem = "Provider request timed out"
                     case OutputRetriesExceeded():
@@ -645,8 +716,10 @@ class HostedSteps:
         plan = job.plan
         plan.check_selection()
         route = plan.engine or FIXED_ENGINE.route
-        # Both tool readers hand verified evidence to the five structured stages.
-        downstream = FIXED_ENGINE.route if route in (v3.ROUTE, V4) else route
+        # V5 is not selectable until its bounded stages are installed.
+        if route == V5 and stage != "read":
+            raise ProviderFailure("V5 assessment is unavailable")
+        downstream = FIXED_ENGINE.route if route in (v3.ROUTE, V4, V5) else route
         engine = self.engines.get(downstream.pin)
         if engine is None or engine.route != downstream:
             raise ProviderFailure("Review requires its original engine build and route")
@@ -655,7 +728,7 @@ class HostedSteps:
         simulated = self.provider is not None
         runs = self.db.hosted_runs.with_options(codec_options=_UTC)
         key = {"_id": ref.run_id}
-        file_backed = route in (v3.ROUTE, V4) or (
+        file_backed = route in (v3.ROUTE, V4, V5) or (
             plan.policy is not None and plan.policy.file_backed
         )
         if index == 0:
@@ -726,7 +799,7 @@ class HostedSteps:
                 {"$set": {f"stageTimings.{stage}": timing.model_dump()}},
             )
             current.stage_timings[stage] = timing
-            if route == V4:
+            if route in (V4, V5):
                 row["stageTimings"] = {
                     name: t.model_dump() for name, t in current.stage_timings.items()
                 }
@@ -744,7 +817,7 @@ class HostedSteps:
                 reader = None
                 input_ref = None
                 project = None
-                if route in (v3.ROUTE, V4):
+                if route in (v3.ROUTE, V4, V5):
                     project = await self._agent_project(
                         ref, current, saved_session, pause_at, row
                     )
@@ -872,7 +945,7 @@ class HostedSteps:
         except (ProviderFailure, v2.LimitReached, SnapshotLimit, StorageLimit) as exc:
             problem = str(exc)
             if (
-                route == V4
+                route in (V4, V5)
                 and stage != "read"
                 and not problem.startswith((f"{stage}:", "assumptions:"))
             ):

@@ -14,7 +14,10 @@ from codesec.reader import Span, lines, source_files, span_for, supplied_ranges
 from codesec.reader_resume import Turn
 from codesec.review import Evidence, Origin, project_scope
 from codesec.review_contract import ReadingFocus
+from codesec.reviewer_v4 import ROUTE
 from codesec.reviewer_v4.context import estimate
+from codesec.reviewer_v5 import ROUTE as V5
+from codesec.reviewer_v5.evidence import Window, original, wire_size
 from codesec.workspace import Scratch
 
 type Brief = Annotated[str, Field(min_length=1, max_length=2048, pattern=r"\S")]
@@ -36,7 +39,7 @@ class Handoff(ScanValue):
 
 
 class Session(ScanValue):
-    version: Literal[4]
+    version: Literal[4, 5]
     scan: ScanRef
     request: ProjectRequest
     calls: NonNegativeInt = 0
@@ -76,8 +79,12 @@ class Review:
         saved: Session,
         scratch: Scratch | None,
     ) -> None:
-        if not plan.context or plan.combined_job().plan.request != saved.request:
-            raise ValueError("Missing or mismatched V4 approval")
+        if (
+            not plan.context
+            or plan.engine != (V5 if saved.version == 5 else ROUTE)
+            or plan.combined_job().plan.request != saved.request
+        ):
+            raise ValueError("Missing or mismatched reader approval")
         self.plan = plan
         self.focus: ReadingFocus | None = None
         self.context = plan.context
@@ -186,6 +193,24 @@ class Review:
         ctx = self.reads[key]
         log = ctx.log
         span = span_for(ctx.expected, len(log.spans) + 1, path, start, last, data)
+        evidence_id = f"E{len(self.session.receipts) + 1}"
+        evidence = Evidence(
+            id=evidence_id,
+            path=path,
+            line=start,
+            excerpt=text,
+            origin=Origin.from_span(
+                ctx.expected.pin, "scan" if key in self.primary else "context", span
+            ),
+        )
+        if self.session.version == 5:
+            # An original is indivisible. Reserve the assessor's tool and
+            # control envelope, not space for every earlier read.
+            window = Window(self.context, self.plan.selection.provider == "openai")
+            if wire_size(original(evidence)) + 4096 > window.limit:
+                raise OversizedRead(
+                    "Excerpt exceeds assessment capacity. Request fewer lines."
+                )
         self.reads[key] = replace(
             ctx, log=log.model_copy(update={"spans": (*log.spans, span)})
         )
@@ -196,19 +221,11 @@ class Review:
                 "reconsideration": None,
             }
         )
-        evidence_id = f"E{len(self.session.receipts)}"
         self.text[evidence_id] = text
+        if self.session.version == 5:
+            return evidence_id
         # Incremental projection of the JSON inside a provider message. Rebuilt
         # from verified reads after a yield, never trusted as a checkpoint.
-        evidence = Evidence(
-            id=evidence_id,
-            path=path,
-            line=start,
-            excerpt=text,
-            origin=Origin.from_span(
-                ctx.expected.pin, "scan" if key in self.primary else "context", span
-            ),
-        )
         wire = evidence.model_dump_json(exclude={"origin": {"span_id"}})
         self.evidence_tokens += estimate(json.dumps(wire, ensure_ascii=False)) + 1
         return evidence_id

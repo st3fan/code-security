@@ -255,7 +255,9 @@ async def admit(review: Review, response: ModelResponse) -> str | None:
         if room is not None:
             remaining = room - framing - len(calls) * estimate(json.dumps(reason))
             if remaining < 0:
-                raise ProviderFailure("V4 reader context cannot fit batch correction")
+                raise ProviderFailure(
+                    f"V{review.session.version} reader context cannot fit batch correction"
+                )
             review.session = review.session.model_copy(update={"room": remaining})
         return reason
 
@@ -376,7 +378,8 @@ async def admit(review: Review, response: ModelResponse) -> str | None:
             update={"room": max(0, room - tokens)}
         )
     if len(proposed.text) > len(review.text):
-        if problem := assessment_problem(proposed):
+        fixed = review.session.version == 4
+        if fixed and (problem := assessment_problem(proposed)):
             if assessment_problem(review):
                 raise ProviderFailure(
                     f"assess: {problem}; required evidence cannot fit"
@@ -390,7 +393,7 @@ async def admit(review: Review, response: ModelResponse) -> str | None:
             return narrow(
                 "Batch exceeds worker storage. Request fewer ranges or finish."
             )
-        if not proposed.missing and assessment_problem(proposed, extra=1):
+        if fixed and not proposed.missing and assessment_problem(proposed, extra=1):
             review.session = review.session.model_copy(
                 update={"closing": "assessment capacity"}
             )
@@ -404,7 +407,9 @@ def progress(
     recent, repeats, closing = session.recent, session.repeats, session.closing
     turn = reader_resume.checkpoint(session.last_turn, parts, narrowed=review.narrow)
     if turn.retries.get("final_result", 0) > _RETRIES:
-        raise ProviderFailure("V4 handoff validation corrections exhausted")
+        raise ProviderFailure(
+            f"V{session.version} handoff validation corrections exhausted"
+        )
     corrections = (
         session.corrections + 1 if review.narrow or not parts or turn.corrections else 0
     )
@@ -419,7 +424,7 @@ def progress(
     elif corrections > _RETRIES:
         if was_closing or not review.narrow:
             raise ProviderFailure(
-                f"V4 corrections exhausted: {review.narrow or 'invalid tool or handoff'}"
+                f"V{session.version} corrections exhausted: {review.narrow or 'invalid tool or handoff'}"
             )
         closing = closing or "repeated results"
     if closing is None:
@@ -460,7 +465,9 @@ def progress(
     )
     if closing:
         if review.missing:
-            raise ProviderFailure(f"V4 {closing}: missing primary evidence")
+            raise ProviderFailure(
+                f"V{session.version} {closing}: missing primary evidence"
+            )
         return f"Closing ({closing}). " + (
             "Submit the handoff." if session.reconsideration else "Reconsider gaps now."
         )
@@ -530,9 +537,11 @@ async def explore(
     agent = reviewer(monty=monty)
     saved = review.session
     if saved.finished:
-        raise ValueError("Closed V4 review")
+        raise ValueError(f"Closed V{saved.version} review")
     if review.missing - review.primary_reserve.keys():
-        raise ProviderFailure("V4 cannot obtain nonblank evidence from every primary")
+        raise ProviderFailure(
+            f"V{saved.version} cannot obtain nonblank evidence from every primary"
+        )
     prompt = reader_resume.prompt(
         review,
         {

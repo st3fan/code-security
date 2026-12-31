@@ -41,6 +41,7 @@ from codesec.reviewer_v2.conversation import ROUTE, Policy
 from codesec.reviewer_v3.session import ROUTE as V3
 from codesec.reviewer_v4 import ROUTE as V4
 from codesec.reviewer_v4.context import Context
+from codesec.reviewer_v5 import ROUTE as V5
 from codesec.snapshot import (
     BranchHead,
     Pin,
@@ -273,12 +274,12 @@ async def prepare(
     effort = next((m.reasoning_effort for m in provider.models if m.id == model), None)
     repositories: list[RepositoryPlan] = []
     manifests: list[Inventory] = []
-    complete = engine in (ROUTE, V3, V4)
+    complete = engine in (ROUTE, V3, V4, V5)
     retained = 0
     job = None
     for source in sorted(project.repositories, key=lambda r: r.repository_id):
         try:
-            with workspace() if engine in (V3, V4) else nullcontext() as root:
+            with workspace() if engine in (V3, V4, V5) else nullcontext() as root:
                 tree = await snapshot(
                     source.repository,
                     BranchHead(
@@ -323,7 +324,7 @@ async def prepare(
         )
         # Only the combined job binds consent to its request digest.
         if (
-            engine not in (V3, V4)
+            engine not in (V3, V4, V5)
             and not share_threat
             and len(project.repositories) == 1
             and usable
@@ -343,7 +344,9 @@ async def prepare(
                 ),
             )
     plan = ProjectPlan(
-        context=Context.resolve(selection, discovered_window) if engine == V4 else None,
+        context=Context.resolve(selection, discovered_window)
+        if engine in (V4, V5)
+        else None,
         cwe_mcp_endpoint=cwe_mcp_endpoint,
         quoted_rates={"review": rate_label(selection)},
         project_id=project.id,
