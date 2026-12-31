@@ -60,6 +60,13 @@ ORIGIN = {"Origin": "http://127.0.0.1:8080"}
 async def client(
     db: Database, monkeypatch: pytest.MonkeyPatch
 ) -> AsyncIterator[AsyncClient]:
+    # Historical runs in these fixtures belong to the original pinned projects.
+    for slug, pin in CATALOG.items():
+        repo = ProjectRepository(
+            repository=pin.repository.name, repository_id=pin.repository_id
+        )
+        project = Project(slug=slug, name=repo.repository, repositories=(repo,))
+        await db.projects.insert_one(project_catalog.record(project))
     await project_catalog.initialize(db)
     monkeypatch.setitem(app.dependency_overrides, database, lambda: db)
     async with AsyncClient(
@@ -169,15 +176,32 @@ async def test_project_seed_is_atomic_and_archived_slugs_stay_reserved(
     assert await db.projects.count_documents({}) == 0
     await asyncio.gather(*(project_catalog.initialize(db) for _ in range(4)))
     rows = await db.projects.find().sort("_id").to_list()
-    assert [row["slug"] for row in rows] == list(CATALOG)
-    for row, pin in zip(rows, CATALOG.values(), strict=True):
+    assert [row["slug"] for row in rows] == [
+        "omlx-gateway",
+        "bad-project",
+        "eero-mcp",
+        "soloid",
+        "cwe-mcp",
+    ]
+    assert [
+        [
+            (repo.repository, repo.repository_id, repo.mode)
+            for repo in project_catalog.saved(row.copy()).repositories
+        ]
+        for row in rows
+    ] == [
+        [("st3fan/omlx-gateway", 1503344359, "scan")],
+        [
+            ("st3fan/bad-backend", 1509345206, "scan"),
+            ("st3fan/bad-frontend", 1509345510, "scan"),
+        ],
+        [("st3fan/eero-mcp", 1494184622, "scan")],
+        [("st3fan/SoloID", 1474530860, "scan")],
+        [("st3fan/cwe-mcp", 1512832491, "scan")],
+    ]
+    for row in rows:
         assert isinstance(row["_id"], ObjectId)
         assert row["revision"] == 1 and row["archived"] is False
-        assert project_catalog.saved(row.copy()).repositories == (
-            ProjectRepository(
-                repository=pin.repository.name, repository_id=pin.repository_id
-            ),
-        )
     await db.projects.update_many({}, {"$set": {"archived": True}})
     with pytest.raises(DuplicateKeyError):
         await db.projects.insert_one({**rows[0], "_id": ObjectId(), "archived": False})
@@ -790,6 +814,7 @@ async def test_manual_review_freezes_worker_cwe_configuration(
     row = await db.manual_queue.find_one({"runId": ref.run_id})
     assert row
     job = ProjectJob.model_validate(row["job"])
+    assert plan.engine.pin.id == job.plan.engine.pin.id == "conversation-v4-v5"
     assert (
         plan.cwe_mcp_endpoint
         == job.plan.cwe_mcp_endpoint

@@ -33,7 +33,7 @@ type ManualEngine = Literal[
     "conversation-v4-v4",
     "conversation-v4-v5",
 ]
-DEFAULT_ENGINE: ManualEngine = "conversation-v4-v3"
+DEFAULT_ENGINE: ManualEngine = "conversation-v4-v5"
 ENGINES = {
     route.pin.id: route
     for route in (

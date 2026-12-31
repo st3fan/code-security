@@ -87,17 +87,17 @@ On a project or scan, select tags to narrow the observation list. **CI/CD** and 
 | Page | Browser path |
 | --- | --- |
 | Scan queue across projects | `/queue` |
-| Project observations | `/projects/hello-web` |
-| Open High findings | `/projects/hello-web?severity=high` |
-| Pipeline hardening | `/projects/hello-web?tag=ci-cd&tag=hardening` |
-| Finding and history | `/projects/hello-web/findings/{finding-id}` |
-| Run history | `/projects/hello-web/runs` |
-| New run dialog | `/projects/hello-web/runs/new` |
-| Executive summary | `/projects/hello-web/runs/{id}` |
-| Progress | `/projects/hello-web/runs/{id}/progress` |
-| Medium observations | `/projects/hello-web/runs/{id}/observations?severity=medium` |
-| Observation | `/projects/hello-web/runs/{id}/observations/OBS-001` |
-| Assessment chapter | `/projects/hello-web/runs/{id}/chapters/05-dependencies` |
+| Project observations | `/projects/omlx-gateway` |
+| Open High findings | `/projects/omlx-gateway?severity=high` |
+| Pipeline hardening | `/projects/omlx-gateway?tag=ci-cd&tag=hardening` |
+| Finding and history | `/projects/omlx-gateway/findings/{finding-id}` |
+| Run history | `/projects/omlx-gateway/runs` |
+| New run dialog | `/projects/omlx-gateway/runs/new` |
+| Executive summary | `/projects/omlx-gateway/runs/{id}` |
+| Progress | `/projects/omlx-gateway/runs/{id}/progress` |
+| Medium observations | `/projects/omlx-gateway/runs/{id}/observations?severity=medium` |
+| Observation | `/projects/omlx-gateway/runs/{id}/observations/OBS-001` |
+| Assessment chapter | `/projects/omlx-gateway/runs/{id}/chapters/05-dependencies` |
 
 The browser omits the project prefix from generated run IDs. The API and JSON exports keep the full IDs. Replace old query-string and hash bookmarks with links from **Run history**.
 
@@ -105,7 +105,7 @@ Use the **Global settings** gear in the top right to open **Projects** (`/config
 
 The read-only **OIDC** tab shows a development mode banner instead of configuration values. This local version has no sign-in. Anyone who can reach it has all application permissions, including editing Projects, Providers, Models and eligible observations' CWE mappings, and reading saved DEBUG data. Keep the service on trusted loopback only. The server still checks public access and credential destinations. OIDC configuration and secrets remain server-managed.
 
-The API and hosted worker seed an empty MongoDB `projects` collection from [projects.json](../backend/codesec/projects.json) without contacting GitHub. Restarting preserves edits and archived projects. The project selector shows display names. Links and the API’s `id` use permanent slugs such as `hello-web`. Archived projects remain accessible through existing links. Back up `projects` with the runs: the generated MongoDB IDs tie each review to its project, even when two projects share a repository.
+The API and hosted worker seed an empty MongoDB `projects` collection from [projects.json](../backend/codesec/projects.json) without contacting GitHub. The five projects are omlx-gateway, bad-project (bad-backend and bad-frontend), eero-mcp, SoloID and cwe-mcp. Restarting preserves edits and archived projects. The project selector shows display names. Links and the API’s `id` use permanent slugs such as `omlx-gateway`. Archived projects remain accessible through existing links. Back up `projects` with the runs: the generated MongoDB IDs tie each review to its project, even when two projects share a repository.
 
 **Back up `finding_tracking`, `findings`, `finding_events`, `fix_verifications` and `project_plans` with those runs.** At startup the hosted worker initializes each untracked project from its latest valid completed report with pinned evidence. Earlier reports and their CWE corrections stay untouched. A valid report with no observations starts tracking at zero. Without a usable report, the project has no baseline. The first tracked sighting may be later than the first occurrence in the code.
 
@@ -183,9 +183,9 @@ The anonymous developer can edit the catalog without enabling DEBUG capture or s
 
 | Provider | Worker secret | Initial models |
 | --- | --- | --- |
-| OpenAI | `LLM_API_KEY_OPENAI` | `gpt-6.2-sol` (default) |
+| OpenAI | `LLM_API_KEY_OPENAI` | `gpt-6.2-sol` |
 | DeepSeek | `LLM_API_KEY_DEEPSEEK` | `deepseek-flash`, `deepseek-v4-pro` |
-| Kimi | `LLM_API_KEY_KIMI` | `kimi-k3`, `kimi-k3.1-pro`, `kimi-k3.2-flash` |
+| Kimi | `LLM_API_KEY_KIMI` | `kimi-k3`, `kimi-k3.1-pro`, `kimi-k3.2-flash` (manual default) |
 | Homelab | `LLM_API_KEY_HOMELAB` | Discovered from `https://omlx.sateh.cloud/v1/models` |
 
 Choose **Edit** beside a supported model to set **Reasoning effort**. **Provider default** omits the setting, as in earlier reviews. [GPT 6.2 Sol](https://developers.openai.com/api/docs/guides/deployment-checklist#set-up-reasoningeffort) and [Kimi K3.2 Flash](https://platform.kimi.ai/docs/guide/use-reasoning-effort) offer Low, Medium, High, XHigh and Max. Kimi K3 and K3.1 Pro offer Low, High and Max. For example, `{"id":"kimi-k3","reasoningEffort":"high"}` sets High for K3 alone. Higher effort can increase time and token cost. Existing request limits still apply.
@@ -212,7 +212,7 @@ Saving a provider does not authorize a new destination. Only [approved provider,
 
 ### Choose a default review model
 
-Open **Global settings → Models**. Under **Default review model**, choose a provider and model and check the destination and price. **Reset to GPT 6.2 Sol** selects the built-in OpenAI default.
+Open **Global settings → Models**. Under **Default review model**, choose a provider and model and check the destination and price. **Reset to Kimi K3.2 Flash** restores the built-in default (`kimi-k3.2-flash`).
 
 Use **Save changes** to apply your review default. **Discard** reloads the current settings. Dynamic providers may refresh their model lists, but saving sends no source and starts no review.
 
@@ -230,7 +230,7 @@ When configured, new manual reviews automatically send each distinct observation
 
 **Run this only on a trusted machine.** Anyone who can reach the anonymous UI can request a review of any public GitHub repository, send its source to the configured provider and incur API charges without an application spending cap. No repository allow-list or DEBUG switch enables or disables anonymous reviews. Stop the API to prevent new submissions; stopping the worker only pauses execution of accepted work.
 
-**With Compose**, load the [selected provider’s API key](#configure-providers-and-models) into your shell environment from a secret manager. For example, use `LLM_API_KEY_OPENAI` for OpenAI. Run this from the checkout:
+**With Compose**, load the [selected provider’s API key](#configure-providers-and-models) into your shell environment from a secret manager. For the built-in Kimi K3.2 Flash default, use `LLM_API_KEY_KIMI`. Run this from the checkout:
 
 ```sh
 docker compose up --build -d --wait
@@ -243,7 +243,7 @@ Compose passes provider keys only to the worker. Keep keys out of the checkout a
 New UI runs ignore `LLM_PROVIDER`, `LLM_MODEL_*` and `LLM_BASE_URL_*`.
 
 1. Open [Code Security](http://127.0.0.1:8080/) and select an enabled project.
-2. Select **New run** in the project row or beside **Run history**. The dialog defaults to [Conversational V3](#conversational-v3). Expand **Advanced** to choose [Conversational V4](#conversational-v4) or [Conversational V5](#conversational-v5), or override the [review model](#choose-a-default-review-model) for this run.
+2. Select **New run** in the project row or beside **Run history**. New runs use [Conversational V5](#conversational-v5). Expand **Advanced** to override the [review model](#choose-a-default-review-model) for this run.
 3. Select **Queue run** to review the latest commit on each named or default branch. The server verifies each repository identity and applies the snapshot limits separately. Unavailable repositories appear as gaps. It never substitutes an older commit and refuses to queue without readable primary source.
 4. Follow **Progress**. The API saves the queued scan, exact plan and request receipt together in MongoDB. **Retry** reuses the same request after a lost response. A second tab with the same project revision, provider revision, model, engine and sharing choice opens the outstanding run. A different choice cannot replace it or start a second run. Reload if settings changed before submission. Later edits do not change accepted runs.
 
@@ -380,7 +380,7 @@ All three publish 15 records, retain the deployment gap and recommend checking t
 
 ### Conversational V5
 
-Choose **New run → Advanced → Conversational V5** when the verified excerpts might not fit one assessment request. V3 remains the default. V5 uses the [V4 reader](#conversational-v4) with the same public pins, file rules and sandbox. It checks whether it can store and deliver each original intact instead of reserving room for all earlier reads in one request. **Every verified excerpt stays with the project**, even if you cancel or the review fails. Budget for [storage and backups](#save-the-review-directly-or-through-temporal) and set spending controls at the provider. More requests can cost more.
+New manual reviews use V5 by default. V5 uses the [V4 reader](#conversational-v4) with the same public pins, file rules and sandbox. It checks whether it can store and deliver each original intact instead of reserving room for all earlier reads in one request. **Every verified excerpt stays with the project**, even if you cancel or the review fails. Budget for [storage and backups](#save-the-review-directly-or-through-temporal) and set spending controls at the provider. More requests can cost more.
 
 Once reading finishes, the worker verifies and seals the input. One [assessor](../backend/codesec/reviewer_v5/assessment.py) searches its index by repository or path, opens originals by ID and revises a single notebook across files. The handoff offers leads. It cannot restrict the index or prove a claim. The assessor cannot fetch new files, run code or change the originals.
 
@@ -449,7 +449,7 @@ The separate reader comparison proposed the same six batches of calls, yielding 
 
 ### Conversational V4
 
-Choose **New run → Advanced → Conversational V4** for a context-aware review. **Set spending controls at the provider.** V4 can make more requests and cost more than V3. The application reports usage and estimated cost. It does not enforce a spending target, switch providers or guarantee that the provider will let the review finish.
+V4 is deprecated. Use V5 for new reviews. **Set spending controls at the provider.** V4 can make more requests and cost more than V3. The application reports usage and estimated cost. It does not enforce a spending target, switch providers or guarantee that the provider will let the review finish.
 
 V4 uses the same [Git and source requirements](#conversational-v3), evidence rules and sandbox as V3. It accepts six or more calls in a turn and has no fixed totals for requests, tools, excerpts or evidence bytes. The worker validates the whole envelope, including the 128 KiB argument limit. It checks the proposed work before dispatch. If a batch needs narrowing, none of its calls run. The model can request fewer or shorter ranges. An invalid envelope stops the review.
 
@@ -791,7 +791,7 @@ uv run --locked pytest integration/test_hosted.py -k 'conversational_grouping or
 
 These tests use every supported static model in the default catalog and one simulated Homelab model. They check single-repository and repository-qualified turns, evidence from two repositories, restart, grouping and publication. A first-pass reply and a reply that needs correction must produce the same groups with different request counts. Refusals, missing usage and timeouts must stop without resending the request. This checks how the worker handles replies, not how often a live model will produce a valid one.
 
-New manual API requests that omit `engine` use [Conversational V3](#conversational-v3) (`conversation-v4-v3`). Send `conversation-v4-v5` for [Conversational V5](#conversational-v5), `conversation-v4-v4` for [Conversational V4](#conversational-v4), `conversation-v4-v2` for a full V2 reading pass, `conversation-v4` for V1 or `fixed-v4` for Fixed V4. A retry with the same `Idempotency-Key` uses the default that applied when the server accepted the request. A saved plan without an engine still means the original five-stage Fixed V4 sequence.
+New manual API requests that omit `engine` use [Conversational V5](#conversational-v5) (`conversation-v4-v5`). Conversational V1–V4 are deprecated. For compatibility, clients can still send `conversation-v4-v4` for V4, `conversation-v4-v3` for V3, `conversation-v4-v2` for V2, `conversation-v4` for V1 or `fixed-v4` for Fixed V4. A retry with the same `Idempotency-Key` uses the default that applied when the server accepted the request. A saved plan without an engine still means the original five-stage Fixed V4 sequence.
 
 `whole_repository_plan` freezes the selected engine's ID, build, contract revision and ordered steps independently of the model. The server supplies the full route and the V2 reading policy. Workers check both against installed code before inference. The two-step fixture is installed only by the tests.
 

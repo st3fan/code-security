@@ -84,16 +84,16 @@ function option(label, value, reason) {
   return item;
 }
 
-const builtInModel = 'gpt-6.2-sol';
+const builtInModel = 'kimi-k3.2-flash';
 const noProviders = 'No providers configured. See Global settings → Providers.';
 
 function reviewDefault({ providers, reviewPreference }) {
   if (reviewPreference?.choice) return resolvePreference(providers, reviewPreference);
-  const provider = providers.find(p => p.name.toLowerCase() === 'openai' && p.source === 'static' &&
+  const provider = providers.find(p => p.name.toLowerCase() === 'kimi' && p.source === 'static' &&
     !p.problem && p.models.some(m => m.id === builtInModel) && !unavailable(p.unavailable, builtInModel));
   return {
     provider, choice: provider && { providerId: provider.id, providerRevision: provider.revision, model: builtInModel },
-    problem: provider ? null : `The built-in default OpenAI · ${builtInModel} is unavailable.`,
+    problem: provider ? null : `The built-in default Kimi · ${builtInModel} is unavailable.`,
   };
 }
 
