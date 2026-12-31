@@ -13,7 +13,7 @@ from pydantic import ValidationError
 
 from codesec import catalog
 from codesec.deepseek import DeepSeekCall
-from codesec.domain import ScanValue, supported_model
+from codesec.domain import LEGACY_TARGETS, ScanValue, supported_model
 from codesec.inference import outbound, stage_ids
 from codesec.projects import Budget, ProviderFailure, Stage
 from codesec.provider import ProviderCall
@@ -155,7 +155,8 @@ async def run(
     for name in (provider,) if provider else CHECKS:
         adapter_type = CHECKS[name]
         config = providers.get(name)
-        if not config or config.problem:
+        # This paid CLI check exercises the original vendor contract, not user settings.
+        if not config or config.problem or config.target != LEGACY_TARGETS[name]:
             print(f"FAIL {name}: missing or untrusted catalog configuration")
             passed = False
             continue

@@ -32,7 +32,7 @@ from pydantic_ai.tools import ObjectJsonSchema
 
 from codesec.debug import Capture, Part, capture, development
 from codesec.domain import (
-    TRUSTED_TARGETS,
+    LEGACY_TARGETS,
     HostedProtocol,
     ModelSelection,
     ProviderTarget,
@@ -48,8 +48,6 @@ from codesec.reviewer_v4.context import Context, estimate, schema_problem
 
 if TYPE_CHECKING:
     from codesec.homelab import HomelabStream
-
-_TOKEN_NAMES = frozenset(target.token_env for target in TRUSTED_TARGETS.values())
 
 
 def with_reasoning_effort(
@@ -73,14 +71,18 @@ async def _drain(
 def secrets() -> tuple[str, ...]:
     return tuple(
         value
-        for field in (*_TOKEN_NAMES, "CODESEC_GITHUB_TOKEN", "CWE_MCP_BEARER_TOKEN")
-        if (value := os.getenv(field)) and value.strip()
+        for field, value in os.environ.items()
+        if (
+            field.startswith("LLM_API_KEY_")
+            or field in ("CODESEC_GITHUB_TOKEN", "CWE_MCP_BEARER_TOKEN")
+        )
+        and value.strip()
     )
 
 
 def credential(token_env: str) -> str:
     # Never resolve an arbitrary catalog field, even for a discovery request.
-    key = os.getenv(token_env, "") if token_env in _TOKEN_NAMES else ""
+    key = os.getenv(token_env, "") if token_env.startswith("LLM_API_KEY_") else ""
     if (
         not key
         or not key.isascii()
@@ -166,10 +168,8 @@ class ProviderCall(ABC):
             raise ProviderFailure("Unsupported hosted model selection")
         self.selection = selection
         self.reasoning_effort = reasoning_effort
-        self.target = TRUSTED_TARGETS[selection.provider]
+        self.target = target or LEGACY_TARGETS[selection.provider]
         self.legacy = target is None
-        if target is not None and target != self.target:
-            raise ProviderFailure("Hosted model configuration mismatch")
         self.budget = budget
         self.stream: HomelabStream | None = None
         self.usage: Usage | None = None

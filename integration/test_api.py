@@ -579,7 +579,8 @@ async def test_provider_crud(
         result = await client.post(path, headers=headers, json=record | invalid)
         assert result.status_code == 422 and "do-not-echo" not in result.text
     added = await client.post(path, headers=headers, json=record)
-    assert added.status_code == 201 and added.json()["problem"]
+    assert added.status_code == 201 and added.json()["problem"] is None
+    assert added.json()["unavailable"] == {"gpt-6.2-sol": "Unsupported model"}
     assert added.json()["maxConcurrentRequests"] == 1
     assert (
         await client.post(path, headers=headers, json=record | {"name": "another"})

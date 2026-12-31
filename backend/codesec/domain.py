@@ -3,7 +3,15 @@
 from datetime import datetime
 from typing import Annotated, Literal, NamedTuple, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    field_validator,
+    model_validator,
+)
 from pydantic.alias_generators import to_camel
 
 type Identifier = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")]
@@ -76,22 +84,32 @@ type HostedProtocol = Literal[
 
 class ProviderTarget(ScanValue):
     endpoint: str
-    token_env: str
+    token_env: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+
+    @field_validator("endpoint")
+    @classmethod
+    def base_url(cls, value: str) -> str:
+        url = HttpUrl(value)
+        if (
+            url.scheme != "https"
+            or url.username
+            or url.password
+            or url.query
+            or url.fragment
+        ):
+            raise ValueError(
+                "Use an HTTPS base URL without credentials, query or fragment"
+            )
+        return str(url).rstrip("/")
 
 
-# Editing a MongoDB document cannot authorize a new credential destination.
-TRUSTED_TARGETS: dict[str, ProviderTarget] = {
+# Legacy CLI plans predate saved provider targets.
+LEGACY_TARGETS: dict[str, ProviderTarget] = {
     "openai": ProviderTarget(
         endpoint="https://api.openai.com/v1", token_env="LLM_API_KEY_OPENAI"
     ),
     "deepseek": ProviderTarget(
         endpoint="https://api.deepseek.com", token_env="LLM_API_KEY_DEEPSEEK"
-    ),
-    "kimi": ProviderTarget(
-        endpoint="https://api.moonshot.ai/v1", token_env="LLM_API_KEY_KIMI"
-    ),
-    "homelab": ProviderTarget(
-        endpoint="https://omlx.sateh.cloud/v1", token_env="LLM_API_KEY_HOMELAB"
     ),
 }
 

@@ -19,8 +19,8 @@ from codesec.discovery import fetch_models
 from codesec.domain import (
     DEEPSEEK_FLASH,
     DEEPSEEK_PRO,
+    LEGACY_TARGETS,
     OPENAI_SOL,
-    TRUSTED_TARGETS,
     ModelSelection,
     ProviderTarget,
     ReasoningEffort,
@@ -62,7 +62,7 @@ DRAFT = AssessmentDraft(strengths=(), limitations=(), concerns=())
 
 @pytest.fixture(autouse=True)
 def keys(monkeypatch: pytest.MonkeyPatch) -> None:
-    for provider, target in TRUSTED_TARGETS.items():
+    for provider, target in TARGETS.items():
         monkeypatch.setenv(target.token_env, f"secret-{provider}")
         monkeypatch.setenv(f"LLM_BASE_URL_{provider.upper()}", "https://other.invalid")
         monkeypatch.setenv(f"LLM_MODEL_{provider.upper()}", "wrong")
@@ -77,11 +77,18 @@ def keys(monkeypatch: pytest.MonkeyPatch) -> None:
 
 HOME = Provider(
     name="Homelab",
-    endpoint="https://omlx.sateh.cloud/v1",
-    token_env="LLM_API_KEY_HOMELAB",
+    endpoint="https://lab.example.org:8443/v1",
+    token_env="LLM_API_KEY_STUDIO",
     flavour="openai",
     source="dynamic",
 )
+TARGETS = {
+    **LEGACY_TARGETS,
+    "homelab": HOME.target,
+    "kimi": ProviderTarget(
+        endpoint="https://api.moonshot.ai/v1", token_env="LLM_API_KEY_KIMI"
+    ),
+}
 
 
 @pytest.mark.parametrize("source", ["static", "dynamic"])
@@ -91,18 +98,17 @@ HOME = Provider(
         ({}, True),
         ({"name": "HOMELAB"}, True),
         ({"name": "Homelab-lookalike"}, False),
-        ({"endpoint": "https://other.invalid/v1"}, False),
-        ({"endpoint": "https://omlx.sateh.cloud.evil.invalid/v1"}, False),
-        ({"endpoint": "https://omlx.sateh.cloud/v2"}, False),
-        ({"token_env": "LLM_API_KEY_KIMI"}, False),
+        ({"endpoint": "https://other.invalid/v1"}, True),
+        ({"token_env": "LLM_API_KEY_LAB"}, True),
+        ({"token_env": "CODESEC_GITHUB_TOKEN"}, False),
         ({"flavour": "anthropic"}, False),
         (
-            {"name": "Kimi", **TRUSTED_TARGETS["kimi"].model_dump(by_alias=False)},
+            {"name": "Kimi", **TARGETS["kimi"].model_dump(by_alias=False)},
             False,
         ),
     ],
 )
-def test_catalog_no_api_charge_is_a_trusted_provider_property(
+def test_catalog_no_api_charge_for_configured_homelab(
     source: str, changes: dict[str, object], free: bool
 ) -> None:
     provider = SavedProvider.model_validate(
@@ -138,8 +144,7 @@ async def test_discovery_checks_permission_and_key_before_connecting(
     for change in (
         {"source": "static"},
         {"flavour": "anthropic"},
-        {"token_env": "LLM_API_KEY_KIMI"},
-        {"endpoint": "https://other.invalid"},
+        {"token_env": "CODESEC_GITHUB_TOKEN"},
     ):
         result = await fetch_models(HOME.model_copy(update=change), transport)
         assert result.problem and not result.models
@@ -194,7 +199,7 @@ def call(
         model=selection.model,
         reasoning_effort=effort,
         protocol=selection.protocol,
-        target=None if legacy else TRUSTED_TARGETS[selection.provider],
+        target=None if legacy else TARGETS[selection.provider],
         excerpts=(Excerpt(path=span.path, start=1, end=1),),
         budget=Budget(requests=5, input_tokens=32_768, output_tokens=1024, seconds=30),
     )
@@ -320,7 +325,7 @@ async def test_homelab_stream_retries_only_explicit_5xx_within_development_budge
         else Budget(requests=5, input_tokens=32768, output_tokens=1024, seconds=30),
         httpx2.MockTransport(respond),
         selection=LOCAL,
-        target=TRUSTED_TARGETS["homelab"],
+        target=TARGETS["homelab"],
     )
     if development:
         assert (
@@ -369,7 +374,7 @@ async def test_kimi_development_request_honours_retry_after_and_backoff(
         "development",
         httpx2.MockTransport(respond),
         selection=KIMI,
-        target=TRUSTED_TARGETS["kimi"],
+        target=TARGETS["kimi"],
     )
     result = await adapter.generate(
         agent, "{}", ["E1"], "Assess", AssessmentDraft, selected=KIMI
@@ -406,7 +411,7 @@ async def test_chat_deadlines_apply_to_one_dispatch(
         "development",
         httpx2.MockTransport(stall),
         selection=selection,
-        target=TRUSTED_TARGETS[selection.provider],
+        target=TARGETS[selection.provider],
     )
     with pytest.raises(ProviderFailure, match="timed out") as error:
         await adapter.generate(
@@ -455,7 +460,7 @@ async def test_catalog_chat_uses_exact_model_native_schema_and_only_its_key(
     endpoint = (
         "https://api.moonshot.ai"
         if selection.provider == "kimi"
-        else "https://omlx.sateh.cloud"
+        else "https://lab.example.org:8443"
     )
     assert str(request.url) == endpoint + "/v1/chat/completions"
     assert request.headers["authorization"] == f"Bearer secret-{selection.provider}"
@@ -521,6 +526,8 @@ async def test_discovered_homelab_models_have_no_api_charge_without_cache_detail
     model_id: str,
 ) -> None:
     def discover(request: httpx2.Request) -> httpx2.Response:
+        assert str(request.url) == "https://lab.example.org:8443/v1/models"
+        assert request.headers["authorization"] == "Bearer secret-homelab"
         return httpx2.Response(200, json={"data": [{"id": model_id}]})
 
     discovered = await fetch_models(HOME, httpx2.MockTransport(discover))
@@ -1058,9 +1065,9 @@ async def test_unsafe_keys_never_dispatch(
     key: str | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     if key is None:
-        monkeypatch.delenv("LLM_API_KEY_HOMELAB")
+        monkeypatch.delenv(HOME.token_env)
     else:
-        monkeypatch.setenv("LLM_API_KEY_HOMELAB", key)
+        monkeypatch.setenv(HOME.token_env, key)
     requests: list[httpx2.Request] = []
     model = call(LOCAL, requests, completion(LOCAL.model))
     with pytest.raises(ProviderFailure, match="credential"):
@@ -1068,38 +1075,18 @@ async def test_unsafe_keys_never_dispatch(
     assert not requests
 
 
-def test_only_trusted_target_and_model_pairs_are_accepted() -> None:
+def test_only_llm_credentials_and_supported_models_are_accepted() -> None:
     for field in ("CODESEC_GITHUB_TOKEN", "OPENAI_API_KEY"):
         with pytest.raises(ProviderFailure, match="credential"):
             credential(field)
-    for target in (
-        TRUSTED_TARGETS["kimi"],
-        ProviderTarget(
-            endpoint="https://omlx.sateh.cloud.evil.invalid/v1",
-            token_env="LLM_API_KEY_HOMELAB",
-        ),
-        ProviderTarget(
-            endpoint=TRUSTED_TARGETS["homelab"].endpoint,
-            token_env="LLM_API_KEY_KIMI",
-        ),
-    ):
-        with pytest.raises(ProviderFailure, match="mismatch"):
-            ChatCall("development", None, selection=LOCAL, target=target)
-    for target in (
-        TRUSTED_TARGETS["homelab"],
-        ProviderTarget(endpoint="https://other.invalid", token_env="LLM_API_KEY_KIMI"),
-        ProviderTarget(
-            endpoint=TRUSTED_TARGETS["kimi"].endpoint, token_env="LLM_API_KEY_OPENAI"
-        ),
-    ):
-        with pytest.raises(ProviderFailure, match="mismatch"):
-            ChatCall("development", None, selection=KIMI, target=target)
+    with pytest.raises(ValueError, match="HTTPS"):
+        ProviderTarget(endpoint="http://lab.invalid", token_env=HOME.token_env)
     with pytest.raises(ProviderFailure, match="Unsupported"):
         ChatCall(
             "development",
             None,
             selection=KIMI._replace(model="kimi-unknown"),
-            target=TRUSTED_TARGETS["kimi"],
+            target=TARGETS["kimi"],
         )
 
 

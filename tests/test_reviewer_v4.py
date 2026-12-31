@@ -14,7 +14,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 
 from codesec.citations import ReadContext
-from codesec.domain import OPENAI_SOL, TRUSTED_TARGETS, ScanRef
+from codesec.domain import LEGACY_TARGETS, OPENAI_SOL, ScanRef
 from codesec.inventory import inventory
 from codesec.project_catalog import ProjectRepository
 from codesec.project_plan import ProjectPlan, RepositoryPlan
@@ -57,7 +57,7 @@ def fixture(
         provider_id="p",
         provider_revision="r",
         selection=OPENAI_SOL,
-        target=TRUSTED_TARGETS["openai"],
+        target=LEGACY_TARGETS["openai"],
         threat_ref=None,
         context=Context(source="discovered" if window else "unknown", window=window),
         repositories=(

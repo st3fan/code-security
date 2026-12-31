@@ -14,7 +14,6 @@ from codesec.domain import (
     DEEPSEEK_FLASH,
     DEEPSEEK_PRO,
     OPENAI_SOL,
-    TRUSTED_TARGETS,
     ModelSelection,
     ProjectRequest,
     ReasoningEffort,
@@ -27,6 +26,7 @@ from codesec.reviewer_v3.session import ROUTE
 from codesec.reviewer_v4 import ROUTE as V4
 from codesec.reviewer_v4.context import Context
 from codesec.reviewer_v4.provider import connection as v4_connection
+from tests.test_provider_adapters import TARGETS
 
 KIMI = ModelSelection("kimi", "kimi-k3", "chat-strict")
 LOCAL = ModelSelection("homelab", "Example/Local-Q4", "chat-strict")
@@ -186,7 +186,7 @@ async def test_5xx_retry_stops_on_uncertainty_or_an_unapproved_response(
 
 @pytest.fixture(autouse=True)
 def keys(monkeypatch: pytest.MonkeyPatch) -> None:
-    for provider, target in TRUSTED_TARGETS.items():
+    for provider, target in TARGETS.items():
         monkeypatch.setenv(target.token_env, f"secret-{provider}")
     monkeypatch.setenv("CODESEC_GITHUB_TOKEN", "secret-github")
     monkeypatch.setenv("OPENAI_API_KEY", "ambient-key")
@@ -220,7 +220,7 @@ def job(
             engine=V4 if context else ROUTE,
             context=context,
             selection=selection,
-            target=TRUSTED_TARGETS[selection.provider],
+            target=TARGETS[selection.provider],
         )
     )
 
@@ -395,7 +395,7 @@ async def test_agent_tools_correction_and_per_request_usage(
     assert [key for key, _ in results] == ["call_1", "call_4"]
     assert "E1: README.md" in results[0][1] and "E1: other.md" in results[1][1]
     for request in requests:
-        assert str(request.url) == TRUSTED_TARGETS[selection.provider].endpoint + path
+        assert str(request.url) == TARGETS[selection.provider].endpoint + path
         assert request.headers["authorization"] == f"Bearer secret-{selection.provider}"
         assert not any("ambient" in value for value in request.headers.values())
         assert b"secret-" not in request.content
@@ -428,7 +428,6 @@ async def test_agent_tools_correction_and_per_request_usage(
                 update={"pin": ROUTE.pin.model_copy(update={"build": "other"})}
             )
         },
-        {"target": TRUSTED_TARGETS["homelab"]},
         {"selection": KIMI._replace(protocol="responses-strict")},
         {"selection": KIMI._replace(model="kimi-k3.1-pro")},
     ],

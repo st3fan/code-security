@@ -6,8 +6,8 @@ from pydantic import ValidationError
 
 from codesec.citations import ReadContext
 from codesec.domain import (
+    LEGACY_TARGETS,
     OPENAI_SOL,
-    TRUSTED_TARGETS,
     ProjectRequest,
     Repository,
     ScanRef,
@@ -393,7 +393,7 @@ async def test_reserve_each_readable_primary_and_keep_context_optional() -> None
         provider_id="p",
         provider_revision="r",
         selection=OPENAI_SOL,
-        target=TRUSTED_TARGETS["openai"],
+        target=LEGACY_TARGETS["openai"],
         threat_ref=None,
         repositories=tuple(repos),
     )
