@@ -145,9 +145,15 @@ header {
   gap: 20px;
 }
 #menu { display: none; }
-.brand { padding-left: 25px; width: var(--side); color: var(--ink); font-size: 20px; letter-spacing: -.045em; font-weight: 700; }
+.wordmark { position: relative; padding-left: 66px; width: var(--side); white-space: nowrap; }
+.brand { color: var(--ink); font-size: 20px; line-height: 24px; letter-spacing: -.045em; font-weight: 700; }
+.brand img { position: absolute; left: 25px; top: 50%; transform: translateY(-50%); }
 .brand:hover { text-decoration: none; }
-header:has(.project[hidden]) .brand { margin-right: auto; }
+.build { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); }
+.build a { color: inherit; line-height: 20px; font-weight: 500; }
+.build a + a { font-family: monospace; font-size: 12px; }
+.build a:is(:hover, :focus-visible) { color: var(--link); text-decoration: underline; text-underline-offset: 3px; }
+header:has(.project[hidden]) .wordmark { margin-right: auto; }
 header:has(#settings[aria-current]) #debug-mode { display: none; }
 #settings { flex: none; justify-content: center; width: 40px; height: 40px; padding: 0; color: #48526b; }
 #settings .icon { width: 21px; height: 21px; }
@@ -564,6 +570,19 @@ dd .prose + .prose { margin-top: 6px; }
 .queue-scan a { min-height: 38px; }
 .queue-scan .meta { row-gap: 7px; }
 .queue-scan .meta time { font-variant-numeric: tabular-nums; }
+.queue-scan > :first-child { min-width: 0; overflow-wrap: anywhere; }
+.queue-progress { margin-top: 12px; font-size: 13px; font-variant-numeric: tabular-nums; color: var(--muted); }
+.queue-progress .row { gap: 4px 10px; }
+.queue-progress .stage-rail { display: flex; width: 132px; gap: 4px; }
+.queue-progress .stage-rail li::before { margin: 0; }
+.queue-progress .stage-rail span { display: none; }
+.queue-progress strong { color: var(--link); font-weight: 600; }
+.queue-progress .elapsed { color: var(--ink); font-weight: 550; }
+.queue-progress p { margin-top: 4px; }
+.queue-progress.waiting :is(strong, p) { color: #925b0b; }
+@media (max-width: 540px) {
+  .queue-progress .stage-rail { width: 100%; margin-bottom: 4px; }
+}
 .queue-results > p { margin-top: 6px; }
 .queue-empty { text-align: center; }
 .queue-empty .icon { width: 32px; height: 32px; color: var(--link); }
@@ -613,10 +632,12 @@ dd .prose + .prose { margin-top: 6px; }
 @media (max-width: 760px) {
   :root { --top: 62px; --pad: 16px; }
   header { padding-inline: 12px; gap: 8px; }
-  .brand { width: auto; padding: 0; }
-  .brand img { width: 27px; }
-  .brand span { display: none; }
-  header:has(.project[hidden]) .brand span { display: inline; font-size: 16px; }
+  .wordmark { width: auto; padding-left: 36px; }
+  .brand { font-size: 16px; }
+  .brand img { width: 27px; left: 0; }
+  header:has(.project:not([hidden])) .wordmark { padding: 0; }
+  header:has(.project:not([hidden])) .brand img { position: static; transform: none; }
+  header:has(.project:not([hidden])) :is(.brand span, .build) { display: none; }
   #settings { width: 44px; height: 44px; }
   .project:not([hidden]) ~ #queue { width: 36px; height: 38px; }
   .queue-scan { flex-direction: column; align-items: stretch; gap: 12px; padding-block: 16px; }
@@ -643,7 +664,7 @@ dd .prose + .prose { margin-top: 6px; }
 @media (max-width: 520px) {
   :root:has(.project:not([hidden])) { --top: 108px; }
   header:has(.project:not([hidden])) { flex-wrap: wrap; padding-block: 8px; }
-  .brand { margin-right: auto; }
+  .wordmark { margin-right: auto; }
   .project { order: 1; flex: 1 0 calc(100% - 64px); }
   .project:not([hidden]) ~ :is(#fixture, #debug-mode) { order: 2; }
   .settings-tabs { justify-content: space-between; gap: 6px; font-size: 13px; }

@@ -85,20 +85,22 @@ async def check_wait(
             return
 
 
+async def waiting_runs(db: Database, ids: set[str]) -> dict[str, HostedProvider]:
+    if not ids:
+        return {}
+    now = datetime.now(UTC)
+    queue = db.provider_capacity.with_options(codec_options=_UTC)
+    waiting: dict[str, HostedProvider] = {}
+    async for row in queue.find({"tickets.runId": {"$in": list(ids)}}):
+        provider = TypeAdapter(HostedProvider).validate_python(row["_id"])
+        for ticket in _tickets.validate_python(row["tickets"]):
+            if ticket.run_id in ids and ticket.owner is None and ticket.expires > now:
+                waiting[ticket.run_id] = provider
+    return waiting
+
+
 async def waiting_for(db: Database, ref: ScanRef) -> HostedProvider | None:
-    row = await db.provider_capacity.find_one(
-        {
-            "tickets": {
-                "$elemMatch": {
-                    "runId": ref.run_id,
-                    "owner": None,
-                    "expires": {"$gt": datetime.now(UTC)},
-                }
-            }
-        },
-        {"_id": 1},
-    )
-    return TypeAdapter(HostedProvider).validate_python(row["_id"]) if row else None
+    return (await waiting_runs(db, {ref.run_id})).get(ref.run_id)
 
 
 @asynccontextmanager
