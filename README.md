@@ -11,6 +11,14 @@ To run reviews, uncomment `LLM_API_KEY_KIMI` or `LLM_API_KEY_DEEPSEEK` and repla
 From a checkout on Apple Silicon macOS or x86-64 Linux:
 
 ```sh
+./scripts/develop.sh
+```
+
+Follow the logs in your terminal. Press Ctrl+C to stop the stack and keep your data. To **delete all local review history, settings, workflow state and workspaces** before starting, run `./scripts/develop.sh --clean`.
+
+To run in the background instead:
+
+```sh
 docker compose up --build -d --wait
 ```
 
