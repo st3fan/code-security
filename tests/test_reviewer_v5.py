@@ -9,8 +9,10 @@ from codesec.reviewer_v4.session import Handoff
 from codesec.reviewer_v5.assessment import (
     Assess,
     Browse,
+    Choose,
     Edit,
     Notebook,
+    Resolve,
     Review,
     Skip,
     Support,
@@ -74,6 +76,73 @@ def test_unseen_group_and_missing_primary_are_not_coverage(notebook: Notebook) -
     assert book.progress.pending == 0 and book.progress.skipped == 3
     with pytest.raises(RejectedOutput, match="every readable"):
         book.accept(book.rows(), False, REQUEST_REVIEW)
+
+
+def test_focused_decisions_preserve_other_work_and_require_target_support(
+    notebook: Notebook,
+) -> None:
+    book = notebook.accept(
+        notebook.rows(), False, Assess(next=Open(ids=("E1", "E2", "E3")))
+    )
+    question = Edit(
+        kind="question",
+        statement="Which tests ran?",
+        chapters=(Support(chapter="07-test-coverage"),),
+    )
+    book = book.accept(book.rows(), False, Assess(next=Index(), edits=(question,)))
+    book.redirect()
+    answer = Edit(
+        note_id="N1",
+        kind="limitation",
+        statement="No test results.",
+        chapters=question.chapters,
+    )
+    for action in (
+        Open(ids=("E1", "E1")),
+        Open(ids=("E4",)),
+        question,
+        answer.model_copy(update={"note_id": None}),
+    ):
+        with pytest.raises(RejectedOutput):
+            book.accept(book.rows(), False, Choose(action=action))
+    book = book.accept(book.rows(), False, Choose(action=answer))
+    assert not book.questions and book.unaddressed and not book.draft
+
+    reread = Assess(
+        next=Open(ids=("E3", "E1")), question="What does the example cover?"
+    )
+    book = book.accept(book.rows(), False, reread)
+    book.redirect()
+    target = "01-project-overview"
+    assert book.header()["target"] == {"chapter": target}
+    assert book.header()["question"] == reread.question
+    assert [row["id"] for row in book.rows()] == ["E3", "E1"]
+    decision = Edit(
+        kind="strength",
+        statement="Example scope is explicit.",
+        chapters=(Support(chapter=target, supporting=("E3",)),),
+    )
+    with pytest.raises(RejectedOutput):
+        book.accept(book.rows()[:1], True, Resolve(edits=(decision,)))
+    carry = Resolve(edits=(), question="Does E1 agree with the scope in E3?")
+    book = book.accept(book.rows()[:1], True, carry)
+    assert book.header()["target"] == {"chapter": target}
+    assert book.header()["question"] == carry.question and book.rows()[0]["id"] == "E1"
+    with pytest.raises(RejectedOutput):
+        book.accept(book.rows(), False, Resolve(edits=()))
+    for invalid in (
+        decision.model_copy(update={"note_id": "N1"}),
+        decision.model_copy(update={"supersedes": ("N1",)}),
+        decision.model_copy(
+            update={"chapters": (Support(chapter=target, supporting=("E99",)),)}
+        ),
+        answer.model_copy(update={"note_id": None}),
+    ):
+        with pytest.raises(RejectedOutput):
+            book.accept(book.rows(), False, Resolve(edits=(invalid,)))
+    book = book.accept(book.rows(), False, Resolve(edits=(decision,)))
+    assert target not in book.unaddressed and book.notes["N1"] == answer
+    assert book.progress.cited == 1 and not book.result
 
 
 def test_sparse_handoff_revision_and_explained_skip(notebook: Notebook) -> None:

@@ -3404,6 +3404,8 @@ async def test_v5_corrects_multiple_outputs_from_the_last_checkpoint(
                 ("assess", {"next": {}, "edits": V5_NOTES[1:]}),
                 ("assess", {"next": {"view": "gaps"}, "question": "Discard me?"}),
             ],
+            [("assess", {"next": {"ids": ["E99"]}})],
+            [("assess", {"next": {}})] * 2,
             [("assess", {"next": {"view": "notebook"}, "edits": V5_NOTES})],
             [V5_CLOSE],
         ]
@@ -3426,13 +3428,18 @@ async def test_v5_corrects_multiple_outputs_from_the_last_checkpoint(
     state = await execution(db, ref)
     assert state and state.completed == 2 and state.assessment_progress
     assert state.assessment_progress.delivered == state.assessment_progress.notes == 2
-    assert len(state.attempts) == len(v4_agent.requests) == 6
+    assert len(state.attempts) == len(v4_agent.requests) == 8
     requests = [json.loads(r.content) for r in v4_agent.requests]
-    assert [r["parallel_tool_calls"] for r in requests] == [True] * 2 + [False] * 4
+    assert [r["parallel_tool_calls"] for r in requests] == [True] * 2 + [False] * 6
+    assert all("exactly one tool call" in json.dumps(r) for r in requests[2:])
     field = "input" if selection == OPENAI_SOL else "messages"
-    page, retry, final = [json.loads(r[field][-1]["content"]) for r in requests[3:]]
-    assert "exactly one tool call" in retry.pop("rejected")
-    assert retry == page
+    page, *retries, final = [json.loads(r[field][-1]["content"]) for r in requests[3:]]
+    assert [r.pop("rejected") for r in retries] == [
+        OutputRule.MULTIPLE_CALLS.feedback,
+        OutputRule.UNKNOWN_EVIDENCE.feedback,
+        OutputRule.MULTIPLE_CALLS.feedback,
+    ]
+    assert all(retry == page for retry in retries)
     assert "rejected" not in final and "Discard me?" not in str(final)
 
 
@@ -3676,6 +3683,7 @@ async def test_v5_redirects_a_stalled_partial_notebook_to_outstanding_work(
     }
     overview = {"view": "overview"}
     repeat: list[V3Call] = [("assess", {"next": overview})]
+    question = "What can we establish about the project?"
     v4_agent.calls.extend(
         [
             [("assess", {"next": {"ids": ["E1", "E2"]}})],
@@ -3687,9 +3695,13 @@ async def test_v5_redirects_a_stalled_partial_notebook_to_outstanding_work(
             [("assess", {"next": {"ids": ["E4"]}})],
             repeat,  # Acknowledge the requested E4.
             repeat,
-            repeat,
-            [("assess", {"next": overview, "edits": V5_NOTES[:1]})],  # Already covered.
-            [("assess", {"next": overview, "edits": V5_NOTES[1:]})],
+            [("assess", {"next": {"view": "notebook"}, "question": question})],
+            [("assess", {"action": "more"})],
+            [("assess", {"action": "more"})],
+            [("assess", {"action": "more"})],  # Last page.
+            [("assess", {"action": {"ids": ["E3"]}})],  # Skipped.
+            [("assess", {"action": V5_NOTES[0]})],  # Already covered.
+            [("assess", {"action": V5_NOTES[1]})],
             [V5_CLOSE],
         ]
     )
@@ -3706,7 +3718,7 @@ async def test_v5_redirects_a_stalled_partial_notebook_to_outstanding_work(
         worker = HostedSteps(db, github=clone_transport, provider=transport)
         await worker.run_stage(ref, job, "assess", pause_at=0)
     field = "input" if selection == OPENAI_SOL else "messages"
-    pending, retry, rest, opened, _, _, draft, correction, review = [
+    pending, retry, rest, opened, _, _, first, second, last, *retries, review = [
         json.loads(json.loads(r.content)[field][-1]["content"])
         for r in v4_agent.requests[6:]
     ]
@@ -3717,10 +3729,14 @@ async def test_v5_redirects_a_stalled_partial_notebook_to_outstanding_work(
     assert retry.pop("rejected") == OutputRule.EVIDENCE_PROGRESS.feedback
     assert retry == pending
     assert opened["rows"][0]["id"] == "E4" and "text" in opened["rows"][0]
-    assert draft["rows"][0]["noteId"] == "N1"
-    assert "04-security-controls" not in draft["unaddressed"]
-    assert correction.pop("rejected") == OutputRule.DRAFT_PROGRESS.feedback
-    assert correction == draft and review["view"] == "review"
+    for page, key in [(first, "E1"), (second, "E2"), (last, "E4")]:
+        assert page["target"] == {"chapter": "01-project-overview"}
+        assert page["question"] == question and page["more"] == (key != "E4")
+        [row] = page["rows"]
+        assert row["id"] == key and row["state"] == "delivered" and "text" not in row
+    for retry in retries:
+        assert "action" in retry.pop("rejected") and retry == last
+    assert review["view"] == "review" and "rejected" not in review
     state = await execution(db, ref)
     assert state and state.completed == 2 and state.assessment_progress
     p = state.assessment_progress
@@ -3729,6 +3745,7 @@ async def test_v5_redirects_a_stalled_partial_notebook_to_outstanding_work(
     assert all(a.usage and not a.turn_digest for a in state.attempts if a.rejection)
 
 
+@pytest.mark.parametrize("select_after_stall", [False, True])
 @pytest.mark.parametrize(
     "selection",
     [OPENAI_SOL, ModelSelection("homelab", "MacStudio/Local", "chat-strict")],
@@ -3739,6 +3756,7 @@ async def test_v5_keeps_requested_originals_with_a_stalled_question(
     monkeypatch: pytest.MonkeyPatch,
     clone_transport: httpx2.MockTransport,
     selection: ModelSelection,
+    select_after_stall: bool,
 ) -> None:
     ref, job = await queued_project(
         db,
@@ -3785,6 +3803,13 @@ async def test_v5_keeps_requested_originals_with_a_stalled_question(
             [V5_CLOSE],
         ]
     )
+    if select_after_stall:
+        # Same two questions without linked IDs. Request the index, not a reread.
+        v4_agent.calls[6:8] = [
+            [("assess", {"next": {"view": "overview"}})],
+            [("assess", {**reread, "next": {}})],
+            [("assess", {"action": reread["next"]})],
+        ]
     transport = httpx2.MockTransport(v4_agent.respond)
 
     def worker() -> HostedSteps:
@@ -3800,6 +3825,17 @@ async def test_v5_keeps_requested_originals_with_a_stalled_question(
     )
     assert await worker().run_stage(ref, job, "assess", pause_at=0)
     field = "input" if selection == OPENAI_SOL else "messages"
+    if select_after_stall:
+        assert await worker().run_stage(ref, job, "assess", pause_at=0)
+        body = json.loads(v4_agent.requests[-1].content)
+        index = json.loads(body[field][-1]["content"])
+        assert (
+            index["target"]["noteId"] == "N4"
+            and index["question"] == reread["question"]
+        )
+        assert [row["id"] for row in index["rows"]] == ["E1", "E2"]
+        [tool] = body["tools"]
+        assert tool.get("function", tool)["parameters"]["required"] == ["action"]
     for key, more in [("E2", True), ("E1", False)]:
         assert await worker().run_stage(ref, job, "assess", pause_at=0)
         body = json.loads(v4_agent.requests[-1].content)
@@ -3816,7 +3852,7 @@ async def test_v5_keeps_requested_originals_with_a_stalled_question(
         assert await worker().run_stage(ref, job, "assess", pause_at=0)
     assert not (await load_scan(db, ref)).documents
     await worker().run_stage(ref, job, "assess")
-    for request in v4_agent.requests[10:13]:
+    for request in v4_agent.requests[-6:-3]:
         retry = json.loads(json.loads(request.content)[field][-1]["content"])
         assert "noteId" in retry.pop("rejected") and retry == page
     state = await execution(db, ref)
