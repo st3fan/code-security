@@ -307,12 +307,13 @@ function costCard(scan, usage, execution) {
     notes.push('A dash in Duration means the stage timing was not recorded.');
   }
   if (plan?.cweMcpEndpoint && usage.stages.cwe) notes.push('CWE MCP token usage and costs are unknown and excluded from the totals.');
+  if (execution && attempts > execution.attempts.length) notes.push('Request counts include retries.');
   if (reportedAttempts < attempts) {
-    notes.push(reportedAttempts ? `Token subtotals cover ${reportedAttempts} of ${attempts} attempts.` :
-      'No attempt has reported token usage.');
+    notes.push(reportedAttempts ? `Token subtotals cover ${reportedAttempts} of ${attempts} requests.` :
+      'No request has reported token usage.');
   }
   if (!simulated && pricedAttempts < reportedAttempts) {
-    notes.push(pricedAttempts ? `Pricing details are available for ${pricedAttempts} of ${attempts} attempts.` :
+    notes.push(pricedAttempts ? `Pricing details are available for ${pricedAttempts} of ${attempts} requests.` :
       'The saved usage lacks the cache or pricing details needed to estimate cost.');
   }
   const inputs = [];
@@ -330,7 +331,7 @@ function costCard(scan, usage, execution) {
     const elapsed = timing && !timing.finishedAt && last && scan.state === 'running';
     const end = timing?.finishedAt ?? (last ? scan.finishedAt : null);
     return el('tr', '', el('th', '', label(stage), mapping ? el('small', '', stage === 'cwe' ? mapping : review) : null,
-      count > 1 ? el('small', '', `${count} attempts`) : null),
+      count > 1 ? el('small', '', `${count} requests`) : null),
       el('td', 'duration', end || elapsed ? duration(timing?.startedAt, end) : '—', elapsed ? el('small', '', 'Elapsed') : null),
       el('td', '', tokens(group.inputTokens), partial && group.reportedAttempts ? el('small', '', 'Subtotal') : null),
       el('td', '', tokens(group.outputTokens), partial && group.reportedAttempts ? el('small', '', 'Subtotal') : null),
@@ -343,7 +344,7 @@ function costCard(scan, usage, execution) {
     metric('Input tokens', tokens(totals.inputTokens)), metric('Output tokens', tokens(totals.outputTokens)),
     metric('Total tokens', tokens(totals.totalTokens))),
     el('div', 'spread', el('h3', '', 'By stage'), el('span', 'cost-note',
-      `${attempts} ${attempts === 1 ? 'attempt' : 'attempts'}`)),
+      `${attempts} ${attempts === 1 ? 'request' : 'requests'}`)),
     el('div', 'table-scroll', el('table', 'cost-table',
       el('thead', '', el('tr', '', ['Stage', 'Duration', 'Input', 'Output', 'Est. cost'].map(key => el('th', '', key)))),
       el('tbody', '', rows))),
@@ -915,13 +916,13 @@ function rawDetails({ scan, engine, execution }, previous) {
     const agentRead = stage === 'read' && ['conversation-v4-v3', 'conversation-v4-v4', 'conversation-v4-v5'].includes(engine);
     const stopped = agentRead && slot === attempts.length - 1 && !accepted && execution.problem;
     if (stopped) state = 'Stopped';
-    group.push(section(id, `Attempt ${group.length + 1}`, state + tokens,
+    group.push(section(id, `Call ${group.length + 1}`, state + tokens,
       readingIssue ? text(`${readingIssue}.`) : null,
       stopped ? text(execution.problem) : null,
       agentRead ? text(`${engineName(engine)} does not save reading prompts or responses because they can contain workspace notes and scripts.`) :
       paged ? text('Conversational V5 saves accepted edits without raw prompts or responses.') :
       stage === 'assumptions' ? text('Private request and response are never captured.') :
-        [part(slot, 'prompt', 'Prompt'), part(slot, 'response', 'Raw response')], more(`debug/${id}`, 'Link to attempt')));
+        [part(slot, 'prompt', 'Prompt'), part(slot, 'response', 'Raw response')], more(`debug/${id}`, 'Link to call')));
   });
   root.append(body('scan', 'Scan metadata', () => scan),
     section('documents', 'Review documents', docs.length, docs.length ? docs : text('No saved documents yet.')),
@@ -944,7 +945,7 @@ function readingRejections(execution) {
       ? 'The response contained a repeated JSON key' : 'The response did not match the reading schema');
     const key = `Turn ${turn}: ${reason}.`;
     if (!rejected.has(key)) rejected.set(key, []);
-    const label = `Attempt ${slot + 1}`;
+    const label = `Call ${slot + 1}`;
     rejected.get(key).push(development ? reviewLink(`debug/calls/read/${slot}`, icon('debug'), label) : label);
   }
   if (!rejected.size) return null;
@@ -970,7 +971,7 @@ function runningProgress({ scan, progress, waitingForProvider }, records) {
   return el('section', `card review-progress${waitingForProvider ? ' waiting' : ''}`,
     el('div', 'spread', title('Review Progress'), el('span', '', [phase, elapsed].filter(Boolean).join(' · '))),
     rail, el('ol', 'stage-updates', history),
-    waitingForProvider ? text('This review will resume automatically when a request slot opens. Waiting does not use a model attempt.') : null,
+    waitingForProvider ? text('This review will resume automatically when a request slot opens. Waiting does not count as a model call.') : null,
     el('footer', 'spread', el('span', '', records), el('span', '', 'Checks every 5 seconds')));
 }
 
@@ -1032,10 +1033,10 @@ function renderReview(review) {
   if (execution) {
     const { budget } = execution.job.plan;
     const count = execution.attempts.length;
-    const attempts = !budget || budget === 'development'
-      ? `${count} ${count === 1 ? 'attempt' : 'attempts'}`
-      : `${count} of ${budget.requests} attempts`;
-    details.append(el('span', '', icon('progress'), attempts));
+    const calls = !budget || budget === 'development'
+      ? `${count} model ${count === 1 ? 'call' : 'calls'}`
+      : `${count} of ${budget.requests} model calls`;
+    details.append(el('span', '', icon('progress'), calls));
   }
   const heading = el('div', 'heading', el('div', '', el('div', 'row', el('h1', '', debug ? debugTitle : 'Security review'),
     temporal ? el('span', `chip ${status}`, `Scan: ${label(status)}`) : chip(status)), details));
