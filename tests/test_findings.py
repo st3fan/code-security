@@ -23,6 +23,7 @@ from codesec.review import (
     Evidence,
     Observation,
     Observations,
+    Omission,
     Origin,
     Provenance,
     RegisterEntry,
@@ -42,6 +43,7 @@ def review(
     project: str = "a" * 24,
     repository: int = 12,
     gaps: tuple[str, ...] = (),
+    skipped: tuple[str, ...] = (),
     single: bool = False,
 ) -> tuple[Scan, tuple[ReportDocument, ...]]:
     """Publish canonical observations in the given order, moving every line daily."""
@@ -111,7 +113,11 @@ def review(
         prompt_revision=SOURCE.prompt_revision,
     )
     sections = tuple(
-        s.model_copy(update={"evidence_ids": coverage.supplied})
+        s.model_copy(
+            update={
+                "evidence_ids": tuple(e for e in coverage.supplied if e not in skipped)
+            }
+        )
         for s in assemble_assessment(SOURCE, DRAFT).sections
     )
     entries = tuple(
@@ -124,7 +130,21 @@ def review(
         )
         for i, name in enumerate(observed, 1)
     )
-    assessment = Assessment(source=source, sections=sections, register_entries=entries)
+    assessment = Assessment(
+        source=source,
+        sections=sections,
+        register_entries=entries,
+        omissions=(
+            Omission(
+                repository_id=repository,
+                evidence_ids=skipped,
+                reason="Deferred.",
+                limitation="Repair unknown.",
+            ),
+        )
+        if skipped
+        else (),
+    )
     items = tuple(
         Observation(
             id=f"OBS-{i:03}",
@@ -250,7 +270,11 @@ def test_resolution_needs_current_uncontested_evidence() -> None:
         explanation="Checked A.",
         evidence_ids=("E1",),
     )
-    for result in (review(2, gaps=("A unread",)), review(2, repository=99)):
+    for result in (
+        review(2, gaps=("A unread",)),
+        review(2, skipped=("E1",)),
+        review(2, repository=99),
+    ):
         with pytest.raises(ValueError, match="current evidence"):
             ProjectFindings.reconcile(first, *result, verified=(proof,))
     for ids in (("E2",), ("E1", "unknown")):

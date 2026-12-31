@@ -5,7 +5,7 @@ from typing import Literal
 from codesec.domain import Identifier, ScanValue
 from codesec.findings import Finding, VerifiedResolution
 from codesec.project_plan import ProjectPlan
-from codesec.review import ReviewInput
+from codesec.review import Omission, ReviewInput
 from codesec.review_inputs import InputRef
 
 
@@ -40,6 +40,7 @@ class Confirmation(ScanValue):
 def check(
     items: tuple[Finding, ...],
     source: ReviewInput,
+    omissions: tuple[Omission, ...],
     plans: dict[str, ProjectPlan],
     prior_runs: dict[str, str | None],
 ) -> dict[str, StillPresent | Inconclusive]:
@@ -57,6 +58,7 @@ def check(
         for key in item.possible_matches
     }
     gaps = {r.repository_id for r in source.coverage if r.gaps}
+    gaps.update(skip.repository_id for skip in omissions)
     if source.provenance:
         pin = source.provenance.reads.scope.pin
         paths = {(pin.repository_id, "scan", e.path) for e in source.evidence}

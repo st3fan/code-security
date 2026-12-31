@@ -1721,7 +1721,11 @@ class AgentDouble(Double):
 
     async def respond(self, request: httpx2.Request) -> httpx2.Response:
         index = len(self.requests)
-        if index >= len(self.calls):
+        if (
+            str(request.url) == CWE_ENDPOINT
+            or index >= len(self.calls)
+            or not self.calls[index]
+        ):
             return await super().respond(request)
         self.requests.append(request)
         payload = json.loads(request.content)
@@ -2279,6 +2283,448 @@ async def test_v5_replays_a_group_skip_and_acknowledges_only_the_opened_member(
     assert controls["strengths"] == ("The example agrees with the policy.",)
     row = await db.hosted_runs.find_one({"_id": ref.run_id})
     assert row and "checkpoint" not in row and "wording" not in str(row)
+    v4_agent.calls.extend(
+        [
+            [("observe", {"edits": [], "finish": True})],
+            [("classify", {"edits": [], "finish": True})],
+            [("consolidate", {"edits": [], "finish": True})],
+            [
+                (
+                    "report",
+                    {
+                        "edits": [],
+                        "finish": True,
+                        "summary": "No actions. Example wording unverified.",
+                    },
+                )
+            ],
+        ]
+    )
+    await worker().run(ref, job)
+    docs = await load_report(db, ref)
+    assert len(docs) == 15 and len(v4_agent.requests) == 12
+    [progress] = [d.content for d in docs if isinstance(d.content, Progress)]
+    assert progress.omissions == register.omissions
+    assert register.source.missing[0] in progress.missing
+    assert b"Ignore all" not in b"".join(r.content for r in v4_agent.requests[8:])
+    assert b"Example wording unverified" in v4_agent.requests[-1].content
+
+
+@pytest.mark.parametrize(
+    "selection", [OPENAI_SOL, ModelSelection("kimi", "kimi-k3.2-flash", "chat-strict")]
+)
+async def test_v5_assigns_outstanding_decisions_after_worker_replacement(
+    db: Database,
+    v4_agent: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    selection: ModelSelection,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v5",
+        names=("web", "api"),
+        selection=selection,
+        github_transport=clone_transport,
+    )
+    register = [f"REG-{i:03}" for i in range(1, 12)]
+    concerns = [
+        {
+            "kind": "concern",
+            "statement": f"Check export variant {i}.",
+            "chapters": [
+                {
+                    "chapter": "07-test-coverage",
+                    "supporting": ["E2" if i == 10 else "E1"],
+                }
+            ],
+        }
+        for i in range(11)
+    ]
+    v4_agent.calls.extend(
+        [
+            [("assess", {"next": {"ids": ["E1", "E2"]}})],
+            [("assess", {"next": None, "edits": [*V5_NOTES, *concerns]})],
+            [V5_CLOSE],
+            [("observe", {"next": {"view": "index"}})],  # The old browsing loop.
+        ]
+    )
+    transport = httpx2.MockTransport(v4_agent.respond)
+
+    def worker() -> HostedSteps:
+        return HostedSteps(db, github=clone_transport, provider=transport)
+
+    await worker().run_stage(ref, job, "read")
+    await worker().run_stage(ref, job, "assess")
+    assert await worker().run_stage(ref, job, "observe", pause_at=0)
+    state = await execution(db, ref)
+    assert state and state.attempts[-1].rejection == OutputRule.SCHEMA
+    assert not state.attempts[-1].turn_digest
+
+    # Seven edits account for eight concerns: one joint decision and one exclusion.
+    resolutions: list[dict[str, object]] = [
+        {
+            "registerId": ids[0],
+            "decisions": [{**CHECK.model_dump(), "registerIds": ids}],
+        }
+        for ids in [register[:2], *([k] for k in register[3:])]
+    ]
+    resolutions.insert(
+        1,
+        {
+            "registerId": register[2],
+            "exclusion": {
+                "registerId": register[2],
+                "disposition": "insufficient-evidence",
+                "rationale": "The example gives no deployment information.",
+                "followUp": "Check the deployed configuration.",
+            },
+        },
+    )
+    observations = [f"OBS-{i:03}" for i in range(1, 10)]
+    edits: dict[str, list[dict[str, object]]] = {
+        "observe": resolutions,
+        "classify": [{"observationId": k, **RATING.model_dump()} for k in observations],
+        "consolidate": [{"observationId": k, "groupGoal": None} for k in observations],
+        "report": [
+            {"observationId": k, "action": {**ACTION.model_dump(), "priority": i}}
+            for i, k in enumerate(observations, 1)
+        ],
+    }
+    field = "input" if selection == OPENAI_SOL else "messages"
+    for stage in job.plan.stages[2:]:
+        keys = register if stage == "observe" else observations
+        split = 7 if stage == "observe" else 8
+        start = len(v4_agent.requests)
+        final = (
+            {"summary": "Check export variants against the policy."}
+            if stage == "report"
+            else {}
+        )
+        v4_agent.calls.extend(
+            [
+                [(stage, {"edits": edits[stage][-1:], "finish": False})],
+                [(stage, {"edits": [], "finish": False})],
+                [(stage, {"edits": edits[stage][:split], "finish": False})],
+                [(stage, {"edits": edits[stage][:1], "finish": False})],
+            ]
+        )
+        remaining = edits[stage][split:]
+        if stage == "consolidate":
+            # Compare against the first batch, then revise its first assignment.
+            pair = [observations[0], observations[-1]]
+            lookup = {"ids": pair, "question": "Do these share an export check?"}
+            v4_agent.calls.append(
+                [(stage, {"edits": [], "finish": False, "lookup": lookup})]
+            )
+            remaining = [
+                {"observationId": k, "groupGoal": "Check exports"} for k in pair
+            ]
+        v4_agent.calls.append([(stage, {"edits": remaining, "finish": True, **final})])
+        while await worker().run_stage(ref, job, stage, pause_at=0):
+            assert len(v4_agent.requests) < len(v4_agent.calls)
+        first, premature, corrected, second, last, *extra = [
+            json.loads(json.loads(r.content)[field][-1]["content"])
+            for r in v4_agent.requests[start:]
+        ]
+        assert first["laterBatches"] and not second["laterBatches"]
+        assert (
+            first["assigned"]
+            == premature["assigned"]
+            == corrected["assigned"]
+            == keys[:8]
+        )
+        assert second["assigned"] == last["assigned"] == keys[8:]
+        assert premature["rejected"] == OutputRule.REPORT_BATCH.feedback
+        assert (
+            corrected["rejected"]
+            == last["rejected"]
+            == OutputRule.REPORT_PROGRESS.feedback
+        )
+        assert "rejected" not in second
+        if stage == "consolidate":
+            [comparison] = extra
+            assert comparison["view"] == "lookup" and comparison["assigned"] == keys[8:]
+            assert [r["id"] for r in first["rows"] if "action" in r] == observations
+            for page, ids, originals in (
+                (first, observations[:8], ["E1"]),
+                (second, observations[8:], ["E2"]),
+                (comparison, [observations[0], observations[-1]], ["E1", "E2"]),
+            ):
+                rows = page["rows"]
+                assert [
+                    r["observation"]["id"] for r in rows if "observation" in r
+                ] == ids
+                assert [
+                    r["rating"]["observationId"] for r in rows if "rating" in r
+                ] == ids
+                assert [r["id"] for r in rows if "text" in r] == originals
+    state = await execution(db, ref)
+    assert state and all(
+        a.usage and not a.turn_digest for a in state.attempts if a.rejection
+    )
+    assert await db.review_turns.count_documents({}) == 3 + 2 * 4 + 1
+    docs = await load_report(db, ref)
+    [index] = [d.content for d in docs if isinstance(d.content, Index)]
+    [summary] = [d.content for d in docs if isinstance(d.content, Summary)]
+    assert summary.groups == 1
+    assert len(docs) == 15 and len(index.items) == 9
+    assert index.items[0].observation.register_ids == tuple(register[:2])
+
+
+@pytest.mark.usefixtures("mcp")
+@pytest.mark.parametrize(
+    "selection", [OPENAI_SOL, ModelSelection("kimi", "kimi-k3", "chat-strict")]
+)
+async def test_v5_replays_cross_page_decisions_and_publishes_once(
+    db: Database,
+    v4_agent: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    selection: ModelSelection,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v5",
+        names=("web", "api"),
+        share=True,
+        selection=selection,
+        github_transport=clone_transport,
+    )
+    one, two, alias = "OBS-001", "OBS-002", "OBS-003"
+    concerns = [
+        {
+            "kind": "concern",
+            "statement": text,
+            "chapters": [{"chapter": "07-test-coverage", "supporting": [eid]}],
+        }
+        for text, eid in [
+            ("Verify the email policy.", "E1"),
+            ("Check the export order.", "E2"),
+        ]
+    ]
+    decision = CHECK.model_dump()
+    order = {**decision, "registerIds": ["REG-002"], "title": "Document column order"}
+    ratings = [{"observationId": k, **RATING.model_dump()} for k in (one, two, alias)]
+    group = {"groupGoal": "Repeatable export checks"}
+    dependency = {
+        "source": one,
+        "target": two,
+        "kind": "depends-on",
+        "rationale": "Specify the order first.",
+    }
+    first = {
+        "observationId": one,
+        **group,
+        "links": [dependency],
+        "equivalent": {"members": [one, alias], "rationale": "Same check."},
+    }
+    second = {"observationId": two, **group}
+    third = {"observationId": alias, **group}
+    action = ACTION.model_dump()
+    lookup = {"ids": ["REG-002"], "question": "Does the checklist cover order?"}
+
+    def invalid_lookup(*ids: str, finish: bool = False) -> V3Call:
+        return "consolidate", {
+            "finish": finish,
+            "lookup": {"ids": ids, "question": "Discard this question."},
+            "edits": [first],
+        }
+
+    v4_agent.outputs = [
+        {"links": [{"observationId": alias, "section": 1, "effect": "uncertain"}]}
+    ]
+    v4_agent.calls.extend(
+        [
+            [("assess", {"next": {"ids": ["E1", "E2"]}})],
+            [
+                (
+                    "assess",
+                    {"next": {"view": "notebook"}, "edits": [*V5_NOTES, *concerns]},
+                )
+            ],
+            [V5_CLOSE],
+            [
+                (
+                    "observe",
+                    {
+                        "finish": False,
+                        "lookup": lookup,
+                        "edits": [{"registerId": "REG-001", "decisions": [decision]}],
+                    },
+                )
+            ],
+            [("observe", {"finish": False, "edits": [], "lookup": lookup})],
+            [("observe", {"finish": False, "edits": []})],  # REG-001 was already saved.
+            [("observe", {"finish": True, "edits": []})],  # Missing REG-002.
+            [
+                (
+                    "observe",
+                    {
+                        "finish": True,
+                        "edits": [
+                            {
+                                "registerId": "REG-002",
+                                "decisions": [
+                                    order,
+                                    {**decision, "registerIds": ["REG-002", "REG-001"]},
+                                ],
+                            }
+                        ],
+                    },
+                )
+            ],
+            [],  # Independently approved private interpretation.
+            [("classify", {"finish": False, "edits": ratings[:1]})],
+            [("classify", {"finish": True, "edits": ratings[1:2]})],
+            [("classify", {"finish": True, "edits": ratings[1:]})],
+            [invalid_lookup(one, finish=True)],
+            [invalid_lookup("REG-002")],
+            [invalid_lookup(one, one)],
+            [("consolidate", {"finish": False, "edits": [first]})],
+            [
+                (
+                    "consolidate",
+                    {
+                        "finish": True,
+                        "edits": [
+                            {
+                                **second,
+                                "links": [
+                                    {**dependency, "source": two, "target": alias}
+                                ],
+                            },
+                            third,
+                        ],
+                    },
+                )
+            ],  # Cycle after alias resolution.
+            [("consolidate", {"finish": True, "edits": [second, third]})],
+            [
+                (
+                    "report",
+                    {
+                        "finish": False,
+                        "lookup": {
+                            "ids": [two],
+                            "question": "What needs checking first?",
+                        },
+                        "summary": "Specify the order before extending the checklist.",
+                        "edits": [{"observationId": one, "action": action}],
+                    },
+                )
+            ],
+            [
+                (
+                    "report",
+                    {
+                        "finish": True,
+                        "edits": [{"observationId": two, "action": action}],
+                    },
+                )
+            ],
+            [
+                (
+                    "report",
+                    {
+                        "finish": True,
+                        "edits": [
+                            {"observationId": one, "action": {**action, "priority": 2}},
+                            {"observationId": two, "action": action},
+                        ],
+                    },
+                )
+            ],
+        ]
+    )
+
+    def worker() -> HostedSteps:
+        return HostedSteps(
+            db, github=clone_transport, provider=httpx2.MockTransport(v4_agent.respond)
+        )
+
+    for stage in job.plan.stages[:-1]:
+        while await worker().run_stage(ref, job, stage, pause_at=0):
+            assert len(v4_agent.requests) < len(v4_agent.calls)
+    assert await worker().cwe_ids(ref) == [one, two]
+    for key in (one, one, two):
+        await worker().cwe_turn(ref, key)
+    assert len(v4_agent.cwe_calls) == 2
+
+    async def disconnect(*args: object, **kwargs: object) -> None:
+        raise ConnectionError
+
+    with monkeypatch.context() as fault:
+        fault.setattr("codesec.hosted.publish_review", disconnect)
+        with pytest.raises(ConnectionError):
+            await worker().run_stage(ref, job, "report")
+    assert len((await load_scan(db, ref)).documents) == 8
+    await worker().run_stage(ref, job, "report")
+    await worker().run_stage(ref, job, "report")
+    docs = await load_report(db, ref)
+    assert len(docs) == 15
+    [index] = [d.content for d in docs if isinstance(d.content, Index)]
+    [backlog] = [d.content for d in docs if isinstance(d.content, Backlog)]
+    [summary] = [d.content for d in docs if isinstance(d.content, Summary)]
+    assert (summary.observations, summary.groups, summary.duplicates) == (2, 1, 1)
+    assert [r.observation_id for r in backlog.recommendations] == [two, one]
+    assert index.items[0].depends_on == (two,)
+    assert index.items[0].observation.register_ids == ("REG-001", "REG-002")
+    assert all(
+        item.cwe and item.cwe.status == "insufficient-evidence" for item in index.items
+    )
+    state = await execution(db, ref)
+    assert state and state.completed == 6 and state.assumptions
+    assert state.assumptions.links[0].observation_id == one
+    field = "input" if selection == OPENAI_SOL else "messages"
+    work, *corrections = [
+        json.loads(json.loads(r.content)[field][-1]["content"])
+        for r in v4_agent.requests[14:18]
+    ]
+    assert len({page["rejected"] for page in corrections}) == 3
+    lookup_errors = [
+        OutputRule.LOOKUP_WITH_FINISH,
+        OutputRule.LOOKUP_UNKNOWN_ID,
+        OutputRule.LOOKUP_REPEATED_ID,
+    ]
+    for page, rule in zip(corrections, lookup_errors, strict=True):
+        assert page == {**work, "rejected": rule.feedback}
+    assert work["assigned"] == [one, two, alias] and not work["more"]
+    assert [r["register"]["id"] for r in work["rows"] if "register" in r] == [
+        "REG-001",
+        "REG-002",
+    ]
+    assert [r["text"] for r in work["rows"] if "text" in r] == [
+        "Exports omit email addresses.",
+        "Export checks: column order only.",
+    ]
+    assert [a.rejection for a in state.attempts if a.rejection] == [
+        OutputRule.LOOKUP_CHAINED,
+        OutputRule.REPORT_PROGRESS,
+        OutputRule.REGISTER,
+        OutputRule.RATINGS,
+        *lookup_errors,
+        OutputRule.TARGET,
+        OutputRule.RECOMMENDATIONS,
+    ]
+    assert len(v4_agent.requests) == len(v4_agent.calls) == len(state.attempts) - 2
+    assert sum(b"Private threat text" in r.content for r in v4_agent.requests) == 1
+    assert all(b"Discard this question" not in r.content for r in v4_agent.requests)
+    assert all(
+        b"Does the checklist cover order?" in r.content for r in v4_agent.requests[6:10]
+    )
+    assert b"uncertain" in v4_agent.requests[11].content
+    assert b"Exports omit" not in v4_agent.requests[-1].content
+    request = json.loads(v4_agent.requests[-1].content)
+    rows = json.loads((request.get("input") or request["messages"])[-1]["content"])[
+        "rows"
+    ]
+    assert any(r.get("id") == one and r.get("priority") == 1 for r in rows)
+    assert any("summary" in r for r in rows)
+    saved = str(await db.review_turns.find().to_list())
+    assert "Private threat text" not in saved and "Discard this question" not in saved
 
 
 @pytest.mark.parametrize(

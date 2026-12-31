@@ -61,6 +61,14 @@ class OutputRule(StrEnum):
     DRAFT_PROGRESS = auto()
     QUESTION_PROGRESS = auto()
     FIRST_NOTE = auto()
+    REPORT_BATCH = auto()
+    REPORT_LOOKUP = auto()  # Earlier attempts did not distinguish lookup errors.
+    LOOKUP_EARLY = auto()
+    LOOKUP_CHAINED = auto()
+    LOOKUP_WITH_FINISH = auto()
+    LOOKUP_UNKNOWN_ID = auto()
+    LOOKUP_REPEATED_ID = auto()
+    REPORT_PROGRESS = auto()
     SELECTION = auto()
     UNASSESSED = auto()
     CHAPTER_EVIDENCE = auto()
@@ -103,6 +111,14 @@ _FEEDBACK = {
     OutputRule.DRAFT_PROGRESS: "In edits, cover an unaddressed chapter or resolve a listed question by noteId. Cite supporting E IDs for a strength or concern, or record a limitation stating what remains unknown. Keep completed chapters covered",
     OutputRule.QUESTION_PROGRESS: 'Return only edits for target.noteId, with supersedes empty. While more is true, send {"edits":[]} or update the question. On the last page replace it with one strength or concern citing supporting E IDs, or a limitation stating what remains unknown',
     OutputRule.FIRST_NOTE: "You have seen these originals at least twice. In edits, save a strength or concern with a supporting E ID, or a limitation stating what remains unknown. No finding is required",
+    OutputRule.REPORT_BATCH: "Edit assigned IDs or revise prior decisions. Set finish false while more pages or later batches remain. The worker advances automatically",
+    OutputRule.REPORT_LOOKUP: "Ask one specific question about distinct known IDs on the last work page, with finish false. A lookup cannot request another lookup",
+    OutputRule.LOOKUP_EARLY: "More work pages remain. Set lookup to null and finish to false until more is false",
+    OutputRule.LOOKUP_CHAINED: "This page already answers a lookup. Set lookup to null and decide from the supplied details on the last page",
+    OutputRule.LOOKUP_WITH_FINISH: "A lookup cannot finish the stage. Set lookup to null to finish, or set finish to false to request missing details",
+    OutputRule.LOOKUP_UNKNOWN_ID: "lookup.ids contains an unknown ID. Use only listed register IDs (REG) in observe or listed observation IDs (OBS) in later stages, or set lookup to null",
+    OutputRule.LOOKUP_REPEATED_ID: "lookup.ids repeats an ID. List each ID only once or set lookup to null",
+    OutputRule.REPORT_PROGRESS: "Resolve at least one assigned ID in edits. A reasoned exclusion counts in observation. Set finish true when the stage is complete. Include a summary in the final report",
     OutputRule.SELECTION: "Select known E IDs once each, with evidence from every readable scan repository",
     OutputRule.UNASSESSED: "An unassessed section needs a limitation, not claims",
     OutputRule.CHAPTER_EVIDENCE: "A concern cannot cite evidence outside its chapters",

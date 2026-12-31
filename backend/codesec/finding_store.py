@@ -204,8 +204,9 @@ async def advance(
     if prior_runs:
         if any(proof.finding_id in prior_runs for proof in verified):
             raise ValueError("Local rechecks cannot verify a resolution")
-        [source] = [d.content.source for d in docs if isinstance(d.content, Register)]
-        results = check(state.items, source, plans, prior_runs)
+        [register] = [d.content for d in docs if isinstance(d.content, Register)]
+        source = register.source
+        results = check(state.items, source, register.omissions, plans, prior_runs)
         saved = await db.hosted_runs.find_one(
             {"_id": scan.run_id, "verification": {"$exists": True}},
             {"verification": 1},
