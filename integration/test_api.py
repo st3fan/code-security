@@ -25,7 +25,7 @@ from codesec import (
     project_plan,
     snapshot,
 )
-from codesec.api import Review, app, database
+from codesec.api import Review, app, build_links, database
 from codesec.cwe_result import CweResult
 from codesec.domain import Repository, Scan, ScanConfig, ScanRef, ScanRequest
 from codesec.findings import VerifiedResolution
@@ -68,9 +68,28 @@ async def client(
         yield http
 
 
+async def test_build_links_without_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "1.2.3"\n')
+    repo = "https://github.com/st3fan/code-security"
+    commit = "abcdef01" * 5
+    monkeypatch.setenv("CODESEC_REVISION", f"v1.2.3-0-g{commit}")
+    tagged = build_links(tmp_path)
+    assert f'href="{repo}/releases/tag/v1.2.3"' in tagged
+    assert f'href="{repo}/commit/{commit}"' in tagged and ">abcdef0</a>" in tagged
+
+    monkeypatch.setenv("CODESEC_REVISION", f"v1.2.3-2-g{commit}")
+    assert f'href="{repo}/releases"' in build_links(tmp_path)
+    monkeypatch.delenv("CODESEC_REVISION")
+    version_only = build_links(tmp_path)
+    assert ">v1.2.3</a>" in version_only and "/commit/" not in version_only
+
+
 async def test_read_only_origin_and_static_files(client: AsyncClient) -> None:
     home = await client.get("/")
     assert home.status_code == 200 and "/review.js" in home.text
+    assert 'href="https://github.com/st3fan/code-security/releases' in home.text
     assert "default-src 'self'" in home.headers["content-security-policy"]
     assert (await client.get("/review.js")).status_code == 200
     assert (await client.get("/backend/codesec/api.py")).status_code == 404

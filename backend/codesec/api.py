@@ -2,9 +2,12 @@
 
 import os
 import re
+import subprocess
+import tomllib
 from collections import Counter, defaultdict
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from html import escape
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
@@ -13,7 +16,7 @@ from uuid import UUID
 from bson import ObjectId
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, Field, InstanceOf, TypeAdapter, ValidationError
 from pymongo import AsyncMongoClient
@@ -1466,9 +1469,56 @@ async def review(
     )
 
 
+def build_links(root: Path) -> str:
+    with (root / "pyproject.toml").open("rb") as config:
+        tag = "v" + tomllib.load(config)["project"]["version"]
+    revision = os.getenv("CODESEC_REVISION", "")
+    if (root / ".git").exists():
+        try:
+            revision = subprocess.check_output(
+                [
+                    "git",
+                    "describe",
+                    "--tags",
+                    "--always",
+                    "--long",
+                    "--abbrev=40",
+                    "--match",
+                    "v[0-9]*",
+                ],
+                cwd=root,
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            ).strip()
+        except OSError, subprocess.SubprocessError:
+            pass
+
+    repo = "https://github.com/st3fan/code-security"
+    releases = f"{repo}/releases"
+    match = re.fullmatch(r"(?:v.+-\d+-g)?([0-9a-f]{40})", revision)
+    if match and revision == f"{tag}-0-g{match[1]}":
+        releases += f"/tag/{escape(tag)}"
+    links = (
+        f'<a href="{releases}" target="_blank" rel="noopener" '
+        f'title="GitHub releases">{escape(tag)}</a>'
+    )
+    if match:
+        commit = match[1]
+        links += (
+            f' · <a href="{repo}/commit/{commit}" target="_blank" rel="noopener" '
+            f'title="View commit on GitHub">{commit[:7]}</a>'
+        )
+    return f'<div class="build">{links}</div>'
+
+
 frontend = Path(__file__).resolve().parents[2] / "frontend"
 if frontend.is_dir():
+    links = build_links(frontend.parent)
+
     # Only browser routes serve the shell. Leave assets and /v1 errors untouched.
+    @app.get("/", include_in_schema=False)
+    @app.get("/index.html", include_in_schema=False)
     @app.get("/queue", include_in_schema=False)
     @app.get("/configuration/projects", include_in_schema=False)
     @app.get("/configuration/providers", include_in_schema=False)
@@ -1480,7 +1530,7 @@ if frontend.is_dir():
     @app.get("/projects/{slug}/runs", include_in_schema=False)
     @app.get("/projects/{slug}/runs/{run_id}", include_in_schema=False)
     @app.get("/projects/{slug}/runs/{run_id}/{section:path}", include_in_schema=False)
-    async def browser(request: Request) -> FileResponse:
+    def browser(request: Request) -> HTMLResponse:
         params = request.path_params
         section = params.get("section")
         if (
@@ -1513,6 +1563,7 @@ if frontend.is_dir():
             )
         ):
             raise HTTPException(404)
-        return FileResponse(frontend / "index.html")
+        shell = (frontend / "index.html").read_text()
+        return HTMLResponse(shell.replace("<!-- build links -->", links))
 
     app.mount("/", StaticFiles(directory=frontend, html=True))

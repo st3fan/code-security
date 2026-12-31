@@ -9,5 +9,7 @@ RUN uv sync --locked --no-dev --no-install-project --no-cache
 COPY backend/ backend/
 COPY examples/hosted.py examples/hosted.py
 COPY frontend/ frontend/
+ARG CODESEC_REVISION
+ENV CODESEC_REVISION=$CODESEC_REVISION
 ENV PATH="/app/.venv/bin:$PATH" PYTHONPATH=/app/backend
 USER 10001:10001
