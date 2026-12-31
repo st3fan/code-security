@@ -564,6 +564,19 @@ dd .prose + .prose { margin-top: 6px; }
 .queue-scan a { min-height: 38px; }
 .queue-scan .meta { row-gap: 7px; }
 .queue-scan .meta time { font-variant-numeric: tabular-nums; }
+.queue-scan > :first-child { min-width: 0; overflow-wrap: anywhere; }
+.queue-progress { margin-top: 12px; font-size: 13px; font-variant-numeric: tabular-nums; color: var(--muted); }
+.queue-progress .row { gap: 4px 10px; }
+.queue-progress .stage-rail { display: flex; width: 132px; gap: 4px; }
+.queue-progress .stage-rail li::before { margin: 0; }
+.queue-progress .stage-rail span { display: none; }
+.queue-progress strong { color: var(--link); font-weight: 600; }
+.queue-progress .elapsed { color: var(--ink); font-weight: 550; }
+.queue-progress p { margin-top: 4px; }
+.queue-progress.waiting :is(strong, p) { color: #925b0b; }
+@media (max-width: 540px) {
+  .queue-progress .stage-rail { width: 100%; margin-bottom: 4px; }
+}
 .queue-results > p { margin-top: 6px; }
 .queue-empty { text-align: center; }
 .queue-empty .icon { width: 32px; height: 32px; color: var(--link); }

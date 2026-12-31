@@ -216,6 +216,33 @@ export function engineName(id) {
   return id;
 }
 
+export const label = value => value === 'cwe' ? 'CWE mapping' : value[0].toUpperCase() + value.slice(1).replaceAll('-', ' ');
+export const providerNames = { homelab: 'Homelab', openai: 'OpenAI', deepseek: 'DeepSeek', kimi: 'Kimi' };
+
+export function stageProgress({ progress, waitingForProvider }) {
+  const { stages, current } = progress ?? { stages: [] };
+  const index = current === null ? stages.length : stages.indexOf(current);
+  const phase = !progress ? null : current === null ? 'Publishing' : `Stage ${index + 1} of ${stages.length}`;
+  const rail = stages.length ? el('ol', 'stage-rail', stages.map((stage, i) => {
+    const step = el('li', i < index ? 'done' : '', el('span', '', i < index ? '✓ ' : '', label(stage)));
+    if (i === index) step.setAttribute('aria-current', 'step');
+    return step;
+  })) : null;
+  const wait = waitingForProvider ? `Waiting for ${providerNames[waitingForProvider] ?? waitingForProvider} capacity` : null;
+  return { rail, phase, wait };
+}
+
+export function duration(startedAt, finishedAt) {
+  if (!startedAt) return '—';
+  const end = finishedAt ? Date.parse(finishedAt) : Date.now();
+  const seconds = Math.max(0, Math.floor((end - Date.parse(startedAt)) / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ${seconds % 60}s`;
+  const pad = n => String(n).padStart(2, '0');
+  return `${Math.floor(minutes / 60)}h ${pad(minutes % 60)}m ${pad(seconds % 60)}s`;
+}
+
 export function scanTime(iso) {
   const date = new Date(iso).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' });
   const time = el('time', '', date);

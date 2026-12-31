@@ -57,12 +57,15 @@ from codesec.projects import (
     AttemptStage,
     Execution,
     ProviderFailure,
+    ReaderUpdate,
+    StageTiming,
     execution,
 )
 from codesec.publication import _manifest, load_report, read_record
 from codesec.rechecks import Inconclusive
 from codesec.report import Index, Progress, ReportDocument, Summary
 from codesec.review import ObservationTag
+from codesec.review_contract import EngineRoute
 from codesec.stages import FIXED_ENGINE
 from codesec.storage import (
     _UTC,
@@ -209,7 +212,14 @@ class ReviewProgress(ScanValue):
     updates: list[ProgressUpdate]
 
 
-def running_progress(details: Execution) -> ReviewProgress:
+class QueueCheckpoint(ScanValue):
+    engine: EngineRoute | None = None
+    completed: int = 0
+    stage_timings: dict[AttemptStage, StageTiming] = Field(default_factory=dict)
+    reader_updates: tuple[ReaderUpdate, ...] = Field(default=(), max_length=3)
+
+
+def running_progress(details: Execution | QueueCheckpoint) -> ReviewProgress:
     messages: dict[AttemptStage, str] = {
         "read": "Reading repository files",
         "assess": "Assessing security controls against the evidence",
@@ -221,7 +231,10 @@ def running_progress(details: Execution) -> ReviewProgress:
         "report": "Writing the executive summary and recommendations",
         "recheck": "Rechecking previous findings",
     }
-    plan = details.job.plan.stages
+    engine = (
+        details.job.plan.engine if isinstance(details, Execution) else details.engine
+    )
+    plan = (engine or FIXED_ENGINE.route).stages
     timings = details.stage_timings
     # Optional work isn't guaranteed even when configured (e.g. no findings).
     stages = [stage for stage in messages if stage in plan or stage in timings]
@@ -1066,6 +1079,9 @@ class QueueEntry(QueueTarget):
     name: str
     state: Literal["queued", "running"]
     requested_at: AwareDatetime
+    started_at: AwareDatetime | None = None
+    progress: ReviewProgress | None = None
+    waiting_for_provider: HostedProvider | None = None
     provider: Identifier
     model: str
     engine: Identifier | None
@@ -1110,12 +1126,22 @@ async def scan_queue(db: DB) -> list[QueueEntry]:
             {"runId": {"$in": ids}}, {"runId": 1, "engine": 1}
         )
     }
-    engines = {
-        row["_id"]: row.get("engine") or FIXED_ENGINE.pin.id
-        async for row in db.hosted_runs.find(
-            {"_id": {"$in": ids}}, {"engine": "$job.plan.engine.pin.id"}
+    checkpoints = {
+        row["_id"]: QueueCheckpoint.model_validate(_payload(row))
+        async for row in db.hosted_runs.with_options(codec_options=_UTC).find(
+            {"_id": {"$in": ids}},
+            {
+                "storageVersion": 1,
+                "engine": "$job.plan.engine",
+                "completed": 1,
+                "stageTimings": 1,
+                "readerUpdates": 1,
+            },
         )
     }
+    waits = await capacity.waiting_runs(
+        db, {str(row["_id"]) for row in rows if row["state"] == "running"}
+    )
     entries = []
     for row in rows:
         owner = projects.get(row.get("projectId"))
@@ -1126,11 +1152,12 @@ async def scan_queue(db: DB) -> list[QueueEntry]:
             continue
         slot = slots.get(scan.run_id)
         manual = slot is not None and slot["_id"] in (owner.id, owner.slug)
+        checkpoint = checkpoints.get(scan.run_id)
         engine = (
-            slot.get("engine", FIXED_ENGINE.pin.id)
-            if slot and manual
-            else engines.get(scan.run_id)
+            (checkpoint.engine or FIXED_ENGINE.route).pin.id if checkpoint else None
         )
+        if slot and manual:
+            engine = slot.get("engine", FIXED_ENGINE.pin.id)
         entries.append(
             QueueEntry.model_validate(
                 {
@@ -1139,6 +1166,11 @@ async def scan_queue(db: DB) -> list[QueueEntry]:
                     "runId": scan.run_id,
                     "state": scan.state,
                     "requestedAt": scan.requested_at,
+                    "startedAt": scan.started_at,
+                    "progress": running_progress(checkpoint)
+                    if scan.state == "running" and checkpoint
+                    else None,
+                    "waitingForProvider": waits.get(scan.run_id),
                     "provider": scan.request.config.provider,
                     "model": scan.request.config.model,
                     "engine": engine,

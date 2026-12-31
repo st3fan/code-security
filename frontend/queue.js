@@ -1,4 +1,4 @@
-import { button, el, engineName, scanTime } from './content.js';
+import { button, duration, el, engineName, label, scanTime, stageProgress } from './content.js';
 import { runPath } from './routes.js';
 
 const eligible = scan => scan.cancellable && !scan.cancelling;
@@ -56,7 +56,22 @@ export function renderQueue(main, icon, refresh) {
     const meta = el('div', 'meta', el('span', '', icon('clock'), 'Requested ', scanTime(scan.requestedAt)),
       el('span', '', icon('engine'), engineName(scan.engine) ?? 'Engine unavailable'),
       el('span', '', icon('models'), `${scan.provider} · ${scan.model}`));
-    return el('article', 'spread queue-scan', el('div', '', heading, meta), actions);
+    const info = el('div', '', heading, meta);
+    if (scan.state === 'running') {
+      const { rail, phase, wait } = stageProgress(scan);
+      const current = scan.progress?.current;
+      // The adjacent stage name and count describe the compact rail.
+      rail?.setAttribute('aria-hidden', 'true');
+      const activity = wait ?? (!scan.progress ? 'Waiting for the first review checkpoint.' :
+        current ? scan.progress.updates[0]?.message : null);
+      const elapsed = scan.startedAt ? el('span', 'elapsed') : null;
+      if (elapsed) elapsed.dataset.start = scan.startedAt;
+      info.append(el('div', `queue-progress${wait ? ' waiting' : ''}`,
+        el('div', 'row', current ? rail : null, current ? el('strong', '', label(current)) : null,
+          phase ? el('span', '', phase) : null, elapsed),
+        activity ? el('p', '', activity) : null));
+    }
+    return el('article', 'spread queue-scan', info, actions);
   }
 
   function group(state, title, image) {
@@ -91,6 +106,10 @@ export function renderQueue(main, icon, refresh) {
         const target = progress?.parentElement.querySelector(focused.tagName);
         (target ?? progress ?? main).focus();
       }
+    }
+    // Time advances even when the checkpoint and the rest of the row haven't changed.
+    for (const elapsed of list.querySelectorAll('.elapsed')) {
+      elapsed.textContent = `${duration(elapsed.dataset.start)} elapsed`;
     }
     controls();
   }
