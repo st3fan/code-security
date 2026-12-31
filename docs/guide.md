@@ -17,7 +17,7 @@ For released images, save [compose.release.yaml](../compose.release.yaml) as `co
 
 Create a private `.env` beside `compose.yaml` using [`.env.example`](../.env.example) as a template. From a checkout, `cp -n .env.example .env` preserves an existing file. Run `chmod 600 .env`. Never commit it or share `docker compose config` output. Exported shell variables override `.env`.
 
-- For a first review with the default Kimi model, enter `LLM_API_KEY_KIMI=your-key` with your actual key. Leave other keys blank. To use a different [provider](#configure-providers-and-models), set its key and choose it under **Global settings → Models**. Only the worker receives provider keys.
+- Uncomment `LLM_API_KEY_KIMI` or `LLM_API_KEY_DEEPSEEK` and replace the placeholder with your key. Leave the unused line commented out. Kimi is the default. For DeepSeek, choose a DeepSeek model under **Global settings → Models** and save your changes. Only the worker receives provider keys.
 - Leave `CWE_MCP_ENDPOINT` and `CWE_MCP_BEARER_TOKEN` empty unless you want [CWE mapping](#configure-cwe-mcp). Leave `CODESEC_SHARE_THREAT_MODELS` empty to keep [private threat models](#use-a-private-threat-model) local.
 - Keep `CODESEC_DEBUG=0` and `CODESEC_KEEP_WORKSPACES=0` unless you need to retain model calls or repository workspaces for debugging.
 
@@ -197,9 +197,9 @@ The server checks the current project revision, source scope, public access and 
 
 ### Configure providers and models
 
-Open **Global settings → Providers**. At startup the API initializes the `providers` collection from [models.json](../backend/codesec/models.json) only if there are no provider records. It does not contact providers. Removing the last model from a provider leaves it empty. Removing the last provider restores the initial catalog on the next startup.
+Open **Global settings → Providers**. A fresh install offers Kimi and DeepSeek. Compose forwards only their keys. If you upgraded, your saved providers remain visible. Select a supported default before removing unwanted entries. The API reads [models.json](../backend/codesec/models.json) only when the catalog is empty at startup. It does not contact providers. Removing the last model from a provider leaves it empty. Removing the last provider restores the initial catalog on the next startup.
 
-Choose **Edit** and set **Max concurrent requests** to a positive whole number. New providers and older records without a limit default to **1**. For example, set OpenAI to **3** and leave Homelab at **1** to allow three OpenAI calls alongside one Homelab call. All projects, models and hosted workers using the same database share each provider’s limit, including the direct runner. CWE MCP calls, discovery and repository reads do not use a model slot.
+Choose **Edit** and set **Max concurrent requests** to a positive whole number. New providers and older records without a limit default to **1**. For example, set Kimi to **3** and leave DeepSeek at **1** to allow three Kimi calls alongside one DeepSeek call. All projects, models and hosted workers using the same database share each provider’s limit, including the direct runner. CWE MCP calls, discovery and repository reads do not use a model slot.
 
 Saving changes the next admission, even during a review. A lower limit lets active calls finish. **Progress** names the provider when a review is waiting. Waiting uses no attempt, but the review deadline still applies. A limit-only edit preserves the selected models. Higher concurrency can increase the rate of spending. This setting does not limit tokens, requests per minute, total charges or traffic from other applications.
 
@@ -207,10 +207,8 @@ The anonymous developer can edit the catalog without enabling DEBUG capture or s
 
 | Provider | Worker secret | Initial models |
 | --- | --- | --- |
-| OpenAI | `LLM_API_KEY_OPENAI` | `gpt-6.2-sol` |
 | DeepSeek | `LLM_API_KEY_DEEPSEEK` | `deepseek-flash`, `deepseek-v4-pro` |
 | Kimi | `LLM_API_KEY_KIMI` | `kimi-k3`, `kimi-k3.1-pro`, `kimi-k3.2-flash` (manual default) |
-| Homelab | `LLM_API_KEY_HOMELAB` | Discovered from `https://omlx.sateh.cloud/v1/models` |
 
 Choose **Edit** beside a supported model to set **Reasoning effort**. **Provider default** omits the setting, as in earlier reviews. [GPT 6.2 Sol](https://developers.openai.com/api/docs/guides/deployment-checklist#set-up-reasoningeffort) and [Kimi K3.2 Flash](https://platform.kimi.ai/docs/guide/use-reasoning-effort) offer Low, Medium, High, XHigh and Max. Kimi K3 and K3.1 Pro offer Low, High and Max. For example, `{"id":"kimi-k3","reasoningEffort":"high"}` sets High for K3 alone. Higher effort can increase time and token cost. Existing request limits still apply.
 
@@ -795,7 +793,7 @@ With both services running, `uv run --locked pytest integration/test_workflow.py
 uv run --locked python -m examples.provider_contracts
 ```
 
-Append `--provider openai` or `--provider deepseek` to select one. The command checks the approved model ID, endpoint and key variable against [models.json](../backend/codesec/models.json). It ignores `LLM_PROVIDER`, legacy model and URL settings, and unsuffixed credentials. It needs no running services, GitHub access or project files. Each of the five fixed V4 stages gets [synthetic evidence and scripted inputs](../backend/codesec/scripted.py), independent of earlier live replies. Each request allows 32,000 input tokens, 4,096 output tokens and 90 seconds, with no retries or corrections.
+Append `--provider openai` or `--provider deepseek` to select one. The command checks the approved model ID, endpoint and key variable using [models.json](../backend/codesec/models.json) for DeepSeek and the [standalone contract configuration](../examples/provider_contracts.py) for OpenAI. It ignores `LLM_PROVIDER`, legacy model and URL settings, and unsuffixed credentials. It needs no running services, GitHub access or project files. Each of the five fixed V4 stages gets [synthetic evidence and scripted inputs](../backend/codesec/scripted.py), independent of earlier live replies. Each request allows 32,000 input tokens, 4,096 output tokens and 90 seconds, with no retries or corrections.
 
 GitHub Actions runs separate jobs on pull requests and pushes to `main`. Set either or both keys as repository Actions secrets with the same names. Only the corresponding live step receives each key. A missing, blank or withheld key produces a `SKIP` notice without contacting that provider. Only enable secrets for trusted branches. Routine pytest and integration tests stay offline with respect to model providers. To test this command with simulated responses, run `uv run --locked pytest integration/test_hosted.py -k provider_contracts`.
 

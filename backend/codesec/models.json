@@ -1,13 +1,5 @@
 [
   {
-    "name": "OpenAI",
-    "endpoint": "https://api.openai.com/v1",
-    "flavour": "openai",
-    "tokenEnv": "LLM_API_KEY_OPENAI",
-    "source": "static",
-    "models": [{ "id": "gpt-6.2-sol" }]
-  },
-  {
     "name": "DeepSeek",
     "endpoint": "https://api.deepseek.com",
     "flavour": "openai",
@@ -26,12 +18,5 @@
       { "id": "kimi-k3.1-pro" },
       { "id": "kimi-k3.2-flash" }
     ]
-  },
-  {
-    "name": "Homelab",
-    "endpoint": "https://omlx.sateh.cloud/v1",
-    "flavour": "openai",
-    "tokenEnv": "LLM_API_KEY_HOMELAB",
-    "source": "dynamic"
   }
 ]
