@@ -123,13 +123,13 @@ First and last seen dates link to the original scan observations and their evide
 
 Select a severity to filter the list without changing its priority order. Severity describes impact. Confidence describes the strength of the evidence. Priority also accounts for prerequisites and expected benefit.
 
-All three engines reserve **Critical** for evidence of severe, direct exposure of a critical asset in the intended deployment. For example, confirmed public access to all customer records could warrant Critical. A plausible disclosure that depends on unverified sharing settings could warrant **High**. **Informational** means the review established no direct security impact.
+All engines reserve **Critical** for evidence of severe, direct exposure of a critical asset in the intended deployment. For example, confirmed public access to all customer records could warrant Critical. A plausible disclosure that depends on unverified sharing settings could warrant **High**. **Informational** means the review established no direct security impact.
 
 **Critical 0** means the review could assign Critical but found no matches. **Critical: Not rated** means the review scale stopped at High. New plans record `severityScale: "five-level"` in the scan request configuration. Older runs keep their original scale, even if a worker resumes them before classification.
 
 **View coverage** shows any gaps. Bookmark any document or use **Export JSON** for the scan, its 15 verified records and hosted usage. Unpublished runs show their state, saved record count and available usage. The UI checks active runs every five seconds while visible.
 
-While a scan runs, **Review Progress** shows its stages and the three most recent updates. Times beside updates count from the start of the scan. Optional stages appear when they begin, so the number of stages can change. The bar does not estimate time remaining. Conversational V3 and V4 can name the topic they are reviewing when they save new evidence. An update describes activity, not a finding or a claim of coverage.
+While a scan runs, **Review Progress** shows its stages and the three most recent updates. Times beside updates count from the start of the scan. Optional stages appear when they begin, so the number of stages can change. The bar does not estimate time remaining. Conversational V3, V4 and V5 can name the topic they are reviewing when they save new evidence. An update describes activity, not a finding or a claim of coverage.
 
 **Run history** and the header on **Progress** show the review engine, provider and exact model ID for each run, even after catalog changes. Queued runs use the manual request until the worker saves its plan. Earlier **Conversational** runs appear as **Conversational V1** without changing their records. Older hosted plans without an engine ID used **Fixed V4**.
 
@@ -146,6 +146,8 @@ The reader formats Markdown in report prose. It shows model-provided link labels
 The [API](../backend/codesec/api.py) and UI share one origin and read `codesec_example` in MongoDB. Set `CODESEC_DATABASE` to the database containing your reviews if needed. Keep the server on loopback: it has no authentication and its anonymous user can administer application settings. Reading reports and editing static settings need neither Temporal nor inference. Model discovery needs the worker, but sends no source and starts no review.
 
 The anonymous developer can always open **DEBUG → Raw scan details**. An amber bug badge identifies development access. Select a run and expand its metadata, saved documents, execution details or model calls. Open a prompt and raw response together to compare them. The reader fetches each body only when opened. **Export JSON** never includes these captures.
+
+Conversational V5 shows attempt status and available usage without capturing raw reading, assessment or reporting conversations, even with DEBUG on. [Saved originals and accepted edits](#save-the-review-directly-or-through-temporal) are part of review history and do not depend on DEBUG.
 
 To capture new calls, set `CODESEC_DEBUG=1` on the hosted worker or direct runner before scanning. Compose passes this flag to both the reader and worker, but it only controls capture, not reader permissions. Processes started directly still honor `CODESEC_DEVELOPMENT=1` when `CODESEC_DEBUG` is unset. Only the exact value `1` enables capture. A development request budget alone does not enable capture. Older runs cannot recover missing calls.
 
@@ -196,9 +198,11 @@ For dynamic providers, open **Discover models** or select the provider in **New 
 
 Kimi receives schemas in its MFJS dialect: action constants become enums, and constraints outside that dialect remain visible as descriptions. The worker still validates the full local contract, including register length, evidence IDs and report integrity. Invalid output uses the existing bounded correction allowance; the worker does not repair JSON, truncate notes or switch models. Finishing before reading scan evidence also consumes a correction; it cannot publish an evidence-free review. Kimi's documented no-hit usage omits `cached_tokens` while reporting cache writes; only that omission counts as zero. Missing or invalid usage otherwise remains unknown.
 
-Kimi returns the full answer at once. For structured output, the worker waits up to 15 minutes per request for `kimi-k3.1-pro` and `kimi-k3.2-flash`, and five minutes for `kimi-k3`. V3 and V4 reading requests have a five-minute limit for Flash and K3, and 15 minutes for Pro. A shorter review deadline still wins. Temporal allows 30 minutes per Activity, including corrections. A timeout does not trigger another paid request.
+Kimi returns the full answer at once. The worker allows 15 minutes per request for `kimi-k3.1-pro` and five minutes for `kimi-k3`. For `kimi-k3.2-flash`, it allows 15 minutes for structured output and all six V5 stages, including reading. V3 and V4 readers keep their five-minute Flash limit. These limits apply to both the HTTP read and the whole request. A shorter review deadline still wins. Temporal allows 30 minutes per Activity, including corrections.
 
-Homelab streams replies to the worker. Each request can take up to 15 minutes in total, with at most five minutes waiting for the next HTTP read. A shorter review deadline still wins. Corrections share the same 30-minute Activity limit. A proxy can return HTTP 524 sooner if the connection goes quiet.
+If a V5 model request times out, **Progress** shows `Provider request timed out`. The worker keeps earlier checkpoints, gives no credit for the unanswered request and does not resend it. The provider may still complete or charge for that request.
+
+Homelab streams structured text replies to the worker. The tool adapter requires complete function calls without streaming. Each request can take up to 15 minutes in total, with at most five minutes waiting for the next HTTP read. A shorter review deadline still wins. Corrections share the same 30-minute Activity limit. A proxy can return HTTP 524 sooner if the connection goes quiet.
 
 For a Homelab timeout, **Progress** shows whether the total deadline expired or the transport timed out, the elapsed time and when the first and last stream events arrived. Keepalive comments do not count as events. The worker accepts up to 4 MiB per event and 32 MiB per stream, including reasoning and framing.
 
@@ -239,7 +243,7 @@ Compose passes provider keys only to the worker. Keep keys out of the checkout a
 New UI runs ignore `LLM_PROVIDER`, `LLM_MODEL_*` and `LLM_BASE_URL_*`.
 
 1. Open [Code Security](http://127.0.0.1:8080/) and select an enabled project.
-2. Select **New run** in the project row or beside **Run history**. The dialog defaults to [Conversational V3](#conversational-v3). Expand **Advanced** to choose [Conversational V4](#conversational-v4) or override the [review model](#choose-a-default-review-model) for this run.
+2. Select **New run** in the project row or beside **Run history**. The dialog defaults to [Conversational V3](#conversational-v3). Expand **Advanced** to choose [Conversational V4](#conversational-v4) or [Conversational V5](#conversational-v5), or override the [review model](#choose-a-default-review-model) for this run.
 3. Select **Queue run** to review the latest commit on each named or default branch. The server verifies each repository identity and applies the snapshot limits separately. Unavailable repositories appear as gaps. It never substitutes an older commit and refuses to queue without readable primary source.
 4. Follow **Progress**. The API saves the queued scan, exact plan and request receipt together in MongoDB. **Retry** reuses the same request after a lost response. A second tab with the same project revision, provider revision, model, engine and sharing choice opens the outstanding run. A different choice cannot replace it or start a second run. Reload if settings changed before submission. Later edits do not change accepted runs.
 
@@ -283,7 +287,7 @@ The server saves the worker’s endpoint when it queues the run. The worker chec
 
 To allow the choice, set `CODESEC_SHARE_THREAT_MODELS` on both the API and worker to comma-separated confirmed scopes approved for sharing. Use the `manualPermission` value from `/v1/project-settings`: an unchanged initial project uses its slug; other source configurations use `slug@fingerprint`. Repository names and `owner/*` patterns do not grant sharing. In **New run**, check the project revision, provider endpoint and exact model ID before selecting **Share the private threat model for this run**. Changing provider or model clears the checkbox. Every new run starts unchecked.
 
-All three engines first collect observations from repository evidence alone. If there are observations and you opted in, one additional request sends those observations and the frozen Markdown to the selected model. The text cannot change which repositories the worker reads. Only existing observation IDs, section numbers and impact labels can pass to later stages. Sections count from 1 at each `#` through `######` heading line, counting a nonempty introduction separately. A document without headings is section 1.
+All engines first collect observations from repository evidence alone. If there are observations and you opted in, one additional request sends those observations and the frozen Markdown to the selected model. The text cannot change which repositories the worker reads. Only existing observation IDs, section numbers and impact labels can pass to later stages. Sections count from 1 at each `#` through `######` heading line, counting a nonempty introduction separately. A document without headings is section 1.
 
 **Progress** distinguishes missing, withheld and approved context from a saved assessment or an uncertain delivery. **Cost** counts the extra attempt under **Assumptions**. Observations show references separately from evidence. GitHub requests, Temporal history, reports, exports and DEBUG captures omit the private Markdown. The worker never captures the private response body either.
 
@@ -293,13 +297,13 @@ If the approved snapshot is missing or changed, the worker stops rather than rea
 
 Each engine produces one report for a [frozen project](../backend/codesec/project_review.py). The API and worker independently check the approved scope. Update both before enabling combined runs. Keep the old permission on the worker until any accepted run using it finishes. The UI sends `confirmedScope` and `projectRevision` from the selected project's `manual` settings. Older clients cannot start an expanded review. Run history and Progress use the saved `projectScope` rather than the current catalog. Open **Evidence** under each repository to follow citations at its own commit.
 
-With local MongoDB and Temporal running, exercise all three engines and the submission flow without network credentials:
+With local MongoDB and Temporal running, exercise combined reviews and the submission flow without network credentials:
 
 ```sh
-uv run --locked pytest integration/test_hosted.py -k 'combined_project_report or project_confirmation_through_temporal'
+uv run --locked pytest integration/test_hosted.py -k 'combined_project_report or project_confirmation_through_temporal or v5_manual_review_through_temporal'
 ```
 
-The project request and reading checkpoint use version 2. The request identifies the project, revision and digest of the frozen plan, without a fictitious project commit. The register’s `source.schemaVersion` is 2. Each evidence `origin` identifies the repository pin, role, last line, excerpt digest and read receipt. The path and first line remain on the evidence record. The host assigns IDs across all repositories in delivery order. Conversational actions select a numeric `repositoryId` and use repository-relative paths. Only the host can produce evidence. A run with approved sharing uses this format even for a single repository, so the request binds the approved snapshot to the project revision.
+The version 2 project request identifies the project, revision and digest of the frozen plan, without a fictitious project commit. Each reader has its own checkpoint version. The register’s `source.schemaVersion` is 2. Each evidence `origin` identifies the repository pin, role, last line, excerpt digest and read receipt. The path and first line remain on the evidence record. The host assigns IDs across all repositories in delivery order. Conversational actions select a numeric `repositoryId` and use repository-relative paths. Only the host can produce evidence. A run with approved sharing uses this format even for a single repository, so the request binds the approved snapshot to the project revision.
 
 Each decision must link to a register entry citing a `scan` repository. Evidence from a `context` repository can supplement that decision. The register records supplied IDs, exclusions and gaps separately for each repository. Progress also flags repositories that supplied evidence but received no chapter citation. A report with no primary citation fails. A completed assessment can still have coverage gaps.
 
@@ -373,6 +377,75 @@ Run `uv run --locked --offline python -m examples.evaluation.conversation`. All 
 | Conversational V2 | 3 | 9 | 3 of 3 | The reader receives all three files in one batch. Assessment recalls the omitted example (`E2`) without another read. |
 
 All three publish 15 records, retain the deployment gap and recommend checking the example setting. **Scripted results test the scorer and evidence handoff. They do not rank the engines.** The last two fields compare two wordings of the same saved proposal. Durations measure local scripted calls. The example estimates tokens at four UTF-8 bytes per token and uses uncached default Sol rates, excluding provider framing and schemas. It needs no model service, MongoDB, Temporal or OpenCode.
+
+### Conversational V5
+
+Choose **New run → Advanced → Conversational V5** when the verified excerpts might not fit one assessment request. V3 remains the default. V5 uses the [V4 reader](#conversational-v4) with the same public pins, file rules and sandbox. It checks whether it can store and deliver each original intact instead of reserving room for all earlier reads in one request. **Every verified excerpt stays with the project**, even if you cancel or the review fails. Budget for [storage and backups](#save-the-review-directly-or-through-temporal) and set spending controls at the provider. More requests can cost more.
+
+Once reading finishes, the worker verifies and seals the input. One [assessor](../backend/codesec/reviewer_v5/assessment.py) searches its index by repository or path, opens originals by ID and revises a single notebook across files. The handoff offers leads. It cannot restrict the index or prove a claim. The assessor cannot fetch new files, run code or change the originals.
+
+**The assessor chooses the originals. The worker pages through the selection in order.** If the assessor asks for 21 excerpts and only ten fit, the next request starts with excerpt 11 even if the reply asked for the overview. After each accepted page, the worker saves the edits and the remaining selection together. The assessor can still explain a skip for a pending, indexed excerpt.
+
+**Progress → Assessment evidence** accounts for the reader's verified excerpts:
+
+| State | What it means |
+| --- | --- |
+| Pending | The assessor has neither received the original in an accepted turn nor explained a skip. A listing, request, rejection or timeout earns no credit. |
+| Delivered | The worker accepted a turn containing the original. The assessor can cite it. Another delivery counts once. |
+| Skipped | The assessor identified indexed excerpts in one repository, explained why it skipped them and stated what remains unknown. Opening one later replaces only that excerpt's skip. |
+| Cited | A subset of delivered excerpts supports the current draft or appears in the saved chapters. Delivery alone does not establish that the model understood the evidence. |
+
+**The worker warns the assessor when it repeats pages without making progress.** It allows one reread for comparison. Once no IDs are pending and the assessor has received an original from each readable primary, a third visit to the same originals with an empty notebook requires a cited strength or concern, or a limitation explaining what remains unknown. A question or page request alone triggers a `first_note` correction on the same page, subject to the [usual correction limit](#run-an-approved-hosted-review).
+
+**With a partial notebook, two turns without progress prompt a specific task.** The worker honors a selection of new originals first. Otherwise it shows pending IDs and requires the assessor to open some or explain a skip. If the assessor skipped an entire readable primary, it must reopen an original from that repository. Browsing elsewhere triggers an `evidence_progress` correction.
+
+Once the evidence is accounted for, a stalled assessor must address a missing chapter or resolve an open question. Repeating a completed chapter or trading one gap for another triggers a `draft_progress` correction.
+
+**If the assessor requested a reread, the worker keeps the open question with the selected originals.** Each page shows the same target note. The assessor can update that question as it reads. On the last page it must replace the question with a supported strength or concern, or a limitation explaining what remains unknown. Asking to browse or answering a different question triggers a `question_progress` correction.
+
+For recognized assessment format errors, the worker saves a fixed code and tells the assessor which field to correct. For example, `assess_question` gives the 256-character limit for `question`. Unrecognized errors use `schema`. Corrections survive worker restarts without storing rejected replies or validation messages. The worker allows three corrections per turn and stops after six consecutive turns without progress.
+
+**The worker finishes the current selection before starting final review.** To reach review, the assessor must account for every ID, receive an original from each readable primary, address all seven chapters and resolve open questions or record limitations. The worker then shows the current notes, explained skips and unread ranges in bounded pages, even if the assessor asked for the index again.
+
+The assessor can revise any page. A change restarts review from the first page. Saving a specific question reopens the evidence index with that question. On the last page the assessor must either revise the notebook or explicitly confirm that it has reconsidered contradictions and omissions. A repeated note, a request to browse or a finish with edits counts as a rejected reply. The worker never confirms on the assessor's behalf.
+
+**After assessment, the worker assigns up to eight outstanding IDs at a time.** The model decides how to address each concern, rates the observations, groups related work and prioritizes recommendations in [four separate stages](../backend/codesec/reviewer_v5/reporting.py). One decision can address several concerns. If the evidence is insufficient or the concern falls outside the review's scope, the model can explain the exclusion and say what would settle it. No finding is required.
+
+The worker advances through the batch's pages automatically. **Consolidation includes the full observation index and the current batch's observations, ratings, register entries and original excerpts.** The model can group related work directly. If it needs to compare decisions from different batches, it can ask one focused question on the last work page to see linked originals and saved drafts.
+
+In all four stages, the worker tells the model if a lookup came too early, followed another lookup, requested completion at the same time, or used an unknown or repeated ID. The [correction limit](#run-an-approved-hosted-review) stays the same. A rejected reply saves no edits. Older attempts marked `report_lookup` do not identify which rule failed.
+
+To advance, the model must resolve outstanding work or explicitly finish a complete stage. It can revise earlier decisions along the way. For example, with ten concerns, resolving the first eight leaves two for the next batch. Repeating an earlier decision leaves both outstanding and triggers a correction.
+
+The worker checks decisions, exclusions, ratings, duplicates, dependencies and recommendation order across pages before publishing the same 15 records, even for zero observations. The report distinguishes skipped excerpts from lines the reader never collected. Neither gap can verify a fix. A final report that cites no primary evidence still counts as failed.
+
+**The five stages after reading target at most 65,536 estimated input tokens per request.** The worker checks the serialized SDK request including tools, escaping and correction feedback. A smaller known window reduces the limit to leave reply room. An unknown window stays unknown. The provider can still refuse a request. The worker splits pages before dispatch and stops with a stage and reason if a single item will not fit. Private interpretation, CWE and finding rechecks keep their own limits and permissions.
+
+**Only active runs resume.** A replacement worker checks approval, public visibility, pins, receipts and saved edits, then continues with empty scratch or retries a pending document write. It never repeats an uncertain model call. An explicit HTTP 5xx still permits the [bounded development retry](#run-an-approved-hosted-review). A failed or cancelled run keeps its attempts and last confirmed counts. Starting a new run requires a new submission.
+
+#### Compare V4 and V5 offline
+
+With Git and local MongoDB, run `uv run --locked pytest -q -s integration/test_hosted.py -k v5_large_frozen_comparison`. The [scripted comparison](../integration/test_hosted.py) freezes 473 excerpts from 266 synthetic files, the scale of [#271](https://github.com/st3fan/code-security/issues/271). Within each pair the pins, excerpt text, order, model and settings match. The handoff names only E1.
+
+| Five stages after reading | Calls sent | Peak input estimate | Total input | Scripted output | Local time | Result |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Kimi K3.1 Pro, V4 | 5 | 1,036,469 | 5,178,013 | 1,099 | 1.46 s | Proposed a report |
+| Kimi K3.1 Pro, V5 | 30 | 65,201 | 1,499,138 | 3,394 | 5.03 s | Published 15 records |
+| GPT 6.2 Sol, V4 | 0 | 1,036,483 projected | 0 | 0 | 0.40 s | Exceeded the input limit before dispatch |
+| GPT 6.2 Sol, V5 | 30 | 65,203 | 1,498,071 | 3,394 | 5.37 s | Published 15 records |
+
+One local run per row. Inputs estimate tokens in serialized requests. Outputs estimate only the scripted JSON answers or tool arguments. V4 runs the adapters directly; V5 includes source checks, MongoDB writes and publication. The scripts test delivery and reconciliation. **Live latency, billable tokens, cost and review quality remain unknown.**
+
+The script requested the overview whenever a selection had more pages. Both V5 workers still delivered all 472 selected originals in order. The assessor cited 41. It linked the E1 omission policy to the contradictory E473 example and recommended correcting the example and adding an omission check, as did the Kimi V4 script. V4 also cited the column-order checklist. V5 skipped that checklist (E2) and reported that test coverage remained unknown. Neither script established runtime behavior.
+
+V5 used 20 assessment requests including final review, three observation, two classification, two consolidation and three reporting requests. The worker corrected a premature finish in observation. Consolidation received all 41 cited originals across two pages without a lookup. Reporting used one focused lookup. The 29 accepted turns occupied 17,821 BSON bytes, the sealed header 1,092 and the files 1,305,471. The worker record occupied 123,748 bytes for Kimi and 127,214 for Sol. These sizes exclude indexes and the report itself.
+
+The separate reader comparison proposed the same six batches of calls, yielding after each turn. V4 admitted 360 excerpts and V5 admitted all 473. The scripted arguments totaled 17,551 estimated tokens per reader.
+
+| Reader | V4 peak / total input | V4 time | V5 peak / total input | V5 time |
+| --- | ---: | ---: | ---: | ---: |
+| Kimi K3.1 Pro | 50,893 / 173,205 | 2.98 s | 43,191 / 181,711 | 3.66 s |
+| GPT 6.2 Sol | 50,852 / 172,959 | 2.99 s | 43,150 / 181,465 | 3.66 s |
 
 ### Conversational V4
 
@@ -463,7 +536,7 @@ uv run --locked pytest tests/test_assessment.py
 
 The [example](../examples/assessment.py) runs the fixed V4 assessment with a scripted response, then a deterministic stand-in on the same synthetic files. Each result includes `strategy`, `promptRevision` and the same 15 document keys. Compare `06-deployment`: only the stand-in cites `export.example.toml`. Both reports still list `production.toml` as unavailable. The example needs no network or running services.
 
-Trusted Python code passes an [assessment strategy](../backend/codesec/assessment.py) to `assess(source, model, strategy=...)` independently of the model. The strategy receives the verified input and an inference function. It returns a draft. The host checks its references and builds the chapters and register for the four remaining stages. Hosted runs still use only `FIXED_V4`.
+Trusted Python code passes an [assessment strategy](../backend/codesec/assessment.py) to `assess(source, model, strategy=...)` independently of the model. The strategy receives the verified input and an inference function. It returns a draft. The host checks its references and builds the chapters and register for the four remaining stages. Hosted calls to this function require `FIXED_V4`. [Conversational V5](#conversational-v5) uses a separate paged assessor.
 
 The tests show that the strategies are interchangeable. They do not compare review quality. An unread reference fails validation, but a real assertion about column order can still be cited for a claim about production settings. A reviewer must check whether the evidence supports the claim.
 
@@ -655,9 +728,13 @@ uv run --locked python -m examples.mongo_scan --review --read RUN_ID
 
 The [publication functions](../backend/codesec/publication.py) first save seven sections and the register. They compare the saved assessment with the later proposals, then commit the remaining records, scan links, `project_reviews` manifest and terminal state together. The reader checks each record against the manifest. A cancelled scan can retain its assessment without a published report.
 
-**Back up `review_inputs` and `review_input_files` with their runs.** A register can embed its original source or link to an immutable input with `content.inputRef`. The link identifies the run, storage version and SHA-256 of the original `ReviewInput` JSON. The assessment transaction saves the input header, files, sections, register and scan links together. Readers restore the full input from MongoDB, verify the receipts and hash all 15 expanded documents as before. Missing or altered evidence fails validation. There is no GitHub fallback or migration of older reports.
+**Back up `review_inputs` and `review_input_files` with their runs.** A register can embed its original source or link to an immutable input with `content.inputRef`. The link identifies the run, storage version and SHA-256 of the original `ReviewInput` JSON. Earlier file-backed engines save the input header and files in the assessment transaction. Readers restore the full input from MongoDB, verify the receipts and hash all 15 expanded documents. Missing or altered evidence fails validation. There is no GitHub fallback or migration of older reports.
 
-Each file document belongs to one run, repository ID and path. It contains only the delivered excerpts, including uncited and overlapping ranges. A file larger than one BSON document uses numbered parts split between complete excerpts. To locate one receipt, query `review_input_files` by `_id.runId` and `excerpts.id` with the projection `{"excerpts.$": 1}`. The unique index locates the file and MongoDB returns only its key and the matching excerpt. File count alone says nothing about coverage.
+**For V5, include `hosted_runs` and `review_turns` in the [project history backup](11-decisions-and-delivery-plan.md#g11-review-history-and-backups).** Each accepted reader turn saves original text and receipts together. The final reader transaction seals the input on the run. Assessment links that same input without rewriting the files. The worker commits each accepted edit with its attempt and progress. Keep this history for the project's lifetime, separately from diagnostics, scratch and source workspaces.
+
+Each file document belongs to one run, repository ID and path. It includes uncited and overlapping ranges. To locate a saved original, query `review_input_files` by `_id.runId` and `excerpts.id` with the projection `{"excerpts.$": 1}`. The unique index locates the file and MongoDB returns only its key and the matching excerpt. A file larger than one BSON document uses numbered parts split between complete excerpts. File count alone says nothing about coverage.
+
+For verified local inspection, use [load_receipts](../backend/codesec/review_inputs.py) with the run reference, frozen plan and saved `hosted_runs.session` if V5 stopped before sealing. The result is an incomplete set of originals. After sealing, use `load_input` with `hosted_runs.inputRef`, even if the assessment has no saved documents. Neither read requires GitHub, a model or a retained checkout. Neither authorizes a retry. A published JSON export includes skipped originals as well as citations.
 
 From assessment onward, a `full-2` worker checkpoint carries the same `inputRef` as the register. If the worker stops after recording the assessment reply but before saving its documents, the replacement replays the accepted turns against the public pins and checks the input digest before retrying just the save. Once the register is linked, subsequent stages and CWE classification require the stored evidence. Opening a published report needs only MongoDB.
 
@@ -714,7 +791,7 @@ uv run --locked pytest integration/test_hosted.py -k 'conversational_grouping or
 
 These tests use every supported static model in the default catalog and one simulated Homelab model. They check single-repository and repository-qualified turns, evidence from two repositories, restart, grouping and publication. A first-pass reply and a reply that needs correction must produce the same groups with different request counts. Refusals, missing usage and timeouts must stop without resending the request. This checks how the worker handles replies, not how often a live model will produce a valid one.
 
-New manual API requests that omit `engine` use [Conversational V3](#conversational-v3) (`conversation-v4-v3`). Send `conversation-v4-v4` for [Conversational V4](#conversational-v4), `conversation-v4-v2` for a full V2 reading pass, `conversation-v4` for V1 or `fixed-v4` for Fixed V4. A retry with the same `Idempotency-Key` uses the default that applied when the server accepted the request. A saved plan without an engine still means the original five-stage Fixed V4 sequence.
+New manual API requests that omit `engine` use [Conversational V3](#conversational-v3) (`conversation-v4-v3`). Send `conversation-v4-v5` for [Conversational V5](#conversational-v5), `conversation-v4-v4` for [Conversational V4](#conversational-v4), `conversation-v4-v2` for a full V2 reading pass, `conversation-v4` for V1 or `fixed-v4` for Fixed V4. A retry with the same `Idempotency-Key` uses the default that applied when the server accepted the request. A saved plan without an engine still means the original five-stage Fixed V4 sequence.
 
 `whole_repository_plan` freezes the selected engine's ID, build, contract revision and ordered steps independently of the model. The server supplies the full route and the V2 reading policy. Workers check both against installed code before inference. The two-step fixture is installed only by the tests.
 
@@ -787,9 +864,13 @@ The [Sol adapter](../backend/codesec/sol.py) uses Pydantic AI's `NativeOutput` w
 
 The [DeepSeek adapter](../backend/codesec/deepseek.py) uses Pydantic AI's `ToolOutput` on [DeepSeek's strict beta endpoint](https://api-docs.deepseek.com/guides/tool_calls#strict-mode-beta). The worker appends `/beta/chat/completions` to the approved origin. It disables thinking and parallel calls and requires one named output per response. The arguments are data only. No functions run, and the adapter never falls back to text, the Responses API or another model.
 
-In V1 and V2, DeepSeek can still propose several actions in one [reading turn](#how-the-optional-reading-phase-works). If the reply is complete, every call is well formed and usage is within budget, the worker discards all the actions and records the usage. It asks for a single replacement from the same checkpoint if a correction remains. Multiple calls in report stages stop that stage. [V3 reading](#conversational-v3) uses a separate adapter that accepts batches.
+In V1 and V2, DeepSeek can still propose several actions in one [reading turn](#how-the-optional-reading-phase-works). If the reply is complete, every call is well formed and usage is within budget, the worker discards all the actions and records the usage. It asks for a single replacement from the same checkpoint if a correction remains. Multiple calls in report stages stop that stage. V3 through V5 use a [separate tool adapter](../backend/codesec/tool_provider.py) that accepts batches while reading.
 
-Each stage lists the IDs the model can reference: evidence for assessment, register entries for observation, observations for classification and consolidation, and only canonical observations for reporting. Python still rejects inconsistent proposals. For example, a strict tool can return the same allowed evidence ID twice.
+**V5 disables parallel calls for all five stages after reading.** Each turn asks for one tool call. During [assessment](#conversational-v5) the model chooses which originals to open and reviews the notebook. The worker pages through each selection. In the four later stages the worker assigns the batch and chooses the pages. The model returns edits and a finish flag, with an optional focused lookup. The worker checks references locally rather than enumerating every ID in the schema.
+
+If a complete reply reports usage and contains several well-formed calls to the expected tool, the worker records the usage and rejects the whole reply as `multiple_calls`. It saves no edits and gives no delivery credit. It requests one replacement from the last checkpoint, subject to the same three corrections per turn. A malformed batch, refusal or missing usage stops the run. V5 also stops after six consecutive turns without progress.
+
+Each fixed stage lists the IDs the model can reference: evidence for assessment, register entries for observation, observations for classification and consolidation, and only canonical observations for reporting. Python still rejects inconsistent proposals. For example, a strict tool can return the same allowed evidence ID twice.
 
 Classification and consolidation use the observations, register and cited excerpts without repeating chapter prose. Reporting gets the chapters back to summarize strengths and gaps. Consolidation and reporting receive the structured ratings without the earlier model’s rationale. MongoDB keeps the full records.
 

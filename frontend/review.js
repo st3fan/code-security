@@ -268,7 +268,21 @@ function readerContextCard(execution) {
       metric('Estimated room (tokens)', estimatedRoom == null ? 'Unknown' : tokens(estimatedRoom)),
       metric('Verified excerpts', tokens(excerpts))),
     closing ? text(`Closing reason: ${closing}`) : null,
-    execution.problem ? text(`Stop reason: ${execution.problem}`) : null);
+    execution.problem && !execution.inputRef ? text(`Stop reason: ${execution.problem}`) : null);
+}
+
+function assessmentCard(execution, omissions = [], evidence) {
+  if (!execution?.inputRef) return null;
+  const { delivered, skipped, pending, cited, notes } = execution.assessmentProgress ?? {
+    delivered: 0, skipped: 0, pending: execution.readerContext.excerpts, cited: 0, notes: 0,
+  };
+  return card(el('div', 'row spread', title('Assessment evidence'),
+    el('span', 'cost-note', `${tokens(delivered + skipped + pending)} verified excerpts · ${tokens(notes)} saved note${notes === 1 ? '' : 's'}`)),
+    el('div', 'stats assessment-stats', metric('Delivered', tokens(delivered)), metric('Skipped', tokens(skipped)),
+      metric('Pending', tokens(pending)), metric(evidence ? 'Cited in chapters' : 'Cited in draft', tokens(cited))),
+    text('Only excerpts delivered to the assessor can be cited. Skipped and pending excerpts stay saved with this run.'),
+    omissions.map(({ reason, limitation, evidenceIds }) => el('article', 'scope-repo',
+      el('h3', '', 'Skipped during assessment'), fields({ Reason: reason, 'Still unknown': limitation }), evidence(evidenceIds))));
 }
 
 function costCard(scan, usage, execution) {
@@ -376,10 +390,10 @@ function readingCard(scan, projectScope, reading, evidence, cited) {
       fileList('Remaining primary line ranges', remaining), fileList('Primary gaps', gaps)) : null));
 }
 
-function scopeCard(projectScope, coverage = [], evidence, cited, reading) {
+function scopeCard(projectScope, coverage = [], evidence, cited, assessmentIds) {
   const plans = projectScope?.repositories ?? coverage.map(repo => ({ source: repo, pin: repo.pin }));
   if (!plans.length) return null;
-  const assessment = reading && new Set(reading.assessmentIds);
+  const assessment = assessmentIds && new Set(assessmentIds);
   function selection({ supplied, excluded, gaps }, problem) {
     const count = supplied.filter(id => cited.has(id)).length;
     const missing = gaps.filter(gap => gap !== problem);
@@ -627,10 +641,14 @@ function renderReport({ report, scan, usage, engine, projectScope, threatContext
       case 'progress': {
         const { source } = register;
         const cited = new Set(chapters.flatMap(key => docs[key].evidenceIds));
+        const skipped = new Set(progress.omissions?.flatMap(group => group.evidenceIds));
+        const delivered = execution?.assessmentProgress
+          ? source.evidence.map(item => item.id).filter(id => !skipped.has(id)) : execution?.reading?.assessmentIds;
         // The scope card already lists inventory gaps. Keep additional assessment gaps here.
         const inventory = new Set(source.coverage ? source.missing : []);
-        return [readingCard(scan, projectScope, execution?.reading, evidence, cited), readingRejections(execution),
-          threatCard(scan, threatContext, assumptions), scopeCard(projectScope, source.coverage, evidence, cited, execution?.reading),
+        return [assessmentCard(execution, progress.omissions, evidence),
+          readingCard(scan, projectScope, execution?.reading, evidence, cited), readingRejections(execution),
+          threatCard(scan, threatContext, assumptions), scopeCard(projectScope, source.coverage, evidence, cited, delivered),
           readerContextCard(execution), costCard(scan, usage, execution), card(
           title(`Coverage: ${chapters.length - progress.unassessed.length} of ${chapters.length} chapters assessed`),
           progress.missing.filter(gap => !inventory.has(gap)).map(text),
@@ -881,24 +899,27 @@ function rawDetails({ scan, engine, execution }, previous) {
   });
   const stages = new Map();
   const attempts = execution?.attempts ?? [];
-  attempts.forEach(({ stage, rejection, readingIssue, usage }, slot) => {
+  attempts.forEach(({ stage, rejection, readingIssue, usage, turnDigest }, slot) => {
     if (!stages.has(stage)) stages.set(stage, []);
     const group = stages.get(stage);
     const tokens = usage ? ` · ${(usage.prompt_tokens + usage.completion_tokens).toLocaleString()} tokens` : '';
+    const paged = engine === 'conversation-v4-v5' && ['assess', 'observe', 'classify', 'consolidate', 'report'].includes(stage);
     const accepted = stage === 'assumptions' ? !!execution.assumptions :
       stage === 'read' ? !!usage && (execution.completed > 0 || attempts[slot + 1]?.stage === 'read') :
+      paged ? !!turnDigest :
       stages.size - Number(stages.has('assumptions')) <= execution.completed && attempts[slot + 1]?.stage !== stage;
     let state = active(scan) && slot === attempts.length - 1 ? 'Pending' : 'Incomplete';
     if (rejection) state = `Rejected: ${rejection}`;
     else if (accepted) state = 'Accepted';
     const id = `calls/${stage}/${slot}`;
-    const agentRead = stage === 'read' && ['conversation-v4-v3', 'conversation-v4-v4'].includes(engine);
+    const agentRead = stage === 'read' && ['conversation-v4-v3', 'conversation-v4-v4', 'conversation-v4-v5'].includes(engine);
     const stopped = agentRead && slot === attempts.length - 1 && !accepted && execution.problem;
     if (stopped) state = 'Stopped';
     group.push(section(id, `Attempt ${group.length + 1}`, state + tokens,
       readingIssue ? text(`${readingIssue}.`) : null,
       stopped ? text(execution.problem) : null,
       agentRead ? text(`${engineName(engine)} does not save reading prompts or responses because they can contain workspace notes and scripts.`) :
+      paged ? text('Conversational V5 saves accepted edits without raw prompts or responses.') :
       stage === 'assumptions' ? text('Private request and response are never captured.') :
         [part(slot, 'prompt', 'Prompt'), part(slot, 'response', 'Raw response')], more(`debug/${id}`, 'Link to attempt')));
   });
@@ -1029,13 +1050,13 @@ function renderReview(review) {
     if (review.local === null) main.append(text('Local CWE changes could not be loaded. Showing the original report. Reload to retry.'));
     renderReport(review);
   } else if (!debug) {
-    const records = `Run ${scan.runId} · ${scan.documents.length} saved records`;
+    const records = `Run ${scan.runId} · ${scan.documents.length} saved report records`;
     const panel = status === 'running' && (!execution?.problem || review.waitingForProvider)
       ? runningProgress(review, records)
       : card(progressMessage(review, status),
         scan.state === 'queued' && manual ? text('If the run stays queued, check Temporal and the review worker.') : null,
         text(records), active(scan) ? text('Checking for updates every 5 seconds.') : link(historyPath(page.slug), 'Run history', icon('arrow')));
-    main.append(el('div', 'stack', panel,
+    main.append(el('div', 'stack', panel, assessmentCard(execution),
       readingCard(scan, projectScope, execution?.reading), readingRejections(execution),
       threatCard(scan, threatContext, execution?.assumptions), scopeCard(projectScope),
       readerContextCard(execution), costCard(scan, usage, execution)));

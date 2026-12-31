@@ -31,6 +31,7 @@ type ManualEngine = Literal[
     "conversation-v4-v2",
     "conversation-v4-v3",
     "conversation-v4-v4",
+    "conversation-v4-v5",
 ]
 DEFAULT_ENGINE: ManualEngine = "conversation-v4-v3"
 ENGINES = {
@@ -226,7 +227,7 @@ async def enqueue(
     db: Database,
     project: str,
     key: UUID,
-    engine: ManualEngine | Literal["conversation-v4-v5"],
+    engine: ManualEngine,
     provider_id: str,
     revision: str,
     model: str,
