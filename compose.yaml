@@ -16,6 +16,10 @@ x-app: &app
 services:
   api:
     <<: *app
+    environment:
+      <<: *environment
+      CODESEC_HAS_KIMI: ${LLM_API_KEY_KIMI:+1}
+      CODESEC_HAS_DEEPSEEK: ${LLM_API_KEY_DEEPSEEK:+1}
     build:
       context: .
       args:

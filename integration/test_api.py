@@ -508,6 +508,38 @@ async def test_seed_only_an_empty_catalog(db: Database, tmp_path: Path) -> None:
     assert await db.providers.count_documents({}) == 2
 
 
+@pytest.mark.parametrize(
+    "kimi,deepseek", [(False, True), (True, False), (True, True), (False, False)]
+)
+async def test_first_review_model(
+    db: Database,
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    kimi: bool,
+    deepseek: bool,
+) -> None:
+    monkeypatch.setenv("CODESEC_HAS_KIMI", "1" if kimi else "")
+    monkeypatch.setenv("CODESEC_HAS_DEEPSEEK", "1" if deepseek else "")
+    await catalog.initialize(db)
+    info = (await client.get("/v1/providers")).json()
+    preference = info["reviewPreference"]
+    assert preference["problem"] is None
+    if deepseek and not kimi:
+        provider = next(p for p in info["providers"] if p["name"] == "DeepSeek")
+        assert preference["choice"] == {
+            "providerId": provider["id"],
+            "providerRevision": provider["revision"],
+            "model": "deepseek-flash",
+        }
+    else:
+        assert preference["choice"] is None  # Use the built-in Kimi default.
+
+    monkeypatch.setenv("CODESEC_HAS_KIMI", "" if kimi else "1")
+    monkeypatch.setenv("CODESEC_HAS_DEEPSEEK", "1")
+    await catalog.initialize(db)
+    assert (await client.get("/v1/providers")).json()["reviewPreference"] == preference
+
+
 async def test_provider_crud(
     db: Database, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -17,7 +17,7 @@ For released images, save [compose.release.yaml](../compose.release.yaml) as `co
 
 Create a private `.env` beside `compose.yaml` using [`.env.example`](../.env.example) as a template. From a checkout, `cp -n .env.example .env` preserves an existing file. Run `chmod 600 .env`. Never commit it or share `docker compose config` output. Exported shell variables override `.env`.
 
-- Uncomment `LLM_API_KEY_KIMI` or `LLM_API_KEY_DEEPSEEK` and replace the placeholder with your key. Leave the unused line commented out. Kimi is the default. For DeepSeek, choose a DeepSeek model under **Global settings → Models** and save your changes. Only the worker receives provider keys.
+- Uncomment `LLM_API_KEY_KIMI` or `LLM_API_KEY_DEEPSEEK` and replace the placeholder with your key. Only the worker receives provider keys. When Compose first creates the provider catalog, a DeepSeek key alone selects `deepseek-flash`. A Kimi key, both keys or neither key leave `kimi-k3.2-flash` selected. Adding or changing keys later does not change the selection. Use **Global settings → Models** to change it.
 - Leave `CWE_MCP_ENDPOINT` and `CWE_MCP_BEARER_TOKEN` empty unless you want [CWE mapping](#configure-cwe-mcp). Leave `CODESEC_SHARE_THREAT_MODELS` empty to keep [private threat models](#use-a-private-threat-model) local.
 - Keep `CODESEC_DEBUG=0` and `CODESEC_KEEP_WORKSPACES=0` unless you need to retain model calls or repository workspaces for debugging.
 

@@ -1,5 +1,6 @@
 """Provider configuration. Only the worker resolves credentials."""
 
+import os
 from pathlib import Path
 from typing import Literal, Self
 from uuid import uuid4
@@ -10,6 +11,7 @@ from pymongo.collation import Collation
 from pymongo.errors import DuplicateKeyError
 
 from codesec.domain import (
+    DEEPSEEK_FLASH,
     REASONING_LEVELS,
     TRUSTED_TARGETS,
     HostedModel,
@@ -233,8 +235,39 @@ async def initialize(db: Database, path: Path = DEFAULTS) -> None:
     async def seed(session: AsyncClientSession) -> None:
         if await db.providers.find_one({}, {"_id": 1}, session=session):
             return
-        providers = load_defaults(path)
-        await db.providers.insert_many([record(p) for p in providers], session=session)
+        rows = [record(p) for p in load_defaults(path)]
+        await db.providers.insert_many(rows, session=session)
+
+        # No saved choice already means Kimi K3.2 Flash. Only override it for
+        # a DeepSeek-only install, using presence flags rather than API keys.
+        if (
+            os.getenv("CODESEC_HAS_KIMI") == "1"
+            or os.getenv("CODESEC_HAS_DEEPSEEK") != "1"
+        ):
+            return
+        for row in rows:
+            provider = saved(row)
+            if provider.name.lower() != DEEPSEEK_FLASH.provider:
+                continue
+            preference = ModelPreference(
+                revision=uuid4().hex,
+                choice=ModelChoice(
+                    provider_id=provider.id,
+                    provider_revision=provider.revision,
+                    model=DEEPSEEK_FLASH.model,
+                ),
+            )
+            await db.model_settings.update_one(
+                {"_id": "review"},
+                {
+                    "$setOnInsert": {
+                        "storageVersion": _VERSION,
+                        **preference.model_dump(),
+                    }
+                },
+                upsert=True,
+                session=session,
+            )
 
     async with db.client.start_session() as session:
         try:
