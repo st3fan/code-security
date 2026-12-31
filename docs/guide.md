@@ -5,6 +5,30 @@ See the [design index](README.md) for the full v1 design and [TECHNOLOGY.md](../
 
 Each repository review produces [13 standard documents](12-standard-review-documents.md), including an executive summary and a prioritized set of recommendations. Follow each decision back to the assessment and the evidence at the reviewed commit.
 
+## Docker Compose
+
+Follow the [README](../README.md) with Docker Desktop on Apple Silicon or Docker Engine and the Compose plugin on x86-64 Linux. You can **leave `.env` out entirely** to browse. On a fresh install, **Awaiting first scan** means there are no saved reviews. Startup does not queue a review.
+
+The checkout builds one local image for the API and worker. For a standalone build, run `docker build .`. To include a commit link in the UI, run `CODESEC_REVISION=$(git describe --tags --always --long --abbrev=40 --match 'v[0-9]*') docker compose up --build -d --wait` instead of the short checkout command.
+
+For released images, save [compose.release.yaml](../compose.release.yaml) as `compose.yaml` in its own directory. Both processes use `ghcr.io/st3fan/code-security:latest`. To pin a release, put `CODESEC_VERSION=0.1.0` in `.env` for release `v0.1.0`. To update, run `docker compose pull` then `docker compose up -d --wait` from the same directory. Keep that directory name stable because Compose uses it to identify the data volumes.
+
+### Configure `.env`
+
+Create a private `.env` beside `compose.yaml` using [`.env.example`](../.env.example) as a template. From a checkout, `cp -n .env.example .env` preserves an existing file. Run `chmod 600 .env`. Never commit it or share `docker compose config` output. Exported shell variables override `.env`.
+
+- For a first review with the default Kimi model, enter `LLM_API_KEY_KIMI=your-key` with your actual key. Leave other keys blank. To use a different [provider](#configure-providers-and-models), set its key and choose it under **Global settings → Models**. Only the worker receives provider keys.
+- Leave `CWE_MCP_ENDPOINT` and `CWE_MCP_BEARER_TOKEN` empty unless you want [CWE mapping](#configure-cwe-mcp). Leave `CODESEC_SHARE_THREAT_MODELS` empty to keep [private threat models](#use-a-private-threat-model) local.
+- Keep `CODESEC_DEBUG=0` and `CODESEC_KEEP_WORKSPACES=0` unless you need to retain model calls or repository workspaces for debugging.
+
+After edits, run `docker compose up -d --wait` to apply them. [Queue a review](#queue-a-one-off-review-during-development) only when ready. Anyone who can reach the app can view saved DEBUG data and incur model charges. There is no login or spending cap. Keep port 8080 on loopback. For a remote host, run `ssh -N -L 8080:127.0.0.1:8080 user@server` with your SSH destination and open [Code Security](http://127.0.0.1:8080/) locally.
+
+### Check startup and stop
+
+Run `docker compose ps -a`. Expect `api`, `worker`, `mongo` and `temporal` to be healthy. If startup fails, check `docker compose logs --tail 50` for the failing service. If the app image cannot be pulled, check the published version and registry access, or build from a checkout. If port 8080 is busy, stop the other stack first.
+
+Use `docker compose down` to stop. The next start reuses the data. **Adding `--volumes` deletes the saved data.**
+
 ## Pin public source without running a review
 
 From a checkout with [uv](https://docs.astral.sh/uv/getting-started/installation/), run:
@@ -230,13 +254,7 @@ When configured, new manual reviews automatically send each distinct observation
 
 **Run this only on a trusted machine.** Anyone who can reach the anonymous UI can request a review of any public GitHub repository, send its source to the configured provider and incur API charges without an application spending cap. No repository allow-list or DEBUG switch enables or disables anonymous reviews. Stop the API to prevent new submissions; stopping the worker only pauses execution of accepted work.
 
-**With Compose**, load the [selected provider’s API key](#configure-providers-and-models) into your shell environment from a secret manager. For the built-in Kimi K3.2 Flash default, use `LLM_API_KEY_KIMI`. Run this from the checkout:
-
-```sh
-docker compose up --build -d --wait
-```
-
-Compose passes provider keys only to the worker. Keep keys out of the checkout and avoid sharing `docker compose config` output. Remove keys from your shell when finished. Stop the stack with `docker compose down` when you do not want it available; Docker keeps saved data in volumes.
+**With Compose**, [configure `.env`](#configure-env) or load the selected provider’s key into your shell from a secret manager and run `docker compose up -d --wait`. Remove temporary keys from your shell when finished.
 
 **With host processes**, start [only the backing services](#local-development). Use the same `CODESEC_DATABASE` in the API and worker. The optional public-read `CODESEC_GITHUB_TOKEN` can be used in both processes. Only the worker needs the provider API keys. Start the reader as above and run `uv run --locked python -m examples.hosted manual-worker` in the second terminal.
 
