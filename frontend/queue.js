@@ -1,4 +1,4 @@
-import { button, duration, el, engineName, label, scanStatus, scanTime, stageProgress } from './content.js';
+import { button, duration, el, engineName, label, runModel, scanStatus, scanTime, stageProgress } from './content.js';
 import { runPath } from './routes.js';
 
 const eligible = scan => scan.cancellable && !scan.cancelling;
@@ -95,7 +95,7 @@ export function renderQueue(main, icon, refresh) {
       scan.cancelling ? el('span', 'chip cancelling', 'Cancelling') : null);
     const meta = el('div', 'meta', el('span', '', icon('clock'), 'Requested ', scanTime(scan.requestedAt)),
       el('span', '', icon('engine'), engineName(scan.engine) ?? 'Engine unavailable'),
-      el('span', '', icon('models'), `${scan.provider} · ${scan.model}`));
+      el('span', '', icon('models'), runModel(scan)));
     const info = el('div', '', heading, meta);
     if (scan.state === 'running') {
       const { rail, phase, wait } = stageProgress(scan);

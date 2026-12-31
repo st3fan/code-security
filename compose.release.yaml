@@ -42,6 +42,7 @@ services:
       LLM_API_KEY_DEEPSEEK: ${LLM_API_KEY_DEEPSEEK:-}
       LLM_API_KEY_HOMELAB: ${LLM_API_KEY_HOMELAB:-}
       LLM_API_KEY_KIMI: ${LLM_API_KEY_KIMI:-}
+      LLM_API_KEY_XAI: ${LLM_API_KEY_XAI:-}
     volumes:
       - review-workspaces:/workspaces
     tmpfs: /tmp

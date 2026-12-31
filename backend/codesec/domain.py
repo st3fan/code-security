@@ -75,7 +75,7 @@ class ScanConfig(ScanValue):
         return self
 
 
-type HostedProvider = Literal["deepseek", "openai", "kimi", "homelab"]
+type HostedProvider = Literal["deepseek", "openai", "kimi", "homelab", "xai"]
 type HostedModel = Annotated[str, Field(pattern=r"^[^\s\p{Cc}]+$", max_length=512)]
 type HostedProtocol = Literal[
     "responses", "beta-strict", "responses-strict", "chat-strict"
@@ -123,6 +123,7 @@ class ModelSelection(NamedTuple):
 DEEPSEEK_FLASH = ModelSelection("deepseek", "deepseek-flash", "beta-strict")
 DEEPSEEK_PRO = ModelSelection("deepseek", "deepseek-v4-pro", "beta-strict")
 OPENAI_SOL = ModelSelection("openai", "gpt-6.2-sol", "responses-strict")
+XAI = ModelSelection("xai", "grok-4.7", "chat-strict")
 
 
 def supported_model(provider: str, model: str) -> ModelSelection | None:
@@ -130,7 +131,7 @@ def supported_model(provider: str, model: str) -> ModelSelection | None:
         return ModelSelection("homelab", model, "chat-strict")
     if provider == "kimi" and model in ("kimi-k3", "kimi-k3.1-pro", "kimi-k3.2-flash"):
         return ModelSelection("kimi", model, "chat-strict")
-    for selection in (OPENAI_SOL, DEEPSEEK_FLASH, DEEPSEEK_PRO):
+    for selection in (OPENAI_SOL, DEEPSEEK_FLASH, DEEPSEEK_PRO, XAI):
         if (provider, model) == (selection.provider, selection.model):
             return selection
     return None

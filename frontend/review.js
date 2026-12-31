@@ -1,4 +1,4 @@
-import { coverageGaps, cweLabel, cweMapping, duration, el, engineName, evidenceList, evidenceReferences, inline, label, prose, providerNames, repositoryProblems, scanStatus, scanTime, stageProgress } from './content.js';
+import { coverageGaps, cweLabel, cweMapping, duration, el, engineName, evidenceList, evidenceReferences, inline, label, prose, providerNames, repositoryProblems, runModel, scanStatus, scanTime, stageProgress } from './content.js';
 import { renderHome } from './home.js';
 import { effortLabel, modelPicker, renderCatalog } from './models.js';
 import { cweConfiguration, editableMapping, effectiveCwe } from './cwe.js';
@@ -219,7 +219,7 @@ function metadata(scan, engine, projectScope) {
     scan.cancelRequestedAt && scan.finishedAt ? el('span', '', 'Finished ', scanTime(scan.finishedAt)) : null,
     revision, el('span', '', icon('scope'), scope),
     engine ? el('span', '', icon('engine'), engineName(engine)) : null,
-    el('span', '', icon('models'), `${config.provider} · ${config.model}`),
+    el('span', '', icon('models'), runModel(config)),
     config.reasoningEffort || ['openai', 'kimi'].includes(config.provider)
       ? el('span', 'effort', `Reasoning effort: ${effortLabel(config.reasoningEffort)}`) : null);
 }
@@ -285,10 +285,9 @@ function assessmentCard(execution, omissions = [], evidence) {
 }
 
 function costCard(scan, usage, execution) {
-  const { provider, model } = scan.request.config;
   const plan = execution?.job.plan;
   const cwe = plan?.cweModel?.selection;
-  const review = `${provider} · ${model}`;
+  const review = runModel(scan.request.config);
   const mapping = plan?.cweMcpEndpoint ? 'CWE MCP' : cwe && `${cwe[0]} · ${cwe[1]}`;
   const totals = usage?.totals;
   const cost = totals?.cost;

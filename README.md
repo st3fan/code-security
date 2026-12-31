@@ -6,6 +6,8 @@ Copy [`.env.example`](.env.example) to `.env` beside `compose.yaml` before start
 
 To run reviews, uncomment `LLM_API_KEY_KIMI` or `LLM_API_KEY_DEEPSEEK` and replace the placeholder with your API key. On first startup, a Kimi key selects `kimi-k3.2-flash` and a DeepSeek key selects `deepseek-flash`. Kimi wins if both are set.
 
+For XAI, set `LLM_API_KEY_XAI` and select `grok-4.7` under **Global settings → Models**. The key alone never selects XAI. See the [provider guide](docs/guide.md#configure-providers-and-models) for existing installations.
+
 ## Running with Docker Compose (Building)
 
 From a checkout on Apple Silicon macOS or x86-64 Linux:

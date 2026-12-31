@@ -46,6 +46,8 @@ class Context(ScanValue):
                 return cls(source="published", window=1_000_000, max_output=384_000)
             case "kimi":  # platform.kimi.ai/docs/api/models-overview
                 return cls(source="published", window=1_048_576, max_output=1_048_576)
+            case "xai":  # docs.grok.com/developers/models/grok-4.7
+                return cls(source="published", window=500_000)
 
     def room(self, inputs: int, output: int) -> int | None:
         if self.window is None:

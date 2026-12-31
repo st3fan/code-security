@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import NamedTuple
 
-from codesec.domain import DEEPSEEK_FLASH, DEEPSEEK_PRO, OPENAI_SOL, ModelSelection
+from codesec.domain import DEEPSEEK_FLASH, DEEPSEEK_PRO, OPENAI_SOL, XAI, ModelSelection
 from codesec.projects import Estimate, Usage
 
 # Published USD per million tokens × 1,000 gives integer nanodollars per token.
@@ -54,6 +54,10 @@ _KIMI = {
 }
 
 
+# https://docs.grok.com/developers/models/grok-4.7
+_XAI_INPUT, _XAI_CACHED, _XAI_OUTPUT = 2000, 500, 6000
+
+
 def rate_label(selection: ModelSelection) -> str:
     """Indicative uncached prices, using the same tables as attempt estimates."""
     if selection.provider == "homelab":
@@ -61,6 +65,9 @@ def rate_label(selection: ModelSelection) -> str:
     if selection == OPENAI_SOL:
         ordinary, output = _SHORT.ordinary, _SHORT.output
         qualifier = " (default short context)"
+    elif selection == XAI:
+        ordinary, output = _XAI_INPUT, _XAI_OUTPUT
+        qualifier = " (rates double at 200k prompt tokens)"
     elif rates := _DEEPSEEK.get(selection):
         ordinary, output = rates.miss, rates.output
         qualifier = " (off-peak; peak rates double)"
@@ -235,6 +242,40 @@ def chat_usage(raw: Mapping[str, object], selection: ModelSelection | None) -> U
     totals = _chat_totals(raw)
     inputs = raw.get("prompt_tokens_details")
     cached = _count(inputs, "cached_tokens", totals.prompt_tokens)
+    if selection == XAI:
+        # Account for separately reported reasoning only when the total confirms it.
+        total = raw.get("total_tokens")
+        if (
+            type(total) is not int
+            or total < totals.prompt_tokens + totals.completion_tokens
+        ):
+            return totals
+        output = total - totals.prompt_tokens
+        reasoning = _count(
+            raw.get("completion_tokens_details"), "reasoning_tokens", output
+        )
+        if output - totals.completion_tokens not in (0, reasoning):
+            return totals
+        estimate = None
+        if cached is not None:
+            long = totals.prompt_tokens >= 200_000
+            estimate = Estimate(
+                nanodollars=(
+                    (totals.prompt_tokens - cached) * _XAI_INPUT
+                    + cached * _XAI_CACHED
+                    + output * _XAI_OUTPUT
+                )
+                * (2 if long else 1),
+                rate_revision="2026-12-31",
+                basis="grok-4.7-long" if long else "grok-4.7-short",
+            )
+        return Usage(
+            prompt_tokens=totals.prompt_tokens,
+            completion_tokens=output,
+            cached_tokens=cached,
+            reasoning_tokens=reasoning,
+            estimate=estimate,
+        )
     writes = _count(inputs, "cache_write_tokens", totals.prompt_tokens)
     # K3's documented no-hit response reports writes but omits cached_tokens.
     # Do not infer zero from a missing breakdown or an explicitly invalid value.

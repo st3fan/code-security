@@ -494,7 +494,10 @@ async def test_seed_only_an_empty_catalog(db: Database, tmp_path: Path) -> None:
     assert await db.providers.count_documents({}) == 0
     await asyncio.gather(*(catalog.initialize(db) for _ in range(3)))
     rows = {p["name"]: p async for p in db.providers.find()}
-    assert set(rows) == {"DeepSeek", "Kimi"}
+    assert set(rows) == {"DeepSeek", "Kimi", "XAI"}
+    assert rows["XAI"]["models"] == [{"id": "grok-4.7"}]
+    assert rows["XAI"]["tokenEnv"] == "LLM_API_KEY_XAI"
+    assert rows["XAI"]["endpoint"] == "https://api.x.ai/v1"
     assert all(p["maxConcurrentRequests"] == 1 for p in rows.values())
     assert rows["DeepSeek"]["models"] == [
         {"id": "deepseek-flash"},
@@ -502,10 +505,10 @@ async def test_seed_only_an_empty_catalog(db: Database, tmp_path: Path) -> None:
     ]
     await db.providers.delete_one({"name": "Kimi"})
     await catalog.initialize(db, invalid)
-    assert await db.providers.count_documents({}) == 1
+    assert await db.providers.count_documents({}) == 2
     await db.providers.delete_many({})
     await catalog.initialize(db)
-    assert await db.providers.count_documents({}) == 2
+    assert await db.providers.count_documents({}) == 3
 
 
 @pytest.mark.parametrize(
@@ -599,7 +602,7 @@ async def test_provider_crud(
     assert providers["editable"] and updated.json() in providers["providers"]
     match["If-Match"] = f'"{updated.json()["revision"]}"'
     assert (await client.delete(url, headers=match)).status_code == 204
-    assert await db.providers.count_documents({}) == 2
+    assert await db.providers.count_documents({}) == 3
 
 
 async def test_provider_limit_on_existing_dynamic_provider(

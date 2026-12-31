@@ -199,7 +199,7 @@ The server checks the current project revision, source scope, public access and 
 
 ### Configure providers and models
 
-Open **Global settings → Providers**. A fresh install offers Kimi and DeepSeek. Compose forwards only their keys. If you upgraded, your saved providers remain visible. Select a supported default before removing unwanted entries. The API reads [models.json](../backend/codesec/models.json) only when the catalog is empty at startup. It does not contact providers. Removing the last model from a provider leaves it empty. Removing the last provider restores the initial catalog on the next startup.
+Open **Global settings → Providers**. A fresh install offers Kimi, DeepSeek and XAI. If you upgraded, your saved providers remain visible. Select a supported default before removing unwanted entries. The API reads [models.json](../backend/codesec/models.json) only when the catalog is empty at startup. It does not contact providers. Removing the last model from a provider leaves it empty. Removing the last provider restores the initial catalog on the next startup.
 
 Choose **Edit** and set **Max concurrent requests** to a positive whole number. New providers and older records without a limit default to **1**. For example, set Kimi to **3** and leave DeepSeek at **1** to allow three Kimi calls alongside one DeepSeek call. All projects, models and hosted workers using the same database share each provider’s limit, including the direct runner. CWE MCP calls, discovery and repository reads do not use a model slot.
 
@@ -211,6 +211,11 @@ The anonymous developer can edit the catalog without enabling DEBUG capture or s
 | --- | --- | --- |
 | DeepSeek | `LLM_API_KEY_DEEPSEEK` | `deepseek-flash`, `deepseek-v4-pro` |
 | Kimi | `LLM_API_KEY_KIMI` | `kimi-k3`, `kimi-k3.1-pro`, `kimi-k3.2-flash` (manual default) |
+| XAI | `LLM_API_KEY_XAI` | `grok-4.7` |
+
+For XAI, set `LLM_API_KEY_XAI` in `.env` and recreate the Compose worker. If XAI is missing after an upgrade, add **XAI** with **OpenAI** format, `https://api.x.ai/v1`, token variable `LLM_API_KEY_XAI` and a static model list. Save the provider and add `grok-4.7`. Select it under **Models** or **New run → Advanced**. The key alone never changes your default.
+
+XAI uses Chat Completions. [Published rates](https://docs.grok.com/developers/models/grok-4.7) double for the entire request at 200,000 prompt tokens. Estimates include reasoning once and stay unknown when cache counts or totals are missing.
 
 Choose **Edit** beside a supported model to set **Reasoning effort**. **Provider default** omits the setting, as in earlier reviews. [GPT 6.2 Sol](https://developers.openai.com/api/docs/guides/deployment-checklist#set-up-reasoningeffort) and [Kimi K3.2 Flash](https://platform.kimi.ai/docs/guide/use-reasoning-effort) offer Low, Medium, High, XHigh and Max. Kimi K3 and K3.1 Pro offer Low, High and Max. For example, `{"id":"kimi-k3","reasoningEffort":"high"}` sets High for K3 alone. Higher effort can increase time and token cost. Existing request limits still apply.
 

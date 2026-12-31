@@ -21,6 +21,7 @@ from codesec.domain import (
     DEEPSEEK_PRO,
     LEGACY_TARGETS,
     OPENAI_SOL,
+    XAI,
     ModelSelection,
     ProviderTarget,
     ReasoningEffort,
@@ -85,6 +86,7 @@ HOME = Provider(
 TARGETS = {
     **LEGACY_TARGETS,
     "homelab": HOME.target,
+    "xai": ProviderTarget(endpoint="https://api.x.ai/v1", token_env="LLM_API_KEY_XAI"),
     "kimi": ProviderTarget(
         endpoint="https://api.moonshot.ai/v1", token_env="LLM_API_KEY_KIMI"
     ),
@@ -441,6 +443,7 @@ async def test_chat_deadlines_apply_to_one_dispatch(
         KIMI,
         KIMI._replace(model="kimi-k3.1-pro"),
         KIMI._replace(model="kimi-k3.2-flash"),
+        XAI,
         LOCAL,
     ],
 )
@@ -457,11 +460,11 @@ async def test_catalog_chat_uses_exact_model_native_schema_and_only_its_key(
     model = call(selection, requests, reply, effort=effort)
     assert await model.infer(model.source, "Assess", AssessmentDraft) == DRAFT
     (request,) = requests
-    endpoint = (
-        "https://api.moonshot.ai"
-        if selection.provider == "kimi"
-        else "https://lab.example.org:8443"
-    )
+    endpoint = {
+        "kimi": "https://api.moonshot.ai",
+        "xai": "https://api.x.ai",
+        "homelab": "https://lab.example.org:8443",
+    }[selection.provider]
     assert str(request.url) == endpoint + "/v1/chat/completions"
     assert request.headers["authorization"] == f"Bearer secret-{selection.provider}"
     assert "ambient-" not in str(request.headers)
@@ -479,7 +482,9 @@ async def test_catalog_chat_uses_exact_model_native_schema_and_only_its_key(
     assert schema["strict"] is True and schema["name"] == "AssessmentDraft"
     assert schema["schema"]["additionalProperties"] is False
     assert schema["schema"]["$defs"]["Identifier"]["enum"] == ["E1"]
-    assert model.usage and model.usage.cache_write_tokens == 2
+    assert model.usage and model.usage.cache_write_tokens == (
+        None if selection == XAI else 2
+    )
     assert model.usage.estimate is not None
     assert body["stream"] is (selection == LOCAL)
     if selection == LOCAL:
