@@ -8,7 +8,7 @@ from pydantic import Field, NonNegativeInt, PositiveInt
 from codesec.citations import ReadContext
 from codesec.domain import ProjectRequest, ScanRef, ScanValue
 from codesec.reader import Span, lines, source_files, span_for
-from codesec.reader_resume import Turn
+from codesec.reader_resume import Turn, validate_handoff
 from codesec.review import Role, project_scope
 from codesec.review_contract import EnginePin, EngineRoute, ReadingFocus
 from codesec.snapshot import Pin
@@ -80,6 +80,7 @@ class Review:
         self.text: dict[str, str] = {}
         self.remaining = MAX_EVIDENCE_BYTES
         self.primary: set[int] = set()
+        self.omitted_primary: tuple[int, ...] = ()
         for repo in repositories:
             if repo.problem:
                 continue
@@ -108,7 +109,7 @@ class Review:
             raise ValueError("V3 receipts differ from approved source")
         self.session = saved
         if saved.handoff:
-            self.validate(saved.handoff)
+            validate_handoff(self, saved.handoff.evidence_ids)
 
     def excerpt(self, key: int, path: str, start: int, end: int) -> str:
         data = self.files.get(key, {}).get(path)
@@ -154,14 +155,3 @@ class Review:
         self.text[evidence_id] = text
         self.remaining -= len(data)
         return evidence_id
-
-    def validate(self, handoff: Handoff) -> None:
-        if not self.session.reconsideration:
-            raise ValueError("Reconsider gaps after the last read before finishing")
-        ids = set(handoff.evidence_ids)
-        if len(ids) != len(handoff.evidence_ids) or not ids <= self.text.keys():
-            raise ValueError("Use distinct E IDs returned by read_lines")
-        if self.primary - {
-            self.session.receipts[int(i[1:]) - 1].repository_id for i in ids
-        }:
-            raise ValueError("Include evidence from every readable scan repository")

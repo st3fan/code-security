@@ -316,13 +316,44 @@ async def test_v5_admits_individual_reads_beyond_the_old_enum_limit(
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         assert len(str(messages)) < 8192
-        return ModelResponse(parts=[read(498), read(499)])
+        return ModelResponse(
+            parts=[
+                read(498),
+                read(499),
+                ToolCallPart("reconsider", {"gaps": "Partial"}),
+            ]
+        )
 
     async def pause(saved: Session) -> bool:
         return True
 
     saved = await explore(review, FunctionModel(respond), acknowledge=pause)
     assert len(saved.receipts) == 994 and not saved.closing
+
+    def close(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        part = messages[0].parts[0]
+        assert isinstance(part, UserPromptPart) and isinstance(part.content, str)
+        prompt = json.loads(part.content)
+        options = prompt["lastTurn"]["eligibleByPrimary"]["7"]
+        assert prompt["partialIndex"] and options == list(prompt["recall"])
+        assert options[0] == "E1" and options[-1] == "E994" and "E2" not in options
+        # The abbreviated list offers choices without restricting valid selections.
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    info.output_tools[0].name,
+                    {
+                        "summary": "Checked data",
+                        "evidenceIds": ["E2"],
+                        "limitations": "Partial",
+                    },
+                )
+            ]
+        )
+
+    resumed = fixture(tmp_path / "replacement", paged=True, saved=saved)
+    result = await explore(resumed, FunctionModel(close))
+    assert result.handoff and result.handoff.evidence_ids == ["E2"]
     small = fixture(tmp_path / "small", window=10_000, paged=True)
     with pytest.raises(OversizedRead, match="assessment capacity"):
         small.read(7, "data.txt", 1, 128)

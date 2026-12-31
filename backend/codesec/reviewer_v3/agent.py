@@ -127,14 +127,11 @@ async def scratch(
         ) from None
 
 
-async def reconsider(ctx: RunContext[Review], gaps: Brief) -> dict[str, int]:
-    """Record unresolved questions and get counts of eligible files with no reads by repository."""
+async def reconsider(ctx: RunContext[Review], gaps: Brief) -> dict[str, object]:
+    """Record gaps after the last read. Get unread file counts and evidence choices for each required repository."""
     review = ctx.deps
     review.session = review.session.model_copy(update={"reconsideration": gaps})
-    return {
-        str(key): len(files.keys() - {s.path for s in review.reads[key].log.spans})
-        for key, files in review.files.items()
-    }
+    return reader_resume.handoff_guidance(review)
 
 
 def reviewer(*, monty: bool = True) -> Agent[Review, Handoff]:
@@ -169,7 +166,7 @@ def reviewer(*, monty: bool = True) -> Agent[Review, Handoff]:
     @agent.output_validator
     def validate(ctx: RunContext[Review], result: Handoff) -> Handoff:
         try:
-            ctx.deps.validate(result)
+            reader_resume.validate_handoff(ctx.deps, result.evidence_ids)
         except ValueError as exc:
             raise ModelRetry(str(exc)) from None
         return result
@@ -229,7 +226,7 @@ async def explore(
                     turn = None
                     if agent.is_model_request_node(node):
                         turn = reader_resume.checkpoint(
-                            review.session.last_turn,
+                            review,
                             [
                                 p
                                 for p in node.request.parts

@@ -1786,6 +1786,98 @@ def clone_transport(clones: dict[str, Remote]) -> httpx2.MockTransport:
     return httpx2.MockTransport(serve)
 
 
+@pytest.mark.parametrize(
+    "engine", ["conversation-v4-v3", "conversation-v4-v4", "conversation-v4-v5"]
+)
+@pytest.mark.parametrize("selection", [OPENAI_SOL, DEEPSEEK_FLASH])
+async def test_handoff_identifies_the_omitted_selection_across_a_capacity_wait(
+    db: Database,
+    provider: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    engine: ManualEngine,
+    selection: ModelSelection,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        engine,
+        selection=selection,
+        names=("web", "api", "docs"),
+        github_transport=clone_transport,
+    )
+    reconsider: V3Call = ("reconsider", {"gaps": "No test results."})
+
+    def handoff(summary: str, *ids: str) -> list[V3Call]:
+        return [
+            (
+                "final_result",
+                {"summary": summary, "limitations": "Partial", "evidenceIds": ids},
+            )
+        ]
+
+    agent = AgentDouble(
+        [
+            [v3_read(12), v3_read(13), reconsider],  # 11 is still unread.
+            [v3_read(11), reconsider],
+            handoff("Rejected A", "E1", "E2"),  # Context cannot replace 11.
+            handoff("Rejected B", "E3", "E2"),  # Now 12 is missing instead.
+            handoff("Rejected C", "E3", "E3", "E1"),
+            handoff("Selected", "E3", "E1"),
+        ]
+    )
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if len(agent.requests) == 3:
+            with pytest.raises(capacity.CapacityWait):
+                async with capacity.request_slot(db, REF, selection.provider):
+                    pytest.fail("Concurrent dispatch")
+        return await agent.respond(request)
+
+    def worker() -> HostedSteps:
+        return HostedSteps(
+            db, github=clone_transport, provider=httpx2.MockTransport(respond)
+        )
+
+    with pytest.raises(capacity.CapacityWait):
+        await worker().run_stage(ref, job, "read")
+    await capacity.leave_queue(db, REF)
+    row = await db.hosted_runs.find_one({"_id": ref.run_id})
+    assert row and "Rejected" not in str(row) and not row["completed"]
+    assert await worker().run_stage(ref, job, "read", pause_at=0)
+    await worker().run_stage(ref, job, "read")
+
+    field = "input" if selection == OPENAI_SOL else "messages"
+    messages = json.loads(agent.requests[3].content)[field]
+    _, _, first, _, second, retry = [
+        json.loads(m.get("output", m.get("content")))
+        for m in messages
+        if m.get("type") == "function_call_output" or m.get("role") == "tool"
+    ]
+    assert first["missingPrimary"] == [11] and "omittedPrimary" not in first
+    assert first["eligibleByPrimary"] == {"11": [], "12": ["E1"]}
+    resumed, duplicate = [
+        json.loads(json.loads(r.content)[field][-1]["content"])["lastTurn"]
+        for r in agent.requests[4:]
+    ]
+    assert retry["error"]["omittedPrimary"] == [11]
+    assert resumed["omittedPrimary"] == [12]
+    assert "omittedPrimary" not in duplicate
+    assert "distinct E IDs" in duplicate["corrections"]["final_result"]
+    for result in (second, retry["error"], resumed, duplicate):
+        assert result["missingPrimary"] == []
+        assert result["eligibleByPrimary"] == {"11": ["E3"], "12": ["E1"]}
+    assert all(b"Rejected" not in r.content for r in agent.requests[4:])
+    row = await db.hosted_runs.find_one({"_id": ref.run_id})
+    assert row and row["completed"] == 1 and "Rejected" not in str(row)
+    session = v3.Session if engine == "conversation-v4-v3" else v4.Session
+    selected = session.model_validate(row["session"]).handoff
+    assert selected and selected.evidence_ids == ["E3", "E1"]
+    state = await execution(db, ref)
+    assert state and len(state.attempts) == len(agent.requests) == 6
+    assert all(a.usage for a in state.attempts)
+
+
 @pytest.mark.usefixtures("mcp")
 @pytest.mark.parametrize("engine", ["conversation-v4-v3", "conversation-v4-v4"])
 async def test_agent_worker_reopens_pins_and_keeps_scratch_out_of_history(
