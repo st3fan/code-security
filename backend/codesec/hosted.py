@@ -1269,7 +1269,7 @@ class HostedSteps:
                         self.provider,
                         reader="V5",
                         homelab_timeout=HOMELAB_REQUEST_TIMEOUT,
-                        max_calls=1,
+                        single_output=journal.work.output,
                         preflight=window.preflight,
                     )
                 )
