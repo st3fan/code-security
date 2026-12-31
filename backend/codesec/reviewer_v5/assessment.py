@@ -53,6 +53,15 @@ class Edit(ScanValue):
     note_id: NoteId | None = None
     supersedes: tuple[NoteId, ...] = ()
 
+    @property
+    def conclusions(self) -> set[Chapter]:
+        return {
+            link.chapter
+            for link in self.chapters
+            if self.kind == "limitation"
+            or (self.kind in ("strength", "concern") and link.supporting)
+        }
+
 
 class Skip(ScanValue):
     repository_id: PositiveInt
@@ -71,14 +80,7 @@ class Assess(ScanValue):
 
     @property
     def has_conclusion(self) -> bool:
-        return any(
-            edit.kind == "limitation"
-            or (
-                edit.kind in ("strength", "concern")
-                and any(link.supporting for link in edit.chapters)
-            )
-            for edit in self.edits
-        )
+        return any(edit.conclusions for edit in self.edits)
 
 
 class LegacyAssess(Assess):
@@ -97,7 +99,9 @@ EDIT_RULES = """Use null noteId for a new entry, an active N ID to replace it, a
 
 ASSESS = f"""Assess this project across seven chapters in any order. Follow a question across files and repositories. Save conclusions as edits, not a transcript.
 
-Use next to choose your next page: {{}} for the full index (optionally repositoryId, prefix and offset), ids to open originals, or view for overview (scope and reader handoff), gaps, notebook or skips. Use more for the rest of this view. Carry a short question and includeNotes to revisit relevant entries. The handoff contains leads, not proof. Only delivered originals, including this page, are citable. To skip pending indexed IDs give exact IDs or complete paths within one repository, why and what remains unknown. Skips cannot establish absence. Reopening a skipped original withdraws that skip; revisit its limitation.
+Use next to choose a page: {{}} for the index (optionally repositoryId, prefix and offset), ids to open originals, or view for overview (scope and reader handoff), gaps, notebook or skips. Carry a short question and includeNotes to revisit relevant entries. On an open page with more true, save any edits and set next to more. The worker completes the selection automatically before taking another request. In other views use more to continue browsing.
+
+The handoff contains leads, not proof. Only delivered originals, including this page, are citable. To skip pending indexed IDs give exact IDs or complete paths within one repository, why and what remains unknown. Skips cannot establish absence. Reopening a skipped original withdraws that skip; revisit its limitation.
 
 {EDIT_RULES} Save unresolved questions as question notes. Resolve them or turn them into limitations. Cover all seven chapters, open an original from each readable scan repository and explain any skips. Use next null when ready. The worker starts final review as soon as the draft and coverage validate, regardless of next."""
 
@@ -116,6 +120,7 @@ class Notebook:
         self.offset = 0
         self.question: str | None = None
         self.include: tuple[str, ...] = ()
+        self.recovery: OutputRule | None = None
         self.indexed: set[str] = set()
         self.delivered: set[str] = set()
         self.reopened: set[str] = set()
@@ -132,7 +137,39 @@ class Notebook:
 
     @property
     def task(self) -> str:
+        if self.recovery == OutputRule.EVIDENCE_PROGRESS:
+            return (
+                f"Account for outstanding evidence. {self.recovery.feedback}. "
+                "The index is not citable. To skip, give IDs within one repository, "
+                "a reason and what remains unknown. Use next {} if only skipping."
+            )
+        if self.recovery == OutputRule.DRAFT_PROGRESS:
+            return (
+                f"Complete the partial notebook. {self.recovery.feedback}. "
+                f"Only delivered originals are citable. {EDIT_RULES} "
+                "Use next {} to resume assessment. A complete draft goes directly to final review."
+            )
         return REVIEW if self.draft else ASSESS
+
+    @property
+    def opening_new(self) -> bool:
+        return isinstance(self.query, Open) and not self.delivered.issuperset(
+            self.query.ids
+        )
+
+    def redirect(self) -> None:
+        # The last turn may have selected new originals without seeing them yet.
+        if self.draft or not self.notes or self.opening_new:
+            return
+        self.offset = 0
+        self.include = ()
+        self.question = None
+        if self.progress.pending or self.missing_primary:
+            self.query = Index()
+            self.recovery = OutputRule.EVIDENCE_PROGRESS
+        else:
+            self.query = Browse(view="notebook")
+            self.recovery = OutputRule.DRAFT_PROGRESS
 
     @property
     def skipped(self) -> set[str]:
@@ -220,6 +257,13 @@ class Notebook:
             yield from self.archive.open(query)
         elif isinstance(query, Index):
             skipped = self.skipped
+            # If every ID was accounted for but a primary was skipped in full,
+            # offer only its originals for explicit reopening.
+            missing = (
+                self.missing_primary
+                if self.recovery and not self.progress.pending
+                else []
+            )
             for row in self.archive.index(query):
                 key = row["id"]
                 row["state"] = (
@@ -229,7 +273,12 @@ class Notebook:
                     if key in skipped
                     else "pending"
                 )
-                yield row
+                if (
+                    not self.recovery
+                    or row["state"] == "pending"
+                    or row["repositoryId"] in missing
+                ):
+                    yield row
         elif query.view == "overview":
             for repo in self.archive.source.coverage:
                 yield {
@@ -247,8 +296,9 @@ class Notebook:
             for gap in self.archive.source.missing:
                 yield {"unread": gap}
         elif query.view == "notebook":
-            for edit in self.notes.values():
-                yield edit.model_dump()
+            keys = (self.questions if self.recovery else ()) or self.notes.keys()
+            for key in keys:
+                yield self.notes[key].model_dump()
         else:
             for skip in self.omissions:
                 yield skip.model_dump()
@@ -324,12 +374,15 @@ class Notebook:
             key = edit.note_id or f"N{self.serial}"
             self.notes[key] = edit.model_copy(update={"note_id": key, "supersedes": ()})
 
-    def accept(self, sent: list[Record], more: bool, turn: ScanValue) -> Notebook:
+    def accept(
+        self, sent: list[Record], more: bool, turn: ScanValue, *, automatic: bool = True
+    ) -> Notebook:
         # Apply delivery and all proposed edits on a candidate. One bad edit or
         # a rejected close must not change what the next turn can cite.
         if self.result or not isinstance(turn, (self.output, LegacyAssess)):
             raise ValueError("Unexpected assessment edit")
         book = copy(self)
+        book.recovery = None
         book.notes = self.notes.copy()
         if isinstance(turn, Review):
             if turn.decision == "finish":
@@ -368,6 +421,48 @@ class Notebook:
         for skip in turn.skips:
             book._skip(skip)
         book._edit(turn.edits)
+        if automatic and more and isinstance(self.query, Open):
+            # Only acknowledged rows advance the selection. Keep the unread
+            # suffix stable if a prefix note is retired or a later ID skipped.
+            end = self.offset + len(sent)
+            remaining = self.query.ids[max(0, end - len(self.include)) :]
+            if turn.skips:
+                newly_skipped = book.skipped - self.skipped
+                remaining = tuple(k for k in remaining if k not in newly_skipped)
+            book.include = tuple(k for k in self.include[end:] if k in book.notes)
+            book.question = turn.question or self.question
+            book.offset = 0
+            if remaining:
+                book.query = Open(ids=remaining)
+            else:
+                book.query = Index()
+                book.draft = book._candidate(required=False)
+            return book
+
+        if self.recovery == OutputRule.EVIDENCE_PROGRESS:
+            if not (
+                isinstance(turn.next, Open)
+                and set(turn.next.ids) <= ids
+                or ids.intersection(book.skipped - self.skipped)
+            ):
+                raise RejectedOutput(self.recovery)
+        elif self.recovery == OutputRule.DRAFT_PROGRESS:
+            # A duplicate entry, a new question or trading one gap for another
+            # does not resolve the task, even if the notebook changed.
+            gaps = set(self.unaddressed) | set(self.questions)
+            left = set(book.unaddressed) | set(book.questions)
+            listed = {row["noteId"] for row in sent if row.get("kind") == "question"}
+            if not left < gaps or not any(
+                edit.conclusions
+                and (
+                    edit.conclusions.intersection(gaps)
+                    or edit.note_id in listed
+                    or listed.intersection(edit.supersedes)
+                )
+                for edit in turn.edits
+            ):
+                raise RejectedOutput(self.recovery)
+
         book.question = turn.question
         book.draft = book._candidate(required=turn.next is None)
         if turn.next is None:
@@ -383,15 +478,17 @@ class Notebook:
                     raise RejectedOutput(OutputRule.RECONSIDER)
                 book.result = book.draft
         elif turn.next == "more":
-            if (
-                not more
-                or turn.include_notes
-                or not set(self.include) <= book.notes.keys()
-                or (
-                    isinstance(self.query, Browse)
-                    and self.query.view == "notebook"
-                    and any(e.supersedes for e in turn.edits)
-                )
+            if not more or turn.include_notes:
+                raise RejectedOutput(OutputRule.PAGE)
+            if self.recovery and (isinstance(self.query, Index) or self.questions):
+                # Skips and answers remove rows from these filtered views.
+                # Rebuild the outstanding work instead of reusing its offset.
+                book.redirect()
+                return book
+            if not set(self.include) <= book.notes.keys() or (
+                isinstance(self.query, Browse)
+                and self.query.view == "notebook"
+                and any(e.supersedes for e in turn.edits)
             ):
                 raise RejectedOutput(OutputRule.PAGE)
             book.offset += len(sent)

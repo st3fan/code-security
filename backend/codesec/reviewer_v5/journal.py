@@ -18,7 +18,7 @@ from codesec.review_contract import Stage
 from codesec.review_inputs import StorageLimit
 from codesec.reviewer_v4.session import Handoff
 from codesec.reviewer_v5.assessment import Assess, LegacyAssess, Notebook
-from codesec.reviewer_v5.evidence import Archive, Window, wire_size
+from codesec.reviewer_v5.evidence import Archive, Open, Window, wire_size
 from codesec.stages import REVIEW_RULES
 from codesec.storage import Database, Record
 from codesec.tool_provider import Connection
@@ -34,7 +34,7 @@ class Key(ScanValue):
 
 class Turn(ScanValue):
     key: Key = Field(alias="_id")
-    storage_version: Literal["1"] = "1"
+    storage_version: Literal["1", "2"] = "1"
     stage: Stage
     count: NonNegativeInt
     page_digest: str
@@ -60,7 +60,7 @@ class Journal:
         self.ref = source.scan
         self.work = Notebook(Archive(source), handoff)
         self.stalls = 0
-        self.furthest: dict[str, int] = {}
+        self.seen: set[bytes] = set()
 
     @classmethod
     async def restore(
@@ -102,7 +102,12 @@ class Journal:
             else:
                 edit = journal.work.output.model_validate(saved.edit)
                 rows = journal.work.rows()
-            if journal.accept(slot, rows, saved.count, edit) != saved:
+            if (
+                journal.accept(
+                    slot, rows, saved.count, edit, version=saved.storage_version
+                )
+                != saved
+            ):
                 raise ValueError("V5 page differs from checkpoint")
             progress = journal.work.progress
         if (
@@ -115,13 +120,20 @@ class Journal:
         return journal
 
     def accept(
-        self, slot: int, rows: list[Record], count: int, edit: ScanValue
+        self,
+        slot: int,
+        rows: list[Record],
+        count: int,
+        edit: ScanValue,
+        *,
+        version: Literal["1", "2"],
     ) -> Turn:
         if count > len(rows) or (not count and rows):
             raise ValueError("Invalid V5 page length")
         sent = rows[:count]
         turn = Turn(
             key=Key(run_id=self.ref.run_id, slot=slot),
+            storage_version=version,
             stage=self.work.stage,
             count=count,
             page_digest=sha256(
@@ -132,21 +144,32 @@ class Journal:
         if len(BSON.encode(turn.model_dump())) > MAX_BSON_SIZE:
             raise StorageLimit("V5 turn exceeds the BSON storage limit")
         before = self.work
-        after = before.accept(sent, count < len(rows), edit)
-        # A new cursor is useful only if it reaches new data. A changed
-        # question, repeated opens and navigation cycles cannot run forever.
-        view = str(before.header()["view"])
-        end = before.offset + count
-        advanced = (
-            end > self.furthest.get(view, 0)
-            or after.delivered != before.delivered
+        after = before.accept(sent, count < len(rows), edit, automatic=version == "2")
+        continuing = (
+            version == "2" and isinstance(before.query, Open) and count < len(rows)
+        )
+        changed = (
+            after.delivered != before.delivered
             or after.indexed != before.indexed
             or after.omissions != before.omissions
             or after.notes != before.notes
             or after.reviewed > before.reviewed
+            # The worker may have to page through familiar rows to deliver a
+            # new original. A batch of rereads alone still counts as a stall.
+            or (continuing and after.opening_new)
         )
-        self.furthest[view] = max(end, self.furthest.get(view, 0))
-        self.stalls = 0 if advanced else self.stalls + 1
+        # A lookup at offset zero can expose new decisions. A larger offset
+        # into an empty page or a permutation of old rows is not progress.
+        prior = len(self.seen)
+        self.seen.update(
+            sha256(json.dumps(row, ensure_ascii=False).encode()).digest()
+            for row in sent
+        )
+        self.stalls = 0 if changed or len(self.seen) > prior else self.stalls + 1
+        # Version 1 followed the model's cursor even across split selections
+        # and stalls. Rebuild that exact history before guiding new turns.
+        if version == "2" and self.stalls >= 2 and not continuing:
+            after.redirect()
         self.work = after
         return turn
 
@@ -208,4 +231,4 @@ class Journal:
                 isinstance(reply.output, Assess) and reply.output.has_conclusion
             ):
                 raise RejectedOutput(OutputRule.FIRST_NOTE)
-            return self.accept(slot, rows, count, reply.output)
+            return self.accept(slot, rows, count, reply.output, version="2")

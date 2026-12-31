@@ -49,6 +49,8 @@ class OutputRule(StrEnum):
     PAGE = auto()
     READING_ACTION = auto()
     NOTE_EDIT = auto()
+    EVIDENCE_PROGRESS = auto()
+    DRAFT_PROGRESS = auto()
     FIRST_NOTE = auto()
     SELECTION = auto()
     UNASSESSED = auto()
@@ -80,6 +82,8 @@ _FEEDBACK = {
     OutputRule.PAGE: "Request a valid page. Use more only when this view has remaining rows",
     OutputRule.READING_ACTION: "Choose an allowed action in the current phase and a listed repository, eligible range or known E ID",
     OutputRule.NOTE_EDIT: "Add with a null noteId or change an active note once. Cite previously delivered E IDs for statements",
+    OutputRule.EVIDENCE_PROGRESS: "Select listed IDs to open in next.ids or explain a skip for a listed pending ID. If only skipped IDs are shown, reopen one to cover a missing primary repository",
+    OutputRule.DRAFT_PROGRESS: "In edits, cover an unaddressed chapter or resolve a listed question by noteId. Cite supporting E IDs for a strength or concern, or record a limitation stating what remains unknown. Keep completed chapters covered",
     OutputRule.FIRST_NOTE: "You have seen these originals at least twice. In edits, save a strength or concern with a supporting E ID, or a limitation stating what remains unknown. No finding is required",
     OutputRule.SELECTION: "Select known E IDs once each, with evidence from every readable scan repository",
     OutputRule.UNASSESSED: "An unassessed section needs a limitation, not claims",
