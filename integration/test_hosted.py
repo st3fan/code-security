@@ -2255,8 +2255,9 @@ async def test_v5_large_frozen_comparison(
         page = json.loads((payload.get("messages") or payload["input"])[-1]["content"])
         counts[stage] += 1
         view = page["view"]
-        edit: dict[str, object] = {"next": None}
+        edit: dict[str, object]
         if stage == "assess":
+            edit = {"next": None}
             if view == "overview":
                 edit["next"] = {}
             elif view == "index":
@@ -2294,13 +2295,26 @@ async def test_v5_large_frozen_comparison(
                 assert view == "review"
                 edit = {"decision": "more"} if page["more"] else V5_CLOSE[1]
         elif stage == "observe" and counts[stage] == 1:
-            pass  # Premature close: the next serialized request includes correction.
+            edit = {"finish": True, "edits": []}  # Premature close.
         elif page["more"]:
-            edit["next"] = "more"
+            edit = {"finish": False, "edits": []}
         elif stage in ("consolidate", "report") and view == "work":
-            edit["next"] = {"view": "details", "ids": ["OBS-001"]}
+            edit = {
+                "finish": False,
+                "edits": [],
+                "lookup": {
+                    "ids": ["OBS-001"],
+                    "question": "Does the last example follow the omission policy?",
+                },
+            }
         else:
-            edit.update(finish[stage])
+            # The page with the conflicting example still identifies the task.
+            [key] = page["assigned"]
+            assert page["topicPreviews"][key] == (
+                concern if stage == "observe" else decision["title"]
+            )
+            assert any(r.get("id") == "E473" for r in page["rows"])
+            edit = {"finish": True, **finish[stage]}
         scripted.calls.append([(stage, edit)])
         return await scripted.respond(request)
 
@@ -2323,7 +2337,7 @@ async def test_v5_large_frozen_comparison(
     assert max(sizes) <= 65_536
     state = await execution(db, ref)
     assert state and [a.rejection for a in state.attempts if a.rejection] == [
-        OutputRule.PAGE
+        OutputRule.REPORT_BATCH
     ]
     assert all(a.usage for a in state.attempts) and len(state.attempts) == len(
         scripted.requests
@@ -2332,7 +2346,8 @@ async def test_v5_large_frozen_comparison(
         parallel = json.loads(request.content)["parallel_tool_calls"]
         assert parallel is (attempt.stage == "read")
     assert any(
-        OutputRule.PAGE.feedback.encode() in r.content for r in scripted.requests
+        OutputRule.REPORT_BATCH.feedback.encode() in r.content
+        for r in scripted.requests
     )
     docs = await load_report(db, ref)
     assert len(docs) == 15
@@ -2527,14 +2542,15 @@ async def test_v5_manual_review_through_temporal(
             [("assess", {"next": {"ids": ["E1", "E2"]}})],
             [("assess", {"next": {"view": "notebook"}, "edits": V5_NOTES})],
             [V5_CLOSE],
-            [("observe", {"next": None})],
-            [("classify", {"next": None})],
-            [("consolidate", {"next": None})],
+            [("observe", {"edits": [], "finish": True})],
+            [("classify", {"edits": [], "finish": True})],
+            [("consolidate", {"edits": [], "finish": True})],
             [
                 (
                     "report",
                     {
-                        "next": None,
+                        "edits": [],
+                        "finish": True,
                         "summary": "No recommendations. Deployment unknown.",
                     },
                 )

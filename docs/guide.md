@@ -397,6 +397,10 @@ Once reading finishes, the worker verifies and seals the input. One [assessor](.
 
 The assessor can revise any page. A change restarts review from the first page. Saving a specific question reopens the evidence index with that question. On the last page the assessor must either revise the notebook or explicitly confirm that it has reconsidered contradictions and omissions. A repeated note, a request to browse or a finish with edits counts as a rejected reply. The worker never confirms on the assessor's behalf.
 
+**After assessment, the worker assigns up to eight outstanding IDs at a time.** The model decides how to address each concern, rates the observations, groups related work and prioritizes recommendations in [four separate stages](../backend/codesec/reviewer_v5/reporting.py). One decision can address several concerns. If the evidence is insufficient or the concern falls outside the review's scope, the model can explain the exclusion and say what would settle it. No finding is required.
+
+The worker advances through the batch's pages automatically. On the last page the model can ask one focused question about specific IDs to see linked originals and saved drafts. It cannot chain lookups. To advance, the model must resolve outstanding work or explicitly finish a complete stage. It can revise earlier decisions along the way. For example, with ten concerns, resolving the first eight leaves two for the next batch. Repeating an earlier decision leaves both outstanding and triggers a correction.
+
 The worker checks decisions, exclusions, ratings, duplicates, dependencies and recommendation order across pages before publishing the same 15 records, even for zero observations. The report distinguishes skipped excerpts from lines the reader never collected. Neither gap can verify a fix. A final report that cites no primary evidence still counts as failed.
 
 **The five stages after reading target at most 65,536 estimated input tokens per request.** The worker checks the serialized SDK request including tools, escaping and correction feedback. A smaller known window reduces the limit to leave reply room. An unknown window stays unknown. The provider can still refuse a request. The worker splits pages before dispatch and stops with a stage and reason if a single item will not fit. Private interpretation, CWE and finding rechecks keep their own limits and permissions.
@@ -409,23 +413,23 @@ With Git and local MongoDB, run `uv run --locked pytest -q -s integration/test_h
 
 | Five stages after reading | Calls sent | Peak input estimate | Total input | Scripted output | Local time | Result |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| Kimi K3.1 Pro, V4 | 5 | 1,036,469 | 5,178,013 | 1,099 | 1.40 s | Proposed a report |
-| Kimi K3.1 Pro, V5 | 31 | 65,072 | 1,498,638 | 3,243 | 5.35 s | Published 15 records |
-| GPT 6.2 Sol, V4 | 0 | 1,036,483 projected | 0 | 0 | 0.26 s | Exceeded the input limit before dispatch |
-| GPT 6.2 Sol, V5 | 31 | 65,072 | 1,497,551 | 3,243 | 5.23 s | Published 15 records |
+| Kimi K3.1 Pro, V4 | 5 | 1,036,469 | 5,178,013 | 1,099 | 1.44 s | Proposed a report |
+| Kimi K3.1 Pro, V5 | 31 | 65,181 | 1,499,753 | 3,346 | 4.94 s | Published 15 records |
+| GPT 6.2 Sol, V4 | 0 | 1,036,483 projected | 0 | 0 | 0.27 s | Exceeded the input limit before dispatch |
+| GPT 6.2 Sol, V5 | 31 | 65,183 | 1,498,688 | 3,346 | 4.94 s | Published 15 records |
 
 One local run per row. Inputs estimate tokens in serialized requests. Outputs estimate only the scripted JSON answers or tool arguments. V4 runs the adapters directly; V5 includes source checks, MongoDB writes and publication. The scripts test delivery and reconciliation. **Live latency, billable tokens, cost and review quality remain unknown.**
 
 Both V5 runs opened 472 originals and cited 41. The script linked the E1 omission policy to the contradictory E473 example and recommended correcting the example and adding an omission check, as did the Kimi V4 script. V4 also cited the column-order checklist. V5 skipped that checklist (E2) and reported that test coverage remained unknown. Neither script established runtime behavior.
 
-V5 used 20 assessment requests including final review, three observation, two classification, three consolidation and three reporting requests. One premature close required correction. The 30 accepted turns occupied 17,722 BSON bytes, the sealed header 1,092 and the files 1,305,471. The worker record occupied 123,994 bytes for Kimi and 127,556 for Sol. These sizes exclude indexes and the report itself.
+V5 used 20 assessment requests including final review, three observation, two classification, three consolidation and three reporting requests. The worker corrected a premature finish in observation and supplied focused lookups in consolidation and reporting. The 30 accepted turns occupied 17,764 BSON bytes, the sealed header 1,092 and the files 1,305,471. The worker record occupied 124,002 bytes for Kimi and 127,564 for Sol. These sizes exclude indexes and the report itself.
 
 The separate reader comparison proposed the same six batches of calls, yielding after each turn. V4 admitted 360 excerpts and V5 admitted all 473. The scripted arguments totaled 17,551 estimated tokens per reader.
 
 | Reader | V4 peak / total input | V4 time | V5 peak / total input | V5 time |
 | --- | ---: | ---: | ---: | ---: |
-| Kimi K3.1 Pro | 50,893 / 173,205 | 2.85 s | 43,191 / 181,711 | 3.89 s |
-| GPT 6.2 Sol | 50,852 / 172,959 | 2.86 s | 43,150 / 181,465 | 4.18 s |
+| Kimi K3.1 Pro | 50,893 / 173,205 | 2.87 s | 43,191 / 181,711 | 3.66 s |
+| GPT 6.2 Sol | 50,852 / 172,959 | 2.73 s | 43,150 / 181,465 | 3.89 s |
 
 ### Conversational V4
 
@@ -846,7 +850,7 @@ The [DeepSeek adapter](../backend/codesec/deepseek.py) uses Pydantic AI's `ToolO
 
 In V1 and V2, DeepSeek can still propose several actions in one [reading turn](#how-the-optional-reading-phase-works). If the reply is complete, every call is well formed and usage is within budget, the worker discards all the actions and records the usage. It asks for a single replacement from the same checkpoint if a correction remains. Multiple calls in report stages stop that stage. V3 through V5 use a [separate tool adapter](../backend/codesec/tool_provider.py) that accepts batches while reading.
 
-**V5 disables parallel calls for all five stages after reading.** Each turn asks for one tool call with the page's edits and the next page to retrieve, or a [final review decision](#conversational-v5). The worker checks references locally rather than enumerating every ID in the schema.
+**V5 disables parallel calls for all five stages after reading.** Each turn asks for one tool call. During [assessment](#conversational-v5) the model chooses evidence pages and reviews the notebook. In the four later stages the worker assigns the batch and chooses the pages. The model returns edits and a finish flag, with an optional focused lookup. The worker checks references locally rather than enumerating every ID in the schema.
 
 If a complete reply reports usage and contains several well-formed calls to the expected tool, the worker records the usage and rejects the whole reply as `multiple_calls`. It saves no edits and gives no delivery credit. It requests one replacement from the last checkpoint, subject to the same three corrections per turn. A malformed batch, refusal or missing usage stops the run. V5 also stops after six consecutive turns without progress.
 
