@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from codesec.domain import DEEPSEEK_FLASH, DEEPSEEK_PRO, ModelSelection
+from codesec.domain import DEEPSEEK_FLASH, DEEPSEEK_PRO, XAI, ModelSelection
 from codesec.pricing import chat_usage, deepseek_usage, rate_label, sol_usage
 from codesec.projects import Attempt, AttemptLog, Usage
 from codesec.usage import summarize
@@ -31,6 +31,26 @@ def test_sol_context_band_applies_to_the_whole_request(
     )
     assert usage.reasoning_tokens == 2
     assert usage.estimate and usage.estimate.nanodollars == expected
+
+
+@pytest.mark.parametrize(
+    "inputs,visible,expected", [(199_999, 2, 400_025_000), (200_000, 5, 800_054_000)]
+)
+def test_xai_prices_reasoning_once_and_doubles_at_200k(
+    inputs: int, visible: int, expected: int
+) -> None:
+    raw: dict[str, object] = {
+        "prompt_tokens": inputs,
+        "completion_tokens": visible,
+        "total_tokens": inputs + 5,
+        "prompt_tokens_details": {"cached_tokens": 2},
+        "completion_tokens_details": {"reasoning_tokens": 3},
+    }
+    usage = chat_usage(raw, XAI)
+    assert usage.completion_tokens == 5 and usage.reasoning_tokens == 3
+    assert usage.estimate and usage.estimate.nanodollars == expected
+    del raw["prompt_tokens_details"]
+    assert chat_usage(raw, XAI).estimate is None
 
 
 def test_sol_reads_and_both_write_lifetimes_are_disjoint() -> None:

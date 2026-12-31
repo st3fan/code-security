@@ -494,7 +494,10 @@ async def test_seed_only_an_empty_catalog(db: Database, tmp_path: Path) -> None:
     assert await db.providers.count_documents({}) == 0
     await asyncio.gather(*(catalog.initialize(db) for _ in range(3)))
     rows = {p["name"]: p async for p in db.providers.find()}
-    assert set(rows) == {"DeepSeek", "Kimi"}
+    assert set(rows) == {"DeepSeek", "Kimi", "XAI"}
+    assert rows["XAI"]["models"] == [{"id": "grok-4.7"}]
+    assert rows["XAI"]["tokenEnv"] == "LLM_API_KEY_XAI"
+    assert rows["XAI"]["endpoint"] == "https://api.x.ai/v1"
     assert all(p["maxConcurrentRequests"] == 1 for p in rows.values())
     assert rows["DeepSeek"]["models"] == [
         {"id": "deepseek-flash"},
@@ -502,40 +505,45 @@ async def test_seed_only_an_empty_catalog(db: Database, tmp_path: Path) -> None:
     ]
     await db.providers.delete_one({"name": "Kimi"})
     await catalog.initialize(db, invalid)
-    assert await db.providers.count_documents({}) == 1
+    assert await db.providers.count_documents({}) == 2
     await db.providers.delete_many({})
     await catalog.initialize(db)
-    assert await db.providers.count_documents({}) == 2
+    assert await db.providers.count_documents({}) == 3
 
 
 @pytest.mark.parametrize(
     "kimi,deepseek", [(False, True), (True, False), (True, True), (False, False)]
 )
+@pytest.mark.parametrize("xai", [False, True])
 async def test_first_review_model(
     db: Database,
     client: AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
     kimi: bool,
     deepseek: bool,
+    xai: bool,
 ) -> None:
     monkeypatch.setenv("CODESEC_HAS_KIMI", "1" if kimi else "")
     monkeypatch.setenv("CODESEC_HAS_DEEPSEEK", "1" if deepseek else "")
+    monkeypatch.setenv("CODESEC_HAS_XAI", "1" if xai else "")
     await catalog.initialize(db)
     info = (await client.get("/v1/providers")).json()
     preference = info["reviewPreference"]
     assert preference["problem"] is None
-    if deepseek and not kimi:
-        provider = next(p for p in info["providers"] if p["name"] == "DeepSeek")
+    if not kimi and (deepseek or xai):
+        name = "DeepSeek" if deepseek else "XAI"
+        provider = next(p for p in info["providers"] if p["name"] == name)
         assert preference["choice"] == {
             "providerId": provider["id"],
             "providerRevision": provider["revision"],
-            "model": "deepseek-flash",
+            "model": "deepseek-flash" if deepseek else "grok-4.7",
         }
     else:
         assert preference["choice"] is None  # Use the built-in Kimi default.
 
     monkeypatch.setenv("CODESEC_HAS_KIMI", "" if kimi else "1")
     monkeypatch.setenv("CODESEC_HAS_DEEPSEEK", "1")
+    monkeypatch.setenv("CODESEC_HAS_XAI", "" if xai else "1")
     await catalog.initialize(db)
     assert (await client.get("/v1/providers")).json()["reviewPreference"] == preference
 
@@ -599,7 +607,7 @@ async def test_provider_crud(
     assert providers["editable"] and updated.json() in providers["providers"]
     match["If-Match"] = f'"{updated.json()["revision"]}"'
     assert (await client.delete(url, headers=match)).status_code == 204
-    assert await db.providers.count_documents({}) == 2
+    assert await db.providers.count_documents({}) == 3
 
 
 async def test_provider_limit_on_existing_dynamic_provider(

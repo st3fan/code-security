@@ -218,7 +218,8 @@ export function engineName(id) {
 }
 
 export const label = value => value === 'cwe' ? 'CWE mapping' : value[0].toUpperCase() + value.slice(1).replaceAll('-', ' ');
-export const providerNames = { homelab: 'Homelab', openai: 'OpenAI', deepseek: 'DeepSeek', kimi: 'Kimi' };
+export const providerNames = { homelab: 'Homelab', openai: 'OpenAI', deepseek: 'DeepSeek', kimi: 'Kimi', xai: 'XAI' };
+export const runModel = ({ provider, model }) => `${provider === 'xai' ? providerNames.xai : provider} · ${model}`;
 
 export function stageProgress({ progress, waitingForProvider }) {
   const { stages, current } = progress ?? { stages: [] };

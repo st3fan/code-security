@@ -19,6 +19,7 @@ services:
       <<: *environment
       CODESEC_HAS_KIMI: ${LLM_API_KEY_KIMI:+1}
       CODESEC_HAS_DEEPSEEK: ${LLM_API_KEY_DEEPSEEK:+1}
+      CODESEC_HAS_XAI: ${LLM_API_KEY_XAI:+1}
     command: uvicorn codesec.api:app --host 0.0.0.0 --port 8080
     ports:
       - "127.0.0.1:8080:8080"
@@ -42,6 +43,7 @@ services:
       LLM_API_KEY_DEEPSEEK: ${LLM_API_KEY_DEEPSEEK:-}
       LLM_API_KEY_HOMELAB: ${LLM_API_KEY_HOMELAB:-}
       LLM_API_KEY_KIMI: ${LLM_API_KEY_KIMI:-}
+      LLM_API_KEY_XAI: ${LLM_API_KEY_XAI:-}
     volumes:
       - review-workspaces:/workspaces
     tmpfs: /tmp

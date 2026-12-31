@@ -20,6 +20,7 @@ services:
       <<: *environment
       CODESEC_HAS_KIMI: ${LLM_API_KEY_KIMI:+1}
       CODESEC_HAS_DEEPSEEK: ${LLM_API_KEY_DEEPSEEK:+1}
+      CODESEC_HAS_XAI: ${LLM_API_KEY_XAI:+1}
     build:
       context: .
       args:
@@ -47,6 +48,7 @@ services:
       LLM_API_KEY_DEEPSEEK: ${LLM_API_KEY_DEEPSEEK:-}
       LLM_API_KEY_HOMELAB: ${LLM_API_KEY_HOMELAB:-}
       LLM_API_KEY_KIMI: ${LLM_API_KEY_KIMI:-}
+      LLM_API_KEY_XAI: ${LLM_API_KEY_XAI:-}
     volumes:
       - review-workspaces:/workspaces
     tmpfs: /tmp

@@ -1,4 +1,4 @@
-"""Strict native JSON over Chat Completions for Kimi and Homelab."""
+"""Strict native JSON over Chat Completions for Kimi, XAI and Homelab."""
 
 import httpx2
 from pydantic_ai import NativeOutput

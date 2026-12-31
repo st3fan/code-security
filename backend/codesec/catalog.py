@@ -13,6 +13,7 @@ from pymongo.errors import DuplicateKeyError
 from codesec.domain import (
     DEEPSEEK_FLASH,
     REASONING_LEVELS,
+    XAI,
     HostedModel,
     Identifier,
     ProviderTarget,
@@ -218,23 +219,25 @@ async def initialize(db: Database, path: Path = DEFAULTS) -> None:
         rows = [record(p) for p in load_defaults(path)]
         await db.providers.insert_many(rows, session=session)
 
-        # No saved choice already means Kimi K3.2 Flash. Only override it for
-        # a DeepSeek-only install, using presence flags rather than API keys.
-        if (
-            os.getenv("CODESEC_HAS_KIMI") == "1"
-            or os.getenv("CODESEC_HAS_DEEPSEEK") != "1"
-        ):
+        # No saved choice means Kimi K3.2 Flash, also the no-key default.
+        if os.getenv("CODESEC_HAS_KIMI") == "1":
+            return
+        if os.getenv("CODESEC_HAS_DEEPSEEK") == "1":
+            selection = DEEPSEEK_FLASH
+        elif os.getenv("CODESEC_HAS_XAI") == "1":
+            selection = XAI
+        else:
             return
         for row in rows:
             provider = saved(row)
-            if provider.name.lower() != DEEPSEEK_FLASH.provider:
+            if provider.name.lower() != selection.provider:
                 continue
             preference = ModelPreference(
                 revision=uuid4().hex,
                 choice=ModelChoice(
                     provider_id=provider.id,
                     provider_revision=provider.revision,
-                    model=DEEPSEEK_FLASH.model,
+                    model=selection.model,
                 ),
             )
             await db.model_settings.update_one(
