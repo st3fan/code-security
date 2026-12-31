@@ -127,7 +127,7 @@ The browser omits the project prefix from generated run IDs. The API and JSON ex
 
 Use the **Global settings** gear in the top right to open **Projects** (`/configuration/projects`). Switch to **Providers** (`/configuration/providers`), **Models** (`/configuration/models`), **CWE MCP** (`/configuration/cwe`) or **OIDC** (`/configuration/oidc`) without selecting a project, even when all projects are archived. Select the Code Security logo to return to the filtered Projects list.
 
-The read-only **OIDC** tab shows a development mode banner instead of configuration values. This local version has no sign-in. Anyone who can reach it has all application permissions, including editing Projects, Providers, Models and eligible observations' CWE mappings, and reading saved DEBUG data. Keep the service on trusted loopback only. The server still checks public access and credential destinations. OIDC configuration and secrets remain server-managed.
+The read-only **OIDC** tab shows a development mode banner instead of configuration values. This local version has no sign-in. Anyone who can reach it has all application permissions, including editing Projects, Providers, Models and eligible observations' CWE mappings, and reading saved DEBUG data. Keep the service on trusted loopback only. Anyone who can edit providers can direct a worker LLM key to a different HTTPS server. OIDC configuration and secrets remain server-managed.
 
 Only `CODESEC_EXAMPLE_PROJECTS=1` tells the API and worker to add `st3fan/bad-frontend` and `st3fan/bad-backend` as separate projects from [projects.json](../backend/codesec/projects.json), without contacting GitHub. They do this only when the MongoDB `projects` collection is empty. Changing the flag never removes or replaces saved projects, including archived ones. Use **Global settings → Projects** to manage an existing catalog.
 
@@ -218,7 +218,9 @@ Choose **Edit** beside a supported model to set **Reasoning effort**. **Provider
 
 For dynamic providers, open **Discover models** or select the provider in **New run → Advanced**. Discovery needs Temporal and the manual worker below, but does not require manual reviews to be enabled. The worker sends no repository data. **Refresh** replaces the list. The server rechecks availability on submission. Discovery does not guarantee strict JSON output support. Kimi and Homelab use Chat Completions with a strict JSON schema. Kimi estimates need cache read and write counts.
 
-**No API charge** applies to the trusted Homelab provider, including newly discovered models, with any review engine. The worker still records attempts, tokens and elapsed time. This excludes the cost of running your hardware and any separate CWE MCP processing. Unknown prices stay unknown and earlier runs keep their original estimates.
+For a self-hosted OpenAI-compatible server, name the provider **Homelab**, choose **OpenAI**, and enter its HTTPS base URL, including the API path (for example, `https://lab.example.org:8443/v1`). With Compose, set `LLM_API_KEY_HOMELAB` in `.env`, recreate the worker and enter `LLM_API_KEY_HOMELAB` as the token variable. Other `LLM_API_KEY_*` names work if you pass them to the worker.
+
+**No API charge** assumes that the server you named Homelab is self-hosted. The worker still records attempts, tokens and elapsed time. This excludes the cost of running your hardware and any separate CWE MCP processing. Unknown prices stay unknown and earlier runs keep their original estimates.
 
 Kimi receives schemas in its MFJS dialect: action constants become enums, and constraints outside that dialect remain visible as descriptions. The worker still validates the full local contract, including register length, evidence IDs and report integrity. Invalid output uses the existing bounded correction allowance; the worker does not repair JSON, truncate notes or switch models. Finishing before reading scan evidence also consumes a correction; it cannot publish an evidence-free review. Kimi's documented no-hit usage omits `cached_tokens` while reporting cache writes; only that omission counts as zero. Missing or invalid usage otherwise remains unknown.
 
@@ -232,7 +234,7 @@ For a Homelab timeout, **Progress** shows whether the total deadline expired or 
 
 The worker requires one assistant answer from the selected model, a normal stop, token usage and `[DONE]`. It validates the final JSON before returning it. An interrupted stream fails the attempt without a retry or fallback. The worker keeps any usage it received and leaves missing usage unknown. For Homelab, DEBUG can save the final assistant JSON even when it fails schema validation. It excludes malformed JSON, stream events, reasoning and private assessments.
 
-Saving a provider does not authorize a new destination. Only [approved provider, endpoint and token variable combinations](../backend/codesec/domain.py) with a supported adapter can run. Anthropic records and unsupported models remain visible but unavailable. No key or endpoint fallback occurs.
+Discovery uses the saved HTTPS endpoint and token variable. Reviews keep the destination and variable selected at submission, even if you edit the provider later. The worker refuses redirects and never substitutes another key or endpoint. Anthropic records and unsupported models remain visible but unavailable.
 
 ### Choose a default review model
 

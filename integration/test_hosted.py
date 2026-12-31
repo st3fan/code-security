@@ -32,7 +32,6 @@ from codesec.discovery import manual_queue
 from codesec.domain import (
     DEEPSEEK_FLASH,
     OPENAI_SOL,
-    TRUSTED_TARGETS,
     ModelSelection,
     Repository,
     Scan,
@@ -97,7 +96,7 @@ from examples.evaluation.judge import RECOGNITION, RUBRIC
 from examples.hosted import dispatch, submit, worker
 from examples.inventory import regular
 from tests.test_clone import Remote, git
-from tests.test_provider_adapters import HOME
+from tests.test_provider_adapters import HOME, TARGETS
 
 pytestmark = pytest.mark.asyncio
 SECRET = "fake-credential-for-local-tests"
@@ -459,7 +458,7 @@ def provider(monkeypatch: pytest.MonkeyPatch) -> Double:
     monkeypatch.setenv("LLM_MODEL_OPENAI", "gpt-6.2-sol")
     monkeypatch.setenv("LLM_API_KEY_OPENAI", SOL_SECRET)
     monkeypatch.setenv("LLM_API_KEY_KIMI", "fake-kimi-credential")
-    monkeypatch.setenv("LLM_API_KEY_HOMELAB", "fake-homelab-credential")
+    monkeypatch.setenv(HOME.token_env, "fake-homelab-credential")
     monkeypatch.setenv("LLM_API_KEY", "unused-legacy-key")
     monkeypatch.setenv("OPENAI_API_KEY", "unused-sdk-key")
     return Double()
@@ -1352,7 +1351,7 @@ async def test_workers_share_provider_capacity_through_end_of_stream(
             provider=selection.provider,
             model=selection.model,
             protocol=selection.protocol,
-            target=TRUSTED_TARGETS[selection.provider],
+            target=TARGETS[selection.provider],
             excerpts=PLAN.excerpts,
             budget="development",
         )
@@ -1428,7 +1427,7 @@ async def test_discovered_selection_is_checked_then_frozen(
     monkeypatch.delitem(HOSTED, JOB.project)
     monkeypatch.setitem(app.dependency_overrides, database, lambda: db)
     monkeypatch.setenv("CODESEC_DEBUG", "1")
-    monkeypatch.setenv("LLM_API_KEY_HOMELAB", "local-simulated-key")
+    monkeypatch.setenv(HOME.token_env, "local-simulated-key")
     model = "Local/Model-3.1-Q4"
     available = [model, model, "local/model-3.1-q4"]
     marker = "Private-Homelab-123"
@@ -1445,15 +1444,12 @@ async def test_discovered_selection_is_checked_then_frozen(
         assert request.headers["authorization"] == "Bearer local-simulated-key"
         if request.method == "GET":
             discoveries += 1
-            assert (
-                str(request.url) == "https://omlx.sateh.cloud/v1/models"
-                and not request.content
-            )
+            assert str(request.url) == HOME.endpoint + "/models" and not request.content
             return httpx2.Response(
                 200,
                 json={"data": [{"id": item, "object": "model"} for item in available]},
             )
-        assert str(request.url) == "https://omlx.sateh.cloud/v1/chat/completions"
+        assert str(request.url) == HOME.endpoint + "/chat/completions"
         calls = len(provider.requests)
         body = json.loads(request.content)
         assert (marker.encode() in request.content) == (share and calls == 2)
@@ -1646,7 +1642,7 @@ async def queued_project(
 ) -> tuple[ScanRef, ProjectJob]:
     await existing_catalog(db)
     row = await db.providers.find_one(
-        {"endpoint": TRUSTED_TARGETS[selection.provider].endpoint}
+        {"endpoint": TARGETS[selection.provider].endpoint}
     )
     assert row
     selected = catalog.saved(row)
@@ -2068,7 +2064,7 @@ async def test_v4_preflights_actual_structured_requests(provider: Double) -> Non
     adapter = SolCall(
         "development",
         httpx2.MockTransport(provider.respond),
-        target=TRUSTED_TARGETS["openai"],
+        target=TARGETS["openai"],
     )
     adapter.context = Context.resolve(OPENAI_SOL)
     ids = [f"E{i}" for i in range(1, 994)]
@@ -4311,7 +4307,7 @@ async def test_report_adapters_retry_5xx_for_every_provider_without_exceeding_bu
         provider=selection.provider,
         model=selection.model,
         protocol=selection.protocol,
-        target=TRUSTED_TARGETS[selection.provider],
+        target=TARGETS[selection.provider],
         excerpts=PLAN.excerpts,
         budget="development" if development else BUDGET,
     )
@@ -6791,7 +6787,7 @@ async def test_duplicate_observation_keys_are_not_overwritten(
             {
                 **PLAN.model_dump(),
                 **selection._asdict(),
-                "target": TRUSTED_TARGETS[selection.provider],
+                "target": TARGETS[selection.provider],
             }
         ),
     )
@@ -7169,7 +7165,7 @@ def reading_job(
         "development",
         engine=AGENT_ENGINE.route,
         selection=selection,
-        target=TRUSTED_TARGETS[selection.provider] if selection else None,
+        target=TARGETS[selection.provider] if selection else None,
     )
     monkeypatch.setitem(HOSTED, JOB.project, plan)
     provider.outputs[:0] = [
@@ -7485,7 +7481,7 @@ def v2_job(
         "development",
         engine=v2.ROUTE,
         selection=selection,
-        target=TRUSTED_TARGETS[selection.provider],
+        target=TARGETS[selection.provider],
     )
     monkeypatch.setitem(HOSTED, JOB.project, plan)
     provider.outputs[:0] = [
@@ -7525,7 +7521,7 @@ def sampled_job(
         "development",
         engine=v2.SAMPLED_ROUTE,
         selection=selection,
-        target=TRUSTED_TARGETS[selection.provider],
+        target=TARGETS[selection.provider],
     )
     monkeypatch.setitem(HOSTED, JOB.project, plan)
     question = {
@@ -7910,7 +7906,7 @@ async def test_v2_explicit_operator_limit_reserves_both_closing_calls(
         budget,
         engine=v2.ROUTE,
         selection=selection,
-        target=TRUSTED_TARGETS[selection.provider],
+        target=TARGETS[selection.provider],
     )
     assert plan.policy and plan.policy.ceiling == 3
     monkeypatch.setitem(HOSTED, JOB.project, plan)
@@ -8639,7 +8635,7 @@ async def test_cwe_mcp_requires_manual_development_approval(
         Snapshot(PIN, FILES),
         "development",
         selection=DEEPSEEK_FLASH,
-        target=TRUSTED_TARGETS["deepseek"],
+        target=TARGETS["deepseek"],
         cwe_mcp_endpoint=CWE_ENDPOINT,
     )
     for change in ({"budget": BUDGET}, {"target": None}, {"cweVersion": "legacy"}):

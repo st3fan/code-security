@@ -6,7 +6,7 @@ from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.providers.openai import OpenAIProvider
 
-from codesec.domain import OPENAI_SOL, TRUSTED_TARGETS, ScanValue
+from codesec.domain import LEGACY_TARGETS, OPENAI_SOL, ScanValue
 from codesec.pricing import sol_usage
 from codesec.provider import ProviderCall, native_schema
 
@@ -28,7 +28,7 @@ class SolCall(ProviderCall):
     default_selection = OPENAI_SOL
     protocol = OPENAI_SOL.protocol
     path = "/responses"
-    base_url = TRUSTED_TARGETS[OPENAI_SOL.provider].endpoint
+    base_url = LEGACY_TARGETS[OPENAI_SOL.provider].endpoint
     endpoint = base_url + path
     read_timeout = 300
 

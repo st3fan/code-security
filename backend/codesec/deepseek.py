@@ -10,7 +10,7 @@ from pydantic_ai.models.deepseek import DeepSeekChatModel
 from pydantic_ai.providers.deepseek import DeepSeekModelProfile, DeepSeekProvider
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
 
-from codesec.domain import DEEPSEEK_FLASH, TRUSTED_TARGETS, ScanValue
+from codesec.domain import DEEPSEEK_FLASH, LEGACY_TARGETS, ScanValue
 from codesec.pricing import deepseek_usage
 from codesec.projects import ProviderFailure
 from codesec.provider import ProviderCall, stage_schema
@@ -62,7 +62,7 @@ class DeepSeekCall(ProviderCall):
     default_selection = DEEPSEEK_FLASH
     protocol = DEEPSEEK_FLASH.protocol
     path = "/beta/chat/completions"
-    base_url = TRUSTED_TARGETS[DEEPSEEK_FLASH.provider].endpoint
+    base_url = LEGACY_TARGETS[DEEPSEEK_FLASH.provider].endpoint
     endpoint = base_url + path
     output_instructions: Mapping[type[ScanValue], str] = {
         Move: _ONE_ACTION,

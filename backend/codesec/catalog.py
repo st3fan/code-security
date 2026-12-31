@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Literal, Self
 from uuid import uuid4
 
-from pydantic import Field, HttpUrl, TypeAdapter, field_validator, model_validator
+from pydantic import Field, TypeAdapter, model_validator
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.collation import Collation
 from pymongo.errors import DuplicateKeyError
@@ -13,7 +13,6 @@ from pymongo.errors import DuplicateKeyError
 from codesec.domain import (
     DEEPSEEK_FLASH,
     REASONING_LEVELS,
-    TRUSTED_TARGETS,
     HostedModel,
     Identifier,
     ProviderTarget,
@@ -39,25 +38,8 @@ class Provider(ProviderTarget):
     name: Identifier = Field(max_length=80)
     flavour: Literal["openai", "anthropic"]
     source: Literal["static", "dynamic"]
-    token_env: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
     max_concurrent_requests: int = Field(default=1, strict=True, gt=0, lt=2**53)
     models: tuple[Model, ...] = Field(default=(), max_length=4096)
-
-    @field_validator("endpoint")
-    @classmethod
-    def base_url(cls, value: str) -> str:
-        url = HttpUrl(value)
-        if (
-            url.scheme != "https"
-            or url.username
-            or url.password
-            or url.query
-            or url.fragment
-        ):
-            raise ValueError(
-                "Use an HTTPS base URL without credentials, query or fragment"
-            )
-        return str(url).rstrip("/")
 
     @model_validator(mode="after")
     def model_source(self) -> Self:
@@ -92,10 +74,8 @@ class Provider(ProviderTarget):
     def problem(self) -> str | None:
         if self.flavour != "openai":
             return "Anthropic inference is not supported yet."
-        if self.target != TRUSTED_TARGETS.get(self.name.lower()):
-            return (
-                "This provider, endpoint and token variable are not approved for use."
-            )
+        if not self.token_env.startswith("LLM_API_KEY_"):
+            return "Use a token variable starting with LLM_API_KEY_."
         return None
 
     def unavailable(self, models: tuple[Model, ...]) -> dict[str, str]:

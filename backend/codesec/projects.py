@@ -16,7 +16,6 @@ from codesec.domain import (
     CURRENT_SEVERITY_SCALE,
     DEEPSEEK_FLASH,
     OPENAI_SOL,
-    TRUSTED_TARGETS,
     HostedModel,
     HostedProtocol,
     HostedProvider,
@@ -260,10 +259,8 @@ class HostedPlan(ScanValue):
         elif "read" in self.stages and self.reading_turns < 2:
             raise ValueError("Reserve at least one read and a finish before assessment")
         if self.target is not None:
-            if self.target != TRUSTED_TARGETS[
-                self.provider
-            ] or self.selection != supported_model(self.provider, self.model):
-                raise ValueError("Unapproved provider target or model combination")
+            if self.selection != supported_model(self.provider, self.model):
+                raise ValueError("Invalid provider, model or protocol combination")
         elif self.selection not in (
             OPENAI_SOL,
             DEEPSEEK_FLASH,
@@ -374,10 +371,7 @@ class CombinedPlan(ScanValue):
 
     def check_selection(self) -> None:
         config = self.request.config
-        if (
-            self.selection != supported_model(config.provider, config.model)
-            or self.target != TRUSTED_TARGETS[self.selection.provider]
-        ):
+        if self.selection != supported_model(config.provider, config.model):
             raise ProviderFailure("Unexpected project provider or model")
 
 

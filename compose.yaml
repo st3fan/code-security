@@ -45,6 +45,7 @@ services:
       CWE_MCP_ENDPOINT: ${CWE_MCP_ENDPOINT:-}
       CWE_MCP_BEARER_TOKEN: ${CWE_MCP_BEARER_TOKEN:-}
       LLM_API_KEY_DEEPSEEK: ${LLM_API_KEY_DEEPSEEK:-}
+      LLM_API_KEY_HOMELAB: ${LLM_API_KEY_HOMELAB:-}
       LLM_API_KEY_KIMI: ${LLM_API_KEY_KIMI:-}
     volumes:
       - review-workspaces:/workspaces
