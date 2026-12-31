@@ -17,7 +17,7 @@ For released images, save [compose.release.yaml](../compose.release.yaml) as `co
 
 Create a private `.env` beside `compose.yaml` using [`.env.example`](../.env.example) as a template. From a checkout, `cp -n .env.example .env` preserves an existing file. Run `chmod 600 .env`. Never commit it or share `docker compose config` output. Exported shell variables override `.env`.
 
-- Uncomment `LLM_API_KEY_KIMI` or `LLM_API_KEY_DEEPSEEK` and replace the placeholder with your key. Only the worker receives provider keys. When Compose first creates the provider catalog, a DeepSeek key alone selects `deepseek-flash`. A Kimi key, both keys or neither key leave `kimi-k3.2-flash` selected. Adding or changing keys later does not change the selection. Use **Global settings → Models** to change it.
+- Uncomment `LLM_API_KEY_KIMI`, `LLM_API_KEY_DEEPSEEK` or `LLM_API_KEY_XAI` and replace the placeholder with your key. Only the worker receives provider keys. On first startup, Compose prefers Kimi (`kimi-k3.2-flash`), then DeepSeek (`deepseek-flash`), then XAI (`grok-4.7`). With no keys, Kimi stays selected. Adding or changing keys later does not change the selection. Use **Global settings → Models** to change it.
 - Leave `CWE_MCP_ENDPOINT` and `CWE_MCP_BEARER_TOKEN` empty unless you want [CWE mapping](#configure-cwe-mcp). Leave `CODESEC_SHARE_THREAT_MODELS` empty to keep [private threat models](#use-a-private-threat-model) local.
 - Keep `CODESEC_DEBUG=0` and `CODESEC_KEEP_WORKSPACES=0` unless you need to retain model calls or repository workspaces for debugging.
 
@@ -213,7 +213,7 @@ The anonymous developer can edit the catalog without enabling DEBUG capture or s
 | Kimi | `LLM_API_KEY_KIMI` | `kimi-k3`, `kimi-k3.1-pro`, `kimi-k3.2-flash` (manual default) |
 | XAI | `LLM_API_KEY_XAI` | `grok-4.7` |
 
-For XAI, set `LLM_API_KEY_XAI` in `.env` and recreate the Compose worker. If XAI is missing after an upgrade, add **XAI** with **OpenAI** format, `https://api.x.ai/v1`, token variable `LLM_API_KEY_XAI` and a static model list. Save the provider and add `grok-4.7`. Select it under **Models** or **New run → Advanced**. The key alone never changes your default.
+For an existing installation, set `LLM_API_KEY_XAI` in `.env` and recreate the Compose worker. If XAI is missing after an upgrade, add **XAI** with **OpenAI** format, `https://api.x.ai/v1`, token variable `LLM_API_KEY_XAI` and a static model list. Save the provider and add `grok-4.7`. Select it under **Models** or **New run → Advanced**.
 
 XAI uses Chat Completions. [Published rates](https://docs.grok.com/developers/models/grok-4.7) double for the entire request at 200,000 prompt tokens. Estimates include reasoning once and stay unknown when cache counts or totals are missing.
 
