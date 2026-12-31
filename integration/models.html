@@ -559,7 +559,7 @@
   failureDetails.attempts = [saved, { ...saved, rejection: 'schema' }];
   await navigate('/projects/p/runs/old/progress');
   check(find('main').textContent.includes('no field details') && find('.rejection').textContent.includes('Turn 2') &&
-    find('a[href="/projects/p/runs/old/debug/calls/read/1"]').textContent.includes('Attempt 2'), 'historical rejection');
+    find('a[href="/projects/p/runs/old/debug/calls/read/1"]').textContent.includes('Call 2'), 'historical rejection');
   await navigate('/projects/p/runs/old/debug/calls/read/1');
   check(find('[data-key="calls/read/0"] summary').textContent.includes('Accepted'), 'earlier turn saved');
   check(find('[data-key="calls/read/1"][open] summary').textContent.includes('Rejected: schema'), 'debug opens rejected attempt');
@@ -580,8 +580,8 @@
   failureDetails.attempts[2] = { ...saved, rejection: 'schema', readingIssue: 'The register exceeds the 2048-character limit' };
   failureDetails.problem = 'Reading turn 2 [schema]: Three corrections exhausted.';
   await navigate('/projects/p/runs/old/progress');
-  check(find('main').textContent.includes('Turn 2: The register exceeds') && find('main').textContent.includes('Attempt 3') &&
-    find('main').textContent.includes('Three corrections'), 'turn vs attempt');
+  check(find('main').textContent.includes('Turn 2: The register exceeds') && find('main').textContent.includes('Call 3') &&
+    find('main').textContent.includes('Three corrections'), 'turn vs call');
   check(find('#debug-mode').hidden && !find('a[href*="/debug"]'), 'no raw links outside debug');
 
   const reading = { files: [
@@ -700,9 +700,12 @@
     { at: '2026-01-01T00:03:00Z', message: 'Started reading the repository' },
   ] };
   const usage = { ...reviewUsage, reportedAttempts: 2, inputTokens: 11000, outputTokens: 500, totalTokens: 11500,
-    cost: { attempts: 2, pricedAttempts: 2, estimatedNanodollars: 35000000 } };
+    cost: { attempts: 4, pricedAttempts: 2, estimatedNanodollars: 35000000 } };
   readingRun.usage = { totals: usage, stages: { read: usage } };
   await navigate(progress);
+  check(find('.meta').textContent.includes('2 model calls') && find('.cost-table th small').textContent === '4 requests' &&
+    find('p.cost-note').textContent.includes('Request counts include retries. Token subtotals cover 2 of 4 requests.'),
+    'retries increase request counts without adding model calls');
   check(find('.review-progress').textContent.includes('Stage 2 of 5') && find('.review-progress').textContent.includes('elapsed') &&
     find('.stage-rail .done').textContent === '✓ Read' && find('.stage-rail [aria-current]').textContent === 'Assess' &&
     find('.stage-rail li:last-child').textContent === 'Recheck', 'progress follows the actual scan stages');
