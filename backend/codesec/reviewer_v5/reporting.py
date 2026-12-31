@@ -110,9 +110,9 @@ type Legacy = (
 
 PAGING = """Resolve the assigned IDs in edits. Each edit replaces one ID's draft. You can also revise earlier decisions. Treat skipped and unread material as unknown.
 
-While more is true, set finish false. Save any decisions you can support or use edits [] to see the next page. The worker advances automatically.
+While more is true, set finish false and lookup null. Save any decisions you can support or use edits [] to see the next page. The worker advances automatically.
 
-On the last page, resolve at least one remaining assigned ID. If you need evidence, use lookup once with finish false, a question and specific IDs (register IDs in observation, observation IDs in later stages). The lookup supplies linked originals and saved drafts. Decide after the lookup instead of requesting another.
+On the last page, resolve at least one remaining assigned ID with lookup null. Only if details are missing on the last work page, request one lookup with finish false, a specific question and distinct known IDs (register IDs in observation, observation IDs in later stages). The lookup supplies linked originals and saved drafts. Decide after the lookup instead of requesting another.
 
 Set finish true with the last edits only when more and laterBatches are both false. If nothing remains, finish with edits []. The final report needs a summary even with no actions."""
 
@@ -164,7 +164,7 @@ class Reporting:
         elif isinstance(previous, Classified):
             self.stage, self.output = "consolidate", Consolidate
             self.legacy_output = LegacyPage[Assignment]
-            task = """Compare across the entire index. Inspect details before linking decisions. Assign each observation a shared groupGoal or null for standalone work. Each goal needs two distinct decisions. When action, evidence and verification agree, record an equivalent set once under its first member. Equivalent IDs count as one and must agree on groupGoal. Record links under their source only. Link each pair once. A dependency points to a prerequisite. Check for cycles before finishing."""
+            task = """Compare across the entire index. Use the supplied observations, ratings, register entries and originals to assign each observation a shared groupGoal or null for standalone work. When the details are here, return assignments directly with lookup null. Each goal needs two distinct decisions. When action, evidence and verification agree, record an equivalent set once under its first member. Equivalent IDs count as one and must agree on groupGoal. Record links under their source only. Link each pair once. A dependency points to a prerequisite. Check for cycles before finishing."""
             self.items = {o.id: o for o in previous.observations.items}
             self.ratings = {r.observation_id: r for r in previous.ratings}
         else:
@@ -318,12 +318,18 @@ class Reporting:
                     {"title": d.title, "registerIds": d.register_ids}
                     for d in edit.decisions
                 )
+        self.index_end: int | None = None
         if focus:
             self.work.extend(self.index[k] for k in self.batch if k not in focus.ids)
             self.work.extend(self.context)
             self.work.extend(self._details(focus.ids, evidence=True))
         else:
             self.work.extend(self._work(self.batch))
+            if self.stage == "consolidate":
+                # Earlier work pages ended at the index. Preserve that boundary
+                # on replay so an accepted finish or lookup stays on a last page.
+                self.index_end = len(self.work)
+                self.work.extend(self._details(self.batch, evidence=True))
 
     def header(self) -> Record:
         outstanding = set(self._outstanding())
@@ -346,8 +352,9 @@ class Reporting:
             }
         return header
 
-    def rows(self) -> list[Record]:
-        return self.work[self.cursor :]
+    def rows(self, *, index_only: bool = False) -> list[Record]:
+        end = self.index_end if index_only else None
+        return self.work[self.cursor : end]
 
     def legacy_rows(self) -> list[Record]:
         query = self.legacy_query
@@ -463,14 +470,16 @@ class Reporting:
             page._replay(len(sent), more, turn)
         elif turn.lookup:
             ids = turn.lookup.ids
-            if (
-                more
-                or turn.finish
-                or self.focus
-                or not set(ids) <= self.index.keys()
-                or len(set(ids)) != len(ids)
-            ):
-                raise RejectedOutput(OutputRule.REPORT_LOOKUP)
+            if self.focus:
+                raise RejectedOutput(OutputRule.LOOKUP_CHAINED)
+            if more:
+                raise RejectedOutput(OutputRule.LOOKUP_EARLY)
+            if turn.finish:
+                raise RejectedOutput(OutputRule.LOOKUP_WITH_FINISH)
+            if not set(ids) <= self.index.keys():
+                raise RejectedOutput(OutputRule.LOOKUP_UNKNOWN_ID)
+            if len(set(ids)) != len(ids):
+                raise RejectedOutput(OutputRule.LOOKUP_REPEATED_ID)
             page._start_view(turn.lookup)
         elif turn.finish:
             if more or later:

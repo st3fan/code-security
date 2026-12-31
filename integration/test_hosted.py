@@ -2333,7 +2333,12 @@ async def test_v5_assigns_outstanding_decisions_after_worker_replacement(
         {
             "kind": "concern",
             "statement": f"Check export variant {i}.",
-            "chapters": [{"chapter": "07-test-coverage", "supporting": ["E1", "E2"]}],
+            "chapters": [
+                {
+                    "chapter": "07-test-coverage",
+                    "supporting": ["E2" if i == 10 else "E1"],
+                }
+            ],
         }
         for i in range(11)
     ]
@@ -2391,6 +2396,7 @@ async def test_v5_assigns_outstanding_decisions_after_worker_replacement(
     for stage in job.plan.stages[2:]:
         keys = register if stage == "observe" else observations
         split = 7 if stage == "observe" else 8
+        start = len(v4_agent.requests)
         final = (
             {"summary": "Check export variants against the policy."}
             if stage == "report"
@@ -2402,14 +2408,25 @@ async def test_v5_assigns_outstanding_decisions_after_worker_replacement(
                 [(stage, {"edits": [], "finish": False})],
                 [(stage, {"edits": edits[stage][:split], "finish": False})],
                 [(stage, {"edits": edits[stage][:1], "finish": False})],
-                [(stage, {"edits": edits[stage][split:], "finish": True, **final})],
             ]
         )
+        remaining = edits[stage][split:]
+        if stage == "consolidate":
+            # Compare against the first batch, then revise its first assignment.
+            pair = [observations[0], observations[-1]]
+            lookup = {"ids": pair, "question": "Do these share an export check?"}
+            v4_agent.calls.append(
+                [(stage, {"edits": [], "finish": False, "lookup": lookup})]
+            )
+            remaining = [
+                {"observationId": k, "groupGoal": "Check exports"} for k in pair
+            ]
+        v4_agent.calls.append([(stage, {"edits": remaining, "finish": True, **final})])
         while await worker().run_stage(ref, job, stage, pause_at=0):
             assert len(v4_agent.requests) < len(v4_agent.calls)
-        first, premature, corrected, second, last = [
+        first, premature, corrected, second, last, *extra = [
             json.loads(json.loads(r.content)[field][-1]["content"])
-            for r in v4_agent.requests[-5:]
+            for r in v4_agent.requests[start:]
         ]
         assert first["laterBatches"] and not second["laterBatches"]
         assert (
@@ -2426,13 +2443,32 @@ async def test_v5_assigns_outstanding_decisions_after_worker_replacement(
             == OutputRule.REPORT_PROGRESS.feedback
         )
         assert "rejected" not in second
+        if stage == "consolidate":
+            [comparison] = extra
+            assert comparison["view"] == "lookup" and comparison["assigned"] == keys[8:]
+            assert [r["id"] for r in first["rows"] if "action" in r] == observations
+            for page, ids, originals in (
+                (first, observations[:8], ["E1"]),
+                (second, observations[8:], ["E2"]),
+                (comparison, [observations[0], observations[-1]], ["E1", "E2"]),
+            ):
+                rows = page["rows"]
+                assert [
+                    r["observation"]["id"] for r in rows if "observation" in r
+                ] == ids
+                assert [
+                    r["rating"]["observationId"] for r in rows if "rating" in r
+                ] == ids
+                assert [r["id"] for r in rows if "text" in r] == originals
     state = await execution(db, ref)
     assert state and all(
         a.usage and not a.turn_digest for a in state.attempts if a.rejection
     )
-    assert await db.review_turns.count_documents({}) == 3 + 2 * 4
+    assert await db.review_turns.count_documents({}) == 3 + 2 * 4 + 1
     docs = await load_report(db, ref)
     [index] = [d.content for d in docs if isinstance(d.content, Index)]
+    [summary] = [d.content for d in docs if isinstance(d.content, Summary)]
+    assert summary.groups == 1
     assert len(docs) == 15 and len(index.items) == 9
     assert index.items[0].observation.register_ids == tuple(register[:2])
 
@@ -2489,6 +2525,14 @@ async def test_v5_replays_cross_page_decisions_and_publishes_once(
     third = {"observationId": alias, **group}
     action = ACTION.model_dump()
     lookup = {"ids": ["REG-002"], "question": "Does the checklist cover order?"}
+
+    def invalid_lookup(*ids: str, finish: bool = False) -> V3Call:
+        return "consolidate", {
+            "finish": finish,
+            "lookup": {"ids": ids, "question": "Discard this question."},
+            "edits": [first],
+        }
+
     v4_agent.outputs = [
         {"links": [{"observationId": alias, "section": 1, "effect": "uncertain"}]}
     ]
@@ -2536,19 +2580,10 @@ async def test_v5_replays_cross_page_decisions_and_publishes_once(
             [("classify", {"finish": False, "edits": ratings[:1]})],
             [("classify", {"finish": True, "edits": ratings[1:2]})],
             [("classify", {"finish": True, "edits": ratings[1:]})],
-            [
-                (
-                    "consolidate",
-                    {
-                        "finish": False,
-                        "lookup": {
-                            "ids": [one, alias],
-                            "question": "Are both checks equivalent?",
-                        },
-                        "edits": [first],
-                    },
-                )
-            ],
+            [invalid_lookup(one, finish=True)],
+            [invalid_lookup("REG-002")],
+            [invalid_lookup(one, one)],
+            [("consolidate", {"finish": False, "edits": [first]})],
             [
                 (
                     "consolidate",
@@ -2643,22 +2678,44 @@ async def test_v5_replays_cross_page_decisions_and_publishes_once(
     state = await execution(db, ref)
     assert state and state.completed == 6 and state.assumptions
     assert state.assumptions.links[0].observation_id == one
+    field = "input" if selection == OPENAI_SOL else "messages"
+    work, *corrections = [
+        json.loads(json.loads(r.content)[field][-1]["content"])
+        for r in v4_agent.requests[14:18]
+    ]
+    assert len({page["rejected"] for page in corrections}) == 3
+    lookup_errors = [
+        OutputRule.LOOKUP_WITH_FINISH,
+        OutputRule.LOOKUP_UNKNOWN_ID,
+        OutputRule.LOOKUP_REPEATED_ID,
+    ]
+    for page, rule in zip(corrections, lookup_errors, strict=True):
+        assert page == {**work, "rejected": rule.feedback}
+    assert work["assigned"] == [one, two, alias] and not work["more"]
+    assert [r["register"]["id"] for r in work["rows"] if "register" in r] == [
+        "REG-001",
+        "REG-002",
+    ]
+    assert [r["text"] for r in work["rows"] if "text" in r] == [
+        "Exports omit email addresses.",
+        "Export checks: column order only.",
+    ]
     assert [a.rejection for a in state.attempts if a.rejection] == [
-        OutputRule.REPORT_LOOKUP,
+        OutputRule.LOOKUP_CHAINED,
         OutputRule.REPORT_PROGRESS,
         OutputRule.REGISTER,
         OutputRule.RATINGS,
+        *lookup_errors,
         OutputRule.TARGET,
         OutputRule.RECOMMENDATIONS,
     ]
     assert len(v4_agent.requests) == len(v4_agent.calls) == len(state.attempts) - 2
     assert sum(b"Private threat text" in r.content for r in v4_agent.requests) == 1
+    assert all(b"Discard this question" not in r.content for r in v4_agent.requests)
     assert all(
         b"Does the checklist cover order?" in r.content for r in v4_agent.requests[6:10]
     )
     assert b"uncertain" in v4_agent.requests[11].content
-    assert b"Exports omit" not in v4_agent.requests[14].content
-    assert b"Exports omit" in v4_agent.requests[15].content
     assert b"Exports omit" not in v4_agent.requests[-1].content
     request = json.loads(v4_agent.requests[-1].content)
     rows = json.loads((request.get("input") or request["messages"])[-1]["content"])[
@@ -2666,7 +2723,8 @@ async def test_v5_replays_cross_page_decisions_and_publishes_once(
     ]
     assert any(r.get("id") == one and r.get("priority") == 1 for r in rows)
     assert any("summary" in r for r in rows)
-    assert "Private threat text" not in str(await db.review_turns.find().to_list())
+    saved = str(await db.review_turns.find().to_list())
+    assert "Private threat text" not in saved and "Discard this question" not in saved
 
 
 @pytest.mark.parametrize(

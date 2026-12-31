@@ -185,12 +185,13 @@ class Journal:
                 )
             else:
                 edit = journal.work.output.model_validate(saved.edit)
+                rows = (
+                    journal.work.rows(index_only=saved.storage_version == "1")
+                    if isinstance(journal.work, Reporting)
+                    else journal.work.rows()
+                )
                 restored = journal.accept(
-                    slot,
-                    journal.work.rows(),
-                    saved.count,
-                    edit,
-                    version=saved.storage_version,
+                    slot, rows, saved.count, edit, version=saved.storage_version
                 )
             if restored != saved:
                 raise ValueError("V5 page differs from checkpoint")
@@ -340,10 +341,9 @@ class Journal:
                 isinstance(reply.output, Assess) and reply.output.has_conclusion
             ):
                 raise RejectedOutput(OutputRule.FIRST_NOTE)
-            return self.accept(
-                slot,
-                rows,
-                count,
-                reply.output,
-                version="3" if work.stage == "assess" else "1",
-            )
+            version: TurnVersion = "1"
+            if work.stage == "assess":
+                version = "3"
+            elif work.stage == "consolidate":
+                version = "2"
+            return self.accept(slot, rows, count, reply.output, version=version)
