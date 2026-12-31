@@ -2263,6 +2263,7 @@ async def test_v5_large_frozen_comparison(
         if stage == "assess":
             edit = {"next": None}
             if view == "overview":
+                assert not opened
                 edit["next"] = {}
             elif view == "index":
                 edit["next"] = {"ids": delivered[:256]}
@@ -2277,7 +2278,8 @@ async def test_v5_large_frozen_comparison(
             elif view == "open":
                 opened.extend(row["id"] for row in page["rows"] if "text" in row)
                 if page["more"]:
-                    edit["next"] = "more"
+                    # Try to leave every split selection after the first page.
+                    edit["next"] = {"view": "overview"}
                 elif len(opened) < len(delivered):
                     edit["next"] = {"ids": delivered[len(opened) :]}
                 else:

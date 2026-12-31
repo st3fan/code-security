@@ -382,6 +382,8 @@ Choose **New run → Advanced → Conversational V5** when the verified excerpts
 
 Once reading finishes, the worker verifies and seals the input. One [assessor](../backend/codesec/reviewer_v5/assessment.py) searches its index by repository or path, opens originals by ID and revises a single notebook across files. The handoff offers leads. It cannot restrict the index or prove a claim. The assessor cannot fetch new files, run code or change the originals.
 
+**The assessor chooses the originals. The worker pages through the selection in order.** If the assessor asks for 21 excerpts and only ten fit, the next request starts with excerpt 11 even if the reply asked for the overview. After each accepted page, the worker saves the edits and the remaining selection together. The assessor can still explain a skip for a pending, indexed excerpt.
+
 **Progress → Assessment evidence** accounts for the reader's verified excerpts:
 
 | State | What it means |
@@ -393,7 +395,11 @@ Once reading finishes, the worker verifies and seals the input. One [assessor](.
 
 **The worker warns the assessor when it repeats pages without making progress.** It allows one reread for comparison. Once no IDs are pending and the assessor has received an original from each readable primary, a third visit to the same originals with an empty notebook requires a cited strength or concern, or a limitation explaining what remains unknown. A question or page request alone triggers a `first_note` correction on the same page, subject to the [usual correction limit](#run-an-approved-hosted-review).
 
-**The worker starts final review as soon as coverage and the draft validate.** The assessor must account for every ID, receive an original from each readable primary, address all seven chapters and resolve open questions or record limitations. The worker then shows the current notes, explained skips and unread ranges in bounded pages, even if the assessor asked for the index again.
+**With a partial notebook, two turns without progress prompt a specific task.** The worker honors a selection of new originals first. Otherwise it shows pending IDs and requires the assessor to open some or explain a skip. If the assessor skipped an entire readable primary, it must reopen an original from that repository. Browsing elsewhere triggers an `evidence_progress` correction.
+
+Once the evidence is accounted for, a stalled assessor must address a missing chapter or resolve an open question with a supported entry or an explicit limitation. Repeating a completed chapter or trading one gap for another triggers a `draft_progress` correction. The worker still allows three corrections per turn and stops after six consecutive turns without progress.
+
+**The worker finishes the current selection before starting final review.** To reach review, the assessor must account for every ID, receive an original from each readable primary, address all seven chapters and resolve open questions or record limitations. The worker then shows the current notes, explained skips and unread ranges in bounded pages, even if the assessor asked for the index again.
 
 The assessor can revise any page. A change restarts review from the first page. Saving a specific question reopens the evidence index with that question. On the last page the assessor must either revise the notebook or explicitly confirm that it has reconsidered contradictions and omissions. A repeated note, a request to browse or a finish with edits counts as a rejected reply. The worker never confirms on the assessor's behalf.
 
@@ -417,23 +423,23 @@ With Git and local MongoDB, run `uv run --locked pytest -q -s integration/test_h
 
 | Five stages after reading | Calls sent | Peak input estimate | Total input | Scripted output | Local time | Result |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| Kimi K3.1 Pro, V4 | 5 | 1,036,469 | 5,178,013 | 1,099 | 1.37 s | Proposed a report |
-| Kimi K3.1 Pro, V5 | 30 | 65,201 | 1,498,264 | 3,289 | 4.90 s | Published 15 records |
-| GPT 6.2 Sol, V4 | 0 | 1,036,483 projected | 0 | 0 | 0.30 s | Exceeded the input limit before dispatch |
-| GPT 6.2 Sol, V5 | 30 | 65,203 | 1,497,197 | 3,289 | 5.28 s | Published 15 records |
+| Kimi K3.1 Pro, V4 | 5 | 1,036,469 | 5,178,013 | 1,099 | 1.46 s | Proposed a report |
+| Kimi K3.1 Pro, V5 | 30 | 65,201 | 1,499,138 | 3,394 | 5.03 s | Published 15 records |
+| GPT 6.2 Sol, V4 | 0 | 1,036,483 projected | 0 | 0 | 0.40 s | Exceeded the input limit before dispatch |
+| GPT 6.2 Sol, V5 | 30 | 65,203 | 1,498,071 | 3,394 | 5.37 s | Published 15 records |
 
 One local run per row. Inputs estimate tokens in serialized requests. Outputs estimate only the scripted JSON answers or tool arguments. V4 runs the adapters directly; V5 includes source checks, MongoDB writes and publication. The scripts test delivery and reconciliation. **Live latency, billable tokens, cost and review quality remain unknown.**
 
-Both V5 runs opened 472 originals and cited 41. The script linked the E1 omission policy to the contradictory E473 example and recommended correcting the example and adding an omission check, as did the Kimi V4 script. V4 also cited the column-order checklist. V5 skipped that checklist (E2) and reported that test coverage remained unknown. Neither script established runtime behavior.
+The script requested the overview whenever a selection had more pages. Both V5 workers still delivered all 472 selected originals in order. The assessor cited 41. It linked the E1 omission policy to the contradictory E473 example and recommended correcting the example and adding an omission check, as did the Kimi V4 script. V4 also cited the column-order checklist. V5 skipped that checklist (E2) and reported that test coverage remained unknown. Neither script established runtime behavior.
 
-V5 used 20 assessment requests including final review, three observation, two classification, two consolidation and three reporting requests. The worker corrected a premature finish in observation. Consolidation received all 41 cited originals across two pages without a lookup. Reporting used one focused lookup. The 29 accepted turns occupied 17,416 BSON bytes, the sealed header 1,092 and the files 1,305,471. The worker record occupied 123,748 bytes for Kimi and 127,214 for Sol. These sizes exclude indexes and the report itself.
+V5 used 20 assessment requests including final review, three observation, two classification, two consolidation and three reporting requests. The worker corrected a premature finish in observation. Consolidation received all 41 cited originals across two pages without a lookup. Reporting used one focused lookup. The 29 accepted turns occupied 17,821 BSON bytes, the sealed header 1,092 and the files 1,305,471. The worker record occupied 123,748 bytes for Kimi and 127,214 for Sol. These sizes exclude indexes and the report itself.
 
 The separate reader comparison proposed the same six batches of calls, yielding after each turn. V4 admitted 360 excerpts and V5 admitted all 473. The scripted arguments totaled 17,551 estimated tokens per reader.
 
 | Reader | V4 peak / total input | V4 time | V5 peak / total input | V5 time |
 | --- | ---: | ---: | ---: | ---: |
-| Kimi K3.1 Pro | 50,893 / 173,205 | 3.00 s | 43,191 / 181,711 | 3.67 s |
-| GPT 6.2 Sol | 50,852 / 172,959 | 3.08 s | 43,150 / 181,465 | 3.76 s |
+| Kimi K3.1 Pro | 50,893 / 173,205 | 2.98 s | 43,191 / 181,711 | 3.66 s |
+| GPT 6.2 Sol | 50,852 / 172,959 | 2.99 s | 43,150 / 181,465 | 3.66 s |
 
 ### Conversational V4
 
@@ -854,7 +860,7 @@ The [DeepSeek adapter](../backend/codesec/deepseek.py) uses Pydantic AI's `ToolO
 
 In V1 and V2, DeepSeek can still propose several actions in one [reading turn](#how-the-optional-reading-phase-works). If the reply is complete, every call is well formed and usage is within budget, the worker discards all the actions and records the usage. It asks for a single replacement from the same checkpoint if a correction remains. Multiple calls in report stages stop that stage. V3 through V5 use a [separate tool adapter](../backend/codesec/tool_provider.py) that accepts batches while reading.
 
-**V5 disables parallel calls for all five stages after reading.** Each turn asks for one tool call. During [assessment](#conversational-v5) the model chooses evidence pages and reviews the notebook. In the four later stages the worker assigns the batch and chooses the pages. The model returns edits and a finish flag, with an optional focused lookup. The worker checks references locally rather than enumerating every ID in the schema.
+**V5 disables parallel calls for all five stages after reading.** Each turn asks for one tool call. During [assessment](#conversational-v5) the model chooses which originals to open and reviews the notebook. The worker pages through each selection. In the four later stages the worker assigns the batch and chooses the pages. The model returns edits and a finish flag, with an optional focused lookup. The worker checks references locally rather than enumerating every ID in the schema.
 
 If a complete reply reports usage and contains several well-formed calls to the expected tool, the worker records the usage and rejects the whole reply as `multiple_calls`. It saves no edits and gives no delivery credit. It requests one replacement from the last checkpoint, subject to the same three corrections per turn. A malformed batch, refusal or missing usage stops the run. V5 also stops after six consecutive turns without progress.
 
