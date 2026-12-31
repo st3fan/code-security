@@ -1,25 +1,10 @@
 [
   {
-    "slug": "omlx-gateway", "name": "st3fan/omlx-gateway",
-    "repositories": [{"repository": "st3fan/omlx-gateway", "repositoryId": 1503344359}]
+    "slug": "bad-frontend", "name": "st3fan/bad-frontend",
+    "repositories": [{"repository": "st3fan/bad-frontend", "repositoryId": 1509345510}]
   },
   {
-    "slug": "bad-project", "name": "bad-project",
-    "repositories": [
-      {"repository": "st3fan/bad-backend", "repositoryId": 1509345206},
-      {"repository": "st3fan/bad-frontend", "repositoryId": 1509345510}
-    ]
-  },
-  {
-    "slug": "eero-mcp", "name": "st3fan/eero-mcp",
-    "repositories": [{"repository": "st3fan/eero-mcp", "repositoryId": 1494184622}]
-  },
-  {
-    "slug": "soloid", "name": "st3fan/SoloID",
-    "repositories": [{"repository": "st3fan/SoloID", "repositoryId": 1474530860}]
-  },
-  {
-    "slug": "cwe-mcp", "name": "st3fan/cwe-mcp",
-    "repositories": [{"repository": "st3fan/cwe-mcp", "repositoryId": 1512832491}]
+    "slug": "bad-backend", "name": "st3fan/bad-backend",
+    "repositories": [{"repository": "st3fan/bad-backend", "repositoryId": 1509345206}]
   }
 ]

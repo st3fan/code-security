@@ -22,6 +22,7 @@ from codesec.snapshot import RepositoryUnavailable, SnapshotLimit
 from codesec.stages import FIXED_ENGINE
 from codesec.storage import _VERSION
 from examples.inventory import mixed_tree, regular
+from examples.provider_contracts import SOL as SOL_PROVIDER
 
 pytestmark = pytest.mark.asyncio
 WEB = ProjectRepository(
@@ -33,9 +34,7 @@ DOCS = ProjectRepository(
 PROJECT = project_catalog.saved(
     project_catalog.record(Project(slug="desk", name="Desk", repositories=(WEB, DOCS)))
 )
-SOL = catalog.saved(
-    catalog.record(next(p for p in catalog.load_defaults() if p.name == "OpenAI"))
-)
+SOL = catalog.saved(catalog.record(SOL_PROVIDER))
 
 
 async def test_v4_context_is_sealed_without_changing_old_jobs(

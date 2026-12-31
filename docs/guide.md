@@ -5,6 +5,30 @@ See the [design index](README.md) for the full v1 design and [TECHNOLOGY.md](../
 
 Each repository review produces [13 standard documents](12-standard-review-documents.md), including an executive summary and a prioritized set of recommendations. Follow each decision back to the assessment and the evidence at the reviewed commit.
 
+## Docker Compose
+
+Follow the [README](../README.md) with Docker Desktop on Apple Silicon or Docker Engine and the Compose plugin on x86-64 Linux. Without `.env`, a fresh install starts empty. The example file sets `CODESEC_EXAMPLE_PROJECTS=1` to add two projects. No key is needed to browse. **Awaiting first scan** means there are no saved reviews. Startup does not queue a review.
+
+The checkout builds one local image for the API and worker. For a standalone build, run `docker build .`. To include a commit link in the UI, run `CODESEC_REVISION=$(git describe --tags --always --long --abbrev=40 --match 'v[0-9]*') docker compose up --build -d --wait` instead of the short checkout command.
+
+For released images, save [compose.release.yaml](../compose.release.yaml) as `compose.yaml` in its own directory. Both processes use `ghcr.io/st3fan/code-security:latest`. To pin a release, put `CODESEC_VERSION=0.1.0` in `.env` for release `v0.1.0`. To update, run `docker compose pull` then `docker compose up -d --wait` from the same directory. Keep that directory name stable because Compose uses it to identify the data volumes.
+
+### Configure `.env`
+
+Create a private `.env` beside `compose.yaml` using [`.env.example`](../.env.example) as a template. From a checkout, `cp -n .env.example .env` preserves an existing file. Run `chmod 600 .env`. Never commit it or share `docker compose config` output. Exported shell variables override `.env`.
+
+- Uncomment `LLM_API_KEY_KIMI` or `LLM_API_KEY_DEEPSEEK` and replace the placeholder with your key. Only the worker receives provider keys. When Compose first creates the provider catalog, a DeepSeek key alone selects `deepseek-flash`. A Kimi key, both keys or neither key leave `kimi-k3.2-flash` selected. Adding or changing keys later does not change the selection. Use **Global settings → Models** to change it.
+- Leave `CWE_MCP_ENDPOINT` and `CWE_MCP_BEARER_TOKEN` empty unless you want [CWE mapping](#configure-cwe-mcp). Leave `CODESEC_SHARE_THREAT_MODELS` empty to keep [private threat models](#use-a-private-threat-model) local.
+- Keep `CODESEC_DEBUG=0` and `CODESEC_KEEP_WORKSPACES=0` unless you need to retain model calls or repository workspaces for debugging.
+
+After edits, run `docker compose up -d --wait` to apply them. [Queue a review](#queue-a-one-off-review-during-development) only when ready. Anyone who can reach the app can view saved DEBUG data and incur model charges. There is no login or spending cap. Keep port 8080 on loopback. For a remote host, run `ssh -N -L 8080:127.0.0.1:8080 user@server` with your SSH destination and open [Code Security](http://127.0.0.1:8080/) locally.
+
+### Check startup and stop
+
+Run `docker compose ps -a`. Expect `api`, `worker`, `mongo` and `temporal` to be healthy. If startup fails, check `docker compose logs --tail 50` for the failing service. If the app image cannot be pulled, check the published version and registry access, or build from a checkout. If port 8080 is busy, stop the other stack first.
+
+Use `docker compose down` to stop. The next start reuses the data. **Adding `--volumes` deletes the saved data.**
+
 ## Pin public source without running a review
 
 From a checkout with [uv](https://docs.astral.sh/uv/getting-started/installation/), run:
@@ -87,17 +111,17 @@ On a project or scan, select tags to narrow the observation list. **CI/CD** and 
 | Page | Browser path |
 | --- | --- |
 | Scan queue across projects | `/queue` |
-| Project observations | `/projects/omlx-gateway` |
-| Open High findings | `/projects/omlx-gateway?severity=high` |
-| Pipeline hardening | `/projects/omlx-gateway?tag=ci-cd&tag=hardening` |
-| Finding and history | `/projects/omlx-gateway/findings/{finding-id}` |
-| Run history | `/projects/omlx-gateway/runs` |
-| New run dialog | `/projects/omlx-gateway/runs/new` |
-| Executive summary | `/projects/omlx-gateway/runs/{id}` |
-| Progress | `/projects/omlx-gateway/runs/{id}/progress` |
-| Medium observations | `/projects/omlx-gateway/runs/{id}/observations?severity=medium` |
-| Observation | `/projects/omlx-gateway/runs/{id}/observations/OBS-001` |
-| Assessment chapter | `/projects/omlx-gateway/runs/{id}/chapters/05-dependencies` |
+| Project observations | `/projects/bad-frontend` |
+| Open High findings | `/projects/bad-frontend?severity=high` |
+| Pipeline hardening | `/projects/bad-frontend?tag=ci-cd&tag=hardening` |
+| Finding and history | `/projects/bad-frontend/findings/{finding-id}` |
+| Run history | `/projects/bad-frontend/runs` |
+| New run dialog | `/projects/bad-frontend/runs/new` |
+| Executive summary | `/projects/bad-frontend/runs/{id}` |
+| Progress | `/projects/bad-frontend/runs/{id}/progress` |
+| Medium observations | `/projects/bad-frontend/runs/{id}/observations?severity=medium` |
+| Observation | `/projects/bad-frontend/runs/{id}/observations/OBS-001` |
+| Assessment chapter | `/projects/bad-frontend/runs/{id}/chapters/05-dependencies` |
 
 The browser omits the project prefix from generated run IDs. The API and JSON exports keep the full IDs. Replace old query-string and hash bookmarks with links from **Run history**.
 
@@ -105,7 +129,9 @@ Use the **Global settings** gear in the top right to open **Projects** (`/config
 
 The read-only **OIDC** tab shows a development mode banner instead of configuration values. This local version has no sign-in. Anyone who can reach it has all application permissions, including editing Projects, Providers, Models and eligible observations' CWE mappings, and reading saved DEBUG data. Keep the service on trusted loopback only. The server still checks public access and credential destinations. OIDC configuration and secrets remain server-managed.
 
-The API and hosted worker seed an empty MongoDB `projects` collection from [projects.json](../backend/codesec/projects.json) without contacting GitHub. The five projects are omlx-gateway, bad-project (bad-backend and bad-frontend), eero-mcp, SoloID and cwe-mcp. Restarting preserves edits and archived projects. The project selector shows display names. Links and the API’s `id` use permanent slugs such as `omlx-gateway`. Archived projects remain accessible through existing links. Back up `projects` with the runs: the generated MongoDB IDs tie each review to its project, even when two projects share a repository.
+Only `CODESEC_EXAMPLE_PROJECTS=1` tells the API and worker to add `st3fan/bad-frontend` and `st3fan/bad-backend` as separate projects from [projects.json](../backend/codesec/projects.json), without contacting GitHub. They do this only when the MongoDB `projects` collection is empty. Changing the flag never removes or replaces saved projects, including archived ones. Use **Global settings → Projects** to manage an existing catalog.
+
+The project selector shows display names. Links and the API’s `id` use permanent slugs such as `bad-frontend`. Archived projects remain accessible through existing links. Back up `projects` with the runs: the generated MongoDB IDs tie each review to its project, even when two projects share a repository.
 
 **Back up `finding_tracking`, `findings`, `finding_events`, `fix_verifications` and `project_plans` with those runs.** At startup the hosted worker initializes each untracked project from its latest valid completed report with pinned evidence. Earlier reports and their CWE corrections stay untouched. A valid report with no observations starts tracking at zero. Without a usable report, the project has no baseline. The first tracked sighting may be later than the first occurrence in the code.
 
@@ -173,9 +199,9 @@ The server checks the current project revision, source scope, public access and 
 
 ### Configure providers and models
 
-Open **Global settings → Providers**. At startup the API initializes the `providers` collection from [models.json](../backend/codesec/models.json) only if there are no provider records. It does not contact providers. Removing the last model from a provider leaves it empty. Removing the last provider restores the initial catalog on the next startup.
+Open **Global settings → Providers**. A fresh install offers Kimi and DeepSeek. Compose forwards only their keys. If you upgraded, your saved providers remain visible. Select a supported default before removing unwanted entries. The API reads [models.json](../backend/codesec/models.json) only when the catalog is empty at startup. It does not contact providers. Removing the last model from a provider leaves it empty. Removing the last provider restores the initial catalog on the next startup.
 
-Choose **Edit** and set **Max concurrent requests** to a positive whole number. New providers and older records without a limit default to **1**. For example, set OpenAI to **3** and leave Homelab at **1** to allow three OpenAI calls alongside one Homelab call. All projects, models and hosted workers using the same database share each provider’s limit, including the direct runner. CWE MCP calls, discovery and repository reads do not use a model slot.
+Choose **Edit** and set **Max concurrent requests** to a positive whole number. New providers and older records without a limit default to **1**. For example, set Kimi to **3** and leave DeepSeek at **1** to allow three Kimi calls alongside one DeepSeek call. All projects, models and hosted workers using the same database share each provider’s limit, including the direct runner. CWE MCP calls, discovery and repository reads do not use a model slot.
 
 Saving changes the next admission, even during a review. A lower limit lets active calls finish. **Progress** names the provider when a review is waiting. Waiting uses no attempt, but the review deadline still applies. A limit-only edit preserves the selected models. Higher concurrency can increase the rate of spending. This setting does not limit tokens, requests per minute, total charges or traffic from other applications.
 
@@ -183,10 +209,8 @@ The anonymous developer can edit the catalog without enabling DEBUG capture or s
 
 | Provider | Worker secret | Initial models |
 | --- | --- | --- |
-| OpenAI | `LLM_API_KEY_OPENAI` | `gpt-6.2-sol` |
 | DeepSeek | `LLM_API_KEY_DEEPSEEK` | `deepseek-flash`, `deepseek-v4-pro` |
 | Kimi | `LLM_API_KEY_KIMI` | `kimi-k3`, `kimi-k3.1-pro`, `kimi-k3.2-flash` (manual default) |
-| Homelab | `LLM_API_KEY_HOMELAB` | Discovered from `https://omlx.sateh.cloud/v1/models` |
 
 Choose **Edit** beside a supported model to set **Reasoning effort**. **Provider default** omits the setting, as in earlier reviews. [GPT 6.2 Sol](https://developers.openai.com/api/docs/guides/deployment-checklist#set-up-reasoningeffort) and [Kimi K3.2 Flash](https://platform.kimi.ai/docs/guide/use-reasoning-effort) offer Low, Medium, High, XHigh and Max. Kimi K3 and K3.1 Pro offer Low, High and Max. For example, `{"id":"kimi-k3","reasoningEffort":"high"}` sets High for K3 alone. Higher effort can increase time and token cost. Existing request limits still apply.
 
@@ -230,13 +254,7 @@ When configured, new manual reviews automatically send each distinct observation
 
 **Run this only on a trusted machine.** Anyone who can reach the anonymous UI can request a review of any public GitHub repository, send its source to the configured provider and incur API charges without an application spending cap. No repository allow-list or DEBUG switch enables or disables anonymous reviews. Stop the API to prevent new submissions; stopping the worker only pauses execution of accepted work.
 
-**With Compose**, load the [selected provider’s API key](#configure-providers-and-models) into your shell environment from a secret manager. For the built-in Kimi K3.2 Flash default, use `LLM_API_KEY_KIMI`. Run this from the checkout:
-
-```sh
-docker compose up --build -d --wait
-```
-
-Compose passes provider keys only to the worker. Keep keys out of the checkout and avoid sharing `docker compose config` output. Remove keys from your shell when finished. Stop the stack with `docker compose down` when you do not want it available; Docker keeps saved data in volumes.
+**With Compose**, [configure `.env`](#configure-env) or load the selected provider’s key into your shell from a secret manager and run `docker compose up -d --wait`. Remove temporary keys from your shell when finished.
 
 **With host processes**, start [only the backing services](#local-development). Use the same `CODESEC_DATABASE` in the API and worker. The optional public-read `CODESEC_GITHUB_TOKEN` can be used in both processes. Only the worker needs the provider API keys. Start the reader as above and run `uv run --locked python -m examples.hosted manual-worker` in the second terminal.
 
@@ -777,7 +795,7 @@ With both services running, `uv run --locked pytest integration/test_workflow.py
 uv run --locked python -m examples.provider_contracts
 ```
 
-Append `--provider openai` or `--provider deepseek` to select one. The command checks the approved model ID, endpoint and key variable against [models.json](../backend/codesec/models.json). It ignores `LLM_PROVIDER`, legacy model and URL settings, and unsuffixed credentials. It needs no running services, GitHub access or project files. Each of the five fixed V4 stages gets [synthetic evidence and scripted inputs](../backend/codesec/scripted.py), independent of earlier live replies. Each request allows 32,000 input tokens, 4,096 output tokens and 90 seconds, with no retries or corrections.
+Append `--provider openai` or `--provider deepseek` to select one. The command checks the approved model ID, endpoint and key variable using [models.json](../backend/codesec/models.json) for DeepSeek and the [standalone contract configuration](../examples/provider_contracts.py) for OpenAI. It ignores `LLM_PROVIDER`, legacy model and URL settings, and unsuffixed credentials. It needs no running services, GitHub access or project files. Each of the five fixed V4 stages gets [synthetic evidence and scripted inputs](../backend/codesec/scripted.py), independent of earlier live replies. Each request allows 32,000 input tokens, 4,096 output tokens and 90 seconds, with no retries or corrections.
 
 GitHub Actions runs separate jobs on pull requests and pushes to `main`. Set either or both keys as repository Actions secrets with the same names. Only the corresponding live step receives each key. A missing, blank or withheld key produces a `SKIP` notice without contacting that provider. Only enable secrets for trusted branches. Routine pytest and integration tests stay offline with respect to model providers. To test this command with simulated responses, run `uv run --locked pytest integration/test_hosted.py -k provider_contracts`.
 

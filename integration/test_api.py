@@ -47,6 +47,7 @@ from codesec.stages import assess, propose
 from codesec.storage import Database, create_scan, load_scan, transition_scan
 from examples.inventory import regular
 from integration.test_storage import prepared
+from tests.test_provider_adapters import HOME
 
 pytestmark = pytest.mark.asyncio
 START = datetime(2026, 12, 20, tzinfo=UTC)
@@ -166,8 +167,16 @@ async def test_browser_deep_links_are_read_only_and_scoped_to_ui_paths(
 
 
 async def test_project_seed_is_atomic_and_archived_slugs_stay_reserved(
-    db: Database, tmp_path: Path
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.delenv("CODESEC_EXAMPLE_PROJECTS", raising=False)
+    await project_catalog.initialize(db)
+    for value in ("0", "true"):
+        monkeypatch.setenv("CODESEC_EXAMPLE_PROJECTS", value)
+        await project_catalog.initialize(db)
+    assert await db.projects.count_documents({}) == 0
+
+    monkeypatch.setenv("CODESEC_EXAMPLE_PROJECTS", "1")
     invalid = tmp_path / "invalid.json"
     seed = project_catalog.DEFAULTS.read_text().rstrip()[:-1]
     invalid.write_text(seed + ', {"slug":"Invalid"}]')
@@ -176,13 +185,7 @@ async def test_project_seed_is_atomic_and_archived_slugs_stay_reserved(
     assert await db.projects.count_documents({}) == 0
     await asyncio.gather(*(project_catalog.initialize(db) for _ in range(4)))
     rows = await db.projects.find().sort("_id").to_list()
-    assert [row["slug"] for row in rows] == [
-        "omlx-gateway",
-        "bad-project",
-        "eero-mcp",
-        "soloid",
-        "cwe-mcp",
-    ]
+    assert [row["slug"] for row in rows] == ["bad-frontend", "bad-backend"]
     assert [
         [
             (repo.repository, repo.repository_id, repo.mode)
@@ -190,14 +193,8 @@ async def test_project_seed_is_atomic_and_archived_slugs_stay_reserved(
         ]
         for row in rows
     ] == [
-        [("st3fan/omlx-gateway", 1503344359, "scan")],
-        [
-            ("st3fan/bad-backend", 1509345206, "scan"),
-            ("st3fan/bad-frontend", 1509345510, "scan"),
-        ],
-        [("st3fan/eero-mcp", 1494184622, "scan")],
-        [("st3fan/SoloID", 1474530860, "scan")],
-        [("st3fan/cwe-mcp", 1512832491, "scan")],
+        [("st3fan/bad-frontend", 1509345510, "scan")],
+        [("st3fan/bad-backend", 1509345206, "scan")],
     ]
     for row in rows:
         assert isinstance(row["_id"], ObjectId)
@@ -497,19 +494,50 @@ async def test_seed_only_an_empty_catalog(db: Database, tmp_path: Path) -> None:
     assert await db.providers.count_documents({}) == 0
     await asyncio.gather(*(catalog.initialize(db) for _ in range(3)))
     rows = {p["name"]: p async for p in db.providers.find()}
-    assert len(rows) == 4
+    assert set(rows) == {"DeepSeek", "Kimi"}
     assert all(p["maxConcurrentRequests"] == 1 for p in rows.values())
     assert rows["DeepSeek"]["models"] == [
         {"id": "deepseek-flash"},
         {"id": "deepseek-v4-pro"},
     ]
-    assert rows["Homelab"]["source"] == "dynamic" and not rows["Homelab"]["models"]
-    await db.providers.delete_many({"source": "static"})
+    await db.providers.delete_one({"name": "Kimi"})
     await catalog.initialize(db, invalid)
     assert await db.providers.count_documents({}) == 1
     await db.providers.delete_many({})
     await catalog.initialize(db)
-    assert await db.providers.count_documents({}) == 4
+    assert await db.providers.count_documents({}) == 2
+
+
+@pytest.mark.parametrize(
+    "kimi,deepseek", [(False, True), (True, False), (True, True), (False, False)]
+)
+async def test_first_review_model(
+    db: Database,
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    kimi: bool,
+    deepseek: bool,
+) -> None:
+    monkeypatch.setenv("CODESEC_HAS_KIMI", "1" if kimi else "")
+    monkeypatch.setenv("CODESEC_HAS_DEEPSEEK", "1" if deepseek else "")
+    await catalog.initialize(db)
+    info = (await client.get("/v1/providers")).json()
+    preference = info["reviewPreference"]
+    assert preference["problem"] is None
+    if deepseek and not kimi:
+        provider = next(p for p in info["providers"] if p["name"] == "DeepSeek")
+        assert preference["choice"] == {
+            "providerId": provider["id"],
+            "providerRevision": provider["revision"],
+            "model": "deepseek-flash",
+        }
+    else:
+        assert preference["choice"] is None  # Use the built-in Kimi default.
+
+    monkeypatch.setenv("CODESEC_HAS_KIMI", "" if kimi else "1")
+    monkeypatch.setenv("CODESEC_HAS_DEEPSEEK", "1")
+    await catalog.initialize(db)
+    assert (await client.get("/v1/providers")).json()["reviewPreference"] == preference
 
 
 async def test_provider_crud(
@@ -570,12 +598,13 @@ async def test_provider_crud(
     assert providers["editable"] and updated.json() in providers["providers"]
     match["If-Match"] = f'"{updated.json()["revision"]}"'
     assert (await client.delete(url, headers=match)).status_code == 204
-    assert await db.providers.count_documents({}) == 4
+    assert await db.providers.count_documents({}) == 2
 
 
 async def test_provider_limit_on_existing_dynamic_provider(
     db: Database, client: AsyncClient
 ) -> None:
+    await db.providers.insert_one(catalog.record(HOME))
     await catalog.initialize(db)
     await db.providers.update_one(
         {"source": "dynamic"}, {"$unset": {"maxConcurrentRequests": ""}}
@@ -584,9 +613,7 @@ async def test_provider_limit_on_existing_dynamic_provider(
     info = (await client.get(path)).json()
     item = next(p for p in info["providers"] if p["source"] == "dynamic")
     assert item["maxConcurrentRequests"] == 1
-    body = next(
-        p for p in catalog.load_defaults() if p.source == "dynamic"
-    ).model_dump()
+    body = HOME.model_dump()
     body["maxConcurrentRequests"] = 2**53 - 1
     result = await client.put(
         f"{path}/{item['id']}",
@@ -842,14 +869,14 @@ async def test_manual_run_boundary(
     monkeypatch.setattr("codesec.manual.prepare", AsyncMock(side_effect=AssertionError))
     await catalog.initialize(db)
     choices = (await client.get("/v1/providers")).json()["providers"]
-    sol = next(p for p in choices if p["name"] == "OpenAI")
+    deepseek = next(p for p in choices if p["name"] == "DeepSeek")
     path = "/v1/projects/hello-web/runs"
     headers = {
         "Origin": "http://127.0.0.1:8080",
         "Idempotency-Key": str(uuid4()),
-        "If-Match": f'"{sol["revision"]}"',
+        "If-Match": f'"{deepseek["revision"]}"',
     }
-    full = {"scope": "full", "providerId": sol["id"], "model": "gpt-6.2-sol"}
+    full = {"scope": "full", "providerId": deepseek["id"], "model": "deepseek-flash"}
     monkeypatch.setenv("CODESEC_DEVELOPMENT", "1")
     monkeypatch.delenv("CODESEC_MANUAL_PROJECTS", raising=False)
     monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "hello-web")
@@ -890,7 +917,7 @@ async def test_manual_run_boundary(
         )
     ).status_code == 412
     for provider, model in (
-        (sol, "other"),
+        (deepseek, "other"),
         (next(p for p in choices if p["name"] == "Kimi"), "kimi-unknown"),
     ):
         response = await client.post(
@@ -990,7 +1017,7 @@ async def test_anonymous_repositories_at_api_and_worker(
     provider = next(
         p
         for p in (await client.get("/v1/providers")).json()["providers"]
-        if p["name"] == "OpenAI"
+        if p["name"] == "DeepSeek"
     )
 
     async def read(name: str, revision: object, **kwargs: object) -> snapshot.Snapshot:
@@ -1024,7 +1051,7 @@ async def test_anonymous_repositories_at_api_and_worker(
     body = {
         "scope": "full",
         "providerId": provider["id"],
-        "model": "gpt-6.2-sol",
+        "model": "deepseek-flash",
         "projectRevision": 1,
         "confirmedScope": settings["manualPermission"],
     }

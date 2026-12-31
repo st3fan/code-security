@@ -1,17 +1,28 @@
 # ![Code Security](docs/images/code-security.webp)
 
-Code Security is an open-source experiment in AI-powered security code reviews using both frontier and open-weight models.
+Code Security is an open-source experiment in AI-powered security code reviews using frontier and open-weight models. Run it on a trusted machine: everyone with access has full permissions.
 
-## Give it a try
+Copy [`.env.example`](.env.example) to `.env` beside `compose.yaml` before starting. Keep `CODESEC_EXAMPLE_PROJECTS=1` for two example projects or set it to `0` to start empty.
 
-From the repository root, run:
+To run reviews, uncomment `LLM_API_KEY_KIMI` or `LLM_API_KEY_DEEPSEEK` and replace the placeholder with your API key. On first startup, a Kimi key selects `kimi-k3.2-flash` and a DeepSeek key selects `deepseek-flash`. Kimi wins if both are set.
+
+## Running with Docker Compose (Building)
+
+From a checkout on Apple Silicon macOS or x86-64 Linux:
 
 ```sh
-CODESEC_REVISION=$(git describe --tags --always --long --abbrev=40 --match 'v[0-9]*') docker compose up --build -d --wait
+docker compose up --build -d --wait
 ```
 
-`CODESEC_REVISION` supplies the commit link under the wordmark without copying Git history into the image. Omit it to show only the version.
+Open [Code Security](http://127.0.0.1:8080/).
 
-Open [Code Security](http://127.0.0.1:8080/). The local anonymous user has all application permissions, including Settings, CWE corrections and saved DEBUG data, with no API keys required to browse. You can add and review any public GitHub repository without an allow-list. **Queue run** uses the configured providers. Reviews require a worker; paid models need worker credentials. Anyone who can reach this unauthenticated development service can request reviews and incur charges without an application spending cap. Keep it on a trusted machine. **Awaiting first scan** means there are no saved reviews yet.
+## Running with Docker Compose (Released Images)
 
-Stop the stack with `docker compose down`. Docker keeps your data in volumes. See the [full guide](docs/guide.md#queue-a-one-off-review-during-development) to run your first review.
+On x86-64 Linux, start in an empty directory. This requires a [published image](https://github.com/st3fan/code-security/releases).
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/st3fan/code-security/main/compose.release.yaml -o compose.yaml
+docker compose up -d --wait
+```
+
+Open [Code Security](http://127.0.0.1:8080/). See the [guide](docs/guide.md#docker-compose) for `.env`, your first review and troubleshooting.

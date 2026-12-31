@@ -9,12 +9,17 @@ x-app: &app
   environment: &environment
     CODESEC_MONGO_URI: mongodb://mongo:27017/?replicaSet=rs0&directConnection=true
     CODESEC_TEMPORAL_ADDRESS: temporal:7233
+    CODESEC_EXAMPLE_PROJECTS: ${CODESEC_EXAMPLE_PROJECTS:-0}
     CODESEC_DEBUG: ${CODESEC_DEBUG:-0}
     CODESEC_SHARE_THREAT_MODELS: ${CODESEC_SHARE_THREAT_MODELS:-}
 
 services:
   api:
     <<: *app
+    environment:
+      <<: *environment
+      CODESEC_HAS_KIMI: ${LLM_API_KEY_KIMI:+1}
+      CODESEC_HAS_DEEPSEEK: ${LLM_API_KEY_DEEPSEEK:+1}
     build:
       context: .
       args:
@@ -39,10 +44,8 @@ services:
       CODESEC_WORKSPACE_ROOT: /workspaces
       CWE_MCP_ENDPOINT: ${CWE_MCP_ENDPOINT:-}
       CWE_MCP_BEARER_TOKEN: ${CWE_MCP_BEARER_TOKEN:-}
-      LLM_API_KEY_OPENAI: ${LLM_API_KEY_OPENAI:-}
       LLM_API_KEY_DEEPSEEK: ${LLM_API_KEY_DEEPSEEK:-}
       LLM_API_KEY_KIMI: ${LLM_API_KEY_KIMI:-}
-      LLM_API_KEY_HOMELAB: ${LLM_API_KEY_HOMELAB:-}
     volumes:
       - review-workspaces:/workspaces
     tmpfs: /tmp

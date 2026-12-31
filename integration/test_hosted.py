@@ -97,6 +97,7 @@ from examples.evaluation.judge import RECOGNITION, RUBRIC
 from examples.hosted import dispatch, submit, worker
 from examples.inventory import regular
 from tests.test_clone import Remote, git
+from tests.test_provider_adapters import HOME
 
 pytestmark = pytest.mark.asyncio
 SECRET = "fake-credential-for-local-tests"
@@ -104,9 +105,10 @@ SOL_SECRET = "fake-openai-credential"
 GITHUB_SECRET = "fake-github-token-for-tests"
 CWE_ENDPOINT = "https://cwe.example/mcp"
 CWE_SECRET = "fake-cwe-credential"
+EXISTING_PROVIDERS = (provider_contracts.SOL, HOME)
 CONVERSATIONAL_MODELS = [
     selection
-    for config in catalog.load_defaults()
+    for config in (*catalog.load_defaults(), *EXISTING_PROVIDERS)
     for model in (
         config.models
         if config.source == "static"
@@ -1241,8 +1243,19 @@ async def handbook(db: Database) -> ObjectId:
     return (await db.projects.insert_one(project_catalog.record(project))).inserted_id
 
 
-async def test_busy_provider_applies_live_limits_to_new_requests(db: Database) -> None:
+async def existing_catalog(db: Database) -> None:
+    """Include providers saved by earlier installations without resetting edits."""
     await catalog.initialize(db)
+    for provider in EXISTING_PROVIDERS:
+        await db.providers.update_one(
+            {"name": provider.name},
+            {"$setOnInsert": catalog.record(provider)},
+            upsert=True,
+        )
+
+
+async def test_busy_provider_applies_live_limits_to_new_requests(db: Database) -> None:
+    await existing_catalog(db)
     second = ScanRef(run_id="second")
     third = ScanRef(run_id="third")
     async with capacity.request_slot(db, REF, "openai"):
@@ -1288,7 +1301,7 @@ async def test_late_release_cannot_free_a_recovered_slot(db: Database) -> None:
 async def test_workers_share_provider_capacity_through_end_of_stream(
     db: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    await catalog.initialize(db)
+    await existing_catalog(db)
     await db.providers.update_one(
         {"name": "OpenAI"}, {"$set": {"maxConcurrentRequests": 3}}
     )
@@ -1409,7 +1422,7 @@ async def test_discovered_selection_is_checked_then_frozen(
     if scenario == "correction":
         reading_job(monkeypatch, provider)
         provider.outputs[4:4] = [provider.outputs[0]] * 8 + [rejected]
-    await catalog.initialize(db)
+    await existing_catalog(db)
     monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", JOB.project)
     monkeypatch.setitem(CATALOG, JOB.project, PIN)
     monkeypatch.delitem(HOSTED, JOB.project)
@@ -1631,7 +1644,7 @@ async def queued_project(
     names: tuple[str, ...] = ("web", "api", "docs", "empty", "unavailable"),
     github_transport: httpx2.AsyncBaseTransport | None = None,
 ) -> tuple[ScanRef, ProjectJob]:
-    await catalog.initialize(db)
+    await existing_catalog(db)
     row = await db.providers.find_one(
         {"endpoint": TRUSTED_TARGETS[selection.provider].endpoint}
     )
@@ -1888,7 +1901,7 @@ async def test_agent_worker_reopens_pins_and_keeps_scratch_out_of_history(
     clone_transport: httpx2.MockTransport,
     engine: ManualEngine,
 ) -> None:
-    await catalog.initialize(db)
+    await existing_catalog(db)
     await db.providers.update_one(
         {"name": "OpenAI"}, {"$set": {"models.0.reasoningEffort": "max"}}
     )
@@ -5652,7 +5665,7 @@ async def test_project_confirmation_through_temporal(
         monkeypatch.delenv("CODESEC_MANUAL_PROJECTS", raising=False)
     else:
         monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", policy)
-    await catalog.initialize(db)
+    await existing_catalog(db)
     selected = await db.providers.find_one({"name": "OpenAI"})
     assert selected
     monkeypatch.setitem(app.dependency_overrides, database, lambda: db)
@@ -5872,7 +5885,7 @@ async def test_project_confirmation_through_temporal(
 async def test_manual_project_plans_share_sources_but_not_slots(
     db: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    await catalog.initialize(db)
+    await existing_catalog(db)
     row = await db.providers.find_one({"name": "OpenAI"})
     assert row
     selected = catalog.saved(row)
@@ -6015,7 +6028,7 @@ async def test_manual_confirmation_rechecks_after_github(
 ) -> None:
     monkeypatch.setitem(CATALOG, JOB.project, PIN)
     monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "example/*")
-    await catalog.initialize(db)
+    await existing_catalog(db)
     row = await db.providers.find_one({"name": "OpenAI"})
     assert row
     selected = catalog.saved(row)

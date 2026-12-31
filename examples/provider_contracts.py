@@ -23,6 +23,15 @@ from codesec.sol import SolCall
 from codesec.stages import FIXED_ENGINE, agent, scripted_inference
 
 CHECKS: dict[str, type[ProviderCall]] = {"openai": SolCall, "deepseek": DeepSeekCall}
+# The opt-in Sol contract is independent of the first-install catalog.
+SOL = catalog.Provider(
+    name="OpenAI",
+    endpoint="https://api.openai.com/v1",
+    token_env="LLM_API_KEY_OPENAI",
+    flavour="openai",
+    source="static",
+    models=(catalog.Model(id="gpt-6.2-sol"),),
+)
 LIMITS = Budget(requests=5, input_tokens=32_000, output_tokens=4096, seconds=90)
 
 
@@ -141,6 +150,7 @@ async def run(
     provider: str | None = None, *, transport: httpx2.AsyncBaseTransport | None = None
 ) -> bool:
     providers = {p.name.lower(): p for p in catalog.load_defaults()}
+    providers["openai"] = SOL
     passed = True
     for name in (provider,) if provider else CHECKS:
         adapter_type = CHECKS[name]

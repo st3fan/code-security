@@ -1,0 +1,92 @@
+x-app: &app
+  image: ghcr.io/st3fan/code-security:${CODESEC_VERSION:-latest}
+  depends_on:
+    mongo:
+      condition: service_healthy
+    temporal:
+      condition: service_healthy
+  environment: &environment
+    CODESEC_MONGO_URI: mongodb://mongo:27017/?replicaSet=rs0&directConnection=true
+    CODESEC_TEMPORAL_ADDRESS: temporal:7233
+    CODESEC_EXAMPLE_PROJECTS: ${CODESEC_EXAMPLE_PROJECTS:-0}
+    CODESEC_DEBUG: ${CODESEC_DEBUG:-0}
+    CODESEC_SHARE_THREAT_MODELS: ${CODESEC_SHARE_THREAT_MODELS:-}
+
+services:
+  api:
+    <<: *app
+    environment:
+      <<: *environment
+      CODESEC_HAS_KIMI: ${LLM_API_KEY_KIMI:+1}
+      CODESEC_HAS_DEEPSEEK: ${LLM_API_KEY_DEEPSEEK:+1}
+    command: uvicorn codesec.api:app --host 0.0.0.0 --port 8080
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/')"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  worker:
+    <<: *app
+    command: python -m examples.hosted manual-worker
+    stop_signal: SIGINT
+    environment:
+      <<: *environment
+      CODESEC_WORKER_READY_FILE: /tmp/ready
+      CODESEC_KEEP_WORKSPACES: ${CODESEC_KEEP_WORKSPACES:-0}
+      CODESEC_WORKSPACE_ROOT: /workspaces
+      CWE_MCP_ENDPOINT: ${CWE_MCP_ENDPOINT:-}
+      CWE_MCP_BEARER_TOKEN: ${CWE_MCP_BEARER_TOKEN:-}
+      LLM_API_KEY_DEEPSEEK: ${LLM_API_KEY_DEEPSEEK:-}
+      LLM_API_KEY_KIMI: ${LLM_API_KEY_KIMI:-}
+    volumes:
+      - review-workspaces:/workspaces
+    tmpfs: /tmp
+    healthcheck:
+      test: [CMD, python, -c, "import os, time, sys; sys.exit(time.time() - os.stat('/tmp/ready').st_mtime > 30)"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  mongo:
+    image: mongo:8.0.40
+    command: [mongod, --replSet, rs0, --bind_ip_all]
+    ulimits:
+      nofile: 64000
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      # Bootstrap only a fresh volume. Wait for election before accepting writes.
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --eval
+        - |
+          const hello = db.hello();
+          if (hello.isreplicaset) {
+            rs.initiate({_id: 'rs0', members: [{_id: 0, host: 'mongo:27017'}]});
+          }
+          quit(hello.setName === 'rs0' && hello.isWritablePrimary ? 0 : 1);
+      start_period: 30s
+      interval: 15s
+      timeout: 5s
+      retries: 4
+
+  temporal:
+    image: temporalio/temporal:1.11.0
+    command: [server, start-dev, --ip, 0.0.0.0, --db-filename, /home/temporal/state.db]
+    volumes:
+      - temporal-data:/home/temporal
+    healthcheck:
+      test: [CMD, temporal, operator, cluster, health]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+volumes:
+  mongo-data:
+  temporal-data:
+  review-workspaces:
