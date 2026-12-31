@@ -421,7 +421,7 @@ The worker checks decisions, exclusions, ratings, duplicates, dependencies and r
 
 **The five stages after reading target at most 65,536 estimated input tokens per request.** The worker checks the serialized SDK request including tools, escaping and correction feedback. A smaller known window reduces the limit to leave reply room. An unknown window stays unknown. The provider can still refuse a request. The worker splits pages before dispatch and stops with a stage and reason if a single item will not fit. Private interpretation, CWE and finding rechecks keep their own limits and permissions.
 
-**Only active runs resume.** A replacement worker checks approval, public visibility, pins, receipts and saved edits, then continues with empty scratch or retries a pending document write. It never repeats an uncertain model call. An explicit HTTP 5xx still permits the [bounded development retry](#run-an-approved-hosted-review). A failed or cancelled run keeps its attempts and last confirmed counts. Starting a new run requires a new submission.
+**Only active runs resume.** A replacement worker checks approval, public visibility, pins, receipts and saved edits, then continues with empty scratch or retries a pending document write. It never repeats an uncertain model call. The [bounded development retry](#run-an-approved-hosted-review) applies to HTTP 5xx and to Kimi 429s that explicitly report throttling or overload. A failed or cancelled run keeps its attempts and last confirmed counts. Starting a new run requires a new submission.
 
 #### Compare V4 and V5 offline
 
@@ -881,7 +881,11 @@ Only after outbound approval, supply the selected provider's secret to the worke
 
 Both return a scan reference. The [hosted runner](../backend/codesec/hosted.py) records attempts in MongoDB before inference. A lost response leaves usage unknown. Development runs stop rather than repeat an unconfirmed call. A worker restart preserves the correction count, and a saved checkpoint can finish publication without another model call. Temporal Activities keep source text and model results out of workflow history.
 
-Development calls for every provider have one exception: an explicit HTTP 5xx response permits up to three total HTTP attempts with the same request, waiting 2 and then 4 seconds. The existing request and stage deadlines still apply. Timeouts, connection failures, interrupted streams, cancellation and non-5xx status codes never trigger this retry. Capped budgets keep their single-dispatch policy. A server error does not prove that inference never started upstream, so retrying can duplicate upstream work and charges.
+**Development calls allow at most three HTTP attempts per request.** Every provider can retry an explicit HTTP 5xx. Kimi can also retry HTTP 429 when [the error type](https://platform.kimi.ai/docs/api/errors) is `rate_limit_reached_error` or `engine_overloaded_error`. The worker stops on insufficient quota (`exceeded_current_quota_error`) or an unrecognized 429. Reducing concurrency can help with simultaneous requests, but it does not limit tokens or requests per minute.
+
+The worker waits 2 seconds before the second attempt and 4 before the third, even when the status changes. For a retryable Kimi 429, a longer `Retry-After` in seconds or an HTTP date takes precedence. A missing, invalid or past value leaves the backoff in place. If the wait cannot fit before the request deadline, the worker stops with the 429 instead of retrying early.
+
+Retries keep the same request, provider slot and deadlines. Capped budgets and optional fix rechecks allow a single dispatch. Timeouts, connection failures, interrupted streams and cancellation never trigger a retry. A server error can follow upstream processing, so a retry can duplicate work and charges.
 
 After a failure or retry, each saved attempt can include `httpAttempts`: at most three status codes, elapsed milliseconds through response headers, and sanitized Cloudflare Ray/request IDs. Unknown status and usage stay unknown. Cost attempt totals count these HTTP dispatches; token totals include only validated usage returned by the provider. No gateway bodies or arbitrary response headers are retained.
 

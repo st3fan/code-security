@@ -27,7 +27,7 @@ from codesec.domain import ScanValue
 from codesec.pricing import chat_usage, deepseek_usage, sol_usage
 from codesec.projects import ProjectJob, ProviderFailure, Usage
 from codesec.provider import credential, secrets, with_reasoning_effort
-from codesec.provider_http import ProviderHTTP
+from codesec.provider_http import ProviderHTTP, provider_json
 from codesec.review import OutputRule, RejectedOutput
 from codesec.reviewer_v5 import ROUTE as V5
 
@@ -38,14 +38,7 @@ type Preflight = Callable[[str, dict[str, object], int | None], tuple[int, str |
 def _object(raw: str) -> dict[str, object]:
     # Check decoded strings as well as bytes, including the nested arguments JSON.
     sensitive = secrets()
-
-    def distinct(pairs: list[tuple[str, object]]) -> dict[str, object]:
-        fields = dict(pairs)
-        if len(fields) != len(pairs):
-            raise ProviderFailure()
-        return fields
-
-    body = json.loads(raw, object_pairs_hook=distinct)
+    body = provider_json(raw)
     decoded = json.dumps(body, ensure_ascii=False, allow_nan=False)
     if not isinstance(body, dict) or any(
         s in raw or json.dumps(s, ensure_ascii=False)[1:-1] in decoded
@@ -394,7 +387,9 @@ async def connection(
         if selection.provider == "homelab"
         else timeout,
     }
-    checked = ProviderHTTP(transport, retry=True, secrets=secrets())
+    checked = ProviderHTTP(
+        transport, provider=selection.provider, retry=True, secrets=secrets()
+    )
     async with httpx2.AsyncClient(
         transport=checked,
         trust_env=False,

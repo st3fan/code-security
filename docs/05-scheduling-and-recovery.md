@@ -75,7 +75,9 @@ Keep orchestration deterministic. Use [durable agent execution](06-agent-led-sec
 
 The hosted runner does not resend an uncertain model request, even when Temporal redelivers the Activity. On redelivery it recovers the previous timeout category from Temporal when available, so the checkpoint guard does not hide an earlier heartbeat or execution timeout. Terminal timeout handling also preserves the category. Only fixed diagnostic categories leave the Activity; provider bodies, exception text and agent transcripts do not.
 
-Development inference for every provider permits one bounded retry loop for an explicit HTTP 5xx response: three total HTTP attempts with 2- and 4-second waits inside the original deadlines. The SDK's automatic retries stay disabled. The runner never retries uncertain transport failures, timeouts, broken streams, cancellation, non-5xx statuses or capped budgets. It counts dispatches separately from returned usage and retains only bounded status/timing metadata and sanitized correlation IDs. A server error can still follow upstream work, so this exception can duplicate work and charges. See the [hosted runner guide](guide.md#save-the-review-directly-or-through-temporal).
+Development inference permits one retry loop for HTTP 5xx from any provider and HTTP 429 explicitly reporting Kimi throttling or overload. These responses share three total HTTP attempts, with 2- and 4-second waits inside the original deadlines. Respect a longer Kimi `Retry-After` on a retryable 429 or stop if the wait cannot fit. Insufficient quota and ambiguous 429s stop immediately. Keep SDK retries disabled.
+
+The runner never retries uncertain transport failures, timeouts, broken streams, cancellation, capped budgets or optional fix rechecks. It counts dispatches separately from returned usage and retains only bounded status/timing metadata and sanitized correlation IDs. A server error can still follow upstream work, so a retry can duplicate work and charges. See the [hosted runner guide](guide.md#run-an-approved-hosted-review).
 
 ### Provider capacity and worker loss
 

@@ -160,6 +160,7 @@ name = "code-security"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "anyio" },
     { name = "fastapi" },
     { name = "httpx2" },
     { name = "mcp" },
@@ -185,6 +186,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "anyio", specifier = ">=4.16.0" },
     { name = "fastapi", specifier = ">=0.168.4" },
     { name = "httpx2", specifier = ">=2.18.1" },
     { name = "mcp", specifier = ">=2.4.1" },
