@@ -1092,6 +1092,15 @@ class QueueEntry(QueueTarget):
     cancelling: bool
 
 
+class FinishedEntry(QueueTarget):
+    name: str
+    state: Outcome | Literal["partial"]
+    started_at: AwareDatetime | None
+    finished_at: AwareDatetime
+    cancel_requested_at: AwareDatetime | None
+    published: bool
+
+
 class CancelRequest(ScanValue):
     runs: tuple[QueueTarget, ...] = Field(min_length=1)
 
@@ -1100,8 +1109,9 @@ class CancelResult(QueueTarget):
     outcome: CancelOutcome
 
 
-@app.get("/v1/queue")
-async def scan_queue(db: DB) -> list[QueueEntry]:
+async def queue_scans(
+    db: Database, *, finished: bool
+) -> list[tuple[project_catalog.SavedProject, Scan]]:
     projects = {
         row["_id"]: project_catalog.saved(row)
         async for row in db.projects.find({}, {"threatModel": 0})
@@ -1113,16 +1123,50 @@ async def scan_queue(db: DB) -> list[QueueEntry]:
         for p in projects.values()
         if p.slug in CATALOG
     }
-    active = {
+    query: Record = {
         "kind": "scan",
-        "state": {"$in": ["queued", "running"]},
         "$or": [p.run_filter() for p in projects.values()],
     }
     runs = db.get_collection("runs", codec_options=_UTC)
-    rows = [
-        row async for row in runs.find(active).sort([("requestedAt", 1), ("_id", 1)])
+    if finished:
+        query["finishedAt"] = {"$type": "date"}
+        rows = runs.find(query).sort([("finishedAt", -1), ("_id", -1)]).limit(10)
+    else:
+        query["state"] = {"$in": ["queued", "running"]}
+        rows = runs.find(query).sort([("requestedAt", 1), ("_id", 1)])
+    scans = []
+    async for row in rows:
+        owner = projects.get(row.get("projectId"))
+        scan = _parse_scan(row)
+        if not owner and not isinstance(scan.request, ProjectRequest):
+            owner = legacy.get(scan.request.repository.name)
+        if owner:
+            scans.append((owner, scan))
+    return scans
+
+
+@app.get("/v1/queue/recent")
+async def recent_scans(db: DB) -> list[FinishedEntry]:
+    return [
+        FinishedEntry(
+            project=owner.slug,
+            name=owner.name,
+            run_id=scan.run_id,
+            state=scan.state,
+            started_at=scan.started_at,
+            finished_at=scan.finished_at,
+            cancel_requested_at=scan.cancel_requested_at,
+            published=any(doc.key == "13-validation" for doc in scan.documents),
+        )
+        for owner, scan in await queue_scans(db, finished=True)
+        if scan.finished_at and scan.state not in ("queued", "running")
     ]
-    ids = [row["_id"] for row in rows]
+
+
+@app.get("/v1/queue")
+async def scan_queue(db: DB) -> list[QueueEntry]:
+    scans = await queue_scans(db, finished=False)
+    ids = [scan.run_id for _, scan in scans]
     slots = {
         slot["runId"]: slot
         async for slot in db.manual_queue.find(
@@ -1143,16 +1187,10 @@ async def scan_queue(db: DB) -> list[QueueEntry]:
         )
     }
     waits = await capacity.waiting_runs(
-        db, {str(row["_id"]) for row in rows if row["state"] == "running"}
+        db, {scan.run_id for _, scan in scans if scan.state == "running"}
     )
     entries = []
-    for row in rows:
-        owner = projects.get(row.get("projectId"))
-        scan = _parse_scan(row)
-        if not owner and not isinstance(scan.request, ProjectRequest):
-            owner = legacy.get(scan.request.repository.name)
-        if not owner or scan.state not in ("queued", "running"):
-            continue
+    for owner, scan in scans:
         slot = slots.get(scan.run_id)
         manual = slot is not None and slot["_id"] in (owner.id, owner.slug)
         checkpoint = checkpoints.get(scan.run_id)

@@ -1,4 +1,4 @@
-import { button, duration, el, engineName, label, scanTime, stageProgress } from './content.js';
+import { button, duration, el, engineName, label, scanStatus, scanTime, stageProgress } from './content.js';
 import { runPath } from './routes.js';
 
 const eligible = scan => scan.cancellable && !scan.cancelling;
@@ -31,9 +31,49 @@ export function renderQueue(main, icon, refresh) {
   const warning = el('div', 'notice', icon('gap'), message, retry);
   warning.hidden = results.hidden = true;
   const list = el('div', 'stack', el('p', 'card', 'Loading scan queue…'));
+  let recent = [];
+  let failedOnly = false;
+  const showAll = button('All', () => showRecent(false));
+  const showFailed = button('Failed', () => showRecent(true));
+  const rows = el('div', 'recent-rows');
+  const history = el('section', 'card queue-recent',
+    el('div', 'spread', el('h2', 'row', icon('history'), 'Recently finished'),
+      el('div', 'row', showAll, showFailed)), rows);
+  const unavailable = el('p', 'notice', icon('gap'), 'Could not refresh recently finished scans. Retrying automatically.');
+  history.hidden = unavailable.hidden = true;
   main.replaceChildren(el('div', 'spread queue-heading', el('h1', '', 'Scan queue'), all),
-    el('p', 'queue-note', 'Oldest requests first in each group. Scans may start in a different order.'),
-    el('div', 'stack queue-content', warning, results, list));
+    el('p', 'queue-note', 'Running and queued scans show oldest requests first. Scans may start in a different order.'),
+    el('div', 'stack queue-content', warning, results, list, unavailable, history));
+
+  function showRecent(onlyFailures) {
+    failedOnly = onlyFailures;
+    const failures = recent.filter(scan => scanStatus(scan) === 'failed');
+    showAll.textContent = `All ${recent.length}`;
+    showFailed.textContent = `Failed ${failures.length}`;
+    showAll.setAttribute('aria-pressed', !failedOnly);
+    showFailed.setAttribute('aria-pressed', failedOnly);
+    const focused = document.activeElement;
+    const path = rows.contains(focused) && focused.href;
+    rows.replaceChildren(...(failedOnly ? failures : recent).map(scan => {
+      const status = scanStatus(scan);
+      const report = status === 'complete' && scan.published;
+      const action = report ? 'Report' : 'Progress';
+      const link = el('a', 'row', action, icon('arrow'));
+      link.href = runPath(scan.project, scan.runId) + (report ? '' : '/progress');
+      const time = scanTime(scan.finishedAt);
+      link.setAttribute('aria-label', `${action} for ${scan.name}, finished ${time.textContent}`);
+      return el('article', 'recent-scan',
+        el('div', '', el('h3', '', scan.name), scan.startedAt ?
+          el('p', '', 'Duration ', duration(scan.startedAt, scan.finishedAt)) : null),
+        el('span', `chip ${status}`, label(status)), time, link);
+    }));
+    if (!rows.childElementCount) rows.append(el('p', '', 'No failures among the most recent scans.'));
+    history.hidden = !recent.length;
+    if (path) {
+      const link = [...rows.querySelectorAll('a')].find(a => a.href === path);
+      (link ?? (history.hidden ? main : showAll)).focus({ preventScroll: true });
+    }
+  }
 
   function controls() {
     const disabled = submitting || !warning.hidden;
@@ -81,8 +121,17 @@ export function renderQueue(main, icon, refresh) {
       el('span', `chip ${state}`, items.length)), items.map(row));
   }
 
-  function update(next) {
+  function update(next, finished) {
     if (!Array.isArray(next)) return failed();
+    const loaded = Array.isArray(finished);
+    unavailable.hidden = loaded;
+    // The two reads can straddle a finish. Never show a run in both lists.
+    const active = new Set(next.map(key));
+    const visible = (loaded ? finished : recent).filter(scan => !active.has(key(scan)));
+    if (JSON.stringify(visible) !== JSON.stringify(recent)) {
+      recent = visible;
+      showRecent(failedOnly);
+    }
     if (document.activeElement === retry) main.focus({ preventScroll: true });
     warning.hidden = true;
     list.hidden = false;

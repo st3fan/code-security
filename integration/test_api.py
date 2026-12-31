@@ -1101,6 +1101,32 @@ async def orders(db: Database, client: AsyncClient) -> ObjectId:
     return (await db.projects.insert_one(project_catalog.record(project))).inserted_id
 
 
+async def test_recent_queue_limits_visible_scans_by_finish_time(
+    db: Database, client: AsyncClient, orders: ObjectId
+) -> None:
+    path = "/v1/queue/recent"
+    assert (await client.get(path)).json() == []
+    web = await project_catalog.identity(db, "hello-web")
+    for i in range(11):
+        ref = ScanRef(run_id=f"run-{i}")
+        await create_scan(
+            db,
+            ref,
+            REQUEST,
+            START + timedelta(seconds=i),
+            project_id=orders if i else web,
+        )
+        await transition_scan(db, ref, "running", START + timedelta(seconds=11))
+        await transition_scan(db, ref, "failed", START + timedelta(seconds=30 - i))
+    await create_scan(db, REF, REQUEST, START)
+    await transition_scan(db, REF, "skipped", START + timedelta(minutes=1))
+    rows = (await client.get(path)).json()
+    assert [row["runId"] for row in rows] == [f"run-{i}" for i in range(10)]
+    assert rows[0]["project"] == "hello-web" and rows[1]["project"] == "orders"
+    assert rows[0]["state"] == "failed" and not rows[0]["published"]
+    assert (await client.get("/v1/queue")).json() == []
+
+
 async def test_queue_cancels_only_the_named_active_manual_runs(
     db: Database, client: AsyncClient, orders: ObjectId
 ) -> None:
@@ -1147,6 +1173,9 @@ async def test_queue_cancels_only_the_named_active_manual_runs(
         rows[0] | {"cancellable": False, "cancelling": True}
     ]
     stopped = await load_scan(db, queued)
+    recent = (await client.get(path + "/recent")).json()
+    assert len(recent) == 1 and recent[0]["runId"] == queued.run_id
+    assert recent[0]["cancelRequestedAt"] and recent[0]["startedAt"] is None
     assert (
         stopped.state == "skipped"
         and stopped.cancel_requested_at == stopped.finished_at
