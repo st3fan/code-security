@@ -100,8 +100,7 @@ class Journal:
             self.assumptions is not None
             or not isinstance(self.work, Reporting)
             or not isinstance(self.work.previous, Observations)
-            or self.work.cursor
-            or self.work.edits
+            or self.seen
             or not self.work.items
             or any(link.observation_id not in self.work.items for link in links.links)
         ):
@@ -179,6 +178,11 @@ class Journal:
                 restored = journal.accept(
                     slot, journal.work.browse_rows(), saved.count, edit
                 )
+            elif isinstance(journal.work, Reporting) and "next" in saved.edit:
+                edit = journal.work.legacy_output.model_validate(saved.edit)
+                restored = journal.accept(
+                    slot, journal.work.legacy_rows(), saved.count, edit
+                )
             else:
                 edit = journal.work.output.model_validate(saved.edit)
                 restored = journal.accept(
@@ -247,7 +251,12 @@ class Journal:
             )
         else:
             after = before.accept(sent, count < len(rows), edit)
-            changed = after.edits != before.edits or after.summary != before.summary
+            # A worker-directed page can repeat material from another batch.
+            changed = (
+                after.edits != before.edits
+                or after.summary != before.summary
+                or after.cursor > before.cursor
+            )
             if isinstance(after.result, Consolidated) and self.assumptions:
                 self.assumptions = self.assumptions.canonical(after.result.aliases)
         # A lookup at offset zero can expose new decisions. A larger offset
