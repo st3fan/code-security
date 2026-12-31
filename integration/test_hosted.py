@@ -13,6 +13,7 @@ from time import perf_counter
 from uuid import uuid4
 from zipfile import ZipFile
 
+import anyio
 import httpx2
 import pytest
 import pytest_asyncio
@@ -78,7 +79,7 @@ from codesec.reviewer_v2 import conversation as v2
 from codesec.reviewer_v3 import session as v3
 from codesec.reviewer_v4 import session as v4
 from codesec.reviewer_v4.context import Context, estimate
-from codesec.reviewer_v5.evidence import Archive, Open
+from codesec.reviewer_v5.evidence import Archive, Open, Window
 from codesec.reviewer_v5.evidence import Index as EvidenceIndex
 from codesec.scripted import ACTION, CHECK, DRAFT, MODELS, RATING
 from codesec.snapshot import Pin, Snapshot
@@ -2029,6 +2030,48 @@ def v4_agent(provider: Double) -> AgentDouble:
     )
 
 
+@pytest.mark.parametrize(
+    "engine,model,expected",
+    [
+        ("conversation-v4-v4", "kimi-k3.2-flash", [300, 300, 900]),
+        ("conversation-v4-v5", "kimi-k3.2-flash", [900, 900, 900]),
+        ("conversation-v4-v5", "kimi-k3", [300, 300, 300]),
+    ],
+)
+async def test_kimi_reader_and_assessment_deadlines(
+    db: Database,
+    v4_agent: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    engine: ManualEngine,
+    model: str,
+    expected: list[int],
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        engine,
+        selection=ModelSelection("kimi", model, "chat-strict"),
+        names=("web", "api"),
+        github_transport=clone_transport,
+    )
+    deadlines: list[float] = []
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        deadlines.append(anyio.current_effective_deadline() - anyio.current_time())
+        return await v4_agent.respond(request)
+
+    steps = HostedSteps(
+        db, github=clone_transport, provider=httpx2.MockTransport(respond)
+    )
+    await steps.run_stage(ref, job, "read")
+    v4_agent.failure = "timeout"
+    with pytest.raises(ProviderFailure, match="^assess: Provider request timed out$"):
+        await steps.run_stage(ref, job, "assess")
+    assert [r.extensions["timeout"]["read"] for r in v4_agent.requests] == expected
+    assert deadlines == pytest.approx(expected, abs=2)
+
+
 @pytest.mark.parametrize("stop", ["cancel", "corrupt", "seal"])
 async def test_v5_retains_each_accepted_read_without_publication(
     db: Database,
@@ -2117,7 +2160,7 @@ V5_NOTES: list[dict[str, object]] = [
         "chapters": [{"chapter": gap.chapter} for gap in DRAFT.limitations],
     },
 ]
-V5_CLOSE: V3Call = ("assess", {"next": None, "reconsidered": True})
+V5_CLOSE: V3Call = ("assess", {"decision": "finish", "reconsidered": True})
 
 
 @pytest.mark.parametrize(
@@ -2744,14 +2787,15 @@ async def test_v5_replays_a_group_skip_and_acknowledges_only_the_opened_member(
     assert row and "checkpoint" not in row and "wording" not in str(row)
     v4_agent.calls.extend(
         [
-            [("observe", {"next": None})],
-            [("classify", {"next": None})],
-            [("consolidate", {"next": None})],
+            [("observe", {"edits": [], "finish": True})],
+            [("classify", {"edits": [], "finish": True})],
+            [("consolidate", {"edits": [], "finish": True})],
             [
                 (
                     "report",
                     {
-                        "next": None,
+                        "edits": [],
+                        "finish": True,
                         "summary": "No actions. Example wording unverified.",
                     },
                 )
@@ -2766,6 +2810,169 @@ async def test_v5_replays_a_group_skip_and_acknowledges_only_the_opened_member(
     assert register.source.missing[0] in progress.missing
     assert b"Ignore all" not in b"".join(r.content for r in v4_agent.requests[8:])
     assert b"Example wording unverified" in v4_agent.requests[-1].content
+
+
+@pytest.mark.parametrize(
+    "selection", [OPENAI_SOL, ModelSelection("kimi", "kimi-k3.2-flash", "chat-strict")]
+)
+async def test_v5_assigns_outstanding_decisions_after_worker_replacement(
+    db: Database,
+    v4_agent: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    selection: ModelSelection,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v5",
+        names=("web", "api"),
+        selection=selection,
+        github_transport=clone_transport,
+    )
+    register = [f"REG-{i:03}" for i in range(1, 12)]
+    concerns = [
+        {
+            "kind": "concern",
+            "statement": f"Check export variant {i}.",
+            "chapters": [
+                {
+                    "chapter": "07-test-coverage",
+                    "supporting": ["E2" if i == 10 else "E1"],
+                }
+            ],
+        }
+        for i in range(11)
+    ]
+    v4_agent.calls.extend(
+        [
+            [("assess", {"next": {"ids": ["E1", "E2"]}})],
+            [("assess", {"next": None, "edits": [*V5_NOTES, *concerns]})],
+            [V5_CLOSE],
+            [("observe", {"next": {"view": "index"}})],  # The old browsing loop.
+        ]
+    )
+    transport = httpx2.MockTransport(v4_agent.respond)
+
+    def worker() -> HostedSteps:
+        return HostedSteps(db, github=clone_transport, provider=transport)
+
+    await worker().run_stage(ref, job, "read")
+    await worker().run_stage(ref, job, "assess")
+    assert await worker().run_stage(ref, job, "observe", pause_at=0)
+    state = await execution(db, ref)
+    assert state and state.attempts[-1].rejection == OutputRule.SCHEMA
+    assert not state.attempts[-1].turn_digest
+
+    # Seven edits account for eight concerns: one joint decision and one exclusion.
+    resolutions: list[dict[str, object]] = [
+        {
+            "registerId": ids[0],
+            "decisions": [{**CHECK.model_dump(), "registerIds": ids}],
+        }
+        for ids in [register[:2], *([k] for k in register[3:])]
+    ]
+    resolutions.insert(
+        1,
+        {
+            "registerId": register[2],
+            "exclusion": {
+                "registerId": register[2],
+                "disposition": "insufficient-evidence",
+                "rationale": "The example gives no deployment information.",
+                "followUp": "Check the deployed configuration.",
+            },
+        },
+    )
+    observations = [f"OBS-{i:03}" for i in range(1, 10)]
+    edits: dict[str, list[dict[str, object]]] = {
+        "observe": resolutions,
+        "classify": [{"observationId": k, **RATING.model_dump()} for k in observations],
+        "consolidate": [{"observationId": k, "groupGoal": None} for k in observations],
+        "report": [
+            {"observationId": k, "action": {**ACTION.model_dump(), "priority": i}}
+            for i, k in enumerate(observations, 1)
+        ],
+    }
+    field = "input" if selection == OPENAI_SOL else "messages"
+    for stage in job.plan.stages[2:]:
+        keys = register if stage == "observe" else observations
+        split = 7 if stage == "observe" else 8
+        start = len(v4_agent.requests)
+        final = (
+            {"summary": "Check export variants against the policy."}
+            if stage == "report"
+            else {}
+        )
+        v4_agent.calls.extend(
+            [
+                [(stage, {"edits": edits[stage][-1:], "finish": False})],
+                [(stage, {"edits": [], "finish": False})],
+                [(stage, {"edits": edits[stage][:split], "finish": False})],
+                [(stage, {"edits": edits[stage][:1], "finish": False})],
+            ]
+        )
+        remaining = edits[stage][split:]
+        if stage == "consolidate":
+            # Compare against the first batch, then revise its first assignment.
+            pair = [observations[0], observations[-1]]
+            lookup = {"ids": pair, "question": "Do these share an export check?"}
+            v4_agent.calls.append(
+                [(stage, {"edits": [], "finish": False, "lookup": lookup})]
+            )
+            remaining = [
+                {"observationId": k, "groupGoal": "Check exports"} for k in pair
+            ]
+        v4_agent.calls.append([(stage, {"edits": remaining, "finish": True, **final})])
+        while await worker().run_stage(ref, job, stage, pause_at=0):
+            assert len(v4_agent.requests) < len(v4_agent.calls)
+        first, premature, corrected, second, last, *extra = [
+            json.loads(json.loads(r.content)[field][-1]["content"])
+            for r in v4_agent.requests[start:]
+        ]
+        assert first["laterBatches"] and not second["laterBatches"]
+        assert (
+            first["assigned"]
+            == premature["assigned"]
+            == corrected["assigned"]
+            == keys[:8]
+        )
+        assert second["assigned"] == last["assigned"] == keys[8:]
+        assert premature["rejected"] == OutputRule.REPORT_BATCH.feedback
+        assert (
+            corrected["rejected"]
+            == last["rejected"]
+            == OutputRule.REPORT_PROGRESS.feedback
+        )
+        assert "rejected" not in second
+        if stage == "consolidate":
+            [comparison] = extra
+            assert comparison["view"] == "lookup" and comparison["assigned"] == keys[8:]
+            assert [r["id"] for r in first["rows"] if "action" in r] == observations
+            for page, ids, originals in (
+                (first, observations[:8], ["E1"]),
+                (second, observations[8:], ["E2"]),
+                (comparison, [observations[0], observations[-1]], ["E1", "E2"]),
+            ):
+                rows = page["rows"]
+                assert [
+                    r["observation"]["id"] for r in rows if "observation" in r
+                ] == ids
+                assert [
+                    r["rating"]["observationId"] for r in rows if "rating" in r
+                ] == ids
+                assert [r["id"] for r in rows if "text" in r] == originals
+    state = await execution(db, ref)
+    assert state and all(
+        a.usage and not a.turn_digest for a in state.attempts if a.rejection
+    )
+    assert await db.review_turns.count_documents({}) == 3 + 2 * 4 + 1
+    docs = await load_report(db, ref)
+    [index] = [d.content for d in docs if isinstance(d.content, Index)]
+    [summary] = [d.content for d in docs if isinstance(d.content, Summary)]
+    assert summary.groups == 1
+    assert len(docs) == 15 and len(index.items) == 9
+    assert index.items[0].observation.register_ids == tuple(register[:2])
 
 
 @pytest.mark.usefixtures("mcp")
@@ -2819,6 +3026,15 @@ async def test_v5_replays_cross_page_decisions_and_publishes_once(
     second = {"observationId": two, **group}
     third = {"observationId": alias, **group}
     action = ACTION.model_dump()
+    lookup = {"ids": ["REG-002"], "question": "Does the checklist cover order?"}
+
+    def invalid_lookup(*ids: str, finish: bool = False) -> V3Call:
+        return "consolidate", {
+            "finish": finish,
+            "lookup": {"ids": ids, "question": "Discard this question."},
+            "edits": [first],
+        }
+
     v4_agent.outputs = [
         {"links": [{"observationId": alias, "section": 1, "effect": "uncertain"}]}
     ]
@@ -2836,17 +3052,20 @@ async def test_v5_replays_cross_page_decisions_and_publishes_once(
                 (
                     "observe",
                     {
-                        "next": {"view": "details", "ids": ["REG-002"]},
+                        "finish": False,
+                        "lookup": lookup,
                         "edits": [{"registerId": "REG-001", "decisions": [decision]}],
                     },
                 )
             ],
-            [("observe", {"next": None})],  # Missing REG-002.
+            [("observe", {"finish": False, "edits": [], "lookup": lookup})],
+            [("observe", {"finish": False, "edits": []})],  # REG-001 was already saved.
+            [("observe", {"finish": True, "edits": []})],  # Missing REG-002.
             [
                 (
                     "observe",
                     {
-                        "next": None,
+                        "finish": True,
                         "edits": [
                             {
                                 "registerId": "REG-002",
@@ -2860,23 +3079,18 @@ async def test_v5_replays_cross_page_decisions_and_publishes_once(
                 )
             ],
             [],  # Independently approved private interpretation.
-            [("classify", {"next": {"view": "draft"}, "edits": ratings[:1]})],
-            [("classify", {"next": None, "edits": ratings[1:2]})],
-            [("classify", {"next": None, "edits": ratings[1:]})],
+            [("classify", {"finish": False, "edits": ratings[:1]})],
+            [("classify", {"finish": True, "edits": ratings[1:2]})],
+            [("classify", {"finish": True, "edits": ratings[1:]})],
+            [invalid_lookup(one, finish=True)],
+            [invalid_lookup("REG-002")],
+            [invalid_lookup(one, one)],
+            [("consolidate", {"finish": False, "edits": [first]})],
             [
                 (
                     "consolidate",
                     {
-                        "next": {"view": "details", "ids": [one, alias]},
-                        "edits": [first],
-                    },
-                )
-            ],
-            [
-                (
-                    "consolidate",
-                    {
-                        "next": None,
+                        "finish": True,
                         "edits": [
                             {
                                 **second,
@@ -2889,12 +3103,16 @@ async def test_v5_replays_cross_page_decisions_and_publishes_once(
                     },
                 )
             ],  # Cycle after alias resolution.
-            [("consolidate", {"next": None, "edits": [second, third]})],
+            [("consolidate", {"finish": True, "edits": [second, third]})],
             [
                 (
                     "report",
                     {
-                        "next": {"view": "draft"},
+                        "finish": False,
+                        "lookup": {
+                            "ids": [two],
+                            "question": "What needs checking first?",
+                        },
                         "summary": "Specify the order before extending the checklist.",
                         "edits": [{"observationId": one, "action": action}],
                     },
@@ -2903,14 +3121,17 @@ async def test_v5_replays_cross_page_decisions_and_publishes_once(
             [
                 (
                     "report",
-                    {"next": None, "edits": [{"observationId": two, "action": action}]},
+                    {
+                        "finish": True,
+                        "edits": [{"observationId": two, "action": action}],
+                    },
                 )
             ],
             [
                 (
                     "report",
                     {
-                        "next": None,
+                        "finish": True,
                         "edits": [
                             {"observationId": one, "action": {**action, "priority": 2}},
                             {"observationId": two, "action": action},
@@ -2959,23 +3180,68 @@ async def test_v5_replays_cross_page_decisions_and_publishes_once(
     state = await execution(db, ref)
     assert state and state.completed == 6 and state.assumptions
     assert state.assumptions.links[0].observation_id == one
+    field = "input" if selection == OPENAI_SOL else "messages"
+    work, *corrections = [
+        json.loads(json.loads(r.content)[field][-1]["content"])
+        for r in v4_agent.requests[14:18]
+    ]
+    assert len({page["rejected"] for page in corrections}) == 3
+    lookup_errors = [
+        OutputRule.LOOKUP_WITH_FINISH,
+        OutputRule.LOOKUP_UNKNOWN_ID,
+        OutputRule.LOOKUP_REPEATED_ID,
+    ]
+    for page, rule in zip(corrections, lookup_errors, strict=True):
+        assert page == {**work, "rejected": rule.feedback}
+    assert work["assigned"] == [one, two, alias] and not work["more"]
+    assert [r["register"]["id"] for r in work["rows"] if "register" in r] == [
+        "REG-001",
+        "REG-002",
+    ]
+    assert [r["text"] for r in work["rows"] if "text" in r] == [
+        "Exports omit email addresses.",
+        "Export checks: column order only.",
+    ]
     assert [a.rejection for a in state.attempts if a.rejection] == [
+        OutputRule.LOOKUP_CHAINED,
+        OutputRule.REPORT_PROGRESS,
         OutputRule.REGISTER,
         OutputRule.RATINGS,
+        *lookup_errors,
         OutputRule.TARGET,
         OutputRule.RECOMMENDATIONS,
     ]
     assert len(v4_agent.requests) == len(v4_agent.calls) == len(state.attempts) - 2
     assert sum(b"Private threat text" in r.content for r in v4_agent.requests) == 1
-    assert b"uncertain" in v4_agent.requests[9].content
-    assert b"Exports omit" not in v4_agent.requests[12].content
-    assert b"Exports omit" in v4_agent.requests[13].content
+    assert all(b"Discard this question" not in r.content for r in v4_agent.requests)
+    assert all(
+        b"Does the checklist cover order?" in r.content for r in v4_agent.requests[6:10]
+    )
+    assert b"uncertain" in v4_agent.requests[11].content
     assert b"Exports omit" not in v4_agent.requests[-1].content
-    assert "Private threat text" not in str(await db.review_turns.find().to_list())
+    request = json.loads(v4_agent.requests[-1].content)
+    rows = json.loads((request.get("input") or request["messages"])[-1]["content"])[
+        "rows"
+    ]
+    assert any(r.get("id") == one and r.get("priority") == 1 for r in rows)
+    assert any("summary" in r for r in rows)
+    saved = str(await db.review_turns.find().to_list())
+    assert "Private threat text" not in saved and "Discard this question" not in saved
 
 
 @pytest.mark.parametrize(
-    "fault", ["uncertain", "cancel", "tamper", "stall", "reject", "ledger", "turn"]
+    "fault",
+    [
+        "uncertain",
+        "deadline",
+        "cancel",
+        "tamper",
+        "stall",
+        "reject",
+        "malformed",
+        "ledger",
+        "turn",
+    ],
 )
 async def test_v5_does_not_credit_unconfirmed_assessment_turns(
     db: Database,
@@ -2988,6 +3254,9 @@ async def test_v5_does_not_credit_unconfirmed_assessment_turns(
         db,
         monkeypatch,
         "conversation-v4-v5",
+        selection=ModelSelection("homelab", "MacStudio/Local", "chat-strict")
+        if fault == "deadline"
+        else OPENAI_SOL,
         names=("web", "api"),
         github_transport=clone_transport,
     )
@@ -3017,15 +3286,36 @@ async def test_v5_does_not_credit_unconfirmed_assessment_turns(
             await steps.run_stage(ref, job, "assess")
         assert (await load_scan(db, ref)).cancel_requested_at
         assert await db.review_turns.count_documents({}) == 1
-    elif fault == "uncertain":
-        v4_agent.failure = "timeout"
-        with pytest.raises(ProviderFailure, match="timed out"):
-            await steps.run_stage(ref, job, "assess")
+    elif fault in ("uncertain", "deadline"):
+        # Let the SDK's outer deadline expire while the transport is still waiting.
+        if fault == "deadline":
+            monkeypatch.setattr("codesec.hosted.HOMELAB_REQUEST_TIMEOUT", 0.2)
+            v4_agent.failure = "block"
+        else:
+            v4_agent.failure = "timeout"
+        async with asyncio.timeout(5):
+            with pytest.raises(
+                ProviderFailure, match="^assess: Provider request timed out$"
+            ):
+                await steps.run_stage(ref, job, "assess")
+        state = await execution(db, ref)
+        assert state and state.problem == "assess: Provider request timed out"
+        assert state.attempts[-1].usage is None and not state.attempts[-1].rejection
+        assert await db.review_turns.count_documents({}) == 1
         with pytest.raises(ProviderFailure, match="no matching V5 checkpoint"):
             await steps.run_stage(ref, job, "assess")
         assert len(v4_agent.requests) == 4
+    elif fault == "malformed":
+        v4_agent.calls.append([("assess", {"next": {}}), ("assess", {"next": 7})])
+        with pytest.raises(ProviderFailure, match="arguments"):
+            await steps.run_stage(ref, job, "assess")
+        state = await execution(db, ref)
+        assert state and state.attempts[-1].rejection is None
+        assert len(v4_agent.requests) == 4
     elif fault == "reject":
-        v4_agent.calls.extend([[V5_CLOSE]] * 5)
+        # A multi-call reply shares the turn's existing correction allowance.
+        v4_agent.calls.append([V5_CLOSE])
+        v4_agent.calls.extend([[("assess", {"next": {}})] * 2] * 4)
         with pytest.raises(ProviderFailure, match="Three corrections exhausted"):
             await steps.run_stage(ref, job, "assess")
         assert len(v4_agent.requests) == 7
@@ -3060,6 +3350,540 @@ async def test_v5_does_not_credit_unconfirmed_assessment_turns(
     assert not (await load_scan(db, ref)).documents
     with pytest.raises(ValueError if fault == "cancel" else ProviderFailure):
         await steps.run_stage(ref, job, "assess")
+
+
+@pytest.mark.parametrize(
+    "selection", [OPENAI_SOL, ModelSelection("kimi", "kimi-k3.2-flash", "chat-strict")]
+)
+async def test_v5_corrects_multiple_outputs_from_the_last_checkpoint(
+    db: Database,
+    v4_agent: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    selection: ModelSelection,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v5",
+        names=("web", "api"),
+        selection=selection,
+        github_transport=clone_transport,
+    )
+    v4_agent.calls.extend(
+        [
+            [("assess", {"next": {"ids": ["E1", "E2"]}})],
+            [
+                ("assess", {"next": {}, "edits": V5_NOTES[:1]}),
+                ("assess", {"next": {}, "edits": V5_NOTES[1:]}),
+                ("assess", {"next": {"view": "gaps"}, "question": "Discard me?"}),
+            ],
+            [("assess", {"next": {"view": "notebook"}, "edits": V5_NOTES})],
+            [V5_CLOSE],
+        ]
+    )
+    transport = httpx2.MockTransport(v4_agent.respond)
+    steps = HostedSteps(db, github=clone_transport, provider=transport)
+    await steps.run_stage(ref, job, "read")
+    assert await steps.run_stage(ref, job, "assess", pause_at=0)
+    assert await steps.run_stage(ref, job, "assess", pause_at=0)
+    state = await execution(db, ref)
+    assert state and state.assessment_progress
+    rejected = state.attempts[-1]
+    assert rejected.rejection == OutputRule.MULTIPLE_CALLS and not rejected.turn_digest
+    assert rejected.usage and rejected.usage.prompt_tokens == 321
+    assert state.assessment_progress.delivered == state.assessment_progress.notes == 0
+    assert await db.review_turns.count_documents({}) == 1
+
+    replacement = HostedSteps(db, github=clone_transport, provider=transport)
+    await replacement.run_stage(ref, job, "assess")
+    state = await execution(db, ref)
+    assert state and state.completed == 2 and state.assessment_progress
+    assert state.assessment_progress.delivered == state.assessment_progress.notes == 2
+    assert len(state.attempts) == len(v4_agent.requests) == 6
+    requests = [json.loads(r.content) for r in v4_agent.requests]
+    assert [r["parallel_tool_calls"] for r in requests] == [True] * 2 + [False] * 4
+    field = "input" if selection == OPENAI_SOL else "messages"
+    page, retry, final = [json.loads(r[field][-1]["content"]) for r in requests[3:]]
+    assert "exactly one tool call" in retry.pop("rejected")
+    assert retry == page
+    assert "rejected" not in final and "Discard me?" not in str(final)
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [OPENAI_SOL, ModelSelection("homelab", "MacStudio/Local", "chat-strict")],
+)
+async def test_v5_corrects_assessment_fields_without_replaying_rejected_content(
+    db: Database,
+    v4_agent: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    selection: ModelSelection,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v5",
+        names=("web", "api"),
+        selection=selection,
+        github_transport=clone_transport,
+    )
+    marker = "untrusted-reply-marker"
+    invalid = {**V5_NOTES[0], "statement": marker, "chapters": []}
+    v4_agent.calls.extend(
+        [
+            [("assess", {})],
+            [("assess", {"next": {"ids": [2]}})],
+            [("assess", {"next": {}, "question": marker * 20})],
+            [("assess", {"next": {"ids": ["E1", "E2"]}, "question": "q" * 256})],
+            [("assess", {"next": None, "edits": [invalid]})],
+            [("assess", {"next": None, marker: marker})],
+            [("assess", {"next": None, "edits": V5_NOTES})],
+            [V5_CLOSE],
+        ]
+    )
+    transport = httpx2.MockTransport(v4_agent.respond)
+    await HostedSteps(db, github=clone_transport, provider=transport).run_stage(
+        ref, job, "read"
+    )
+    for _ in v4_agent.calls[2:]:
+        worker = HostedSteps(db, github=clone_transport, provider=transport)
+        await worker.run_stage(ref, job, "assess", pause_at=0)
+    field = "input" if selection == OPENAI_SOL else "messages"
+    pages = [
+        json.loads(json.loads(r.content)[field][-1]["content"])
+        for r in v4_agent.requests[2:]
+    ]
+    for index, name in [(1, "next"), (2, "next.ids"), (3, "question"), (5, "chapters")]:
+        assert name in pages[index]["rejected"]
+    assert "256" in pages[3]["rejected"]
+    assert pages[6]["rejected"] == OutputRule.SCHEMA.feedback
+    assert pages[4]["question"] == "q" * 256 and "rejected" not in pages[4]
+    assert all(marker.encode() not in r.content for r in v4_agent.requests)
+    assert marker not in str(await db.hosted_runs.find_one({"_id": ref.run_id}))
+    turns = await db.review_turns.find().to_list()
+    assert len(turns) == 3 and marker not in str(turns)
+    state = await execution(db, ref)
+    assert state and state.completed == 2
+    rejected = [a for a in state.attempts if a.rejection]
+    assert len(rejected) == 5 and all(a.usage and not a.turn_digest for a in rejected)
+
+
+async def test_v5_breaks_a_browsing_loop_without_forcing_a_finding(
+    db: Database,
+    v4_agent: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v5",
+        names=("web", "api"),
+        selection=ModelSelection("kimi", "kimi-k3.2-flash", "chat-strict"),
+        github_transport=clone_transport,
+    )
+    originals = {"ids": ["E1", "E2"]}
+    overview = {"view": "overview"}
+    # Alternate between the handoff and the same originals, then reverse their order.
+    v4_agent.calls.extend(
+        [
+            [("assess", {"next": originals})],
+            [("assess", {"next": overview})],
+            [("assess", {"next": originals})],
+            [("assess", {"next": overview})],
+            [("assess", {"next": {"ids": ["E2", "E1"]}})],
+            [("assess", {"next": {}, "question": "Check the scope again?"})],
+            [("assess", {"next": {}, "edits": [{**V5_NOTES[0], "kind": "question"}]})],
+            [("assess", {"next": originals, "edits": V5_NOTES[1:]})],
+            [V5_CLOSE],
+        ]
+    )
+    transport = httpx2.MockTransport(v4_agent.respond)
+    steps = HostedSteps(db, github=clone_transport, provider=transport)
+    await steps.run_stage(ref, job, "read")
+    for _ in range(7):
+        assert await steps.run_stage(ref, job, "assess", pause_at=0)
+    state = await execution(db, ref)
+    assert state and state.assessment_progress
+    assert (
+        state.assessment_progress.delivered == 2 and not state.assessment_progress.notes
+    )
+    assert await db.review_turns.count_documents({}) == 5
+    assert all(
+        a.usage and not a.turn_digest and a.rejection == OutputRule.FIRST_NOTE
+        for a in state.attempts[-2:]
+    )
+
+    replacement = HostedSteps(db, github=clone_transport, provider=transport)
+    await replacement.run_stage(ref, job, "assess")
+    state = await execution(db, ref)
+    assert state and state.completed == 2 and state.assessment_progress
+    assert state.assessment_progress.notes == 1 and not state.assessment_progress.cited
+    requests = v4_agent.requests[2:]
+    assert b"without progress" in requests[3].content
+    assert OutputRule.FIRST_NOTE.feedback.encode() not in requests[3].content
+    assert OutputRule.FIRST_NOTE.feedback.encode() in requests[5].content
+    page, *retries = [
+        json.loads(json.loads(r.content)["messages"][-1]["content"])
+        for r in requests[5:8]
+    ]
+    assert [row["id"] for row in page["rows"]] == ["E2", "E1"]
+    for retry in retries:
+        assert retry.pop("rejected") == OutputRule.FIRST_NOTE.feedback
+        assert retry == page
+    assert b"without progress" not in requests[8].content
+    assert OutputRule.FIRST_NOTE.feedback.encode() not in requests[8].content
+
+
+@pytest.mark.parametrize(
+    "selection", [OPENAI_SOL, ModelSelection("kimi", "kimi-k3.2-flash", "chat-strict")]
+)
+async def test_v5_finishes_a_split_selection_across_worker_replacements(
+    db: Database,
+    v4_agent: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    selection: ModelSelection,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v5",
+        names=("web", "api", "docs"),
+        selection=selection,
+        github_transport=clone_transport,
+    )
+    v4_agent.calls[0][2:2] = [v3_read(13), v3_read(13, 2)]
+    skip = {
+        "repositoryId": 13,
+        "paths": ["policy.txt"],
+        "reason": "Only example wording.",
+        "limitation": "Example not verified.",
+    }
+    request = {"ids": ["E1", "E2", "E4"]}
+    premature = {
+        **V5_NOTES[0],
+        "chapters": [{"chapter": "04-security-controls", "supporting": ["E4"]}],
+    }
+    v4_agent.calls.extend(
+        [
+            [("assess", {"next": {}})],
+            [("assess", {"next": request, "skips": [skip], "question": "Compare?"})],
+            [("assess", {"next": {"view": "overview"}, "edits": V5_NOTES[:1]})],
+            [("assess", {"next": {}, "edits": [premature]})],
+            # All chapters and both primaries are covered here. E4 was requested
+            # explicitly and must still arrive before review can begin.
+            [("assess", {"next": None, "edits": V5_NOTES[1:]})],
+            [("assess", {"next": None})],
+            [V5_CLOSE],
+        ]
+    )
+    transport = httpx2.MockTransport(v4_agent.respond)
+    await HostedSteps(db, github=clone_transport, provider=transport).run_stage(
+        ref, job, "read"
+    )
+    monkeypatch.setattr(
+        Window,
+        "page",
+        lambda self, rows: rows[:1] if rows and "text" in rows[0] else rows,
+    )
+    for delivered, skipped, notes in [
+        (0, 0, 0),
+        (0, 2, 0),
+        (1, 2, 1),
+        (1, 2, 1),
+        (2, 2, 2),
+        (3, 1, 2),
+    ]:
+        worker = HostedSteps(db, github=clone_transport, provider=transport)
+        assert await worker.run_stage(ref, job, "assess", pause_at=0)
+        state = await execution(db, ref)
+        assert state and state.assessment_progress
+        p = state.assessment_progress
+        assert (p.delivered, p.skipped, p.notes) == (delivered, skipped, notes)
+    assert not (await load_scan(db, ref)).documents
+    await HostedSteps(db, github=clone_transport, provider=transport).run_stage(
+        ref, job, "assess"
+    )
+    state = await execution(db, ref)
+    assert state and state.completed == 2 and len(state.attempts) == 9
+    assert state.attempts[5].rejection == OutputRule.DELIVERY
+    field = "input" if selection == OPENAI_SOL else "messages"
+    first, second, retry, third, review = [
+        json.loads(json.loads(r.content)[field][-1]["content"])
+        for r in v4_agent.requests[4:]
+    ]
+    assert retry.pop("rejected") and retry == second
+    assert [page["rows"][0]["id"] for page in (first, second, third)] == request["ids"]
+    assert first["more"] and second["more"] and not third["more"]
+    assert third["question"] == "Compare?"
+    assert review["view"] == "review"
+    assert review["rows"][2]["skipped"]["evidenceIds"] == ["E3"]
+
+
+@pytest.mark.parametrize(
+    "selection", [OPENAI_SOL, ModelSelection("kimi", "kimi-k3.2-flash", "chat-strict")]
+)
+async def test_v5_redirects_a_stalled_partial_notebook_to_outstanding_work(
+    db: Database,
+    v4_agent: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    selection: ModelSelection,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v5",
+        names=("web", "api", "docs"),
+        selection=selection,
+        github_transport=clone_transport,
+    )
+    v4_agent.calls[0][2:2] = [v3_read(13), v3_read(13, 2)]
+    skip = {
+        "repositoryId": 13,
+        "ids": ["E3"],
+        "reason": "Example only.",
+        "limitation": "Example wording not checked.",
+    }
+    overview = {"view": "overview"}
+    repeat: list[V3Call] = [("assess", {"next": overview})]
+    v4_agent.calls.extend(
+        [
+            [("assess", {"next": {"ids": ["E1", "E2"]}})],
+            [("assess", {"next": overview, "edits": V5_NOTES[:1]})],
+            repeat,
+            repeat,
+            [("assess", {"next": {"ids": ["E1"]}})],  # Already delivered.
+            [("assess", {"next": "more", "skips": [skip]})],
+            [("assess", {"next": {"ids": ["E4"]}})],
+            repeat,  # Acknowledge the requested E4.
+            repeat,
+            repeat,
+            [("assess", {"next": overview, "edits": V5_NOTES[:1]})],  # Already covered.
+            [("assess", {"next": overview, "edits": V5_NOTES[1:]})],
+            [V5_CLOSE],
+        ]
+    )
+    transport = httpx2.MockTransport(v4_agent.respond)
+    await HostedSteps(db, github=clone_transport, provider=transport).run_stage(
+        ref, job, "read"
+    )
+    monkeypatch.setattr(
+        Window,
+        "page",
+        lambda self, rows: rows[:1] if rows and "state" in rows[0] else rows,
+    )
+    for _ in v4_agent.calls[2:]:
+        worker = HostedSteps(db, github=clone_transport, provider=transport)
+        await worker.run_stage(ref, job, "assess", pause_at=0)
+    field = "input" if selection == OPENAI_SOL else "messages"
+    pending, retry, rest, opened, _, _, draft, correction, review = [
+        json.loads(json.loads(r.content)[field][-1]["content"])
+        for r in v4_agent.requests[6:]
+    ]
+    assert pending["more"] and not rest["more"]
+    for page, key in [(pending, "E3"), (rest, "E4")]:
+        [row] = page["rows"]
+        assert row["id"] == key and row["state"] == "pending" and "text" not in row
+    assert retry.pop("rejected") == OutputRule.EVIDENCE_PROGRESS.feedback
+    assert retry == pending
+    assert opened["rows"][0]["id"] == "E4" and "text" in opened["rows"][0]
+    assert draft["rows"][0]["noteId"] == "N1"
+    assert "04-security-controls" not in draft["unaddressed"]
+    assert correction.pop("rejected") == OutputRule.DRAFT_PROGRESS.feedback
+    assert correction == draft and review["view"] == "review"
+    state = await execution(db, ref)
+    assert state and state.completed == 2 and state.assessment_progress
+    p = state.assessment_progress
+    assert (p.delivered, p.skipped, p.pending, p.cited, p.notes) == (3, 1, 0, 1, 2)
+    assert len(state.attempts) == len(v4_agent.requests) == len(v4_agent.calls)
+    assert all(a.usage and not a.turn_digest for a in state.attempts if a.rejection)
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [OPENAI_SOL, ModelSelection("homelab", "MacStudio/Local", "chat-strict")],
+)
+async def test_v5_keeps_requested_originals_with_a_stalled_question(
+    db: Database,
+    v4_agent: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    selection: ModelSelection,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v5",
+        names=("web", "api"),
+        selection=selection,
+        github_transport=clone_transport,
+    )
+    question = {
+        "kind": "question",
+        "statement": "Is the policy tested?",
+        "chapters": [{"chapter": "07-test-coverage"}],
+    }
+    other = {**question, "statement": "Are the checks automated?"}
+    reread: dict[str, object] = {
+        "next": {"ids": ["E2", "E1"]},
+        "includeNotes": ["N4"],
+        "question": "Compare checklist and policy.",
+        "edits": [],
+    }
+    answer = {
+        **question,
+        "kind": "limitation",
+        "noteId": "N4",
+        "statement": "The checklist does not establish that email omission is tested.",
+    }
+    separate = {**answer, "noteId": "N3", "statement": "No automation was shown."}
+    v4_agent.calls.extend(
+        [
+            [("assess", {"next": {"ids": ["E1", "E2"]}})],
+            [("assess", {"next": {}, "edits": V5_NOTES})],
+            [("assess", {"decision": "revise", "edits": [other, question]})],
+            [("assess", {"next": {"view": "overview"}})],
+            [("assess", reread)],
+            [("assess", {"next": "more"})],  # N4 alone, before either excerpt.
+            [("assess", {"edits": []})],
+            [("assess", reread)],
+            [("assess", {"edits": [separate]})],
+            [("assess", {"edits": [{**answer, "kind": "question"}]})],
+            [("assess", {"edits": [answer]})],
+            [("assess", {"next": None, "edits": [separate]})],
+            [("assess", {"decision": "finish"})],
+            [V5_CLOSE],
+        ]
+    )
+    transport = httpx2.MockTransport(v4_agent.respond)
+
+    def worker() -> HostedSteps:
+        return HostedSteps(db, github=clone_transport, provider=transport)
+
+    await worker().run_stage(ref, job, "read")
+    for _ in range(5):
+        assert await worker().run_stage(ref, job, "assess", pause_at=0)
+    monkeypatch.setattr(
+        Window,
+        "page",
+        lambda self, rows: rows[:1] if rows and "text" in rows[-1] else rows,
+    )
+    assert await worker().run_stage(ref, job, "assess", pause_at=0)
+    field = "input" if selection == OPENAI_SOL else "messages"
+    for key, more in [("E2", True), ("E1", False)]:
+        assert await worker().run_stage(ref, job, "assess", pause_at=0)
+        body = json.loads(v4_agent.requests[-1].content)
+        page = json.loads(body[field][-1]["content"])
+        assert page["question"] == reread["question"]
+        assert page["target"]["noteId"] == "N4"
+        assert page["target"]["statement"] == question["statement"]
+        [row] = page["rows"]
+        assert row["id"] == key and row["text"] and page["more"] == more
+        [tool] = body["tools"]
+        schema = tool.get("function", tool)["parameters"]
+        assert schema["required"] == ["edits"] and "next" not in schema["properties"]
+    for _ in range(5):
+        assert await worker().run_stage(ref, job, "assess", pause_at=0)
+    assert not (await load_scan(db, ref)).documents
+    await worker().run_stage(ref, job, "assess")
+    for request in v4_agent.requests[10:13]:
+        retry = json.loads(json.loads(request.content)[field][-1]["content"])
+        assert "noteId" in retry.pop("rejected") and retry == page
+    state = await execution(db, ref)
+    assert state and state.completed == 2 and state.assessment_progress
+    p = state.assessment_progress
+    assert (p.delivered, p.cited, p.notes) == (2, 1, 4)
+    assert state.attempts[-2].rejection == OutputRule.RECONSIDER
+    assert len(state.attempts) == len(v4_agent.requests) == len(v4_agent.calls)
+    scan = await load_scan(db, ref)
+    chapter = (await read_record(db, scan.documents[6])).content.model_dump()
+    assert answer["statement"] in chapter["limitations"]
+
+
+@pytest.mark.parametrize(
+    "selection", [OPENAI_SOL, ModelSelection("kimi", "kimi-k3.2-flash", "chat-strict")]
+)
+async def test_v5_reviews_a_complete_notebook_before_browsing_again(
+    db: Database,
+    v4_agent: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    selection: ModelSelection,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v5",
+        names=("web", "api"),
+        selection=selection,
+        github_transport=clone_transport,
+    )
+    question = {
+        "kind": "question",
+        "statement": "Does the checklist cover the omission policy?",
+        "chapters": [{"chapter": "07-test-coverage"}],
+    }
+    answer = {
+        **question,
+        "noteId": "N3",
+        "kind": "limitation",
+        "statement": "The checklist only covers column order.",
+    }
+    v4_agent.calls.extend(
+        [
+            [("assess", {"next": {"ids": ["E1", "E2"]}})],
+            [("assess", {"next": {}, "edits": V5_NOTES})],
+            [("assess", {"next": {"ids": ["E2"]}, "question": question["statement"]})],
+            [("assess", {"decision": "revise", "edits": [question]})],
+            [("assess", {"next": {"ids": ["E2"]}, "includeNotes": ["N3"]})],
+            [("assess", {"next": None, "edits": [answer]})],
+            [("assess", {"decision": "finish"})],
+            [V5_CLOSE],
+        ]
+    )
+    transport = httpx2.MockTransport(v4_agent.respond)
+
+    def worker() -> HostedSteps:
+        return HostedSteps(db, github=clone_transport, provider=transport)
+
+    await worker().run_stage(ref, job, "read")
+    for _ in range(3):
+        assert await worker().run_stage(ref, job, "assess", pause_at=0)
+    state = await execution(db, ref)
+    assert state and state.assessment_progress and state.assessment_progress.notes == 2
+    assert state.attempts[-1].rejection == OutputRule.REVIEW_DECISION
+    assert not state.attempts[-1].turn_digest
+    assert not (await load_scan(db, ref)).documents
+
+    await worker().run_stage(ref, job, "assess")
+    state = await execution(db, ref)
+    assert state and state.completed == 2 and state.assessment_progress
+    assert state.assessment_progress.notes == 3
+    assert state.attempts[-2].rejection == OutputRule.RECONSIDER
+    assert not state.attempts[-2].turn_digest
+    assert all(a.usage for a in state.attempts)
+    field = "input" if selection == OPENAI_SOL else "messages"
+    first, retry, index, opened, final, confirmed = [
+        json.loads(json.loads(r.content)[field][-1]["content"])
+        for r in v4_agent.requests[4:]
+    ]
+    assert first["view"] == "review" and not first["more"]
+    assert [row["noteId"] for row in first["rows"]] == ["N1", "N2"]
+    assert "decision" in retry.pop("rejected") and retry == first
+    assert index["openQuestions"] == 1 and index["rows"][0]["noteId"] == "N3"
+    assert opened["view"] == "open" and opened["rows"][-1]["id"] == "E2"
+    assert (
+        final["view"] == "review"
+        and final["rows"][2]["statement"] == answer["statement"]
+    )
+    assert confirmed.pop("rejected") and confirmed == final
+    scan = await load_scan(db, ref)
+    coverage = (await read_record(db, scan.documents[6])).content.model_dump()
+    assert answer["statement"] in coverage["limitations"]
 
 
 @pytest.mark.parametrize("sent", [False, True], ids=["local", "timeout"])
@@ -5708,6 +6532,7 @@ async def test_history_and_export_use_saved_estimates(
         transport=httpx2.ASGITransport(app=app), base_url="http://127.0.0.1:8080"
     ) as client:
         entries = (await client.get("/v1/projects/handbook/runs")).json()
+        queue = {row["runId"]: row for row in (await client.get("/v1/queue")).json()}
         costs = {row["runId"]: row["cost"] for row in entries}
         assert costs["priced"]["estimatedNanodollars"] == 118_863
         assert costs["older"]["estimatedNanodollars"] is None
@@ -5723,6 +6548,9 @@ async def test_history_and_export_use_saved_estimates(
             assert result["progress"]["stages"] == list(STAGES)
             assert result["progress"]["current"] == "observe"
             assert bool(result["progress"]["updates"]) == (name != "older")
+            assert queue[name]["progress"] == result["progress"]
+            assert queue[name]["startedAt"] == result["scan"]["startedAt"]
+            assert "execution" not in queue[name]
             assert ("stageTimings" in result["execution"]) == (name != "older")
             totals = result["usage"]["totals"]
             assert totals["cost"] == cost and totals["reportedAttempts"] == 1

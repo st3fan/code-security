@@ -7,7 +7,11 @@ from typing import Literal
 from bson import BSON
 from pydantic import Field, NonNegativeInt
 from pydantic_ai import Agent, ToolOutput, UsageLimits
-from pydantic_ai.exceptions import OutputRetriesExceeded
+from pydantic_ai.exceptions import (
+    ModelRequestTimeout,
+    ModelTimeoutError,
+    OutputRetriesExceeded,
+)
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.common import MAX_BSON_SIZE
 
@@ -24,13 +28,16 @@ from codesec.review import (
 from codesec.review_contract import Stage
 from codesec.reviewer_v4.session import Handoff
 from codesec.reviewer_v5 import ROUTE
-from codesec.reviewer_v5.assessment import Notebook
-from codesec.reviewer_v5.evidence import Archive, Window, wire_size
+from codesec.reviewer_v5.assessment import Assess, LegacyAssess, Notebook
+from codesec.reviewer_v5.evidence import Archive, Open, Window, wire_size
 from codesec.reviewer_v5.reporting import Reporting
 from codesec.stages import REVIEW_RULES
 from codesec.storage import Database, Record
 from codesec.tool_provider import Connection
 
+type TurnVersion = Literal["1", "2", "3"]
+
+STALL_LIMIT = 6
 _agent = Agent(name="reviewer_v5", instructions=REVIEW_RULES, retries=0)
 
 
@@ -41,7 +48,7 @@ class Key(ScanValue):
 
 class Turn(ScanValue):
     key: Key = Field(alias="_id")
-    storage_version: Literal["1"] = "1"
+    storage_version: TurnVersion = "1"
     stage: Stage | Literal["assumptions"]
     count: NonNegativeInt
     page_digest: str
@@ -93,8 +100,7 @@ class Journal:
             self.assumptions is not None
             or not isinstance(self.work, Reporting)
             or not isinstance(self.work.previous, Observations)
-            or self.work.cursor
-            or self.work.edits
+            or self.seen
             or not self.work.items
             or any(link.observation_id not in self.work.items for link in links.links)
         ):
@@ -161,9 +167,32 @@ class Journal:
                 restored = journal.interpret(
                     slot, Assumptions.model_validate(saved.edit)
                 )
+            elif (
+                isinstance(journal.work, Notebook)
+                and "next" in saved.edit
+                and "reconsidered" in saved.edit
+            ):
+                # A historical turn could still browse after the draft validated.
+                # Reconstruct its actual page, not the one we'd offer today.
+                edit = LegacyAssess.model_validate(saved.edit)
+                restored = journal.accept(
+                    slot, journal.work.browse_rows(), saved.count, edit
+                )
+            elif isinstance(journal.work, Reporting) and "next" in saved.edit:
+                edit = journal.work.legacy_output.model_validate(saved.edit)
+                restored = journal.accept(
+                    slot, journal.work.legacy_rows(), saved.count, edit
+                )
             else:
                 edit = journal.work.output.model_validate(saved.edit)
-                restored = journal.accept(slot, journal.work.rows(), saved.count, edit)
+                rows = (
+                    journal.work.rows(index_only=saved.storage_version == "1")
+                    if isinstance(journal.work, Reporting)
+                    else journal.work.rows()
+                )
+                restored = journal.accept(
+                    slot, rows, saved.count, edit, version=saved.storage_version
+                )
             if restored != saved:
                 raise ValueError("V5 page differs from checkpoint")
             progress = journal.book.progress
@@ -181,13 +210,20 @@ class Journal:
         return journal
 
     def accept(
-        self, slot: int, rows: list[Record], count: int, edit: ScanValue
+        self,
+        slot: int,
+        rows: list[Record],
+        count: int,
+        edit: ScanValue,
+        *,
+        version: TurnVersion = "1",
     ) -> Turn:
         if count > len(rows) or (not count and rows):
             raise ValueError("Invalid V5 page length")
         sent = rows[:count]
         turn = Turn(
             key=Key(run_id=self.ref.run_id, slot=slot),
+            storage_version=version,
             stage=self.work.stage,
             count=count,
             page_digest=sha256(
@@ -196,17 +232,32 @@ class Journal:
             edit=edit.model_dump(mode="json"),
         )
         before = self.work
+        continuing = False
         if isinstance(before, Notebook):
-            after = before.accept(sent, count < len(rows), edit)
+            after = before.accept(
+                sent, count < len(rows), edit, automatic=version != "1"
+            )
+            continuing = (
+                version != "1" and isinstance(before.query, Open) and count < len(rows)
+            )
             changed = (
                 after.delivered != before.delivered
                 or after.indexed != before.indexed
                 or after.omissions != before.omissions
                 or after.notes != before.notes
+                or after.reviewed > before.reviewed
+                # The worker can advance through familiar rows to deliver a new
+                # original or finish a bounded question. Free browsing still stalls.
+                or (continuing and (after.opening_new or after.resolving is not None))
             )
         else:
             after = before.accept(sent, count < len(rows), edit)
-            changed = after.edits != before.edits or after.summary != before.summary
+            # A worker-directed page can repeat material from another batch.
+            changed = (
+                after.edits != before.edits
+                or after.summary != before.summary
+                or after.cursor > before.cursor
+            )
             if isinstance(after.result, Consolidated) and self.assumptions:
                 self.assumptions = self.assumptions.canonical(after.result.aliases)
         # A lookup at offset zero can expose new decisions. A larger offset
@@ -217,15 +268,29 @@ class Journal:
             for row in sent
         )
         self.stalls = 0 if changed or len(self.seen) > prior else self.stalls + 1
+        # V1 followed the model's cursor. V2 redirected a stalled reread to
+        # the notebook alone. Replay the page that each worker actually sent.
+        if isinstance(after, Notebook) and version != "1" and self.stalls >= 2:
+            after.redirect(focus=version == "3", continuing=continuing)
         self.work = after
         return turn
 
     async def propose(
         self, slot: int, conn: Connection, window: Window, correction: str | None
     ) -> Turn:
-        if self.stalls >= 6:
+        if self.stalls >= STALL_LIMIT:
             raise ProviderFailure("V5 stopped after six turns without progress")
         work = self.work
+        task = work.task
+        require_note = isinstance(work, Notebook) and work.needs_first_note
+        if isinstance(work, Notebook) and self.stalls:
+            task += (
+                f"\n\nConsecutive turns without progress: {self.stalls}. The run stops at {STALL_LIMIT}. "
+                "New rows, saved edits and explained skips reset the count. "
+                "Revisiting the same rows with a new question does not."
+            )
+        if require_note:
+            task += f"\n\n{OutputRule.FIRST_NOTE.feedback}."
         rows = work.rows()
         count = len(window.page(rows))
         while True:
@@ -235,12 +300,14 @@ class Journal:
             try:
                 reply = await _agent.run(
                     json.dumps(body, ensure_ascii=False, separators=(",", ":")),
-                    instructions=work.task,
+                    instructions=task,
                     model=conn.model,
                     model_settings=conn.settings,
                     output_type=ToolOutput(work.output, name=work.stage),
                     usage_limits=UsageLimits(request_limit=1),
                 )
+            except RejectedOutput:
+                raise
             except ProviderFailure:
                 if not window.overflow or conn.model.http.attempts or count <= 1:
                     raise
@@ -250,9 +317,17 @@ class Journal:
                     count -= 1
                     excess -= wire_size(rows[count])
                 continue
+            except ModelRequestTimeout, ModelTimeoutError:
+                # The agent can expire the request outside the HTTP adapter.
+                raise ProviderFailure("Provider request timed out") from None
             except OutputRetriesExceeded as exc:
                 if conn.usage and exc.last_cause == "validation_error":
-                    raise RejectedOutput(OutputRule.SCHEMA) from None
+                    rule = (
+                        work.schema_rule(exc.__cause__)
+                        if isinstance(work, Notebook)
+                        else OutputRule.SCHEMA
+                    )
+                    raise RejectedOutput(rule) from None
                 raise ProviderFailure("Invalid V5 tool response") from None
             except Exception:  # noqa: BLE001 - framework errors may include model text
                 raise ProviderFailure(
@@ -260,4 +335,15 @@ class Journal:
                 ) from None
             if conn.usage is None:
                 raise ProviderFailure("V5 response has no token usage")
-            return self.accept(slot, rows, count, reply.output)
+            # Only new replies must satisfy this rule. Replay of accepted turns
+            # must still reconstruct notebooks that predate the warning.
+            if require_note and not (
+                isinstance(reply.output, Assess) and reply.output.has_conclusion
+            ):
+                raise RejectedOutput(OutputRule.FIRST_NOTE)
+            version: TurnVersion = "1"
+            if work.stage == "assess":
+                version = "3"
+            elif work.stage == "consolidate":
+                version = "2"
+            return self.accept(slot, rows, count, reply.output, version=version)

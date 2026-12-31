@@ -1,10 +1,10 @@
-"""Page a stage's inputs and replace individual decisions before binding the whole set."""
+"""Assign outstanding decisions in bounded batches and validate each stage as a whole."""
 
 from collections.abc import Iterator
 from copy import copy
 from typing import Literal
 
-from pydantic import NonNegativeInt
+from pydantic import Field, NonNegativeInt, StrictBool
 
 from codesec.domain import Identifier, ProjectRequest, ScanValue
 from codesec.projects import Assumptions
@@ -35,16 +35,17 @@ from codesec.reviewer_v5.evidence import original
 from codesec.stages import REPORT_TASK, rating_instructions
 from codesec.storage import Record
 
+BATCH_SIZE = 8
+
 
 class Lookup(ScanValue):
-    view: Literal["index", "details", "draft", "notes"]
-    ids: tuple[Identifier, ...] = ()
-    offset: NonNegativeInt = 0
+    ids: tuple[Identifier, ...] = Field(min_length=1, max_length=BATCH_SIZE)
+    question: Question
 
 
 class Page(ScanValue):
-    next: Lookup | Literal["more", "work"] | None
-    question: Question | None = None
+    finish: StrictBool
+    lookup: Lookup | None = None
 
 
 class Resolution(ScanValue):
@@ -54,11 +55,11 @@ class Resolution(ScanValue):
 
 
 class Observe(Page):
-    edits: tuple[Resolution, ...] = ()
+    edits: tuple[Resolution, ...]
 
 
 class Classify(Page):
-    edits: tuple[Rating, ...] = ()
+    edits: tuple[Rating, ...]
 
 
 class Assignment(ObservationRef):
@@ -68,7 +69,7 @@ class Assignment(ObservationRef):
 
 
 class Consolidate(Page):
-    edits: tuple[Assignment, ...] = ()
+    edits: tuple[Assignment, ...]
 
 
 class Priority(ObservationRef):
@@ -76,14 +77,44 @@ class Priority(ObservationRef):
 
 
 class Report(Page):
-    edits: tuple[Priority, ...] = ()
+    edits: tuple[Priority, ...]
     summary: Text | None = None
 
 
 type Previous = Assessment | Observations | Classified | Consolidated
 type Edit = Resolution | Rating | Assignment | Priority
 
-PAGING = """Each edit replaces one ID's draft, including edits on earlier pages. Carry a short question to the next turn. Use next 'more' to continue this view, or 'work' to resume the required pages after a lookup. Look up the project-wide index, details with originals, or saved draft by IDs (omit ids for all). The notes view shows all chapter notes. Use null to finish only after reading all work rows and checking decisions across pages. Treat skips and unread source as unknowns, never as evidence of absence."""
+
+class LegacyLookup(ScanValue):
+    view: Literal["index", "details", "draft", "notes"]
+    ids: tuple[Identifier, ...] = ()
+    offset: NonNegativeInt = 0
+
+
+class LegacyPage[T: Edit](ScanValue):
+    """Replay only. The old tool let the model choose an arbitrary cursor."""
+
+    next: LegacyLookup | Literal["more", "work"] | None
+    question: Question | None = None
+    edits: tuple[T, ...] = ()
+
+
+class LegacyReport(LegacyPage[Priority]):
+    summary: Text | None = None
+
+
+type Legacy = (
+    LegacyPage[Resolution] | LegacyPage[Rating] | LegacyPage[Assignment] | LegacyReport
+)
+
+
+PAGING = """Resolve the assigned IDs in edits. Each edit replaces one ID's draft. You can also revise earlier decisions. Treat skipped and unread material as unknown.
+
+While more is true, set finish false and lookup null. Save any decisions you can support or use edits [] to see the next page. The worker advances automatically.
+
+On the last page, resolve at least one remaining assigned ID with lookup null. Only if details are missing on the last work page, request one lookup with finish false, a specific question and distinct known IDs (register IDs in observation, observation IDs in later stages). The lookup supplies linked originals and saved drafts. Decide after the lookup instead of requesting another.
+
+Set finish true with the last edits only when more and laterBatches are both false. If nothing remains, finish with edits []. The final report needs a summary even with no actions."""
 
 
 class Reporting:
@@ -96,6 +127,7 @@ class Reporting:
         self.previous = previous
         self.stage: Stage
         self.output: type[Observe | Classify | Consolidate | Report]
+        self.legacy_output: type[Legacy]
         self.register = {r.id: r for r in assessment.register_entries}
         # Assembly combines supporting and conflicting IDs. Preserve the
         # distinction for later decisions, even if a note was revised.
@@ -106,53 +138,44 @@ class Reporting:
         }
         self.items: dict[str, Observation] = {}
         self.ratings: dict[str, Rating] = {}
-        self.work: list[Record] = []
+        self.context: list[Record] = []
         self.index: dict[str, Record] = {}
         self.edits: dict[str, Edit] = {}
         self.summary: str | None = None
-        self.question: str | None = None
-        self.query: Lookup | None = None
-        self.cursor = self.offset = 0
+        self.focus: Lookup | None = None
+        self.legacy_query: LegacyLookup | None = None
+        self.legacy_cursor = 0
         self.result: (
             Observations | Classified | Consolidated | ReportProposal | None
         ) = None
 
         if isinstance(previous, Assessment):
             self.stage, self.output = "observe", Observe
-            task = """Give each independently verifiable decision its own action and check. Link all contributing register IDs, reusing them for distinct actions. Each decision needs scan evidence, not context alone. File it under its first register ID. Explain each exclusion and what would settle it. An empty edit clears that ID's decisions and exclusion. Every entry needs a decision or exclusion, never both. Missing tests do not show that a control fails."""
+            self.legacy_output = LegacyPage[Resolution]
+            task = """For each register entry give a supported decision or an exclusion, never both. If scan evidence is insufficient, explain why and what would settle it. No finding is required. Context alone cannot support a decision. Missing tests do not show that a control fails. Give each independently verifiable decision its own action and check. Link all contributing register IDs and file the decision under the first. Reuse an ID for distinct actions. To move an earlier decision, clear its old draft with empty decisions and no exclusion."""
             self.index = {
                 k: {"id": k, "concern": r.concern} for k, r in self.register.items()
             }
-            relevant = {c for entry in self.register.values() for c in entry.chapters}
-            cited = {e for entry in self.register.values() for e in entry.evidence_ids}
-            for note in book.notes.values():
-                if note.kind == "concern" or not any(
-                    c.chapter in relevant for c in note.chapters
-                ):
-                    continue
-                self.work.append(note.model_dump())
-                for chapter in note.chapters:
-                    for eid in chapter.ids:
-                        if eid not in cited:
-                            cited.add(eid)
-                            self.work.append(original(book.archive.items[eid]))
         elif isinstance(previous, Observations):
             self.stage, self.output = "classify", Classify
+            self.legacy_output = LegacyPage[Rating]
             task = rating_instructions(assessment.source)
             self.items = {o.id: o for o in previous.items}
         elif isinstance(previous, Classified):
             self.stage, self.output = "consolidate", Consolidate
-            task = """Compare across the entire index. Inspect details before linking decisions. Assign each observation a shared groupGoal or null for standalone work. Each goal needs two distinct decisions. When action, evidence and verification agree, record an equivalent set once under its first member. Equivalent IDs count as one and must agree on groupGoal. Record links under their source only. Link each pair once. A dependency points to a prerequisite. Check for cycles before finishing."""
+            self.legacy_output = LegacyPage[Assignment]
+            task = """Compare across the entire index. Use the supplied observations, ratings, register entries and originals to assign each observation a shared groupGoal or null for standalone work. When the details are here, return assignments directly with lookup null. Each goal needs two distinct decisions. When action, evidence and verification agree, record an equivalent set once under its first member. Equivalent IDs count as one and must agree on groupGoal. Record links under their source only. Link each pair once. A dependency points to a prerequisite. Check for cycles before finishing."""
             self.items = {o.id: o for o in previous.observations.items}
             self.ratings = {r.observation_id: r for r in previous.ratings}
         else:
             self.stage, self.output = "report", Report
+            self.legacy_output = LegacyReport
             task = REPORT_TASK
             canonical = canonical_set(previous)
             self.items = {o.id: o for o in canonical.items}
             self.ratings = {r.observation_id: r for r in canonical.ratings}
             for s in assessment.sections:
-                self.work.append(
+                self.context.append(
                     {
                         "chapter": s.chapter,
                         "citations": len(s.evidence_ids),
@@ -162,18 +185,20 @@ class Reporting:
                         "limitations": len(s.limitations),
                     }
                 )
-            self.work.extend(
+            self.context.extend(
                 {"exclusion": e.model_dump()} for e in canonical.exclusions
             )
-            self.work.extend({"group": g.model_dump()} for g in canonical.groups)
-            self.work.extend({"link": r.model_dump()} for r in canonical.relationships)
+            self.context.extend({"group": g.model_dump()} for g in canonical.groups)
+            self.context.extend(
+                {"link": r.model_dump()} for r in canonical.relationships
+            )
 
         if self.stage in ("observe", "report"):
-            self.work.extend({"unread": gap} for gap in assessment.source.missing)
-            self.work.extend(
+            self.context.extend({"unread": gap} for gap in assessment.source.missing)
+            self.context.extend(
                 {"skipped": skip.model_dump()} for skip in assessment.omissions
             )
-            self.work.extend(
+            self.context.extend(
                 {
                     "repositoryId": c.repository_id,
                     "repository": c.repository,
@@ -184,7 +209,7 @@ class Reporting:
         if assumptions and self.stage in ("classify", "report"):
             request = assessment.source.request
             assert isinstance(request, ProjectRequest)
-            self.work.extend(
+            self.context.extend(
                 {
                     "assumption": link.model_dump(),
                     "projectRevision": request.project_revision,
@@ -200,12 +225,28 @@ class Reporting:
                 "action": item.recommendation,
                 "registerIds": item.register_ids,
             }
+        self._start_view()
+
+    def _work(self, ids: tuple[str, ...]) -> Iterator[Record]:
+        if self.stage == "observe":
+            relevant = {c for key in ids for c in self.register[key].chapters}
+            cited = {e for key in ids for e in self.register[key].evidence_ids}
+            for note in self.book.notes.values():
+                if note.kind == "concern" or not any(
+                    c.chapter in relevant for c in note.chapters
+                ):
+                    continue
+                yield note.model_dump()
+                for chapter in note.chapters:
+                    for eid in chapter.ids:
+                        if eid not in cited:
+                            cited.add(eid)
+                            yield original(self.book.archive.items[eid])
+        yield from self.context
         if self.stage == "consolidate":
-            self.work.extend(self.index.values())
+            yield from self.index.values()
         else:
-            self.work.extend(
-                self._details(tuple(self.index), evidence=self.stage != "report")
-            )
+            yield from self._details(ids, evidence=self.stage != "report")
 
     def _details(self, ids: tuple[str, ...], *, evidence: bool) -> Iterator[Record]:
         seen: set[str] = set()
@@ -232,20 +273,93 @@ class Reporting:
                             seen.add(eid)
                             yield original(self.book.archive.items[eid])
 
+    def _outstanding(self) -> tuple[str, ...]:
+        # A decision is filed once but can settle several concerns. Clearing
+        # its draft reopens any IDs no longer covered by another decision.
+        resolved: set[str] = set()
+        for edit in self.edits.values():
+            if isinstance(edit, Resolution):
+                if edit.exclusion:
+                    resolved.add(edit.register_id)
+                for decision in edit.decisions:
+                    resolved.update(decision.register_ids)
+            else:
+                resolved.add(edit.observation_id)
+        return tuple(k for k in self.index if k not in resolved)
+
+    def _start_view(self, focus: Lookup | None = None) -> None:
+        # A lookup stays within the current assignment, even if its request
+        # saved some decisions. Only the worker can start the next batch.
+        if focus is None:
+            self.pending = self._outstanding()
+            self.batch = self.pending[:BATCH_SIZE]
+        self.focus = focus
+        # Freeze the rows until the last page. Edits on an intermediate page
+        # must not shift an unread row behind the cursor on replay.
+        self.cursor = 0
+        self.work: list[Record] = []
+        if self.summary:
+            self.work.append({"summary": self.summary})
+        for key, edit in self.edits.items():
+            if (
+                not self.pending
+                or isinstance(edit, Assignment)
+                or (focus and key in focus.ids)
+            ):
+                self.work.append({"id": key, "draft": edit.model_dump()})
+            elif isinstance(edit, Priority):
+                self.work.append({**self.index[key], "priority": edit.action.priority})
+            elif isinstance(edit, Resolution):
+                if edit.exclusion:
+                    self.work.append(
+                        {"id": key, "excluded": edit.exclusion.disposition}
+                    )
+                self.work.extend(
+                    {"title": d.title, "registerIds": d.register_ids}
+                    for d in edit.decisions
+                )
+        self.index_end: int | None = None
+        if focus:
+            self.work.extend(self.index[k] for k in self.batch if k not in focus.ids)
+            self.work.extend(self.context)
+            self.work.extend(self._details(focus.ids, evidence=True))
+        else:
+            self.work.extend(self._work(self.batch))
+            if self.stage == "consolidate":
+                # Earlier work pages ended at the index. Preserve that boundary
+                # on replay so an accepted finish or lookup stays on a last page.
+                self.index_end = len(self.work)
+                self.work.extend(self._details(self.batch, evidence=True))
+
     def header(self) -> Record:
-        return {
-            "view": self.query.view if self.query else "work",
-            "question": self.question,
-            "workRemaining": len(self.work) - self.cursor,
-            "entries": len(self.index),
-            "drafts": len(self.edits),
+        outstanding = set(self._outstanding())
+        header: Record = {
+            "view": "lookup" if self.focus else "work",
+            "question": self.focus.question if self.focus else None,
+            "assigned": [k for k in self.batch if k in outstanding],
+            "laterBatches": len(self.pending) > BATCH_SIZE,
+            "remaining": len(outstanding),
             "hasSummary": self.summary is not None,
         }
+        if self.cursor:
+            # A stateless continuation may only contain originals. Carry short
+            # labels alongside them; the work rows still deliver the full text.
+            header["topicPreviews"] = {
+                k: (self.items[k].title if self.items else self.register[k].concern)[
+                    :128
+                ]
+                for k in (self.focus.ids if self.focus else self.batch)
+            }
+        return header
 
-    def rows(self) -> list[Record]:
-        query = self.query
+    def rows(self, *, index_only: bool = False) -> list[Record]:
+        end = self.index_end if index_only else None
+        return self.work[self.cursor : end]
+
+    def legacy_rows(self) -> list[Record]:
+        query = self.legacy_query
         if not query:
-            return self.work[self.cursor :]
+            return list(self._work(tuple(self.index)))[self.legacy_cursor :]
         ids = query.ids or tuple(self.index)
         rows: list[Record]
         if query.view == "index":
@@ -264,13 +378,47 @@ class Reporting:
             ]
             if self.summary:
                 rows.append({"summary": self.summary})
-        return rows[self.offset :]
+        return rows[query.offset :]
+
+    def _replay(self, count: int, more: bool, turn: Legacy) -> None:
+        query = self.legacy_query
+        if not query:
+            self.legacy_cursor += count
+        if turn.next is None:
+            if self.legacy_cursor != len(list(self._work(tuple(self.index)))):
+                raise RejectedOutput(OutputRule.PAGE)
+            self.result = self._finish()
+        elif turn.next == "more":
+            if not more:
+                raise RejectedOutput(OutputRule.PAGE)
+            if query:
+                self.legacy_query = query.model_copy(
+                    update={"offset": query.offset + count}
+                )
+        elif turn.next == "work":
+            self.legacy_query = None
+        else:
+            if (
+                not set(turn.next.ids) <= self.index.keys()
+                or len(set(turn.next.ids)) != len(turn.next.ids)
+                or (turn.next.view == "notes" and turn.next.ids)
+            ):
+                raise RejectedOutput(OutputRule.PAGE)
+            self.legacy_query = turn.next
+        if not self.result:
+            self._start_view()
 
     def accept(self, sent: list[Record], more: bool, turn: ScanValue) -> Reporting:
-        if not isinstance(turn, self.output) or self.result:
-            raise ValueError("Unexpected reporting edit")
+        if self.result:
+            raise ValueError("Reporting stage already complete")
+        if isinstance(turn, LegacyPage):
+            if not isinstance(turn, self.legacy_output):
+                raise TypeError("Unexpected historical reporting edit")
+        elif not isinstance(turn, self.output):
+            raise TypeError("Unexpected reporting edit")
         page = copy(self)
         page.edits = self.edits.copy()
+        later = set(self.pending[BATCH_SIZE:]) if isinstance(turn, Page) else set()
         changed: set[str] = set()
         for edit in turn.edits:
             key = (
@@ -299,6 +447,11 @@ class Reporting:
                 )
             ):
                 raise RejectedOutput(OutputRule.REGISTER)
+            if key in later or (
+                isinstance(edit, Resolution)
+                and any(later.intersection(d.register_ids) for d in edit.decisions)
+            ):
+                raise RejectedOutput(OutputRule.REPORT_BATCH)
             if isinstance(edit, Assignment):
                 if edit.equivalent and (
                     edit.equivalent.members[0] != key
@@ -311,32 +464,38 @@ class Reporting:
                 ):
                     raise RejectedOutput(OutputRule.TARGET)
             page.edits[key] = edit
-        if isinstance(turn, Report) and turn.summary:
+        if isinstance(turn, (Report, LegacyReport)) and turn.summary:
             page.summary = turn.summary
-        if self.query is None:
-            page.cursor += len(sent)
-        page.question = turn.question
-        if turn.next is None:
-            if page.cursor != len(self.work):
-                raise RejectedOutput(OutputRule.PAGE)
+        if isinstance(turn, LegacyPage):
+            page._replay(len(sent), more, turn)
+        elif turn.lookup:
+            ids = turn.lookup.ids
+            if self.focus:
+                raise RejectedOutput(OutputRule.LOOKUP_CHAINED)
+            if more:
+                raise RejectedOutput(OutputRule.LOOKUP_EARLY)
+            if turn.finish:
+                raise RejectedOutput(OutputRule.LOOKUP_WITH_FINISH)
+            if not set(ids) <= self.index.keys():
+                raise RejectedOutput(OutputRule.LOOKUP_UNKNOWN_ID)
+            if len(set(ids)) != len(ids):
+                raise RejectedOutput(OutputRule.LOOKUP_REPEATED_ID)
+            page._start_view(turn.lookup)
+        elif turn.finish:
+            if more or later:
+                raise RejectedOutput(OutputRule.REPORT_BATCH)
             page.result = page._finish()
-        elif turn.next == "more":
-            if not more:
-                raise RejectedOutput(OutputRule.PAGE)
-            page.offset += len(sent)
-            page.question = turn.question or self.question
-        elif turn.next == "work":
-            page.query = None
-            page.offset = page.cursor
+        elif more:
+            page.cursor += len(sent)
         else:
-            if (
-                not set(turn.next.ids) <= self.index.keys()
-                or len(set(turn.next.ids)) != len(turn.next.ids)
-                or (turn.next.view == "notes" and turn.next.ids)
+            # Don't credit a decision twice, e.g. once alongside a lookup
+            # and again when the reply to that lookup leaves the rest open.
+            waiting = set(self.batch).intersection(self._outstanding())
+            page._start_view()
+            if len(page.pending) >= len(self.pending) or (
+                waiting and waiting.issubset(page.pending)
             ):
-                raise RejectedOutput(OutputRule.PAGE)
-            page.query = turn.next
-            page.offset = turn.next.offset
+                raise RejectedOutput(OutputRule.REPORT_PROGRESS)
         return page
 
     def _finish(self) -> Observations | Classified | Consolidated | ReportProposal:
@@ -375,7 +534,7 @@ class Reporting:
                 relationships=tuple(link for e in assignments for link in e.links),
             ).bind(previous)
         if not self.summary:
-            raise RejectedOutput(OutputRule.SCHEMA)
+            raise RejectedOutput(OutputRule.REPORT_PROGRESS)
         return ReportDraft(
             summary=self.summary,
             recommendations={

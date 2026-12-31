@@ -1,4 +1,4 @@
-import { coverageGaps, cweLabel, cweMapping, el, engineName, evidenceList, evidenceReferences, inline, prose, repositoryProblems, scanStatus, scanTime } from './content.js';
+import { coverageGaps, cweLabel, cweMapping, duration, el, engineName, evidenceList, evidenceReferences, inline, label, prose, providerNames, repositoryProblems, scanStatus, scanTime, stageProgress } from './content.js';
 import { renderHome } from './home.js';
 import { effortLabel, modelPicker, renderCatalog } from './models.js';
 import { cweConfiguration, editableMapping, effectiveCwe } from './cwe.js';
@@ -108,7 +108,6 @@ document.addEventListener('keydown', event => {
 });
 matchMedia('(max-width: 760px)').onchange = () => toggleMenu(false);
 
-const label = value => value === 'cwe' ? 'CWE mapping' : value[0].toUpperCase() + value.slice(1).replaceAll('-', ' ');
 const title = text => el('h2', '', text);
 const text = value => el('p', '', value);
 const card = (...content) => el('section', 'card', ...content);
@@ -242,17 +241,6 @@ function coverage(unassessed) {
 
 const tokens = count => count == null ? '—' : count.toLocaleString('en-US');
 const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 4 });
-
-function duration(startedAt, finishedAt) {
-  if (!startedAt) return '—';
-  const end = finishedAt ? Date.parse(finishedAt) : Date.now();
-  const seconds = Math.max(0, Math.floor((end - Date.parse(startedAt)) / 1000));
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m ${seconds % 60}s`;
-  const pad = n => String(n).padStart(2, '0');
-  return `${Math.floor(minutes / 60)}h ${pad(minutes % 60)}m ${pad(seconds % 60)}s`;
-}
 
 function price(cost) {
   const amount = cost.estimatedNanodollars;
@@ -964,33 +952,24 @@ function readingRejections(execution) {
     el('div', 'rejection', text(reason), el('p', 'row', calls.map(call => el('span', '', call))))));
 }
 
-const providerNames = { homelab: 'Homelab', openai: 'OpenAI', deepseek: 'DeepSeek', kimi: 'Kimi' };
-
 function runningProgress({ scan, progress, waitingForProvider }, records) {
   function offset(at) {
     const seconds = Math.max(0, Math.floor((at - Date.parse(scan.startedAt)) / 1000));
     return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
   }
-  const { stages, current, updates } = progress ?? { stages: [], updates: [] };
-  const index = current === null ? stages.length : stages.indexOf(current);
-  const phase = !progress ? null : current === null ? 'Publishing' : `Stage ${index + 1} of ${stages.length}`;
+  const { rail, phase, wait } = stageProgress({ progress, waitingForProvider });
+  const updates = progress?.updates ?? [];
   const elapsed = scan.startedAt ? `${offset(Date.now())} elapsed` : null;
-  const rail = stages.map((stage, i) => {
-    const step = el('li', i < index ? 'done' : '', el('span', '', i < index ? '✓ ' : '', label(stage)));
-    if (i === index) step.setAttribute('aria-current', 'step');
-    return step;
-  });
   const history = updates.slice(0, waitingForProvider ? 2 : 3).map(({ at, message }) =>
     el('li', '', el('span', '', message), scan.startedAt ? el('time', '', offset(Date.parse(at))) : null));
-  if (waitingForProvider) {
-    const name = providerNames[waitingForProvider] ?? waitingForProvider;
-    history.unshift(el('li', '', `Waiting for ${name} capacity`));
+  if (wait) {
+    history.unshift(el('li', '', wait));
   } else if (!history.length) {
     history.push(el('li', '', progress ? 'Waiting for the first update.' : 'Waiting for the first review checkpoint.'));
   }
   return el('section', `card review-progress${waitingForProvider ? ' waiting' : ''}`,
     el('div', 'spread', title('Review Progress'), el('span', '', [phase, elapsed].filter(Boolean).join(' · '))),
-    rail.length ? el('ol', 'stage-rail', rail) : null, el('ol', 'stage-updates', history),
+    rail, el('ol', 'stage-updates', history),
     waitingForProvider ? text('This review will resume automatically when a request slot opens. Waiting does not use a model attempt.') : null,
     el('footer', 'spread', el('span', '', records), el('span', '', 'Checks every 5 seconds')));
 }
