@@ -399,7 +399,11 @@ The assessor can revise any page. A change restarts review from the first page. 
 
 **After assessment, the worker assigns up to eight outstanding IDs at a time.** The model decides how to address each concern, rates the observations, groups related work and prioritizes recommendations in [four separate stages](../backend/codesec/reviewer_v5/reporting.py). One decision can address several concerns. If the evidence is insufficient or the concern falls outside the review's scope, the model can explain the exclusion and say what would settle it. No finding is required.
 
-The worker advances through the batch's pages automatically. On the last page the model can ask one focused question about specific IDs to see linked originals and saved drafts. It cannot chain lookups. To advance, the model must resolve outstanding work or explicitly finish a complete stage. It can revise earlier decisions along the way. For example, with ten concerns, resolving the first eight leaves two for the next batch. Repeating an earlier decision leaves both outstanding and triggers a correction.
+The worker advances through the batch's pages automatically. **Consolidation includes the full observation index and the current batch's observations, ratings, register entries and original excerpts.** The model can group related work directly. If it needs to compare decisions from different batches, it can ask one focused question on the last work page to see linked originals and saved drafts.
+
+In all four stages, the worker tells the model if a lookup came too early, followed another lookup, requested completion at the same time, or used an unknown or repeated ID. The [correction limit](#run-an-approved-hosted-review) stays the same. A rejected reply saves no edits. Older attempts marked `report_lookup` do not identify which rule failed.
+
+To advance, the model must resolve outstanding work or explicitly finish a complete stage. It can revise earlier decisions along the way. For example, with ten concerns, resolving the first eight leaves two for the next batch. Repeating an earlier decision leaves both outstanding and triggers a correction.
 
 The worker checks decisions, exclusions, ratings, duplicates, dependencies and recommendation order across pages before publishing the same 15 records, even for zero observations. The report distinguishes skipped excerpts from lines the reader never collected. Neither gap can verify a fix. A final report that cites no primary evidence still counts as failed.
 
@@ -413,23 +417,23 @@ With Git and local MongoDB, run `uv run --locked pytest -q -s integration/test_h
 
 | Five stages after reading | Calls sent | Peak input estimate | Total input | Scripted output | Local time | Result |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| Kimi K3.1 Pro, V4 | 5 | 1,036,469 | 5,178,013 | 1,099 | 1.44 s | Proposed a report |
-| Kimi K3.1 Pro, V5 | 31 | 65,181 | 1,499,753 | 3,346 | 4.94 s | Published 15 records |
-| GPT 6.2 Sol, V4 | 0 | 1,036,483 projected | 0 | 0 | 0.27 s | Exceeded the input limit before dispatch |
-| GPT 6.2 Sol, V5 | 31 | 65,183 | 1,498,688 | 3,346 | 4.94 s | Published 15 records |
+| Kimi K3.1 Pro, V4 | 5 | 1,036,469 | 5,178,013 | 1,099 | 1.37 s | Proposed a report |
+| Kimi K3.1 Pro, V5 | 30 | 65,201 | 1,498,264 | 3,289 | 4.90 s | Published 15 records |
+| GPT 6.2 Sol, V4 | 0 | 1,036,483 projected | 0 | 0 | 0.30 s | Exceeded the input limit before dispatch |
+| GPT 6.2 Sol, V5 | 30 | 65,203 | 1,497,197 | 3,289 | 5.28 s | Published 15 records |
 
 One local run per row. Inputs estimate tokens in serialized requests. Outputs estimate only the scripted JSON answers or tool arguments. V4 runs the adapters directly; V5 includes source checks, MongoDB writes and publication. The scripts test delivery and reconciliation. **Live latency, billable tokens, cost and review quality remain unknown.**
 
 Both V5 runs opened 472 originals and cited 41. The script linked the E1 omission policy to the contradictory E473 example and recommended correcting the example and adding an omission check, as did the Kimi V4 script. V4 also cited the column-order checklist. V5 skipped that checklist (E2) and reported that test coverage remained unknown. Neither script established runtime behavior.
 
-V5 used 20 assessment requests including final review, three observation, two classification, three consolidation and three reporting requests. The worker corrected a premature finish in observation and supplied focused lookups in consolidation and reporting. The 30 accepted turns occupied 17,764 BSON bytes, the sealed header 1,092 and the files 1,305,471. The worker record occupied 124,002 bytes for Kimi and 127,564 for Sol. These sizes exclude indexes and the report itself.
+V5 used 20 assessment requests including final review, three observation, two classification, two consolidation and three reporting requests. The worker corrected a premature finish in observation. Consolidation received all 41 cited originals across two pages without a lookup. Reporting used one focused lookup. The 29 accepted turns occupied 17,416 BSON bytes, the sealed header 1,092 and the files 1,305,471. The worker record occupied 123,748 bytes for Kimi and 127,214 for Sol. These sizes exclude indexes and the report itself.
 
 The separate reader comparison proposed the same six batches of calls, yielding after each turn. V4 admitted 360 excerpts and V5 admitted all 473. The scripted arguments totaled 17,551 estimated tokens per reader.
 
 | Reader | V4 peak / total input | V4 time | V5 peak / total input | V5 time |
 | --- | ---: | ---: | ---: | ---: |
-| Kimi K3.1 Pro | 50,893 / 173,205 | 2.87 s | 43,191 / 181,711 | 3.66 s |
-| GPT 6.2 Sol | 50,852 / 172,959 | 2.73 s | 43,150 / 181,465 | 3.89 s |
+| Kimi K3.1 Pro | 50,893 / 173,205 | 3.00 s | 43,191 / 181,711 | 3.67 s |
+| GPT 6.2 Sol | 50,852 / 172,959 | 3.08 s | 43,150 / 181,465 | 3.76 s |
 
 ### Conversational V4
 

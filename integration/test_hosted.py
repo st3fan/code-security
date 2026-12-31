@@ -2243,6 +2243,7 @@ async def test_v5_large_frozen_comparison(
     }
     sizes: list[int] = []
     opened: list[str] = []
+    consolidation_evidence: list[str] = []
     counts: Counter[str] = Counter()
 
     async def respond(request: httpx2.Request) -> httpx2.Response:
@@ -2255,6 +2256,9 @@ async def test_v5_large_frozen_comparison(
         page = json.loads((payload.get("messages") or payload["input"])[-1]["content"])
         counts[stage] += 1
         view = page["view"]
+        if stage == "consolidate":
+            assert view == "work"
+            consolidation_evidence.extend(r["id"] for r in page["rows"] if "text" in r)
         edit: dict[str, object]
         if stage == "assess":
             edit = {"next": None}
@@ -2298,7 +2302,7 @@ async def test_v5_large_frozen_comparison(
             edit = {"finish": True, "edits": []}  # Premature close.
         elif page["more"]:
             edit = {"finish": False, "edits": []}
-        elif stage in ("consolidate", "report") and view == "work":
+        elif stage == "report" and view == "work":
             edit = {
                 "finish": False,
                 "edits": [],
@@ -2334,6 +2338,7 @@ async def test_v5_large_frozen_comparison(
         await steps.run_stage(ref, job, stage)
     elapsed = perf_counter() - start
     assert opened == delivered and all(counts[s] >= 2 for s in STAGES)
+    assert consolidation_evidence == cited
     assert max(sizes) <= 65_536
     state = await execution(db, ref)
     assert state and [a.rejection for a in state.attempts if a.rejection] == [
