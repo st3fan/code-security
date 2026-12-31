@@ -399,7 +399,11 @@ Once reading finishes, the worker verifies and seals the input. One [assessor](.
 
 **With a partial notebook, two turns without progress prompt a specific task.** The worker honors a selection of new originals first. Otherwise it shows pending IDs and requires the assessor to open some or explain a skip. If the assessor skipped an entire readable primary, it must reopen an original from that repository. Browsing elsewhere triggers an `evidence_progress` correction.
 
-Once the evidence is accounted for, a stalled assessor must address a missing chapter or resolve an open question with a supported entry or an explicit limitation. Repeating a completed chapter or trading one gap for another triggers a `draft_progress` correction. The worker still allows three corrections per turn and stops after six consecutive turns without progress.
+Once the evidence is accounted for, a stalled assessor must address a missing chapter or resolve an open question. Repeating a completed chapter or trading one gap for another triggers a `draft_progress` correction.
+
+**If the assessor requested a reread, the worker keeps the open question with the selected originals.** Each page shows the same target note. The assessor can update that question as it reads. On the last page it must replace the question with a supported strength or concern, or a limitation explaining what remains unknown. Asking to browse or answering a different question triggers a `question_progress` correction.
+
+For recognized assessment format errors, the worker saves a fixed code and tells the assessor which field to correct. For example, `assess_question` gives the 256-character limit for `question`. Unrecognized errors use `schema`. Corrections survive worker restarts without storing rejected replies or validation messages. The worker allows three corrections per turn and stops after six consecutive turns without progress.
 
 **The worker finishes the current selection before starting final review.** To reach review, the assessor must account for every ID, receive an original from each readable primary, address all seven chapters and resolve open questions or record limitations. The worker then shows the current notes, explained skips and unread ranges in bounded pages, even if the assessor asked for the index again.
 
