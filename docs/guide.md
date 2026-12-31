@@ -255,6 +255,8 @@ The [project planner](../backend/codesec/project_plan.py) stores the project rev
 
 Open **Scan queue** in the header to see queued and running scans across projects. The list refreshes while visible, including when empty. Each group shows the oldest request first. That order does not predict which project will start next. Open a scan to see **Progress**.
 
+**Recently finished** lists the last 10 scans across projects, newest finish first. **Failed** filters those ten and excludes cancellations. Duration excludes queue time and appears only for scans that started. Open **Report** for the published executive summary or **Progress** for a scan without a report.
+
 Choose **Cancel scan** for one manual run or **Cancel all** for all eligible runs. Check the projects and run IDs before confirming. The selection stays fixed while the dialog is open. A queued scan that starts is still included. New arrivals and replacement runs are not. If a request fails, retry only the unconfirmed runs.
 
 - **Cancelled before start** means the scan will never make a model call. This works even with the worker offline.

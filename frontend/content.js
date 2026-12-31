@@ -259,7 +259,7 @@ export function scanStatus(scan, report) {
   }
   if (scan.state !== 'partial') return scan.state;
   // History has only links. The final validation link commits with the manifest.
-  const published = report === undefined ? scan.documents.some(d => d.key === '13-validation') : report !== null;
+  const published = report === undefined ? scan.published ?? scan.documents.some(d => d.key === '13-validation') : report !== null;
   return published ? 'complete' : 'failed';
 }
 

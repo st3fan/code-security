@@ -1267,9 +1267,12 @@ async function load() {
       if (page.queue) {
         polling = true;
         queue ??= renderQueue(main, icon, load);
-        const scans = await get('queue', { signal: AbortSignal.timeout(15000) });
+        const options = { signal: AbortSignal.timeout(15000) };
+        const [scans, recent] = await Promise.all([
+          get('queue', options), get('queue/recent', options).catch(() => null),
+        ]);
         if (request !== generation) return;
-        queue.update(scans);
+        queue.update(scans, recent);
         retry = 5000;
         return;
       }
