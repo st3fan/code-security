@@ -21,6 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import (
     AwareDatetime,
     Field,
+    HttpUrl,
     InstanceOf,
     PositiveInt,
     TypeAdapter,
@@ -94,6 +95,23 @@ from codesec.usage import Cost, UsageSummary, cost, summarize
 ORIGINS: set[str] = {"http://127.0.0.1:8080", "http://localhost:8080"}
 if preview := os.environ.get("CODESEC_PREVIEW_ORIGIN"):
     ORIGINS.add(preview.rstrip("/"))
+if configured := os.getenv("CODESEC_ALLOWED_ORIGINS", "").strip():
+    for entry in configured.split(","):
+        value = entry.strip()
+        try:
+            if not re.fullmatch(
+                r"https?://(?:[\w.-]+|\[[\da-fA-F:]+\])(?::\d+)?/?", value
+            ):
+                raise ValueError
+            origin_url = HttpUrl(value)
+            if origin_url.port == 0:
+                raise ValueError
+        except ValueError:
+            raise ValueError(
+                "CODESEC_ALLOWED_ORIGINS must contain comma-separated HTTP(S) "
+                "origins such as https://reviews.example.org, without paths or wildcards."
+            ) from None
+        ORIGINS.add(str(origin_url).removesuffix("/"))
 
 
 class ManualRun(ScanValue):
