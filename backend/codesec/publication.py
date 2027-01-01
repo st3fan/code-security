@@ -260,12 +260,26 @@ async def _transaction(
 
 async def initialize_findings(db: Database) -> None:
     await db.findings.create_index("projectId")
+    await db.findings.create_index(
+        [("projectId", 1), ("number", 1)],
+        unique=True,
+        partialFilterExpression={"number": {"$exists": True}},
+    )
     await db.fix_verifications.create_index("_id.runId")
     await db.fix_verifications.create_index("_id.findingId")
     await db.finding_events.create_index("_id.runId")
     await db.finding_events.create_index(
         [("_id.findingId", 1), ("version", 1)], unique=True
     )
+
+    async def backfill(session: AsyncClientSession) -> None:
+        marker = await finding_store.tracking(db, project.id, session)
+        if marker:
+            await finding_store.number_existing(db, project.id, marker, session)
+
+    async for row in db.projects.find({}):
+        project = project_catalog.saved(row)
+        await _transaction(db, backfill)
 
 
 async def start_review(db: Database, ref: ScanRef) -> None:

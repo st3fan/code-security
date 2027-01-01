@@ -145,6 +145,8 @@ The project lists **Resolved** findings below open ones, even at zero open. Sele
 
 First and last seen dates link to the original scan observations and their evidence. The resolution date links to the scan that verified the change. Dates record scan completion, not when someone introduced or fixed a problem. Use **View project finding** on a tracked observation to return to the current status. Individual reports and JSON exports keep their original counts.
 
+Use the copy button beside a finding ID such as `bad-frontend:42` to reference it in a discussion. The permanent project slug and number identify the same finding through resolution and recurrence. `OBS-001` identifies an observation within one scan only. The worker numbers existing findings on startup without rewriting reports. Back up the `findings` collection with the project history to preserve these numbers. The API accepts `GET /v1/projects/bad-frontend/findings?number=42` for the same detail as the original internal ID.
+
 **Executive summary** shows the first three recommendations. Open **All observations** to see each distinct observation once, in the order the report recommends addressing them. Expand a row to see what the review found and the recommended next step. Follow the evidence link for the reasoning, expected benefit and verification steps. **Records → Groups** lists observations that share a goal.
 
 Select a severity to filter the list without changing its priority order. Severity describes impact. Confidence describes the strength of the evidence. Priority also accounts for prerequisites and expected benefit.

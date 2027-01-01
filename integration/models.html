@@ -121,7 +121,9 @@
     for (const runId of ['saved', 'empty', 'critical']) {
       if (url === `/v1/runs/${runId}?project=p`) {
         const scan = structuredClone({ ...runs[0], runId, state: 'complete' });
-        return response({ scan, report: report(scan), findingIds: runId === 'critical' ? { 'OBS-001': findingId } : {} });
+        return response({ scan, report: report(scan),
+          findingIds: runId === 'critical' ? { 'OBS-001': findingId } : {},
+          findingRefs: runId === 'critical' ? { 'OBS-001': 'p:42' } : {} });
       }
     }
     if (url === '/v1/providers' && options.method === 'GET') return response({ editable, discoveryEnabled, providers, reviewPreference });
@@ -848,13 +850,14 @@
   const seen = { runId: 'critical', observationId: 'OBS-001', severity: 'critical', at: '2026-12-11T00:00:00Z', evidenceIds: ['E1'] };
   const fixed = { runId: 'empty', reason: 'fixed', at: '2026-12-12T00:00:00Z', explanation: 'Checked again.', evidenceIds: ['E1'] };
   runs.splice(0, runs.length, ...[fixed, seen].map(e => ({ ...runs[0], runId: e.runId, state: 'complete', finishedAt: e.at })));
-  const item = { id: findingId, firstSeen: seen, lastSeen: seen, title: 'Item 1', tags: ['security'], possibleMatches: [], inconclusive: {} };
+  const item = { id: findingId, reference: 'p:42', firstSeen: seen, lastSeen: seen, title: 'Item 1', tags: ['security'], possibleMatches: [], inconclusive: {} };
   findings = { openCounts: { ...zero, critical: 1 }, startRunId: 'critical', runId: 'empty', unassessed: 1, gaps: 2,
     items: [item], events: [seen] };
   find('tbody a').click();
   await turn();
   check(path === '/projects/p' && counts() === '1 open,1,0,0,0,0' && find('main').textContent.includes('Not rechecked') &&
     find('#new-run').hidden && find('aside').textContent.includes('6 of 7'), 'archived project retains earlier unchecked findings');
+  check(find('button[aria-label="Copy p:42"]'), 'copy project finding reference');
   find('#tag-security').click();
   await turn();
   check(find('.action .observation-tag').textContent === 'Security', 'last seen tag survives a missed scan');
@@ -877,10 +880,12 @@
   await turn();
   check(path === `/projects/p/findings/${findingId}` && find('aside').textContent.includes('Checked again.') &&
     find('aside .evidence') && find('.finding-dates a[href$="/empty"]'), 'resolution evidence and scan links');
+  check(find('button[aria-label="Copy p:42"]'), 'resolved finding keeps its reference');
   find('.finding-dates a').click();
   await turn();
   check(path === '/projects/p/runs/critical/observations/OBS-001' && counts() === '4,1,1,1,0,1' &&
     find(`main a[href$="/findings/${findingId}"]`), 'historical observation retains counts and links back');
+  check(find('button[aria-label="Copy p:42"]'), 'scan observation shares the project reference');
   find('.breadcrumbs a[href="/"]').click();
   await turn();
   check(names() === 'Project P' && find('input[type=search]').value === 'DOCS', 'keep the view on return');

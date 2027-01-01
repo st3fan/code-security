@@ -403,6 +403,11 @@ dd, .inline { min-width: 0; }
 .action dl { margin-top: 16px; }
 .findings { align-items: start; }
 .findings aside { min-width: 0; }
+.finding-reference { display: inline-flex; align-items: center; max-width: 100%; font-size: 13px; color: var(--muted); }
+.finding-reference code { overflow-wrap: anywhere; user-select: all; }
+.finding-copy { display: inline-flex; margin-inline: 7px; padding: 7px; border: 0; border-radius: 6px; background: transparent; color: inherit; cursor: pointer; }
+.finding-copy:is(:hover, :focus-visible) { background: #eeedff; color: var(--link); }
+.finding-copy .icon { width: 15px; height: 15px; }
 .finding-dates { display: flex; flex-wrap: wrap; gap: 4px 18px; color: var(--muted); font-size: 13px; }
 .finding-dates span { display: inline-flex; flex-wrap: wrap; gap: 4px; }
 .finding-dates a { font-weight: 500; }
