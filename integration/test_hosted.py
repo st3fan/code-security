@@ -2631,21 +2631,8 @@ async def test_v5_large_frozen_comparison(
         print(label, n, len(requests), max(inputs), sum(inputs), round(seconds, 2))
 
 
-async def test_v5_manual_review_through_temporal(
-    db: Database,
-    v4_agent: AgentDouble,
-    monkeypatch: pytest.MonkeyPatch,
-    clone_transport: httpx2.MockTransport,
-) -> None:
-    ref, job = await queued_project(
-        db,
-        monkeypatch,
-        "conversation-v4-v5",
-        names=("web", "api"),
-        selection=DEEPSEEK_FLASH,
-        github_transport=clone_transport,
-    )
-    plan = await load_plan(db, ref)
+@pytest.fixture
+def complete_v5(v4_agent: AgentDouble) -> AgentDouble:
     v4_agent.calls.extend(
         [
             [("assess", {"next": {"ids": ["E1", "E2"]}})],
@@ -2666,6 +2653,138 @@ async def test_v5_manual_review_through_temporal(
             ],
         ]
     )
+    return v4_agent
+
+
+@pytest.mark.parametrize("resume", [False, True])
+async def test_v5_source_requests_stop_at_seal(
+    db: Database,
+    complete_v5: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    resume: bool,
+) -> None:
+    requests: list[httpx2.URL] = []
+    deny = False
+
+    def github(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request.url)
+        if deny:
+            return httpx2.Response(403)
+        return clone_transport.handle_request(request)
+
+    transport = httpx2.MockTransport(github)
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v5",
+        names=("web", "api"),
+        selection=DEEPSEEK_FLASH,
+        github_transport=transport,
+    )
+    assert len(requests) == 12
+    for stage in job.plan.stages:
+        while True:
+            steps = HostedSteps(
+                db, github=transport, provider=httpx2.MockTransport(complete_v5.respond)
+            )
+            if resume and stage == "classify":
+                deny = True
+                count = len(complete_v5.requests)
+                with pytest.raises(
+                    ProviderFailure, match="Cannot verify public access"
+                ):
+                    await steps.run_stage(ref, job, stage)
+                assert len(complete_v5.requests) == count
+                deny = False
+            start = len(requests)
+            more = await steps.run_stage(
+                ref, job, stage, pause_at=0 if resume else None
+            )
+            if stage == "read":
+                assert len(requests) - start == 12
+            else:
+                assert [url.path for url in requests[start:]] == [
+                    "/repos/example/web",
+                    "/repos/example/api",
+                ]
+            if not more:
+                break
+    if not resume:
+        assert len(requests) == 34
+        assert sum(url.host == "api.github.com" for url in requests) == 22
+    assert len(complete_v5.requests) == 9
+    assert len(await load_report(db, ref)) == 15
+
+
+@pytest.mark.parametrize(
+    "change", ["receipt", "handoff", "inventory", "excerpt", "private", "replaced"]
+)
+async def test_v5_rejects_changed_seal_before_assessment(
+    db: Database,
+    v4_agent: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    change: str,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v5",
+        names=("web", "api"),
+        github_transport=clone_transport,
+    )
+    provider = httpx2.MockTransport(v4_agent.respond)
+    await HostedSteps(db, github=clone_transport, provider=provider).run_stage(
+        ref, job, "read"
+    )
+    if change == "inventory":
+        await db.project_inventories.delete_one({"_id.repositoryId": 12})
+    elif change == "excerpt":
+        await db.review_input_files.update_one(
+            {"_id.repositoryId": 12}, {"$set": {"excerpts.0.text": "changed"}}
+        )
+    elif change in ("receipt", "handoff"):
+        update = (
+            {"session.receipts.1.repositoryId": 11}
+            if change == "receipt"
+            else {"session.handoff.evidenceIds": ["E1"]}
+        )
+        await db.hosted_runs.update_one({"_id": ref.run_id}, {"$set": update})
+
+    def github(request: httpx2.Request) -> httpx2.Response:
+        response = clone_transport.handle_request(request)
+        if request.url.path == "/repos/example/api" and change in (
+            "private",
+            "replaced",
+        ):
+            altered = {"private": True} if change == "private" else {"id": 99}
+            return httpx2.Response(200, json={**response.json(), **altered})
+        return response
+
+    steps = HostedSteps(db, github=httpx2.MockTransport(github), provider=provider)
+    with pytest.raises(ProviderFailure, match="^assess:"):
+        await steps.run_stage(ref, job, "assess")
+    assert len(v4_agent.requests) == 2
+    assert not (await load_scan(db, ref)).documents
+
+
+async def test_v5_manual_review_through_temporal(
+    db: Database,
+    complete_v5: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+) -> None:
+    v4_agent = complete_v5
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v5",
+        names=("web", "api"),
+        selection=DEEPSEEK_FLASH,
+        github_transport=clone_transport,
+    )
+    plan = await load_plan(db, ref)
     retries: list[bytes] = []
 
     async def respond(request: httpx2.Request) -> httpx2.Response:

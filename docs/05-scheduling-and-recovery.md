@@ -50,6 +50,10 @@ On schedule or scope change, pause or resume, replace the schedule revision and 
 
 Set `nextScheduledFull` on creation, resume or scope change. Consume it only when the first matching scheduled review starts. Recheck scope at first claim and upgrade to full if needed. Set `fullDue` after a failed full scan or one with coverage gaps for the current scope. Clear it only on a comparable success with full coverage. A manual success leaves `nextScheduledFull` intact.
 
+## When does recovery need GitHub?
+
+Submission and an unfinished V5 reader need the pinned source. Once the reader seals its evidence, assessment through publication use the saved excerpts, receipts and inventories. Each activation still checks the public visibility and numeric identity of each readable repository on GitHub. A failed metadata check stops the stage before dispatch or publication. Optional repair checks may also need a commit comparison.
+
 ## Which run is allowed to write?
 
 Apply strict first-in, first-out (FIFO) order to scans and reassessments within a project. The future manual API commits a queued run and replay response together. It can request dispatch immediately after commit. Only missed scheduled dates combine.

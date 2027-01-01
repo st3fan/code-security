@@ -213,16 +213,36 @@ async def _get(client: httpx2.AsyncClient, url: str, limit: int) -> bytes:
         return bytes(data)
 
 
-async def _metadata(client: httpx2.AsyncClient, base: str, name: str) -> _Metadata:
+async def _metadata(
+    client: httpx2.AsyncClient, base: str, name: str, expected_id: int | None = None
+) -> _Metadata:
     try:
         meta = _Metadata.model_validate_json(
             await _get(client, base, 65536), strict=True
         )
+    except httpx2.HTTPStatusError as exc:
+        if expected_id is not None and (
+            exc.response.is_redirect or exc.response.status_code in (401, 403, 404, 410)
+        ):
+            raise RepositoryUnavailable("Cannot verify public repository") from None
+        raise
     except ValidationError:
         raise RepositoryUnavailable("Cannot verify public repository") from None
-    if meta.private or meta.full_name.lower() != name.lower():
+    if (
+        meta.private
+        or meta.full_name.lower() != name.lower()
+        or (expected_id is not None and meta.id != expected_id)
+    ):
         raise RepositoryUnavailable("Repository identity changed")
     return meta
+
+
+async def verify_public(pin: Pin, transport: httpx2.AsyncBaseTransport | None) -> None:
+    name = pin.repository.name
+    async with _client(transport) as client:
+        await _metadata(
+            client, f"https://api.github.com/repos/{name}", name, pin.repository_id
+        )
 
 
 def _checked_branch(branch: str | None) -> str:
@@ -408,17 +428,12 @@ async def _batch(
 ) -> Snapshot:
     base = f"https://api.github.com/repos/{name}"
     async with asyncio.timeout(60):
-        try:
-            meta = await _metadata(client, base, name)
-        except httpx2.HTTPStatusError as exc:
-            if not isinstance(revision, str) and (
-                exc.response.is_redirect
-                or exc.response.status_code in (401, 403, 404, 410)
-            ):
-                raise RepositoryUnavailable("Cannot verify public repository") from None
-            raise
-        if not isinstance(revision, str) and revision.repository_id != meta.id:
-            raise RepositoryUnavailable("Repository identity changed")
+        meta = await _metadata(
+            client,
+            base,
+            name,
+            None if isinstance(revision, str) else revision.repository_id,
+        )
         branch = None
         if isinstance(revision, BranchHead):
             if name != meta.full_name:

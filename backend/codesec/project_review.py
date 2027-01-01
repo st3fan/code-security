@@ -25,8 +25,49 @@ from codesec.reviewer_v3 import session as v3
 from codesec.reviewer_v4 import ROUTE as V4
 from codesec.reviewer_v4 import session as v4
 from codesec.reviewer_v5 import ROUTE as V5
-from codesec.snapshot import MAX_BYTES
+from codesec.snapshot import MAX_BYTES, verify_public
 from codesec.storage import Database
+
+
+@dataclass(frozen=True)
+class VerifiedInput:
+    source: ReviewInput
+    plan: ProjectPlan
+
+    @classmethod
+    async def restore(
+        cls,
+        db: Database,
+        job: ProjectJob,
+        source: ReviewInput,
+        github: httpx2.AsyncBaseTransport | None,
+    ) -> VerifiedInput:
+        plan = await load_plan(db, source.scan)
+        if (
+            plan.engine != V5
+            or plan.combined_job() != job
+            or source.request != job.plan.request
+        ):
+            raise ValueError("Evidence differs from the approved project")
+        for repo, coverage in zip(plan.repositories, source.coverage, strict=True):
+            if (
+                coverage.pin != repo.pin
+                or coverage.repository_id != repo.source.repository_id
+                or coverage.mode != repo.source.mode
+                or coverage.repository != repo.source.repository
+                or (repo.problem and coverage.supplied)
+                or (
+                    not repo.problem
+                    and coverage.mode == "scan"
+                    and not coverage.supplied
+                )
+            ):
+                raise ValueError("Coverage differs from the approved repository")
+            if repo.pin:
+                await load_inventory(db, source.scan, repo)
+                if not repo.problem:
+                    await verify_public(repo.pin, github)
+        return cls(source, plan)
 
 
 @dataclass

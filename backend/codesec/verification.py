@@ -12,7 +12,7 @@ from codesec.citations import ReadContext
 from codesec.domain import Identifier, ProjectRequest, Scan, ScanRef, ScanValue
 from codesec.findings import Anchor, Finding, VerifiedResolution
 from codesec.project_plan import ProjectPlan, load_inventory
-from codesec.project_review import ProjectContext
+from codesec.project_review import ProjectContext, VerifiedInput
 from codesec.publication import _check_source, load_report
 from codesec.rechecks import Confirmation, Inconclusive, check
 from codesec.report import Index, Register, ReportDocument
@@ -137,7 +137,7 @@ async def candidates(
     db: Database,
     scan: Scan,
     assessment: Assessment,
-    context: ReadContext | ProjectContext,
+    context: ReadContext | ProjectContext | VerifiedInput,
     current: ProjectPlan,
     github: httpx2.AsyncBaseTransport | None,
 ) -> list[Candidate]:
