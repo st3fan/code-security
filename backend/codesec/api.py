@@ -3,11 +3,9 @@
 import os
 import re
 import subprocess
-import tomllib
 from collections import Counter, defaultdict
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from html import escape
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
@@ -1444,8 +1442,6 @@ async def review(
 
 
 def build_links(root: Path) -> str:
-    with (root / "pyproject.toml").open("rb") as config:
-        tag = "v" + tomllib.load(config)["project"]["version"]
     revision = os.getenv("CODESEC_REVISION", "")
     if (root / ".git").exists():
         try:
@@ -1468,20 +1464,20 @@ def build_links(root: Path) -> str:
         except OSError, subprocess.SubprocessError:
             pass
 
+    match = re.fullmatch(r"(?:(v.+)-([0-9]+)-g)?([0-9a-f]{40})", revision)
+    if not match:
+        return ""
+
+    tag, distance, commit = match.groups()
     repo = "https://github.com/st3fan/code-security"
-    releases = f"{repo}/releases"
-    match = re.fullmatch(r"(?:v.+-\d+-g)?([0-9a-f]{40})", revision)
-    if match and revision == f"{tag}-0-g{match[1]}":
-        releases += f"/tag/{escape(tag)}"
     links = (
-        f'<a href="{releases}" target="_blank" rel="noopener" '
-        f'title="GitHub releases">{escape(tag)}</a>'
+        f'<a href="{repo}/commit/{commit}" target="_blank" rel="noopener" '
+        f'title="View commit on GitHub">{commit[:7]}</a>'
     )
-    if match:
-        commit = match[1]
-        links += (
-            f' · <a href="{repo}/commit/{commit}" target="_blank" rel="noopener" '
-            f'title="View commit on GitHub">{commit[:7]}</a>'
+    if distance == "0" and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+        links = (
+            f'<a href="{repo}/releases/tag/{tag}" target="_blank" rel="noopener" '
+            f'title="GitHub releases">{tag}</a> · {links}'
         )
     return f'<div class="build">{links}</div>'
 

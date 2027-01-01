@@ -11,7 +11,7 @@ Follow the [README](../README.md) with Docker Desktop on Apple Silicon or Docker
 
 **Start this V5-only version with fresh MongoDB and Temporal state.** It cannot read earlier installations or resume their workflows. To preserve your history, stop the previous stack without removing volumes. Set `COMPOSE_PROJECT_NAME` in the new `.env` to an unused name, for example `codesec-v5`, before starting. This gives the new stack separate volumes. Keep that name for subsequent starts. Never run old and new workers on the same queue.
 
-The checkout builds one local image for the API and worker. For a standalone build, run `docker build .`. To include a commit link in the UI, run `CODESEC_REVISION=$(git describe --tags --always --long --abbrev=40 --match 'v[0-9]*') docker compose up --build -d --wait` instead of the short checkout command.
+The checkout builds one local image for the API and worker. Both checkout commands in the README pass the Git revision to Docker. The header links to the commit and, for an exact `vX.Y.Z` tag, the release. A standalone `docker build .` omits the line unless you pass `--build-arg CODESEC_REVISION` with a revision.
 
 For released images, save [compose.release.yaml](../compose.release.yaml) as `compose.yaml` in its own directory. Both processes use `ghcr.io/st3fan/code-security:latest`. To pin a release, put `CODESEC_VERSION=0.1.0` in `.env` for release `v0.1.0`. For compatible updates, run `docker compose pull` then `docker compose up -d --wait` from the same directory. Keep that directory name stable because Compose uses it to identify the data volumes.
 
