@@ -174,6 +174,29 @@ async def test_tracking_starts_with_the_first_owned_completion(
     ) == int(not empty)
 
 
+async def test_numbering_existing_and_new_findings(db: Database) -> None:
+    owner = await orders(db, "api-2")
+    second = await orders(db, "2")
+    for day, project in enumerate((owner, second, owner), 1):
+        ref, proposal, ctx = await prepared(db, project, day)
+        if day == 3:
+            data = proposal.model_dump()
+            data["consolidated"]["classified"]["observations"]["items"][0][
+                "current"
+            ] = "A different behavior."
+            proposal = ReportProposal.model_validate(data)
+        await publish_review(db, ref, proposal, context=ctx)
+        if day == 1:
+            # Simulate a pre-numbering installation, then race two worker starts.
+            await db.findings.update_many({}, {"$unset": {"number": ""}})
+            await asyncio.gather(initialize_findings(db), initialize_findings(db))
+    await initialize_findings(db)
+    assert {
+        row["run"]: row["number"]
+        async for row in db.findings.find({}, {"run": "$firstSeen.runId", "number": 1})
+    } == {"scan-1": 1, "scan-2": 1, "scan-3": 2}
+
+
 async def test_overlapping_publications_advance_only_in_request_order(
     db: Database,
 ) -> None:

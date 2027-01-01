@@ -4,7 +4,7 @@ from hashlib import sha256
 from typing import Self
 
 from bson import ObjectId
-from pydantic import AwareDatetime, NonNegativeInt, PositiveInt
+from pydantic import AwareDatetime, Field, NonNegativeInt, PositiveInt
 from pymongo import UpdateOne
 from pymongo.asynchronous.client_session import AsyncClientSession
 
@@ -32,6 +32,9 @@ class Tracking(ScanValue):
 
 
 class Head(ScanValue):
+    # Assigned once on insert or backfill. Keep it out of both updates and
+    # Target.capture so numbering cannot invalidate an in-flight recheck.
+    number: PositiveInt | None = Field(default=None, exclude=True)
     version: PositiveInt
     match: Match
     possible_matches: tuple[Identifier, ...]
@@ -94,6 +97,25 @@ async def heads_for(
     if len(heads) != (marker.size if marker else 0):
         raise ValueError("Incomplete project findings")
     return heads
+
+
+async def number_existing(
+    db: Database, owner: ObjectId, marker: Tracking, session: AsyncClientSession
+) -> None:
+    if not await db.findings.find_one(
+        {"projectId": owner, "number": {"$exists": False}}, {"_id": 1}, session=session
+    ):
+        return
+    heads = await heads_for(db, owner, marker, session)
+    number = max((h.number or 0 for h in heads.values()), default=0)
+    for key in sorted(heads, key=lambda k: (heads[k].first_seen.at, k)):
+        if heads[key].number is None:
+            number += 1
+            await db.findings.update_one(
+                {"projectId": owner, "_id": key},
+                {"$set": {"number": number}},
+                session=session,
+            )
 
 
 async def freeze(
@@ -280,6 +302,9 @@ async def save(
     else:
         await db.finding_tracking.insert_one(header, session=session)
 
+    # Resolved findings stay in the project. The marker write above serializes
+    # concurrent allocations, including after a transaction retry.
+    number = max((h.number or 0 for h in heads.values()), default=0)
     for item in state.items:
         event = item.history[-1]
         if event.run_id != state.run_id:
@@ -303,10 +328,12 @@ async def save(
             if not result.matched_count:
                 raise ValueError("Stale finding version")
         else:
+            number += 1
             await db.findings.insert_one(
                 {
                     "_id": item.id,
                     "projectId": owner,
+                    "number": number,
                     "storageVersion": _VERSION,
                     **fields,
                 },

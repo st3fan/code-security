@@ -1390,6 +1390,12 @@ async def test_project_findings_outlive_reports(
     assert item["tags"] == ["ci-cd", "hardening"]
     key = item["id"]
     detail = f"{path}?finding={key}"
+    assert item["reference"] == "orders:1"
+    assert (await client.get(f"{path}?number=1")).json() == (
+        await client.get(detail)
+    ).json()
+    assert (await client.get(f"{path}?number=2")).status_code == 404
+    assert (await client.get(f"{detail}&number=1")).status_code == 422
     assert item["title"] == "Check the export columns"
     assert item["firstSeen"] == item["lastSeen"]
     assert item["firstSeen"]["at"] == original["scan"]["finishedAt"]
@@ -1422,11 +1428,15 @@ async def test_project_findings_outlive_reports(
     assert sum(view["openCounts"].values()) == 0
     assert (await client.get(SUMMARIES)).json()[-1]["openCounts"] == view["openCounts"]
     assert view["items"][0]["resolution"]["reason"] == "fixed"
+    assert view["items"][0]["reference"] == "orders:1"
     assert view["events"] == [item["firstSeen"], view["items"][0]["resolution"]]
     assert (await client.get("/v1/runs/scan-1")).json() == original
     assert (await client.get("/v1/runs/scan-1?project=orders")).json()[
         "findingIds"
     ] == {"OBS-001": key}
+    assert (await client.get("/v1/runs/scan-1?project=orders")).json()[
+        "findingRefs"
+    ] == {"OBS-001": "orders:1"}
     assert (
         "findingIds" not in (await client.get("/v1/runs/scan-3?project=orders")).json()
     )
@@ -1434,6 +1444,7 @@ async def test_project_findings_outlive_reports(
     back, proposal, ctx = await prepared(db, orders, 4)
     await publish_review(db, back, proposal, context=ctx)
     reopened = (await client.get(detail)).json()
+    assert reopened["items"][0]["reference"] == "orders:1"
     assert reopened["items"][0]["resolution"] is None
     assert reopened["items"][0]["tags"] == ["test-coverage"]
     assert (await client.get("/v1/runs/scan-1")).json() == original

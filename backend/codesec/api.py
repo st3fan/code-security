@@ -18,7 +18,14 @@ from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, Resp
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import AwareDatetime, Field, InstanceOf, TypeAdapter, ValidationError
+from pydantic import (
+    AwareDatetime,
+    Field,
+    InstanceOf,
+    PositiveInt,
+    TypeAdapter,
+    ValidationError,
+)
 from pymongo import AsyncMongoClient
 from pymongo.errors import DuplicateKeyError, PyMongoError
 from starlette.middleware.base import RequestResponseEndpoint
@@ -260,6 +267,9 @@ class Review(ScanValue):
         default=None, exclude_if=lambda v: v is None
     )
     finding_ids: dict[Identifier, Identifier] = Field(
+        default_factory=dict, exclude_if=lambda v: not v
+    )
+    finding_refs: dict[Identifier, str] = Field(
         default_factory=dict, exclude_if=lambda v: not v
     )
     waiting_for_provider: HostedProvider | None = Field(
@@ -876,6 +886,7 @@ async def project_summaries(db: DB) -> list[ProjectSummary]:
 
 class FindingRow(ScanValue):
     id: Identifier
+    reference: str | None
     title: str | None
     tags: tuple[ObservationTag, ...]
     first_seen: Sighting
@@ -901,12 +912,19 @@ async def project_findings(
     project: Annotated[project_catalog.SavedProject, Depends(project_by_slug)],
     db: DB,
     finding: Identifier | None = None,
+    number: PositiveInt | None = None,
 ) -> FindingsView | None:
     events: list[Sighting | Resolution] = []
     inconclusive = defaultdict[str, dict[str, Inconclusive]](dict)
     async with db.client.start_session(snapshot=True) as session:
         marker = await tracking(db, project.id, session)
         heads = await heads_for(db, project.id, marker, session)
+        if number is not None:
+            if finding is not None:
+                raise HTTPException(422, "Specify either finding or number.")
+            finding = next((k for k, h in heads.items() if h.number == number), None)
+            if finding is None:
+                raise HTTPException(404, "Finding not found in this project.")
         if finding and finding not in heads:
             raise HTTPException(404, "Finding not found in this project.")
         if not marker:
@@ -983,6 +1001,7 @@ async def project_findings(
         items.append(
             FindingRow(
                 id=key,
+                reference=f"{project.slug}:{head.number}" if head.number else None,
                 title=entry.observation.title if entry else None,
                 tags=entry.rating.tags if entry else (),
                 first_seen=head.first_seen,
@@ -1350,7 +1369,8 @@ async def review(
             raise ValueError("Project plan differs from the accepted request")
         scope = ProjectScope(name=plan.name, repositories=plan.repositories)
         context = threat_context(plan, details)
-    finding_ids = {}
+    finding_ids: dict[str, str] = {}
+    finding_refs: dict[str, str] = {}
     if project and report and (owner := await project_catalog.find(db, project)):
         async for row in db.finding_events.find(
             {
@@ -1361,12 +1381,30 @@ async def review(
             {"finding": "$_id.findingId", "observation": "$event.observationId"},
         ):
             finding_ids[str(row["observation"])] = str(row["finding"])
+        if finding_ids:
+            numbers = {
+                row["_id"]: row["number"]
+                async for row in db.findings.find(
+                    {
+                        "projectId": owner.id,
+                        "_id": {"$in": list(finding_ids.values())},
+                        "number": {"$exists": True},
+                    },
+                    {"number": 1},
+                )
+            }
+            finding_refs = {
+                obs: f"{project}:{numbers[key]}"
+                for obs, key in finding_ids.items()
+                if key in numbers
+            }
     return Review(
         scan=scan,
         progress=running_progress(details)
         if scan.state == "running" and details and not report
         else None,
         finding_ids=finding_ids,
+        finding_refs=finding_refs,
         waiting_for_provider=await capacity.waiting_for(db, ref)
         if scan.state == "running"
         else None,

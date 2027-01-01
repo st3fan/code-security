@@ -33,6 +33,7 @@ function link(href, ...children) {
 }
 
 const paths = {
+  copy: 'M9 9h12v12H9zM15 6V3H3v12h3',
   debug: 'M8 8V7a4 4 0 0 1 8 0v1M9 4 7 2m8 2 2-2M6 11a3 3 0 0 1 3-3h6a3 3 0 0 1 3 3v4a6 6 0 0 1-12 0zM12 13v8M6 10 3 7m3 7H2m5 4-4 3m15-11 3-3m-3 7h4m-5 4 4 3',
   menu: 'M3 5h18M3 12h18M3 19h18',
   settings: 'M10 2h4l.7 2.3 2 .9 2.2-1.1 2.8 3-1.2 2.2.7 1.7 1.8.6v2.8l-2.3.8-.9 1.8 1 2-2.8 2.8-2.2-1.1-1.6.6L13.6 23h-3.2l-.6-1.7-1.6-.6L6 21.8 3.2 19l1-2-.9-1.8-2.3-.8v-2.8l1.8-.6.7-1.7-1.2-2.2 2.8-3 2.2 1.1 2-.9zM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0',
@@ -430,7 +431,7 @@ function observationFilters(base, levels) {
     severity || tags.length ? link(base, 'Clear filters') : null);
 }
 
-function renderReport({ report, scan, usage, projectScope, threatContext, execution, local, findingIds }) {
+function renderReport({ report, scan, usage, projectScope, threatContext, execution, local, findingIds, findingRefs }) {
   const assumptions = execution?.assumptions;
   const docs = Object.fromEntries(report.map(doc => [doc.ref.key, doc.content]));
   const { '09-executive-summary': summary, '00-progress': progress, '08-recommendations': backlog,
@@ -550,6 +551,7 @@ function renderReport({ report, scan, usage, projectScope, threatContext, execut
     const entries = register.entries.filter(entry => o.registerIds.includes(entry.id));
     const finding = findingIds?.[o.id];
     return [card(el('div', 'row', chip(r.severity), tagLabels(r.tags),
+      findingReference(findingRefs?.[o.id]),
       scan.finishedAt ? reviewLink('summary', 'Seen ', scanTime(scan.finishedAt)) : null,
       finding ? link(findingPath(page.slug, finding), 'View project finding', icon('arrow')) : null),
       title(inline(o.title)), cweLabel(cwe), prose(r.rationale), fields({
@@ -968,13 +970,38 @@ function eventLink(event) {
   return a;
 }
 
+function findingReference(reference) {
+  if (!reference) return null;
+  const value = el('code', '', reference);
+  const copy = el('button', 'finding-copy', icon('copy'));
+  copy.type = 'button';
+  copy.title = `Copy ${reference}`;
+  copy.setAttribute('aria-label', copy.title);
+  const status = el('span', '');
+  status.setAttribute('role', 'status');
+  let reset;
+  copy.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(reference);
+      status.textContent = 'Copied';
+    } catch {
+      window.getSelection()?.selectAllChildren(value);
+      status.textContent = 'Select and copy manually';
+    }
+    clearTimeout(reset);
+    reset = setTimeout(() => { status.textContent = ''; }, 2500);
+  };
+  return el('span', 'finding-reference', value, copy, status);
+}
+
 function findingStatus(item, runId) {
   const { resolution, lastSeen, possibleMatches } = item;
   return el('div', 'row', chip(lastSeen.severity), tagLabels(item.tags),
     resolution ? el('span', 'chip complete', icon('tick'), `Resolved · ${label(resolution.reason)}`) :
       Object.hasOwn(item.inconclusive, runId) ? el('span', 'chip cancelling', 'Inconclusive recheck') :
       lastSeen.runId !== runId ? el('span', 'chip cancelling', 'Not rechecked') : null,
-    possibleMatches.length ? el('span', 'chip cancelling', 'Possible match') : null);
+    possibleMatches.length ? el('span', 'chip cancelling', 'Possible match') : null,
+    findingReference(item.reference));
 }
 
 function findingDates({ firstSeen, lastSeen, resolution }) {
