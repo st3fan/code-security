@@ -11,13 +11,11 @@ from codesec.citations import ReadContext
 from codesec.domain import ProjectRequest, ScanRef, ScanValue
 from codesec.project_plan import ProjectPlan
 from codesec.reader import Span, lines, source_files, span_for, supplied_ranges
-from codesec.reader_resume import Turn, validate_handoff
 from codesec.review import Evidence, Origin, project_scope
-from codesec.review_contract import ReadingFocus
-from codesec.reviewer_v4 import ROUTE
-from codesec.reviewer_v4.context import estimate
-from codesec.reviewer_v5 import ROUTE as V5
+from codesec.review_contract import ReadingFocus, ReviewVersion
+from codesec.reviewer_v5.context import estimate
 from codesec.reviewer_v5.evidence import Window, original, wire_size
+from codesec.reviewer_v5.reader_resume import Turn, validate_handoff
 from codesec.workspace import Scratch
 
 type Brief = Annotated[str, Field(min_length=1, max_length=2048, pattern=r"\S")]
@@ -39,7 +37,7 @@ class Handoff(ScanValue):
 
 
 class Session(ScanValue):
-    version: Literal[4, 5]
+    version: ReviewVersion
     scan: ScanRef
     request: ProjectRequest
     calls: NonNegativeInt = 0
@@ -50,7 +48,6 @@ class Session(ScanValue):
             "reader context",
             "repeated results",
             "tool corrections exhausted",
-            "assessment capacity",
             "worker capacity",
         ]
         | None
@@ -80,8 +77,7 @@ class Review:
         scratch: Scratch | None,
     ) -> None:
         if (
-            not plan.context
-            or plan.engine != (V5 if saved.version == 5 else ROUTE)
+            plan.review_version != saved.version
             or plan.combined_job().plan.request != saved.request
         ):
             raise ValueError("Missing or mismatched reader approval")
@@ -94,7 +90,6 @@ class Review:
         self.reads = reads.copy()
         self.files: dict[int, dict[str, bytes]] = {}
         self.text: dict[str, str] = {}
-        self.evidence_tokens = 0
         self.primary_reserve: dict[int, int] = {}
         self.fits_worker: Callable[[Session], bool] | None = None
         self.check_active: Callable[[], Awaitable[None]] | None = None
@@ -107,7 +102,7 @@ class Review:
             key = repo.source.repository_id
             read = self.reads.get(key)
             if not read or not repo.pin or repo.pin.repository_id != key:
-                raise ValueError("Missing V4 source")
+                raise ValueError("Missing V5 source")
             scope = project_scope(saved.scan, saved.request, repo.pin, repo.source.mode)
             if (
                 read.expected != scope
@@ -141,13 +136,13 @@ class Review:
                         json.dumps(wire, ensure_ascii=False)
                     )
         if not self.primary or self.files.keys() != self.reads.keys():
-            raise ValueError("Invalid V4 repository scope")
+            raise ValueError("Invalid V5 repository scope")
         self.session = saved.model_copy(update={"receipts": (), "handoff": None})
         for receipt in saved.receipts:
             span = receipt.span
             self.read(receipt.repository_id, span.path, span.start, span.end)
         if self.session.receipts != saved.receipts:
-            raise ValueError("V4 receipts differ from approved source")
+            raise ValueError("V5 receipts differ from approved source")
         self.session = saved
         if saved.handoff:
             validate_handoff(self, saved.handoff.evidence_ids)
@@ -204,14 +199,13 @@ class Review:
                 ctx.expected.pin, "scan" if key in self.primary else "context", span
             ),
         )
-        if self.session.version == 5:
-            # An original is indivisible. Reserve the assessor's tool and
-            # control envelope, not space for every earlier read.
-            window = Window(self.context, self.plan.selection.provider == "openai")
-            if wire_size(original(evidence)) + 4096 > window.limit:
-                raise OversizedRead(
-                    "Excerpt exceeds assessment capacity. Request fewer lines."
-                )
+        # An original is indivisible. Reserve the assessor's tool and
+        # control envelope, not space for every earlier read.
+        window = Window(self.context, self.plan.selection.provider == "openai")
+        if wire_size(original(evidence)) + 4096 > window.limit:
+            raise OversizedRead(
+                "Excerpt exceeds assessment capacity. Request fewer lines."
+            )
         self.reads[key] = replace(
             ctx, log=log.model_copy(update={"spans": (*log.spans, span)})
         )
@@ -223,10 +217,4 @@ class Review:
             }
         )
         self.text[evidence_id] = text
-        if self.session.version == 5:
-            return evidence_id
-        # Incremental projection of the JSON inside a provider message. Rebuilt
-        # from verified reads after a yield, never trusted as a checkpoint.
-        wire = evidence.model_dump_json(exclude={"origin": {"span_id"}})
-        self.evidence_tokens += estimate(json.dumps(wire, ensure_ascii=False)) + 1
         return evidence_id

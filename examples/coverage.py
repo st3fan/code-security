@@ -7,8 +7,7 @@ from codesec.coverage import coverage
 from codesec.domain import ScanRef
 from codesec.fixtures import REQUEST
 from codesec.review import Citation
-from codesec.scripted import MODELS
-from codesec.stages import assess
+from codesec.scripted import assess
 from examples.citations import read_example
 
 
@@ -22,13 +21,12 @@ async def main() -> None:
             for i, span in enumerate(context.log.spans, 1)
         ),
     )
-    result = await assess(inputs, MODELS["assess"])
     summary = coverage(
         context.snapshot,
         context.inventory,
         approved=(inputs,),
         supplied=(inputs,),
-        completed=(result,),
+        completed=(assess(inputs),),
     )
     print(summary.model_dump_json(indent=2))
 

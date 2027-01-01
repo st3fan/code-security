@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 from bson import ObjectId
+from pydantic import ValidationError
 from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
@@ -14,19 +15,18 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 
 from codesec.citations import ReadContext
-from codesec.domain import LEGACY_TARGETS, OPENAI_SOL, ScanRef
+from codesec.domain import OPENAI_SOL, ProviderTarget, ScanRef
 from codesec.inventory import inventory
 from codesec.project_catalog import ProjectRepository
 from codesec.project_plan import ProjectPlan, RepositoryPlan
 from codesec.projects import ProviderFailure
 from codesec.reader import ReadLog
 from codesec.review import project_scope
-from codesec.reviewer_v4 import ROUTE
-from codesec.reviewer_v4.agent import explore
-from codesec.reviewer_v4.context import Context
-from codesec.reviewer_v4.session import OversizedRead, Review, Session
-from codesec.reviewer_v5 import ROUTE as V5
+from codesec.review_contract import REVIEW_VERSION
+from codesec.reviewer_v5.agent import explore
+from codesec.reviewer_v5.context import Context
 from codesec.reviewer_v5.evidence import Window
+from codesec.reviewer_v5.session import OversizedRead, Review, Session
 from codesec.snapshot import Snapshot
 from codesec.workspace import Scratch
 from examples.inventory import mixed_tree, regular
@@ -38,13 +38,13 @@ def fixture(
     saved: Session | None = None,
     *,
     data: bytes = (b"abcd" * 60 + b"\n") * 650,
-    paged: bool = False,
 ) -> Review:
     tree = Snapshot(
         mixed_tree().pin,
         (
             regular("data.txt", data),
             regular("index.txt", b"alpha\nbeta\ngamma\ndelta\nepsilon\n"),
+            regular("logo.png", b"\x89PNG\0"),
         ),
     )
     files = inventory(tree)
@@ -53,11 +53,13 @@ def fixture(
         project="orders",
         project_revision=1,
         name="Orders",
-        engine=V5 if paged else ROUTE,
+        review_version=REVIEW_VERSION,
         provider_id="p",
         provider_revision="r",
         selection=OPENAI_SOL,
-        target=LEGACY_TARGETS["openai"],
+        target=ProviderTarget(
+            endpoint="https://reader.invalid", token_env="LLM_API_KEY_TEST"
+        ),
         threat_ref=None,
         context=Context(source="discovered" if window else "unknown", window=window),
         repositories=(
@@ -77,7 +79,7 @@ def fixture(
     return Review(
         plan,
         {7: ReadContext(tree, files, scope, ReadLog(scope=scope, spans=()))},
-        saved or Session(version=5 if paged else 4, scan=ref, request=request),
+        saved or Session(version=plan.review_version, scan=ref, request=request),
         Scratch(root),
     )
 
@@ -94,6 +96,18 @@ def finish(info: AgentInfo) -> ToolCallPart:
         info.output_tools[0].name,
         {"summary": "Checked data", "evidenceIds": ["E1"], "limitations": "Partial"},
     )
+
+
+def test_resume_requires_the_current_session_and_approval(tmp_path: Path) -> None:
+    review = fixture(tmp_path / "first")
+    saved = review.session
+    with pytest.raises(ValidationError, match="version"):
+        Session.model_validate({**saved.model_dump(), "version": 4})
+    with pytest.raises(ValueError, match="reader approval"):
+        fixture(tmp_path / "changed", window=32768, saved=saved)
+    other = saved.model_copy(update={"scan": ScanRef(run_id="other")})
+    with pytest.raises(ValueError, match="fresh approved read context"):
+        Review(review.plan, review.reads, other, None)
 
 
 @pytest.mark.asyncio
@@ -185,7 +199,9 @@ async def test_resume_bounds_escaped_text_without_losing_receipts(
 
 
 @pytest.mark.asyncio
-async def test_productive_batches_have_no_legacy_or_sdk_ceiling(tmp_path: Path) -> None:
+async def test_productive_batches_can_continue_for_hundreds_of_reads(
+    tmp_path: Path,
+) -> None:
     review = fixture(tmp_path / "scratch")
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -250,9 +266,11 @@ async def test_oversized_range_updates_room_before_closing(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("last", [120, 150])
+@pytest.mark.parametrize(
+    "last,reason", [(120, "assessment capacity"), (150, "32 KiB maximum")]
+)
 async def test_batch_narrows_before_effects_and_keeps_ids(
-    tmp_path: Path, last: int
+    tmp_path: Path, last: int, reason: str
 ) -> None:
     review = fixture(tmp_path / "scratch", 6000)
     calls = [
@@ -267,7 +285,7 @@ async def test_batch_narrows_before_effects_and_keeps_ids(
         assert not review.text and review.scratch and not review.scratch.names()
         parts = [p for p in messages[-1].parts if isinstance(p, ToolReturnPart)]
         assert [p.tool_call_id for p in parts] == [p.tool_call_id for p in calls]
-        assert all("smaller" in str(p.content) for p in parts)
+        assert all(reason in str(p.content) for p in parts)
         return ModelResponse(parts=[read(3)], usage=RequestUsage(input_tokens=2000))
 
     async def pause(saved: Session) -> bool:
@@ -278,20 +296,18 @@ async def test_batch_narrows_before_effects_and_keeps_ids(
 
 
 @pytest.mark.asyncio
-async def test_assessment_schema_reserves_a_valid_handoff(tmp_path: Path) -> None:
+async def test_worker_capacity_reserves_a_valid_handoff(tmp_path: Path) -> None:
     review = fixture(tmp_path / "scratch")
-    for line in range(1, 497):
-        review.read(7, "data.txt", line, line)
-        review.read(7, "data.txt", line, line + 1)
+    review.fits_worker = lambda saved: saved.calls == 0
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         match review.session.calls:
             case 0:
-                return ModelResponse(parts=[read(498), read(499)])
+                return ModelResponse(parts=[read(1)])
             case 1:
-                assert "enum capacity" in str(messages[-1]) and len(review.text) == 992
-                return ModelResponse(parts=[read(498), read(498)])
+                return ModelResponse(parts=[read(2), read(3)])
             case 2:
+                assert "worker storage" in str(messages[-1])
                 assert {t.name for t in info.function_tools} == {"reconsider"}
                 return ModelResponse(
                     parts=[ToolCallPart("reconsider", {"gaps": "Partial"})]
@@ -301,16 +317,16 @@ async def test_assessment_schema_reserves_a_valid_handoff(tmp_path: Path) -> Non
                 return ModelResponse(parts=[finish(info)])
 
     saved = await explore(review, FunctionModel(respond))
-    assert saved.finished and len(saved.receipts) == 993
-    assert saved.closing == "assessment capacity"
+    assert saved.finished and len(saved.receipts) == 1
+    assert saved.closing == "worker capacity"
 
 
 @pytest.mark.asyncio
-async def test_v5_admits_individual_reads_beyond_the_old_enum_limit(
+async def test_handoff_can_select_reads_outside_the_resume_index(
     tmp_path: Path,
 ) -> None:
-    review = fixture(tmp_path / "scratch", paged=True)
-    for line in range(1, 497):
+    review = fixture(tmp_path / "scratch")
+    for line in range(1, 501):
         review.read(7, "data.txt", line, line)
         review.read(7, "data.txt", line, line + 1)
 
@@ -318,8 +334,8 @@ async def test_v5_admits_individual_reads_beyond_the_old_enum_limit(
         assert len(str(messages)) < 8192
         return ModelResponse(
             parts=[
-                read(498),
-                read(499),
+                read(501),
+                read(502),
                 ToolCallPart("reconsider", {"gaps": "Partial"}),
             ]
         )
@@ -328,7 +344,7 @@ async def test_v5_admits_individual_reads_beyond_the_old_enum_limit(
         return True
 
     saved = await explore(review, FunctionModel(respond), acknowledge=pause)
-    assert len(saved.receipts) == 994 and not saved.closing
+    assert len(saved.receipts) == 1002 and not saved.closing
 
     def close(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         part = messages[0].parts[0]
@@ -336,7 +352,7 @@ async def test_v5_admits_individual_reads_beyond_the_old_enum_limit(
         prompt = json.loads(part.content)
         options = prompt["lastTurn"]["eligibleByPrimary"]["7"]
         assert prompt["partialIndex"] and options == list(prompt["recall"])
-        assert options[0] == "E1" and options[-1] == "E994" and "E2" not in options
+        assert options[0] == "E1" and options[-1] == "E1002" and "E2" not in options
         # The abbreviated list offers choices without restricting valid selections.
         return ModelResponse(
             parts=[
@@ -351,16 +367,19 @@ async def test_v5_admits_individual_reads_beyond_the_old_enum_limit(
             ]
         )
 
-    resumed = fixture(tmp_path / "replacement", paged=True, saved=saved)
+    resumed = fixture(tmp_path / "replacement", saved=saved)
     result = await explore(resumed, FunctionModel(close))
     assert result.handoff and result.handoff.evidence_ids == ["E2"]
-    small = fixture(tmp_path / "small", window=10_000, paged=True)
+
+
+def test_each_original_must_fit_an_assessment_page(tmp_path: Path) -> None:
+    small = fixture(tmp_path / "small", window=10_000)
     with pytest.raises(OversizedRead, match="assessment capacity"):
         small.read(7, "data.txt", 1, 128)
     assert small.read(7, "data.txt", 1, 2) == "E1"
 
 
-def test_v5_sizes_escaped_wire_and_tools_without_assuming_a_model_window() -> None:
+def test_sizes_escaped_wire_and_tools_without_assuming_a_model_window() -> None:
     small = Window(Context(window=8192, source="discovered"), False)
     assert small.limit == 7168
     unknown = Window(Context(window=None, source="unknown"), True)

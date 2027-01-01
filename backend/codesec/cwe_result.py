@@ -10,7 +10,6 @@ from codesec.domain import ScanValue
 class CweResult(ScanValue):
     status: Literal[
         "matched",
-        "not-applicable",
         "insufficient-evidence",
         "no-candidates",
         "unavailable",

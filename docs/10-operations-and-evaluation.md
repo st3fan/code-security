@@ -4,26 +4,26 @@
 
 ## Deployment and operations
 
-Compose runs the API, manual worker, MongoDB and Temporal by default. For [host development](guide.md#local-development), start only MongoDB and Temporal. MongoDB keeps review data in `mongo-data`. Temporal's development server uses SQLite in `temporal-data` for schedules and execution history. These are separate volumes. Neither is a backup. Keep both services local and use synthetic data for development.
+[Compose](../compose.yaml) runs the API, manual worker, MongoDB and Temporal by default. For [host development](guide.md#local-development), start only MongoDB and Temporal in Compose. Start this version with **fresh MongoDB and Temporal state**. Do not reuse a previous installation’s volumes. MongoDB keeps review data in `mongo-data`. Temporal’s development server uses SQLite in `temporal-data` for execution history. Neither volume is a backup.
 
-For the full hosted application, package the API and worker in one image with two commands. Serve the optional frontend as static assets. Only the worker loads a [review engine](03-architecture-and-standalone-review.md#testing-and-replacing-the-engine) and contacts the selected provider. GitHub reads use public access.
+The API and worker use one image with two commands. The API serves the frontend and accepts manual submissions. Only the worker runs [Conversational V5](03-architecture-and-standalone-review.md#the-review-engine-contract) and contacts the review provider. Both processes acquire public source over anonymous Git. The table below includes hardening requirements for the full deployment, not guarantees of the development setup.
 
 | Service | Configuration and health |
 | :---- | :---- |
 | `api` | Publish [only on loopback](https://docs.docker.com/engine/network/port-publishing/) at `127.0.0.1:8080`. Check Host and Origin. Use public metadata to validate repository lists. Require a writable database and the expected schema. |
-| `worker` | Poll the Temporal task queue without a public port. Verify engine and schema compatibility. Set [model concurrency](11-decisions-and-delivery-plan.md#g12-scheduling-on-a-single-host) separately. Start with one request at a time per provider. |
+| `worker` | Poll the Temporal task queue without a public port. Verify the accepted plan before dispatch. Set [provider concurrency](05-scheduling-and-recovery.md#provider-capacity-and-worker-loss) separately. Start with one request at a time per provider. |
 | `mongo` | Use private networking, service credentials and persistent storage. Initialize the replica set and application indexes. Check for a writable primary. |
 | `temporal` | Use a protected, persistent [Temporal deployment](https://docs.temporal.io/production-deployment). Check cluster health and namespace availability. Never expose the development server as a production service. |
 
 ### Worker configuration
 
-At startup check the [dispatch Schedule](05-scheduling-and-recovery.md#scheduling-by-local-time), register compatible Workflows and Activities and start polling. On shutdown stop taking new work and allow bounded time for Activities to finish or checkpoint. Temporal handles redelivery. Verify that a replacement worker sees the original Workflow history.
+The [manual worker](../examples/hosted.py) registers Workflows and Activities and polls for accepted runs and cancellations. On shutdown allow time for Activities to finish or checkpoint. Temporal handles redelivery. Verify that a replacement worker can load the saved [V5 checkpoints](04-data-model.md#review-checkpoints-and-reports). Calendar dispatch is [planned](05-scheduling-and-recovery.md#scheduling-by-local-time).
 
-Pin named [verification profiles](11-decisions-and-delivery-plan.md#g14-optional-independent-verification) to approved providers and models. Keep credentials on the host. Schedule temporary data cleanup separately from reviews. Never expire review history with Workflow history.
+The review provider, endpoint and exact model are frozen at submission. Keep credentials on the host. Protect temporary workspaces and do not depend on scratch data for recovery. Never expire review history with Workflow history.
 
 ### Signals worth collecting
 
-Track queue age, time waiting for the model, budget use, coverage, recoveries and failures. Keep diagnostics for 30 days. Exclude credentials, threat text, notes, prompts and raw responses.
+Track queue age, time waiting for the model, usage, coverage, recoveries and failures. DEBUG provides attempt metadata, saved documents and a summary of Temporal history. It does not store raw provider requests or responses. Exclude credentials, threat text and review content from operational logs.
 
 Alert on lost worker health, missed dispatch, or a deadline or eligible run stalled for five minutes. Track capacity waits separately from stalled work. Exclude paused deadlines, FIFO waits and retry delays. Bound shutdown time.
 
@@ -31,11 +31,11 @@ Alert on lost worker health, missed dispatch, or a deadline or eligible run stal
 
 ## Release checks for a trusted host
 
-Every local process able to call the service can change every project. Require the configured Host, reject cross-origin browser calls, disable CORS, require JSON writes and escape repository text. Local command-line clients may omit Origin. There is no identity boundary between projects on this installation.
+Every local process able to call the service can change every project. Require an approved Host and a matching Origin on writes. Reject cross-origin browser calls, disable CORS, require JSON request bodies and escape repository text. There is no identity boundary between projects on this installation.
 
 ### Protect the local review
 
-Keep threat models, findings and reviewer notes local. Preserve the [complete review history](11-decisions-and-delivery-plan.md#g11-review-history-and-backups). The infrastructure operator protects the database and its backups. The service does not publish results.
+Protect threat models, findings and reviewer notes according to the [sharing rules](07-public-repositories-and-local-review-data.md). Preserve the [complete review history](11-decisions-and-delivery-plan.md#g11-review-history-and-backups). The infrastructure operator protects the database and its backups. The checks below include planned scheduling and human triage.
 
 | Gate | Acceptance test |
 | :---- | :---- |
@@ -45,7 +45,7 @@ Keep threat models, findings and reviewer notes local. Preserve the [complete re
 | **Boundary** | Verify [public access and scope](07-public-repositories-and-local-review-data.md#verifying-what-reaches-each-reader). Reject private or internal repositories and credentials in the request. Confirm that source text cannot change the review rules. |
 | **Ordering** | Delay the first task, deliver two manual scans in reverse and force a retry. Require strict project order while another project makes progress. |
 | **Restore** | Follow the [operator restore procedure](11-decisions-and-delivery-plan.md#g11-review-history-and-backups). Verify run order, deadlines, pending work and history before resuming. |
-| **Usability** | Run the [four views against HTTP](03-architecture-and-standalone-review.md#the-frontend-uses-only-http). Test keyboard navigation, narrow screens, focus, labels, conflicts and clipboard fallback. Verify the [independent builds](03-architecture-and-standalone-review.md#testing-and-replacing-the-engine). |
+| **Usability** | Run the [four views against HTTP](03-architecture-and-standalone-review.md#the-frontend-uses-only-http). Test keyboard navigation, narrow screens, focus, labels, conflicts and clipboard fallback. Verify a published report remains readable without Temporal or the worker. |
 
 ### Open-source packaging
 
@@ -53,11 +53,11 @@ Propose Apache-2.0 for the application. Review application dependencies, model t
 
 ## Does the second pass earn its cost?
 
-**Required for v1.** Evaluate [G14 independent verification](11-decisions-and-delivery-plan.md#g14-optional-independent-verification) offline even though it defaults to off. Judges see the final statements without the method or checker verdict. The experiment cannot change a project’s settings.
+**Proposed study.** V5 has no independent checker. The following studies describe how to assess [G14 independent verification](11-decisions-and-delivery-plan.md#g14-optional-independent-verification), review quality and reviewer time. They are not runnable examples. Judges see the final statements without the method or checker verdict. Any use of a live provider requires separate approval.
 
 ### A paired experiment
 
-Build a [Pydantic Evals](https://pydantic.dev/docs/ai/evals/evals/) dataset of 30 synthetic or approved, sanitized cases. Group related variants together and hold out entire project families. Two reviewers independently label supported claims, contradictory evidence, justified uncertainty and acceptable severity ranges. Resolve disagreements before scoring.
+Select 30 synthetic or approved, sanitized cases. Group related variants together and hold out entire project families. Two reviewers independently label supported claims, contradictory evidence, justified uncertainty and acceptable severity ranges. Resolve disagreements before scoring.
 
 A uses one reader at normal cost. B gives that reader more time and tokens. C splits B’s budget between the reader and a fresh checker. Hold inputs and model fixed. Randomize output order. Test other providers and models separately.
 
@@ -76,11 +76,11 @@ Compare C with B. Require fewer unsupported claims and no lost supported claims 
 
 ### Contract checks and model quality
 
-Use [JSON Schema](https://json-schema.org/) and the [shared fixtures](11-decisions-and-delivery-plan.md#g10-canonical-models-and-shared-fixtures) to validate both settings. Confirm gains on unseen project families. If results are inconclusive or worse, document the trade-off and revisit the design. Keep verification off by default.
+Use [synthetic fixtures](03-architecture-and-standalone-review.md#synthetic-fixtures) to validate document contracts, not to measure model quality. Confirm any gains on unseen project families. If results are inconclusive or worse, document the trade-off and revisit the design. Keep independent verification off by default.
 
 ## First reviews and repeat reviews
 
-Start with an empty findings collection, no threat document and a controlled project. Then repeat with a threat model and earlier findings. The first run tests independent review. Later runs test whether context improves the assessment without overriding current evidence.
+Start with an empty findings collection, no threat document and a controlled project. Repeat with a saved threat model and earlier findings. Check that discovery remains independent and the selected model receives the document only when there are observations. Test [repair checks](06-agent-led-security-review.md#how-the-agent-verifies-a-fix) separately with two scans that have no threat document.
 
 ### Use related versions of the same project
 
@@ -102,9 +102,9 @@ Have two engineers label expected facts independently. Count correctly revisited
 
 ### Which concerns reached the reviewer?
 
-In the [five NemoChonk Nano 95B reviews of oMLX Gateway](https://github.com/st3fan/local-ai-code-review-results/blob/f439f07cfd44ad30a5cf52201c30b7702f92ac2e/README.md#nemochonk-nano-95b-across-five-runs), the V1 run with a knowledge base covered 12 of 15 Claude Mythos 5.2 topics at least partially in individual observations. Including the supporting chapters raised that to 14. The architecture chapter explained a shared identity trade-off that never reached an observation.
+The [five archived NemoChonk Nano 95B reviews of oMLX Gateway](https://github.com/st3fan/local-ai-code-review-results/blob/f439f07cfd44ad30a5cf52201c30b7702f92ac2e/README.md#nemochonk-nano-95b-across-five-runs) compare prompt revisions, not application engines. With the first prompt and a knowledge base, individual observations covered 12 of 15 Claude Mythos 5.2 topics at least partially. Including the supporting chapters raised that to 14. The architecture chapter explained a shared identity trade-off that never reached an observation.
 
-The original V1 run produced 12 observations and nine direct matches. V4 produced 22 observations, including 12 informational items, and eight direct matches. These manual comparisons cover one project with one run per configuration. They illustrate why counting observations alone tells us little about coverage.
+The original prompt produced 12 observations and nine direct matches. The V4 prompt produced 22 observations, including 12 informational items, and eight direct matches. These manual comparisons cover one project with one run per configuration. They illustrate why counting observations alone tells us little about coverage.
 
 Use the same distinction on held-out cases. Score **formal coverage** from canonical report items. For **recognition coverage**, also credit a substantive explanation with supporting evidence in chapters 01–07. A technology name alone earns no credit. For each measure count the strongest match per expected concern once, as direct, partial or missed. Record the relevant item or section and why any recognized concern stopped at the register.
 
@@ -131,7 +131,7 @@ Two engineers each assess 15 cases manually and 15 with assistance. Reverse the 
 | **Input and output** | At 6,000 input and 800 output tokens per request, plan for 1.2 million input tokens and 160,000 output tokens. |
 | **Operating limit** | Measure local inference time and reserve capacity before dispatch. Reconcile actual usage per run and project. |
 
-Measure queue delay separately from elapsed review time. Apply the [G12 budget](11-decisions-and-delivery-plan.md#g12-scheduling-on-a-single-host) across all attempts. Keep completed work and name each unfinished unit when the budget runs out.
+Measure queue delay separately from elapsed review time. The proposed [G12 budget](11-decisions-and-delivery-plan.md#g12-scheduling-on-a-single-host) would apply across all attempts. The current worker reports available usage and estimated charges but does not enforce a spending cap.
 
 ### Decide whether to release
 

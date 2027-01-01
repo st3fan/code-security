@@ -9,8 +9,8 @@ from codesec.citations import ReadContext, resolve_reads
 from codesec.domain import ScanRef
 from codesec.inventory import Inventory
 from codesec.project_plan import ProjectPlan, load_inventory, load_plan
-from codesec.projects import ProjectJob, whole_excerpts
-from codesec.reader import Limits, ReadLog, SourceReader
+from codesec.projects import ProjectJob
+from codesec.reader import ReadLog
 from codesec.review import (
     Citation,
     Evidence,
@@ -18,14 +18,7 @@ from codesec.review import (
     ReviewInput,
     project_scope,
 )
-from codesec.reviewer_v1.project import ProjectSession, answer
-from codesec.reviewer_v2.conversation import ROUTE
-from codesec.reviewer_v2.conversation import Session as V2Session
-from codesec.reviewer_v3 import session as v3
-from codesec.reviewer_v4 import ROUTE as V4
-from codesec.reviewer_v4 import session as v4
-from codesec.reviewer_v5 import ROUTE as V5
-from codesec.snapshot import MAX_BYTES
+from codesec.reviewer_v5.session import Session
 from codesec.storage import Database
 
 
@@ -42,11 +35,7 @@ class VerifiedInput:
         source: ReviewInput,
     ) -> VerifiedInput:
         plan = await load_plan(db, source.scan)
-        if (
-            plan.engine != V5
-            or plan.combined_job() != job
-            or source.request != job.plan.request
-        ):
+        if plan.combined_job() != job or source.request != job.plan.request:
             raise ValueError("Evidence differs from the approved project")
         for repo, coverage in zip(plan.repositories, source.coverage, strict=True):
             if (
@@ -73,7 +62,7 @@ class ProjectContext:
     plan: ProjectPlan
     inventories: dict[int, Inventory]
     reads: dict[int, ReadContext]
-    session: ProjectSession | V2Session | v3.Session | v4.Session
+    session: Session
 
     def evidence(self) -> tuple[tuple[Evidence, ...], tuple[RepositoryCoverage, ...]]:
         # Number in delivery order, even when a conversation returns to an earlier repo.
@@ -95,18 +84,10 @@ class ProjectContext:
                 if any(span.id not in ids for span in context.log.spans):
                     raise ValueError("Unexpected project read")
                 refs = tuple(
-                    Citation(
-                        id=ids[s.id],
-                        span_id=s.id,
-                        extent="lines" if "read" in self.plan.engine.stages else "file",
-                    )
-                    for s in context.log.spans
+                    Citation(id=ids[s.id], span_id=s.id) for s in context.log.spans
                 )
                 items, gaps = resolve_reads(
-                    context,
-                    refs,
-                    mode=repo.source.mode,
-                    exact_gaps=self.plan.engine in (v3.ROUTE, V4, V5),
+                    context, refs, mode=repo.source.mode, exact_gaps=True
                 )
                 supplied = tuple(e.id for e in items)
                 evidence.update((e.id, e) for e in items)
@@ -128,7 +109,7 @@ class ProjectContext:
         return tuple(evidence[key] for key in ids.values()), tuple(coverage)
 
     def source(self) -> ReviewInput:
-        if "read" in self.plan.engine.stages and not self.session.finished:
+        if not self.session.finished:
             raise ValueError("Project reading is incomplete")
         evidence, coverage = self.evidence()
         return ReviewInput(
@@ -148,30 +129,16 @@ async def read_project(
     ref: ScanRef,
     job: ProjectJob,
     github: httpx2.AsyncBaseTransport | None,
-    saved: ProjectSession | None,
     *,
-    root: Path | None = None,
+    root: Path,
 ) -> ProjectContext:
     plan = await load_plan(db, ref)
     if plan.combined_job() != job:
         raise ValueError("Project differs from the frozen job")
     request = job.plan.request
-    if saved and (saved.scan != ref or saved.request != request):
-        raise ValueError("Reading checkpoint belongs to a different project run")
-    if (plan.engine in (v3.ROUTE, V4, V5)) != (root is not None) or (root and saved):
-        raise ValueError("Mismatched project workspace")
-    session = (
-        v4.Session(version=5 if plan.engine == V5 else 4, scan=ref, request=request)
-        if plan.engine in (V4, V5)
-        else v3.Session(version=3, scan=ref, request=request)
-        if root
-        else ProjectSession(version=2, scan=ref, request=request)
-    )
+    session = Session(version=plan.review_version, scan=ref, request=request)
     context = ProjectContext(ref, plan, {}, {}, session)
-    fixed = "read" not in job.plan.stages
-    complete = plan.engine in (ROUTE, v3.ROUTE, V4, V5)
     retained = 0
-    ids: list[str] = []
     for repo in plan.repositories:
         if not repo.pin:
             continue
@@ -180,37 +147,11 @@ async def read_project(
         context.inventories[key] = files
         if repo.problem:
             continue
-        tree = await repo.reopen(
-            github, complete=complete, clone_dir=root / str(key) if root else None
-        )
-        if complete:
-            retained = tree.require_complete(retained)
+        tree = await repo.reopen(github, clone_dir=root / str(key))
+        retained = tree.require_complete(retained)
         scope = project_scope(ref, request, repo.pin, repo.source.mode)
         log = ReadLog(scope=scope, spans=())
-        if fixed:
-            ranges = whole_excerpts(tree, files)
-            limits = Limits(
-                calls=len(ranges), results=sum(r.end for r in ranges), bytes=MAX_BYTES
-            )
-            reader = SourceReader(tree, files, scope, limits)
-            for part in ranges:
-                await reader.read_lines(part.path, part.start, part.end)
-            log = reader.log
-            ids.extend(s.id for s in log.spans)
         context.reads[key] = ReadContext(tree, files, scope, log)
     if not any(r.source.mode == "scan" and not r.problem for r in plan.repositories):
         raise ValueError("No readable primary repository")
-    if fixed:
-        if saved is not None:
-            raise ValueError("Unexpected reading checkpoint")
-        context.session = session.model_copy(update={"span_ids": tuple(ids)})
-    elif saved:
-        # Recreate only host reads, never inference. A changed pin, action result
-        # or evidence order must fail before the next provider reservation.
-        for turn in saved.history:
-            await answer(context, turn.move)
-        if context.session != saved:
-            raise ValueError(
-                "Project reading checkpoint does not match the pinned reads"
-            )
     return context

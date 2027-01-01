@@ -9,7 +9,7 @@ from pydantic import Field, NonNegativeInt, PositiveInt
 
 from codesec.domain import ScanValue
 from codesec.review import Evidence, OutputRule, RejectedOutput, ReviewInput
-from codesec.reviewer_v4.context import Context, estimate, schema_problem
+from codesec.reviewer_v5.context import Context, estimate, schema_problem
 from codesec.storage import Record
 
 TARGET = 65_536

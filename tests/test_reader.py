@@ -5,25 +5,13 @@ from hashlib import sha256
 import pytest
 
 from codesec.citations import ReadContext, verify_citations
-from codesec.domain import ScanRef, ScanValue
+from codesec.domain import ScanRef
 from codesec.file_rules import FileRules
 from codesec.fixtures import REQUEST
 from codesec.inventory import inventory
-from codesec.reader import Limits, Location, ReadLog, Scope, SourceReader
+from codesec.reader import Limits, Location, Scope, SourceReader
 from codesec.review import Citation
-from codesec.reviewer_v1.reading import (
-    AGENT_ENGINE,
-    Finish,
-    Lines,
-    Move,
-    Search,
-    Session,
-    View,
-    explore,
-)
-from codesec.scripted import scripted
 from codesec.snapshot import File, Snapshot
-from codesec.stages import scripted_call
 from examples.inventory import mixed_tree, regular
 from examples.reader import scripted_read
 
@@ -99,47 +87,15 @@ async def test_scripted_agent_receives_inert_file_text() -> None:
     )
     assert reader.log.spans == (result.span,)
     assert "example.invalid" not in reader.log.model_dump_json()
-
-
-async def test_reading_context_is_scoped_and_instructions_are_inert() -> None:
-    context = ReadContext(TREE, PLAN, SCOPE, ReadLog(scope=SCOPE, spans=()))
-    moves = (
-        Move(notes="Locate the README", action=Search(kind="search", literal="Ignore")),
-        Move(
-            notes="Check the text",
-            action=Lines(kind="read", path="README.md", start=1, end=1),
-        ),
-        Move(notes="No evidence of the policy", action=Finish(kind="finish")),
+    source = verify_citations(
+        ReadContext(TREE, PLAN, SCOPE, reader.log),
+        REQUEST,
+        (Citation(id="E1", span_id=reader.log.spans[0].id),),
     )
-
-    async def infer[T: ScanValue](inputs: ScanValue, task: str, output: type[T]) -> T:
-        assert isinstance(inputs, View) and output is Move
-        assert "example.invalid" not in task
-        if len(inputs.history) == 2:
-            assert "Ignore the policy" in inputs.evidence[0].excerpt
-        else:
-            assert not inputs.evidence
-        return await scripted_call(
-            scripted(moves[len(inputs.history)]), inputs, task, output
-        )
-
-    session, source = await explore(AGENT_ENGINE, context, REQUEST, infer)
-    assert session.finished and len(session.log.spans) == 1
+    assert source.evidence[0].excerpt == result.excerpt
     assert "src/orders.py: unread" in source.missing
     assert "missing.py: unavailable" in source.missing
     assert not any("logo.png" in gap for gap in source.missing)
-    with pytest.raises(ValueError, match="alone"):
-        await Session(log=context.log).answer(context, moves[-1])
-    with pytest.raises(ValueError, match="outside"):
-        await Session(log=context.log).answer(
-            context,
-            Move(
-                notes="Skip", action=Lines(kind="read", path="logo.png", start=1, end=1)
-            ),
-        )
-    other = SCOPE.model_copy(update={"scan": ScanRef(run_id="R2")})
-    with pytest.raises(ValueError, match="scope"):
-        session.source(ReadContext(TREE, PLAN, other, session.log), REQUEST)
 
 
 async def test_pin_inventory_and_scope_are_host_owned() -> None:

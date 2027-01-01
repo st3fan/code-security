@@ -1,5 +1,3 @@
-from hashlib import sha256
-
 import pytest
 
 from codesec.cwe_result import CweResult
@@ -19,45 +17,19 @@ from codesec.review import (
     Classified,
     Consolidated,
     ConsolidationProposal,
+    Exclusion,
     Observations,
     Relationship,
     ReportProposal,
-    ReviewInput,
     Section,
-    assemble_assessment,
 )
-from codesec.scripted import DRAFT, MODELS, SOURCE
-from codesec.stages import FIXED_ENGINE, assess, propose, scripted_inference
-from codesec.standalone import review
-from examples.assessment import example_source
-from examples.engine import STAND_IN, responses
+from codesec.scripted import SOURCE, assess, propose
 
 
-@pytest.mark.asyncio
-async def test_full_engine_swap_preserves_assessment_and_reconciles_deferred_work() -> (
-    None
-):
-    source = await example_source()
-    fixed = await review(FIXED_ENGINE, source, scripted_inference)
-    deferred = await review(STAND_IN, source, responses)
-    assert STAND_IN.stages == ("assess", "report")
-    assert [d.ref for d in fixed] == [d.ref for d in deferred]
-    assert fixed[:8] == deferred[:8]
-    assert len(deferred) == 15
-    docs = {d.ref.key: d.content for d in deferred}
-    links = docs["12-reconciliation"]
-    assert isinstance(links, Reconciliation)
-    assert links.rows[0].disposition == "insufficient-evidence"
-    summary = docs["09-executive-summary"]
-    assert isinstance(summary, Summary) and summary.observations == 0
-    progress = docs["00-progress"]
-    assert isinstance(progress, Progress) and progress.missing == (
-        "production.toml: unavailable",
-    )
-
-
-def empty(assessment: Assessment) -> ReportProposal:
-    observations = Observations(assessment=assessment, items=(), exclusions=())
+def empty(
+    assessment: Assessment, *, exclusions: tuple[Exclusion, ...] = ()
+) -> ReportProposal:
+    observations = Observations(assessment=assessment, items=(), exclusions=exclusions)
     return ReportProposal(
         consolidated=Consolidated(
             classified=Classified(observations=observations, ratings=()),
@@ -66,6 +38,31 @@ def empty(assessment: Assessment) -> ReportProposal:
         summary="No actions proposed.",
         recommendations=(),
     )
+
+
+def test_deferred_concern_preserves_the_assessment_and_follow_up() -> None:
+    assessment = assess(SOURCE)
+    exclusion = Exclusion(
+        register_id="REG-001",
+        disposition="insufficient-evidence",
+        rationale="Only one checklist supplied.",
+        follow_up="Request the remaining checks.",
+    )
+    with_action = reconcile(assessment, propose(assessment))
+    deferred = reconcile(assessment, empty(assessment, exclusions=(exclusion,)))
+    assert [d.ref for d in with_action] == [d.ref for d in deferred]
+    assert with_action[:8] == deferred[:8]
+    assert len(deferred) == 15
+    docs = {d.ref.key: d.content for d in deferred}
+    links = docs["12-reconciliation"]
+    assert isinstance(links, Reconciliation)
+    assert links.rows[0].disposition == "insufficient-evidence"
+    assert links.rows[0].follow_up == exclusion.follow_up
+    assert docs["08-recommendations"] == Backlog(recommendations=())
+    summary = docs["09-executive-summary"]
+    assert isinstance(summary, Summary) and summary.observations == 0
+    progress = docs["00-progress"]
+    assert isinstance(progress, Progress) and progress.missing == SOURCE.missing
 
 
 @pytest.mark.parametrize(
@@ -83,7 +80,6 @@ def test_empty_actions_do_not_decide_coverage(
     assessed: int, missing: tuple[str, ...], outcome: str
 ) -> None:
     source = SOURCE.model_copy(update={"missing": missing})
-    sections = assemble_assessment(SOURCE, DRAFT).sections
     sections = tuple(
         Section(
             chapter=s.chapter,
@@ -91,7 +87,7 @@ def test_empty_actions_do_not_decide_coverage(
             strengths=(),
             limitations=() if i < assessed else ("No input supplied.",),
         )
-        for i, s in enumerate(sections)
+        for i, s in enumerate(assess(source).sections)
     )
     assessment = Assessment(source=source, sections=sections, register_entries=())
     proposal = ReportProposal.model_validate_json(empty(assessment).model_dump_json())
@@ -109,24 +105,20 @@ def test_empty_actions_do_not_decide_coverage(
     assert progress.unassessed == tuple(s.chapter for s in sections[assessed:])
     assert bool(progress.next_step) == (assessed < 7 or bool(missing))
 
-    # The historical outcome was valid only with usable evidence and a coverage gap.
-    old_progress = progress.model_copy(update={"outcome": "partial"})
-    old_doc = docs[-2].model_copy(update={"content": old_progress})
-    checks = validate_documents(assessment, (*docs[:-2], old_doc))
-    if assessed and (assessed < 7 or missing):
-        checks.require_pass()
-    else:
-        with pytest.raises(ValueError, match="completeness"):
-            checks.require_pass()
+    wrong = progress.model_copy(
+        update={"outcome": "failed" if assessed else "complete"}
+    )
+    changed = docs[-2].model_copy(update={"content": wrong})
+    with pytest.raises(ValueError, match="completeness"):
+        validate_documents(assessment, (*docs[:-2], changed)).require_pass()
 
 
-@pytest.mark.asyncio
-async def test_recheck_saved_proposal_against_independent_register() -> None:
-    original = await assess(SOURCE, MODELS["assess"])
+def test_recheck_saved_proposal_against_independent_register() -> None:
+    original = assess(SOURCE)
     omitted = Assessment(source=SOURCE, sections=original.sections, register_entries=())
     with pytest.raises(ValueError, match="REG-001"):
         reconcile(original, empty(omitted))
-    proposal = await propose(original)
+    proposal = propose(original)
     docs = reconcile(original, proposal)
     assert (
         reconcile(
@@ -150,37 +142,21 @@ async def test_recheck_saved_proposal_against_independent_register() -> None:
         Validation(checks=(checks.checks[0], *incomplete.checks[1:])).require_pass()
 
 
-@pytest.mark.asyncio
-async def test_unmarked_review_rejects_critical_even_when_counts_agree() -> None:
-    raw = SOURCE.model_dump()
-    raw["request"]["config"].pop("severityScale")
-    source = ReviewInput.model_validate(raw)
-    assert source.model_dump() == raw
-    assessment = await assess(source, MODELS["assess"])
-    proposal = await propose(assessment)
-    checkpoint = proposal.consolidated.classified.model_dump()
-    checkpoint["ratings"][0]["severity"] = "critical"
-    with pytest.raises(ValueError, match="outside the approved severity scale"):
-        Classified.model_validate(checkpoint)
-
-    docs = reconcile(assessment, proposal)
-    records = {d.ref.key: d.model_dump(mode="json") for d in docs[:-1]}
-    records["11-observation-index"]["content"]["items"][0]["rating"]["severity"] = (
-        "critical"
-    )
-    for bucket in records["09-executive-summary"]["content"]["breakdown"]:
-        if bucket["dimension"] == "severity":
-            bucket["label"] = "critical"
-    changed = tuple(ReportDocument.model_validate(v) for v in records.values())
-    with pytest.raises(ValueError, match="outside the approved severity scale"):
-        validate_documents(assessment, changed).require_pass()
+def test_critical_severity_is_counted_in_the_executive_summary() -> None:
+    assessment = assess(SOURCE)
+    raw = propose(assessment).model_dump()
+    raw["consolidated"]["classified"]["ratings"][0]["severity"] = "critical"
+    docs = reconcile(assessment, ReportProposal.model_validate(raw))
+    summary = next(d.content for d in docs if isinstance(d.content, Summary))
+    assert {
+        b.label: b.count for b in summary.breakdown if b.dimension == "severity"
+    } == {"critical": 1}
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("defect", ["total", "breakdown", "link", "row", "gap"])
-async def test_well_formed_records_can_still_fail_validation(defect: str) -> None:
-    assessment = await assess(SOURCE, MODELS["assess"])
-    docs = await review(FIXED_ENGINE, SOURCE, scripted_inference)
+def test_well_formed_records_can_still_fail_validation(defect: str) -> None:
+    assessment = assess(SOURCE)
+    docs = reconcile(assessment, propose(assessment))
     values = {d.ref.key: d.model_dump(mode="json") for d in docs[:-1]}
     if defect == "total":
         values["09-executive-summary"]["content"]["observations"] = 2
@@ -232,7 +208,7 @@ def test_cwe_result_rejects_malformed_structure(changes: dict[str, object]) -> N
 
 
 @pytest.mark.parametrize(
-    "status", ["not-applicable", "insufficient-evidence", "unavailable"]
+    "status", ["no-candidates", "insufficient-evidence", "unavailable"]
 )
 def test_cwe_nonmatches_are_explicit_and_require_null_identity(status: str) -> None:
     value = {**MATCH.model_dump(), "status": status, "id": None, "name": None}
@@ -243,9 +219,8 @@ def test_cwe_nonmatches_are_explicit_and_require_null_identity(status: str) -> N
             CweResult.model_validate({**value, field: content})
 
 
-async def two_observations(*, duplicate: bool = False) -> ReportProposal:
-    assessment = await assess(SOURCE, MODELS["assess"])
-    proposal = (await propose(assessment)).model_dump()
+def two_observations(*, duplicate: bool = False) -> ReportProposal:
+    proposal = propose(assess(SOURCE)).model_dump()
     stage = proposal["consolidated"]
     classified = stage["classified"]
     first = classified["observations"]["items"][0]
@@ -267,48 +242,39 @@ async def two_observations(*, duplicate: bool = False) -> ReportProposal:
     return ReportProposal.model_validate(proposal)
 
 
-@pytest.mark.asyncio
-async def test_cwe_legacy_bytes_and_catalog_independent_round_trip() -> None:
-    assessment = await assess(SOURCE, MODELS["assess"])
-    raw = (await propose(assessment)).model_dump()
-    rating = raw["consolidated"]["classified"]["ratings"][0]
-    del rating["tags"]
-    proposal = ReportProposal.model_validate(raw)
-    legacy = reconcile(assessment, proposal)
-    old_index = next(d for d in legacy if isinstance(d.content, Index))
-    assert isinstance(old_index.content, Index)
-    assert "cwe" not in old_index.content.items[0].model_dump()
-    # Captured from the scripted fixture using the pre-CWE report implementation.
-    assert sha256(old_index.model_dump_json().encode()).hexdigest() == (
-        "b05fd8ae188a4036b87518faf54fe14b90f03a0b94853bac2ab59ca273f09497"
-    )
+def test_cwe_catalog_independent_round_trip() -> None:
+    assessment = assess(SOURCE)
+    proposal = propose(assessment)
+    unmapped = reconcile(assessment, proposal)
+    index = next(d.content for d in unmapped if isinstance(d.content, Index))
+    assert index.items[0].cwe is None
     assert (
-        tuple(ReportDocument.model_validate_json(d.model_dump_json()) for d in legacy)
-        == legacy
+        tuple(ReportDocument.model_validate_json(d.model_dump_json()) for d in unmapped)
+        == unmapped
     )
-    # Historical names, versions and even IDs are read without consulting a catalog.
-    historical = CweResult.model_validate(
-        {**MATCH.model_dump(), "id": 999999, "version": "historical-snapshot"}
+    # The mapping is part of the report; reading it needs no catalog lookup.
+    snapshot = CweResult.model_validate(
+        {**MATCH.model_dump(), "id": 999999, "version": "fixture-snapshot"}
     )
-    mapped = reconcile(assessment, proposal, cwe={"OBS-001": historical})
+    mapped = reconcile(assessment, proposal, cwe={"OBS-001": snapshot})
     rebuilt = tuple(
         ReportDocument.model_validate_json(d.model_dump_json()) for d in mapped
     )
     assert rebuilt == mapped
     validate_documents(assessment, rebuilt[:-1]).require_pass()
-    for old, new in zip(legacy, mapped, strict=True):
+    for old, new in zip(unmapped, mapped, strict=True):
         if isinstance(new.content, Index):
-            assert new.content.items[0].cwe == historical
-            assert new.content.model_dump(exclude={"items": {0: {"cwe"}}}) == (
-                old.content.model_dump()
+            assert new.content.items[0].cwe == snapshot
+            assert (
+                new.content.items[0].model_copy(update={"cwe": None}) == index.items[0]
             )
+            assert new.content.relationships == index.relationships
         else:
             assert new == old
 
 
-@pytest.mark.asyncio
-async def test_cwe_requires_exact_canonical_ids_and_one_version() -> None:
-    proposal = await two_observations(duplicate=True)
+def test_cwe_requires_exact_canonical_ids_and_one_version() -> None:
+    proposal = two_observations(duplicate=True)
     assessment = proposal.consolidated.classified.observations.assessment
     docs = reconcile(assessment, proposal, cwe={"OBS-001": MATCH})
     index = next(d.content for d in docs if isinstance(d.content, Index))
@@ -316,7 +282,7 @@ async def test_cwe_requires_exact_canonical_ids_and_one_version() -> None:
     for mapping in ({}, {"OBS-002": MATCH}, {"OBS-001": MATCH, "OBS-002": MATCH}):
         with pytest.raises(ValueError, match="canonical"):
             reconcile(assessment, proposal, cwe=mapping)
-    independent = await two_observations()
+    independent = two_observations()
     with pytest.raises(ValueError, match="version"):
         reconcile(
             assessment,
@@ -336,10 +302,9 @@ async def test_cwe_requires_exact_canonical_ids_and_one_version() -> None:
         reconcile(no_findings, empty(no_findings), cwe={"OBS-001": MATCH})
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("defect", ["missing", "version"])
-async def test_saved_cwe_requires_complete_consistent_mapping(defect: str) -> None:
-    proposal = await two_observations()
+def test_saved_cwe_requires_complete_consistent_mapping(defect: str) -> None:
+    proposal = two_observations()
     assessment = proposal.consolidated.classified.observations.assessment
     docs = reconcile(assessment, proposal, cwe={"OBS-001": MATCH, "OBS-002": MATCH})
     values = [doc.model_dump() for doc in docs[:-1]]

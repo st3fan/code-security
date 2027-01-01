@@ -4,11 +4,11 @@
 
 Under the [MVP objective](../OBJECTIVE.md), open each project on its observations and each historical review at its executive summary. Show open findings first and resolved findings below them, even when none remain open. Count only open findings by severity. Link each sighting and resolution to its date, scan and evidence.
 
-FastAPI serves progress, coverage, evidence and [published documents](04-data-model.md#publishing-a-review) from MongoDB. No Temporal connection or report directory is needed to read them. The additional triage operations below belong to full v1.
+FastAPI serves progress, coverage, evidence and [published documents](04-data-model.md#publishing-a-review) from MongoDB. No Temporal connection or report directory is needed to read them. The [provider controls](#use-configured-providers), [scan queue](#local-scan-queue) and [manual request](#request-one-full-check) describe the current application. The Orders screens, human triage actions, scheduled reviews and unit counts illustrate the proposed full v1 contract.
 
 ## Use configured providers
 
-**New run** shows the project source, Conversational V3 and the selected review model. Keep provider and model overrides under **Advanced**, collapsed by default. **Queue run** starts the review without a separate confirmation. Sharing a private threat document with the reviewer remains a separate opt-in for each run.
+**New run** shows the project source and selected review model. Open **Advanced** to change the provider or model for this run. **Queue run** submits a full review and freezes the provider, exact model and any [saved threat document](07-public-repositories-and-local-review-data.md#inputs-for-the-primary-reviewer). The selected model automatically receives the document if discovery produces observations.
 
 **Global settings → CWE MCP** reads the [worker configuration](guide.md#configure-cwe-mcp) from `GET /v1/cwe/configuration`. The response contains an endpoint or a configuration problem, never the bearer token. It does not test connectivity. Leave the review model picker independent of this setting.
 
@@ -18,7 +18,7 @@ Retries keep the original plan. Check the frozen destination against the current
 
 ## Findings inbox
 
-Start on Open findings. Use the [HTTP client](03-architecture-and-standalone-review.md#the-frontend-uses-only-http) for all four views. The project selector applies to Findings, [Needs Review](#needs-review) and Runs. Show the unfiltered pending count on the badge.
+In the planned four-view interface, start on Open findings. Use the [HTTP client](03-architecture-and-standalone-review.md#the-frontend-uses-only-http) for all four views. The project selector applies to Findings, [Needs Review](#needs-review) and Runs. Show the unfiltered pending count on the badge.
 
 **Screen example** · Orders shows four open findings. F-104 is High and marked stale. The coverage warning links to R-92. Selecting the row opens the finding detail.
 
@@ -59,9 +59,9 @@ Stop polling on a terminal result. The observation link filters the current queu
 
 ### Reading a review
 
-In the [read-only MVP](../TECHNOLOGY.md#local-application), open a run at its executive summary. Keep scope, incomplete work and validation warnings visible while navigating the [review documents](12-standard-review-documents.md). Let a maintainer follow an action to its group, individual observation, chapter and source. Show informational improvements separately from concerns awaiting a severity.
+Open a published run at its executive summary. Follow a recommendation to the individual observation, group, chapter and source. **Progress** shows the scope and incomplete work. V5 rates every observation Informational, Low, Medium, High or Critical. Informational items count as rated observations, not pending decisions.
 
-The full v1 hosted browser uses only [the 19 API operations](11-decisions-and-delivery-plan.md#g16-the-v1-api-contract). Its Runs view shows the existing coverage and result counts. Keep the full documents in local project history and render them on the trusted host. Do not serve the results directory as static frontend files.
+**DEBUG** shows attempt metadata, saved [review documents](12-standard-review-documents.md) and a [summary of Temporal history](../backend/codesec/temporal_debug.py). It does not capture raw model prompts or responses. Only the history view requires a live Temporal connection.
 
 ## Resolve and reopen
 
@@ -96,7 +96,7 @@ When `stale` is true, disable promotion and request another review. If the API i
 
 ## Configure a project
 
-Base URL · `http://127.0.0.1:8080/v1`. Send JSON and an `Idempotency-Key` on writes. In the tables, `{p}`, `{r}`, `{f}` and `{o}` stand for project, run, finding and observation IDs.
+The application manages current project settings through `/v1/project-settings` and lists projects at `/v1/projects`. The following tables and Orders examples describe the [proposed 19 operations](11-decisions-and-delivery-plan.md#g16-the-v1-api-contract), not the current [FastAPI routes](../backend/codesec/api.py). In the tables, `{p}`, `{r}`, `{f}` and `{o}` stand for project, run, finding and observation IDs.
 
 | Method | Path under `/v1` | Purpose | HTTP |
 | :---- | :---- | :---- | :---- |
@@ -140,7 +140,7 @@ Use `/projects/orders/threat-models` to add a local revision. The next scan uses
 
 ## Request a scan and query results
 
-Use the run ID to resume after a timeout. The project shows the last complete scan and next deadline. Run detail shows pinned revisions and commits, repository outcomes, coverage and sanitized errors.
+Use the run ID to resume polling after a timeout. The proposed API adds a comparable baseline, a next deadline and triage filters to the review history.
 
 | Method | Path under `/v1` | Purpose | HTTP |
 | :---- | :---- | :---- | :---- |
@@ -151,23 +151,33 @@ Use the run ID to resume after a timeout. The project shows the last complete sc
 
 ### Local scan queue
 
-The development reader’s `/queue` page lists active scans, separate from the observation queue in Needs Review. `GET /v1/queue` returns visible runs oldest first, with the project slug, run ID, frozen engine and model, request time, state, `cancellable` and `cancelling`.
+The application’s `/queue` page lists active scans, separate from the proposed observation queue in Needs Review. `GET /v1/queue` returns visible runs oldest first, with the project slug, run ID, frozen provider and model, request time, state, `cancellable` and `cancelling`.
 
 For one or more manual scans, send a same-origin `POST /v1/queue/cancel` with `{"runs":[{"project":"orders","runId":"R-93"}]}`. Use the full IDs from the confirmation, never a wildcard. Each distinct target returns its own outcome: `cancelled`, `cancelling`, `finished` or `unconfirmed`. Retry uncertain requests with the same targets. An unconfirmed result does not disclose whether a hidden run exists.
 
 ### Request one full check
 
+The browser sends a same-origin request with `manual.projectRevision` and `manual.confirmedScope` from `GET /v1/projects`, the selected provider ID, its quoted revision in `If-Match`, the exact model ID and a fresh UUID key. The server resolves the threat model from that project revision. The example assumes revision 5.
+
 ```http
 POST /v1/projects/orders/runs
+Origin: <application origin>
 Content-Type: application/json
-Idempotency-Key: orders-check-93
+Idempotency-Key: d61d23d2-debe-4a31-bc96-189a6cf47b48
+If-Match: "<provider revision>"
 
-{"scope": "full"}
+{
+  "scope": "full",
+  "providerId": "<provider ID>", "model": "<model ID>",
+  "projectRevision": 5, "confirmedScope": "<confirmed scope>"
+}
 ```
 
-Expect 202 with a run summary and a `Location` such as `/v1/runs/R-93`. Poll that URL while queued or running. On an uncertain submission, resend the original body and key. A second intended run needs a new key. The scheduler alone chooses changed scope.
+The API rejects extra fields, including `engine` and `reviewVersion`, with HTTP 422 before preparing source or queueing a run. The [review version](03-architecture-and-standalone-review.md#the-review-engine-contract) stays internal.
 
-| Query | Behaviour |
+Expect 202 with a scan and a `Location` such as `/v1/runs/R-93`. Poll that URL while queued or running. On an uncertain submission, resend the original body, headers and key. Matching submissions share the outstanding run. A conflicting choice cannot replace it. Reload stale settings before submitting again.
+
+| Query | Planned behaviour |
 | :---- | :---- |
 | **Findings** | Combine `status`, `severity`, `repository`, `q`, `reviewState` and `stale`. Default to Open. Set `status=all` to include resolved findings. |
 | **Lists** | Return `items`, `total` and `nextCursor`. Use 25 items by default, up to 100. Repeat the same filters until the next cursor is null. |
@@ -175,11 +185,11 @@ Expect 202 with a run summary and a `Location` such as `/v1/runs/R-93`. Poll tha
 
 ### Interpret the run
 
-Run detail shows frozen `independentVerification`, pinned commits, `threatModelRevision` and [coverage](#reading-coverage-from-the-api). Incomplete coverage cannot verify a fix. Administrative reassessments leave the full baseline unchanged.
+Run detail shows the accepted project scope, provider, model, pinned commits or repository problems and available progress. The full design would add `independentVerification`, `threatModelRevision` and [unit coverage](#reading-coverage-from-the-api). Administrative reassessments would leave the full baseline unchanged.
 
 ## Reading coverage from the API
 
-Read `GET /v1/runs/R-92` to explain the [coverage gap](#runs-and-coverage). Orders explicitly enabled the checker. The `coverage` object below counts one independent check.
+In the proposed `GET /v1/runs/R-92` response, Orders explicitly enabled the checker. The `coverage` object below counts one independent check and explains the [coverage gap](#runs-and-coverage).
 
 ```json
 {

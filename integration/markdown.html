@@ -61,12 +61,10 @@ Keep *both* values and **compare** them.
   check(narrative.querySelector('p + p code').textContent === 'release', 'gap paragraphs');
   check(narrative.querySelectorAll('li').length === 2, 'unassessed chapters');
   check(narrative.textContent.includes('deployment'), 'identify the unassessed chapter');
-  const checkpoint = { state: 'partial', documents: [{ key: 'observation-register' }] };
-  const published = { state: 'partial', documents: [...checkpoint.documents, { key: '13-validation' }] };
-  check(scanStatus(checkpoint) === 'failed' && scanStatus(checkpoint, null) === 'failed', 'interrupted history and detail');
-  check(scanStatus(published) === 'complete' && scanStatus(published, [{}]) === 'complete', 'published history and detail');
-  check(scanStatus(published, null) === 'failed', 'detail requires a verified report');
-  check(scanStatus({ ...published, state: 'failed' }) === 'failed', 'no usable evidence');
+  const cancelled = { cancelRequestedAt: '2026-01-01T00:00:00Z' };
+  check(scanStatus({ ...cancelled, state: 'skipped' }) === 'cancelled-before-start', 'cancelled before starting');
+  check(scanStatus({ ...cancelled, state: 'failed' }) === 'cancelled', 'cancelled while running');
+  check(scanStatus({ state: 'failed' }) === 'failed', 'failed without cancellation');
   check(coverageGaps({ missing: [], unassessed: [] }, {}).textContent === 'No gaps recorded.', 'empty gaps');
   check(!main.querySelector('a, img, iframe, script, [src], [href], [onerror]'), 'active content');
   check(prose(null) === null && prose('Plain text').textContent === 'Plain text', 'plain fields');

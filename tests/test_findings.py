@@ -3,21 +3,13 @@ from typing import Literal
 
 import pytest
 
-from codesec.domain import (
-    ProjectRequest,
-    Repository,
-    Scan,
-    ScanConfig,
-    ScanRef,
-    ScanRequest,
-)
+from codesec.domain import ProjectRequest, Repository, Scan, ScanConfig, ScanRef
 from codesec.findings import ProjectFindings, Resolution, VerifiedResolution
-from codesec.reader import ReadLog, Scope, span_for
+from codesec.reader import span_for
 from codesec.report import ReportDocument, reconcile
 from codesec.review import (
     Assessment,
-    Citation,
-    ClassificationDraft,
+    Classified,
     Consolidated,
     ConsolidationProposal,
     Evidence,
@@ -25,7 +17,6 @@ from codesec.review import (
     Observations,
     Omission,
     Origin,
-    Provenance,
     RegisterEntry,
     ReportDraft,
     RepositoryCoverage,
@@ -44,7 +35,6 @@ def review(
     repository: int = 12,
     gaps: tuple[str, ...] = (),
     skipped: tuple[str, ...] = (),
-    single: bool = False,
 ) -> tuple[Scan, tuple[ReportDocument, ...]]:
     """Publish canonical observations in the given order, moving every line daily."""
     ref = ScanRef(run_id=f"run-{day}")
@@ -61,24 +51,18 @@ def review(
         tree="f" * 40,
         repository=Repository(name="demo/orders", commit=f"{day:040x}"),
     )
-    scope = (
-        Scope(scan=ref, reader="assessment", pin=pin)
-        if single
-        else project_scope(ref, request, pin, "scan")
-    )
+    scope = project_scope(ref, request, pin, "scan")
     evidence = []
-    spans = []
     for i, name in enumerate(("A", "B", "C"), 1):
         excerpt = f"Check {name}: {'pending' if name in observed else 'complete'}"
         span = span_for(scope, i, f"{name}.txt", day, day, excerpt.encode())
-        spans.append(span)
         evidence.append(
             Evidence(
                 id=f"E{i}",
                 path=span.path,
                 line=day,
                 excerpt=excerpt,
-                origin=None if single else Origin.from_span(pin, "scan", span),
+                origin=Origin.from_span(pin, "scan", span),
             )
         )
     coverage = RepositoryCoverage(
@@ -92,22 +76,10 @@ def review(
     )
     source = ReviewInput(
         scan=ref,
-        request=ScanRequest(repository=pin.repository, config=request.config)
-        if single
-        else request,
-        schema_version=1 if single else 2,
+        request=request,
+        schema_version=2,
         evidence=tuple(evidence),
-        coverage=() if single else (coverage,),
-        provenance=Provenance(
-            reads=ReadLog(scope=scope, spans=tuple(spans)),
-            citations=tuple(
-                Citation(id=e.id, span_id=s.id)
-                for e, s in zip(evidence, spans, strict=True)
-            ),
-            assumptions=(),
-        )
-        if single
-        else None,
+        coverage=(coverage,),
         missing=gaps,
         knowledge_base="disabled",
         prompt_revision=SOURCE.prompt_revision,
@@ -155,16 +127,13 @@ def review(
         for i, entry in enumerate(entries, 1)
     )
     observations = Observations(assessment=assessment, items=items, exclusions=())
-    ratings = ClassificationDraft(
-        ratings={
-            item.id: RATING.model_copy(
-                update={"severity": "high" if day == 1 else "low"}
-            )
-            for item in items
-        }
+    severity = "high" if day == 1 else "low"
+    ratings = tuple(
+        RATING.model_copy(update={"observation_id": item.id, "severity": severity})
+        for item in items
     )
     stage = Consolidated(
-        classified=ratings.bind(observations),
+        classified=Classified(observations=observations, ratings=ratings),
         proposal=ConsolidationProposal(groups=(), relationships=()),
     )
     draft = ReportDraft(
@@ -186,21 +155,6 @@ def review(
         documents=tuple(d.ref for d in docs),
     )
     return scan, docs
-
-
-def test_switching_readers_keeps_the_same_project_identity() -> None:
-    owner = "a" * 24
-    scan, report = review(1, "B", single=True)
-    with pytest.raises(ValueError, match="project scan"):
-        ProjectFindings.reconcile(None, scan, report)
-    first = ProjectFindings.reconcile(None, scan, report, project_id=owner)
-    second = ProjectFindings.reconcile(first, *review(2, "B"))
-    third = ProjectFindings.reconcile(
-        second, *review(3, "B", single=True), project_id=owner
-    )
-    (finding,) = third.items
-    assert finding.id == first.items[0].id
-    assert [e.run_id for e in finding.history] == ["run-1", "run-2", "run-3"]
 
 
 def test_new_repeated_and_unchecked_findings_across_scans() -> None:

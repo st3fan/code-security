@@ -1,6 +1,5 @@
 """Save the assessment before inference continues. Seal only reconciled reports."""
 
-import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -21,8 +20,8 @@ from codesec.domain import (
     link_document,
     transition,
 )
-from codesec.findings import ProjectFindings, VerifiedResolution
-from codesec.project_review import ProjectContext, VerifiedInput
+from codesec.findings import VerifiedResolution
+from codesec.project_review import VerifiedInput
 from codesec.report import (
     Progress,
     Register,
@@ -32,10 +31,9 @@ from codesec.report import (
     validate_documents,
 )
 from codesec.review import Assessment, ReportProposal, ReviewInput, Section
-from codesec.review_inputs import InputRef, StorageLimit, input_records, load_input
-from codesec.reviewer_v5 import ROUTE as V5
+from codesec.review_contract import REVIEW_VERSION
+from codesec.review_inputs import InputRef, StorageLimit, load_input
 from codesec.storage import (
-    _UTC,
     _VERSION,
     Database,
     Record,
@@ -113,13 +111,11 @@ async def _insert(
 
 
 def _check_source(
-    source: ReviewInput, context: ReadContext | ProjectContext | VerifiedInput | None
+    source: ReviewInput, context: ReadContext | VerifiedInput | None
 ) -> None:
     provenance = source.provenance
     if isinstance(context, VerifiedInput):
         expected = context.source
-    elif isinstance(context, ProjectContext):
-        expected = context.source()
     elif (
         context is None
         and provenance is None
@@ -146,24 +142,15 @@ async def save_assessment(
     ref: ScanRef,
     assessment: Assessment,
     *,
-    context: ReadContext | ProjectContext | VerifiedInput | None = None,
-    input_ref: InputRef | None = None,
+    context: ReadContext | VerifiedInput | None = None,
 ) -> tuple[DocumentRef, ...]:
     _check_source(assessment.source, context)
     docs = assessment_documents(assessment)
-    sealed = (
-        isinstance(context, (ProjectContext, VerifiedInput))
-        and context.plan.engine == V5
-    )
-    records = (
-        input_records(assessment.source, input_ref)
-        if input_ref and not sealed
+    input_ref = (
+        InputRef.for_source(context.source)
+        if isinstance(context, VerifiedInput)
         else None
     )
-    if records:
-        await db.review_input_files.create_index(
-            [("_id.runId", 1), ("excerpts.id", 1)], unique=True
-        )
 
     async def verify(scan: Scan, session: AsyncClientSession | None) -> None:
         for doc in docs:
@@ -178,13 +165,12 @@ async def save_assessment(
         scan = await load_scan(db, ref, session=session)
         if assessment.source.scan != ref or assessment.source.request != scan.request:
             raise ValueError("Assessment belongs to another scan")
-        if sealed and (
-            not input_ref
-            or not await db.hosted_runs.find_one(
+        if input_ref and (
+            not await db.hosted_runs.find_one(
                 {
                     "_id": ref.run_id,
                     "inputRef": input_ref.model_dump(),
-                    "job.plan.engine": V5.model_dump(),
+                    "session.version": REVIEW_VERSION,
                 },
                 {"_id": 1},
                 session=session,
@@ -195,14 +181,6 @@ async def save_assessment(
         if scan.documents:
             await verify(scan, session)
             return
-        if records:
-            header, files = records
-            if await db.review_input_files.find_one(
-                {"_id.runId": ref.run_id}, {"_id": 1}, session=session
-            ):
-                raise ValueError("Unexpected evidence before assessment")
-            await db.review_inputs.insert_one(header, session=session)
-            await db.review_input_files.insert_many(files, session=session)
         updated = await _insert(db, scan, docs, session, input_ref)
         await _save_scan(db, updated, session)
 
@@ -280,40 +258,6 @@ async def _transaction(
             await session.with_transaction(change)
 
 
-async def _baseline(
-    db: Database, project: project_catalog.SavedProject, session: AsyncClientSession
-) -> finding_store.Tracking | None:
-    marker = await finding_store.tracking(db, project.id, session)
-    if marker:
-        return marker
-    runs = db.get_collection("runs", codec_options=_UTC)
-    candidates = runs.find(
-        {
-            **project.run_filter(),
-            "kind": "scan",
-            "state": {"$in": ["complete", "partial"]},
-            "documents.key": "13-validation",
-        },
-        session=session,
-    ).sort([("finishedAt", -1), ("_id", -1)])
-    async for row in candidates:
-        try:
-            scan = _parse_scan(row.copy())
-            docs = await load_report(db, scan.ref, session)
-            state = ProjectFindings.reconcile(
-                None, scan, docs, project_id=str(project.id)
-            )
-        except ValueError, LookupError:
-            logging.getLogger(__name__).warning(
-                "Unavailable finding baseline for project %s, run %s",
-                project.id,
-                row.get("_id"),
-            )
-            continue
-        return await finding_store.save(db, project.id, None, {}, state, session)
-    return None
-
-
 async def initialize_findings(db: Database) -> None:
     await db.findings.create_index("projectId")
     await db.fix_verifications.create_index("_id.runId")
@@ -322,13 +266,6 @@ async def initialize_findings(db: Database) -> None:
     await db.finding_events.create_index(
         [("_id.findingId", 1), ("version", 1)], unique=True
     )
-
-    async def seed(session: AsyncClientSession) -> None:
-        await _baseline(db, project, session)
-
-    async for row in db.projects.find({}):
-        project = project_catalog.saved(row)
-        await _transaction(db, seed)
 
 
 async def start_review(db: Database, ref: ScanRef) -> None:
@@ -340,11 +277,11 @@ async def start_review(db: Database, ref: ScanRef) -> None:
         if scan.state == "running":
             return
         started = transition(scan, "running", datetime.now(UTC))
-        query = project_catalog.owner_filter(row, scan)
+        query = project_catalog.owner_filter(row)
         owner = await db.projects.find_one(query, session=session) if query else None
         if owner:
             project = project_catalog.saved(owner)
-            marker = await _baseline(db, project, session)
+            marker = await finding_store.tracking(db, project.id, session)
             if marker:
                 await finding_store.freeze(db, project.id, marker, ref, session)
         await _save_scan(db, started, session)
@@ -357,7 +294,7 @@ async def publish_review(
     ref: ScanRef,
     proposal: ReportProposal,
     *,
-    context: ReadContext | ProjectContext | VerifiedInput | None = None,
+    context: ReadContext | VerifiedInput | None = None,
     cwe: dict[str, CweResult] | None = None,
     verified: tuple[VerifiedResolution, ...] = (),
 ) -> ScanRef:
@@ -368,9 +305,7 @@ async def publish_review(
         row = await _scan_row(db, ref, session=session)
         scan = _parse_scan(row.copy())
         saved = tuple([await read_record(db, link, session) for link in scan.documents])
-        docs = reconcile(
-            _assessment(scan, saved), proposal, legacy=scan.state == "partial", cwe=cwe
-        )
+        docs = reconcile(_assessment(scan, saved), proposal, cwe=cwe)
         progress = docs[-2].content
         assert isinstance(progress, Progress)
         manifest = _manifest(ref, docs)
@@ -384,13 +319,12 @@ async def publish_review(
         if saved != assessment_documents(assessment):
             raise ValueError("Expected seven assessment sections and the register")
         updated = await _insert(db, scan, docs[len(saved) :], session)
-        assert progress.outcome != "partial"
         terminal = transition(updated, progress.outcome, datetime.now(UTC))
-        query = project_catalog.owner_filter(row, scan)
+        query = project_catalog.owner_filter(row)
         owner = await db.projects.find_one(query, session=session) if query else None
         if owner and terminal.state == "complete" and context is not None:
             project = project_catalog.saved(owner)
-            marker = await _baseline(db, project, session)
+            marker = await finding_store.tracking(db, project.id, session)
             await finding_store.advance(
                 db, project.id, marker, terminal, docs, verified, session
             )
@@ -404,14 +338,13 @@ async def publish_review(
 
 
 async def run_direct(db: Database, ref: ScanRef, request: ScanRequest) -> ScanRef:
-    # Readers and publication retries need neither the agent nor its Temporal plugin.
-    from codesec.scripted import MODELS, source_for
-    from codesec.stages import assess, propose
+    """Exercise publication with synthetic fixture data, without model calls."""
+    from codesec.scripted import assess, propose, source_for
 
     source = source_for(ref, request)
     await create_scan(db, ref, request, datetime.now(UTC))
     scan = await load_scan(db, ref)
-    if scan.state in ("complete", "partial", "failed"):
+    if scan.state in ("complete", "failed"):
         await load_report(db, ref)
         return ref
     await transition_scan(db, ref, "running", datetime.now(UTC))
@@ -421,9 +354,9 @@ async def run_direct(db: Database, ref: ScanRef, request: ScanRequest) -> ScanRe
                 scan, tuple([await read_record(db, link) for link in scan.documents])
             )
         else:
-            assessment = await assess(source, MODELS["assess"])
+            assessment = assess(source)
             await save_assessment(db, ref, assessment)
-        return await publish_review(db, ref, await propose(assessment))
+        return await publish_review(db, ref, propose(assessment))
     except BaseException:
         await interrupt_scan(db, ref, request, datetime.now(UTC))
         raise

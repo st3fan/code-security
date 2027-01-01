@@ -2,9 +2,8 @@
 
 from collections.abc import Iterator
 from copy import copy
-from typing import Literal
 
-from pydantic import Field, NonNegativeInt, StrictBool
+from pydantic import Field, StrictBool
 
 from codesec.domain import Identifier, ProjectRequest, ScanValue
 from codesec.projects import Assumptions
@@ -32,7 +31,6 @@ from codesec.review import (
 from codesec.review_contract import Stage
 from codesec.reviewer_v5.assessment import Notebook, Question
 from codesec.reviewer_v5.evidence import original
-from codesec.stages import REPORT_TASK, rating_instructions
 from codesec.storage import Record
 
 BATCH_SIZE = 8
@@ -84,29 +82,32 @@ class Report(Page):
 type Previous = Assessment | Observations | Classified | Consolidated
 type Edit = Resolution | Rating | Assignment | Priority
 
-
-class LegacyLookup(ScanValue):
-    view: Literal["index", "details", "draft", "notes"]
-    ids: tuple[Identifier, ...] = ()
-    offset: NonNegativeInt = 0
-
-
-class LegacyPage[T: Edit](ScanValue):
-    """Replay only. The old tool let the model choose an arbitrary cursor."""
-
-    next: LegacyLookup | Literal["more", "work"] | None
-    question: Question | None = None
-    edits: tuple[T, ...] = ()
-
-
-class LegacyReport(LegacyPage[Priority]):
-    summary: Text | None = None
-
-
-type Legacy = (
-    LegacyPage[Resolution] | LegacyPage[Rating] | LegacyPage[Assignment] | LegacyReport
+RATING_TASK = (
+    "Rate every observation independently using its cited evidence. Explain type, "
+    "impact in the intended deployment, confidence, engineering value and effort. "
+    "Use informational when no direct security impact is established. "
+    "Keep one primary type. In tags list each applicable topic once, or [] if none fit: "
+    "security for an evidenced weakness or missing required control, ci-cd for "
+    "build, integration, release or deployment pipelines, test-coverage for missing "
+    "or incomplete test assertions, hardening for defense in depth. A missing "
+    "test alone warrants test-coverage, not security. "
+    "Reserve critical for cited evidence of severe, direct exposure of a "
+    "critical asset in the intended deployment. Name the asset, conditions "
+    "and consequence. For example, confirmed public access to all customer "
+    "records is critical. Plausible disclosure of sensitive records that "
+    "depends on unverified sharing settings is at most high. Keep severity "
+    "independent of confidence, engineering value, effort and priority."
 )
 
+REPORT_TASK = (
+    "Give each canonical observation a next step and a distinct priority, lowest "
+    "number first. Explain benefits, prerequisites and priorities. Write the "
+    "summary field for leadership in short Markdown paragraphs separated by "
+    "blank lines. Lead with the main takeaway. Cover scope, strengths, decisions "
+    "and gaps even with no actions. Use bullets for multiple decisions, bold for "
+    "key phrases and backticks for identifiers. Leave the heading, counts and "
+    "validation to the host."
+)
 
 PAGING = """Resolve the assigned IDs in edits. Each edit replaces one ID's draft. You can also revise earlier decisions. Treat skipped and unread material as unknown.
 
@@ -127,7 +128,6 @@ class Reporting:
         self.previous = previous
         self.stage: Stage
         self.output: type[Observe | Classify | Consolidate | Report]
-        self.legacy_output: type[Legacy]
         self.register = {r.id: r for r in assessment.register_entries}
         # Assembly combines supporting and conflicting IDs. Preserve the
         # distinction for later decisions, even if a note was revised.
@@ -143,33 +143,27 @@ class Reporting:
         self.edits: dict[str, Edit] = {}
         self.summary: str | None = None
         self.focus: Lookup | None = None
-        self.legacy_query: LegacyLookup | None = None
-        self.legacy_cursor = 0
         self.result: (
             Observations | Classified | Consolidated | ReportProposal | None
         ) = None
 
         if isinstance(previous, Assessment):
             self.stage, self.output = "observe", Observe
-            self.legacy_output = LegacyPage[Resolution]
             task = """For each register entry give a supported decision or an exclusion, never both. If scan evidence is insufficient, explain why and what would settle it. No finding is required. Context alone cannot support a decision. Missing tests do not show that a control fails. Give each independently verifiable decision its own action and check. Link all contributing register IDs and file the decision under the first. Reuse an ID for distinct actions. To move an earlier decision, clear its old draft with empty decisions and no exclusion."""
             self.index = {
                 k: {"id": k, "concern": r.concern} for k, r in self.register.items()
             }
         elif isinstance(previous, Observations):
             self.stage, self.output = "classify", Classify
-            self.legacy_output = LegacyPage[Rating]
-            task = rating_instructions(assessment.source)
+            task = RATING_TASK
             self.items = {o.id: o for o in previous.items}
         elif isinstance(previous, Classified):
             self.stage, self.output = "consolidate", Consolidate
-            self.legacy_output = LegacyPage[Assignment]
             task = """Compare across the entire index. Use the supplied observations, ratings, register entries and originals to assign each observation a shared groupGoal or null for standalone work. When the details are here, return assignments directly with lookup null. Each goal needs two distinct decisions. When action, evidence and verification agree, record an equivalent set once under its first member. Equivalent IDs count as one and must agree on groupGoal. Record links under their source only. Link each pair once. A dependency points to a prerequisite. Check for cycles before finishing."""
             self.items = {o.id: o for o in previous.observations.items}
             self.ratings = {r.observation_id: r for r in previous.ratings}
         else:
             self.stage, self.output = "report", Report
-            self.legacy_output = LegacyReport
             task = REPORT_TASK
             canonical = canonical_set(previous)
             self.items = {o.id: o for o in canonical.items}
@@ -245,8 +239,7 @@ class Reporting:
         yield from self.context
         if self.stage == "consolidate":
             yield from self.index.values()
-        else:
-            yield from self._details(ids, evidence=self.stage != "report")
+        yield from self._details(ids, evidence=self.stage != "report")
 
     def _details(self, ids: tuple[str, ...], *, evidence: bool) -> Iterator[Record]:
         seen: set[str] = set()
@@ -318,18 +311,12 @@ class Reporting:
                     {"title": d.title, "registerIds": d.register_ids}
                     for d in edit.decisions
                 )
-        self.index_end: int | None = None
         if focus:
             self.work.extend(self.index[k] for k in self.batch if k not in focus.ids)
             self.work.extend(self.context)
             self.work.extend(self._details(focus.ids, evidence=True))
         else:
             self.work.extend(self._work(self.batch))
-            if self.stage == "consolidate":
-                # Earlier work pages ended at the index. Preserve that boundary
-                # on replay so an accepted finish or lookup stays on a last page.
-                self.index_end = len(self.work)
-                self.work.extend(self._details(self.batch, evidence=True))
 
     def header(self) -> Record:
         outstanding = set(self._outstanding())
@@ -352,73 +339,17 @@ class Reporting:
             }
         return header
 
-    def rows(self, *, index_only: bool = False) -> list[Record]:
-        end = self.index_end if index_only else None
-        return self.work[self.cursor : end]
-
-    def legacy_rows(self) -> list[Record]:
-        query = self.legacy_query
-        if not query:
-            return list(self._work(tuple(self.index)))[self.legacy_cursor :]
-        ids = query.ids or tuple(self.index)
-        rows: list[Record]
-        if query.view == "index":
-            rows = [self.index[k] for k in ids]
-        elif query.view == "details":
-            rows = list(self._details(ids, evidence=True))
-        elif query.view == "notes":
-            rows = [n.model_dump() for n in self.book.notes.values()]
-        else:
-            rows = [
-                {
-                    "id": k,
-                    "draft": self.edits[k].model_dump() if k in self.edits else None,
-                }
-                for k in ids
-            ]
-            if self.summary:
-                rows.append({"summary": self.summary})
-        return rows[query.offset :]
-
-    def _replay(self, count: int, more: bool, turn: Legacy) -> None:
-        query = self.legacy_query
-        if not query:
-            self.legacy_cursor += count
-        if turn.next is None:
-            if self.legacy_cursor != len(list(self._work(tuple(self.index)))):
-                raise RejectedOutput(OutputRule.PAGE)
-            self.result = self._finish()
-        elif turn.next == "more":
-            if not more:
-                raise RejectedOutput(OutputRule.PAGE)
-            if query:
-                self.legacy_query = query.model_copy(
-                    update={"offset": query.offset + count}
-                )
-        elif turn.next == "work":
-            self.legacy_query = None
-        else:
-            if (
-                not set(turn.next.ids) <= self.index.keys()
-                or len(set(turn.next.ids)) != len(turn.next.ids)
-                or (turn.next.view == "notes" and turn.next.ids)
-            ):
-                raise RejectedOutput(OutputRule.PAGE)
-            self.legacy_query = turn.next
-        if not self.result:
-            self._start_view()
+    def rows(self) -> list[Record]:
+        return self.work[self.cursor :]
 
     def accept(self, sent: list[Record], more: bool, turn: ScanValue) -> Reporting:
         if self.result:
             raise ValueError("Reporting stage already complete")
-        if isinstance(turn, LegacyPage):
-            if not isinstance(turn, self.legacy_output):
-                raise TypeError("Unexpected historical reporting edit")
-        elif not isinstance(turn, self.output):
+        if not isinstance(turn, self.output):
             raise TypeError("Unexpected reporting edit")
         page = copy(self)
         page.edits = self.edits.copy()
-        later = set(self.pending[BATCH_SIZE:]) if isinstance(turn, Page) else set()
+        later = set(self.pending[BATCH_SIZE:])
         changed: set[str] = set()
         for edit in turn.edits:
             key = (
@@ -464,11 +395,9 @@ class Reporting:
                 ):
                     raise RejectedOutput(OutputRule.TARGET)
             page.edits[key] = edit
-        if isinstance(turn, (Report, LegacyReport)) and turn.summary:
+        if isinstance(turn, Report) and turn.summary:
             page.summary = turn.summary
-        if isinstance(turn, LegacyPage):
-            page._replay(len(sent), more, turn)
-        elif turn.lookup:
+        if turn.lookup:
             ids = turn.lookup.ids
             if self.focus:
                 raise RejectedOutput(OutputRule.LOOKUP_CHAINED)
@@ -499,7 +428,7 @@ class Reporting:
         return page
 
     def _finish(self) -> Observations | Classified | Consolidated | ReportProposal:
-        # The same global checks as V4 apply, independent of page or edit order.
+        # Apply global checks independently of page or edit order.
         previous = self.previous
         edits = [self.edits[key] for key in self.index if key in self.edits]
         if isinstance(previous, Assessment):

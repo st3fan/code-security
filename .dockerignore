@@ -2,7 +2,7 @@
 !pyproject.toml
 !uv.lock
 !backend/codesec/*.py
-!backend/codesec/reviewer_*/*.py
+!backend/codesec/reviewer_v5/*.py
 !backend/codesec/models.json
 !backend/codesec/projects.json
 !examples/hosted.py

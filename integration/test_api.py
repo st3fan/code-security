@@ -4,7 +4,6 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
-from hashlib import sha256
 from pathlib import Path
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -27,7 +26,7 @@ from codesec import (
 )
 from codesec.api import Review, app, build_links, database
 from codesec.cwe_result import CweResult
-from codesec.domain import Repository, Scan, ScanConfig, ScanRef, ScanRequest
+from codesec.domain import Repository, Scan, ScanRef, ScanRequest
 from codesec.findings import VerifiedResolution
 from codesec.fixtures import REQUEST
 from codesec.project_catalog import Project, ProjectRepository
@@ -42,8 +41,7 @@ from codesec.projects import (
 )
 from codesec.publication import load_report, publish_review, run_direct, save_assessment
 from codesec.report import Progress
-from codesec.scripted import MODELS, source_for
-from codesec.stages import assess, propose
+from codesec.scripted import assess, propose, source_for
 from codesec.storage import Database, create_scan, load_scan, transition_scan
 from examples.inventory import regular
 from integration.test_storage import prepared
@@ -61,7 +59,6 @@ ORIGIN = {"Origin": "http://127.0.0.1:8080"}
 async def client(
     db: Database, monkeypatch: pytest.MonkeyPatch
 ) -> AsyncIterator[AsyncClient]:
-    # Historical runs in these fixtures belong to the original pinned projects.
     for slug, pin in CATALOG.items():
         repo = ProjectRepository(
             repository=pin.repository.name, repository_id=pin.repository_id
@@ -122,7 +119,6 @@ async def test_read_only_origin_and_static_files(client: AsyncClient) -> None:
 async def test_browser_deep_links_are_read_only_and_scoped_to_ui_paths(
     client: AsyncClient, db: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("CODESEC_DEBUG", "0")
     monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "hello-web")
     shell = (await client.get("/")).content
     project = "/projects/hello-web"
@@ -147,7 +143,7 @@ async def test_browser_deep_links_are_read_only_and_scoped_to_ui_paths(
         f"{run}/debug",
         f"{run}/debug/temporal",
         f"{run}/debug/documents/00-progress",
-        f"{run}/debug/calls/read/0",
+        f"{run}/debug/calls/assess/1",
     ):
         response = await client.get(path)
         assert response.status_code == 200 and response.content == shell
@@ -220,7 +216,7 @@ async def test_anonymous_settings_permissions(
             monkeypatch.delenv(flag, raising=False)
         else:
             monkeypatch.setenv(flag, legacy_flag)
-    for flag in ("CODESEC_DEBUG", "CODESEC_DEVELOPMENT", "CODESEC_MANUAL_PROJECTS"):
+    for flag in ("CODESEC_DEVELOPMENT", "CODESEC_MANUAL_PROJECTS"):
         monkeypatch.delenv(flag, raising=False)
     await catalog.initialize(db)
     assert (await client.get(SETTINGS)).json()["editable"]
@@ -367,10 +363,9 @@ async def test_project_ownership_survives_edits_and_archive(
     assert sibling and sibling.repositories == original.repositories
     assert await db.runs.count_documents({}) == 0
     request = ScanRequest(repository=HELLO_WEB.repository, config=REQUEST.config)
-    legacy = ScanRef(run_id="shared-older")
-    await create_scan(db, legacy, request, START)
-    await db.runs.update_one({"_id": legacy.run_id}, {"$unset": {"projectId": ""}})
-    await transition_scan(db, legacy, "running", START)
+    running = ScanRef(run_id="shared-running")
+    await create_scan(db, running, request, START, project_id=original.id)
+    await transition_scan(db, running, "running", START)
     await create_scan(db, REF, request, START, project_id=original.id)
     with pytest.raises(ValueError, match="Conflicting"):
         await create_scan(db, REF, request, START, project_id=sibling.id)
@@ -450,7 +445,7 @@ async def test_project_ownership_survives_edits_and_archive(
         "repository": "example/site",
     }
     for slug, expected in (
-        ("hello-web", {legacy.run_id, REF.run_id}),
+        ("hello-web", {running.run_id, REF.run_id}),
         ("shared", {"hello-web-new"}),
     ):
         history = await client.get(f"/v1/projects/{slug}/runs")
@@ -850,7 +845,7 @@ async def test_manual_review_freezes_worker_cwe_configuration(
     row = await db.manual_queue.find_one({"runId": ref.run_id})
     assert row
     job = ProjectJob.model_validate(row["job"])
-    assert plan.engine.pin.id == job.plan.engine.pin.id == "conversation-v4-v5"
+    assert plan.review_version == 5
     assert (
         plan.cwe_mcp_endpoint
         == job.plan.cwe_mcp_endpoint
@@ -871,11 +866,70 @@ async def test_manual_review_freezes_worker_cwe_configuration(
     assert not await manual.approved(db, ref, job)
 
 
+async def test_manual_retry_keeps_its_receipt_after_slot_replacement(
+    db: Database, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await catalog.initialize(db)
+    provider = next(
+        p
+        for p in (await client.get("/v1/providers")).json()["providers"]
+        if p["name"] == "DeepSeek"
+    )
+    tree = snapshot.Snapshot(HELLO_WEB, (regular("a.txt", b"public"),), branch="main")
+    read = AsyncMock(return_value=tree)
+    monkeypatch.setattr(project_plan, "snapshot", read)
+    path = "/v1/projects/hello-web/runs"
+    headers = ORIGIN | {
+        "Idempotency-Key": str(uuid4()),
+        "If-Match": f'"{provider["revision"]}"',
+    }
+    body = {"scope": "full", "providerId": provider["id"], "model": "deepseek-flash"}
+    first = await client.post(path, headers=headers, json=body)
+    assert first.status_code == 202, first.text
+    scan = Scan.model_validate_json(first.content)
+    job = (await project_plan.load_plan(db, scan.ref)).combined_job()
+    assert job.plan.request == scan.request
+    assert await manual.approved(db, scan.ref, job)
+    assert "engine" not in (await client.get("/v1/queue")).json()[0]
+    detail = (await client.get(first.headers["Location"])).json()
+    assert "engine" not in detail
+    assert detail["threatContext"] == {"revision": 1, "status": "absent"}
+
+    retry = await client.post(path, headers=headers, json=body)
+    assert retry.status_code == 202 and retry.json() == first.json()
+    assert await db.manual_requests.count_documents({}) == 1
+    assert (
+        await client.post(
+            path, headers=headers, json=body | {"model": "deepseek-v4-pro"}
+        )
+    ).status_code == 409
+    other = headers | {"Idempotency-Key": str(uuid4())}
+    assert (await client.post(path, headers=other, json=body)).json() == first.json()
+    assert await db.runs.count_documents({}) == 1
+    read.assert_awaited_once()
+
+    assert await manual.cancel_run(db, job.project, scan.ref) == "cancelled"
+    assert not await manual.approved(db, scan.ref, job)
+    new = headers | {"Idempotency-Key": str(uuid4())}
+    replacement = await client.post(path, headers=new, json=body)
+    assert replacement.status_code == 202 and replacement.json()["runId"] != scan.run_id
+    retry = await client.post(path, headers=headers, json=body)
+    assert retry.status_code == 202 and retry.json()["runId"] == scan.run_id
+    assert retry.json()["state"] == "skipped" and read.await_count == 2
+    history = (await client.get(path)).json()
+    assert {item["runId"] for item in history} == {
+        scan.run_id,
+        replacement.json()["runId"],
+    }
+    assert all("engine" not in item for item in history)
+
+
 @pytest.mark.usefixtures("project_editor")
 async def test_manual_run_boundary(
     db: Database, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("codesec.manual.prepare", AsyncMock(side_effect=AssertionError))
+    prepare = AsyncMock(side_effect=AssertionError)
+    monkeypatch.setattr(manual, "prepare", prepare)
     await catalog.initialize(db)
     choices = (await client.get("/v1/providers")).json()["providers"]
     deepseek = next(p for p in choices if p["name"] == "DeepSeek")
@@ -939,15 +993,19 @@ async def test_manual_run_boundary(
         full | {"scope": "changed"},
         full | {"ref": "main"},
         full | {"endpoint": "https://other.test"},
+        full | {"threatDestination": deepseek["endpoint"]},
         {"scope": "full"},
-        full | {"engine": "other"},
-        full | {"engine": {"id": "conversation-v4", "build": "2"}},
+        full | {"engine": "conversation-v4-v5"},
         full | {"engine": None},
+        full | {"reviewVersion": 5},
         full | {"projectRevision": True},
     ):
         assert (
             await client.post(path, headers=headers, json=invalid)
         ).status_code == 422
+    prepare.assert_not_called()
+    assert not await db.manual_queue.find_one({})
+    assert not await db.manual_requests.find_one({})
     original = await project_catalog.find(db, "hello-web")
     assert original
     edit = {
@@ -1014,14 +1072,13 @@ async def test_anonymous_repositories_at_api_and_worker(
                 repository="outside/docs", repository_id=42, mode="context"
             ),
         ),
-        threat_model="Private context stays local",
+        threat_model="Private deployment assumptions",
     )
     await db.projects.insert_one(project_catalog.record(project))
     if policy is None:
         monkeypatch.delenv("CODESEC_MANUAL_PROJECTS", raising=False)
     else:
         monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", policy)
-    monkeypatch.delenv("CODESEC_SHARE_THREAT_MODELS", raising=False)
     await catalog.initialize(db)
     provider = next(
         p
@@ -1068,7 +1125,10 @@ async def test_anonymous_repositories_at_api_and_worker(
     response = await client.post(path, headers=headers, json=body)
     assert response.status_code == 202, response.text
 
-    assert option["threatModel"] == "local"
+    assert "threatModel" not in option
+    detail = await client.get(response.headers["Location"])
+    assert detail.json()["threatContext"] == {"revision": 1, "status": "unsent"}
+    assert "Private deployment assumptions" not in detail.text
     ref = ScanRef(run_id=response.json()["runId"])
     plan = await project_plan.load_plan(db, ref)
     job = plan.combined_job()
@@ -1078,12 +1138,6 @@ async def test_anonymous_repositories_at_api_and_worker(
         path, headers=headers, json=body | {"confirmedScope": "new-project@" + "0" * 64}
     )
     assert stale.status_code == 412
-    sharing = await client.post(
-        path,
-        headers=headers | {"Idempotency-Key": str(uuid4())},
-        json=body | {"threatDestination": provider["endpoint"]},
-    )
-    assert sharing.status_code == 412
     monkeypatch.setenv("CODESEC_MANUAL_PROJECTS", "unrelated/repository")
     assert await manual.approved(db, ref, job)
     assert next(
@@ -1103,7 +1157,6 @@ async def test_catalog_isolates_histories_and_hides_saved_fixtures(
     assert (await client.get("/v1/runs/example")).status_code == 404
     assert (await load_scan(db, REF)).request == REQUEST
 
-    config = ScanConfig(scope="full", provider="deepseek", model="deepseek-flash")
     for project, pin in (
         ("eero-mcp", EERO_MCP),
         ("soloid", SOLOID),
@@ -1112,7 +1165,7 @@ async def test_catalog_isolates_histories_and_hides_saved_fixtures(
     ):
         path = f"/v1/projects/{project}/runs"
         assert (await client.get(path)).json() == []
-        request = ScanRequest(repository=pin.repository, config=config)
+        request = ScanRequest(repository=pin.repository, config=REQUEST.config)
         ref = ScanRef(run_id=f"{project}-run")
         await create_scan(
             db,
@@ -1170,20 +1223,18 @@ async def test_queue_cancels_only_the_named_active_manual_runs(
     await create_scan(db, REF, REQUEST, START, project_id=orders)
     await transition_scan(db, REF, "running", START)
     source = source_for(REF, REQUEST)
-    assessment = await assess(source, MODELS["assess"])
+    assessment = assess(source)
     await save_assessment(db, REF, assessment)
     web = await project_catalog.identity(db, "hello-web")
     assert web
     queued = ScanRef(run_id="waiting")
     await create_scan(db, queued, REQUEST, START + timedelta(seconds=1), project_id=web)
     for owner, ref in [(orders, REF), (web, queued)]:
-        await db.manual_queue.insert_one(
-            {"_id": owner, "runId": ref.run_id, "engine": "fixed-v4"}
-        )
+        await db.manual_queue.insert_one({"_id": owner, "runId": ref.run_id})
     path = "/v1/queue"
     rows = (await client.get(path)).json()
     assert [r["runId"] for r in rows] == [REF.run_id, queued.run_id]
-    assert all(r["cancellable"] and r["engine"] == "fixed-v4" for r in rows)
+    assert all(r["cancellable"] for r in rows)
     running = {"project": "orders", "runId": REF.run_id}
     waiting = {"project": "hello-web", "runId": queued.run_id}
     body = {
@@ -1228,7 +1279,7 @@ async def test_queue_cancels_only_the_named_active_manual_runs(
     assert (
         await load_scan(db, queued) == stopped and await load_scan(db, REF) == pending
     )
-    proposal = await propose(assessment)
+    proposal = propose(assessment)
     with pytest.raises(ValueError, match="after cancellation"):
         await publish_review(db, REF, proposal)
     assert not await db.project_reviews.find_one({})
@@ -1237,19 +1288,23 @@ async def test_queue_cancels_only_the_named_active_manual_runs(
     assert summaries["orders"] == "cancelling" and summaries["hello-web"] == "cancelled"
 
 
+@pytest.mark.usefixtures("scripted_report")
 async def test_anonymous_debug_requires_a_visible_scan(
-    db: Database, client: AsyncClient, orders: ObjectId, monkeypatch: pytest.MonkeyPatch
+    db: Database, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    await create_scan(db, REF, REQUEST, START, project_id=orders)
-    await create_scan(db, ScanRef(run_id="hidden"), REQUEST, START)
+    await run_direct(db, ScanRef(run_id="hidden"), REQUEST)
     read = AsyncMock(side_effect=RuntimeError("private connection details"))
     monkeypatch.setattr("codesec.api.workflow_history", read)
     path = "/v1/debug/example/temporal"
-    monkeypatch.setenv("CODESEC_DEBUG", "0")
     assert (await client.get("/v1/debug/hidden/temporal")).status_code == 404
+    assert (
+        await client.get("/v1/debug/hidden/documents/00-progress")
+    ).status_code == 404
     review = await client.get("/v1/runs/example")
     assert review.status_code == 200
     assert review.headers["X-Codesec-Development"] == "1"
+    document = await client.get("/v1/debug/example/documents/00-progress")
+    assert document.json() == review.json()["report"][-2]
     read.assert_not_awaited()
     response = await client.get(path)
     read.assert_awaited_once_with("example")
@@ -1283,16 +1338,10 @@ async def test_project_history_and_interruption(
     assert [scan.run_id for scan in scans] == ["a", "example"]
     assert scans[1].state == "queued"
     await transition_scan(db, REF, "running", START)
-    await save_assessment(
-        db, REF, await assess(source_for(REF, REQUEST), MODELS["assess"])
-    )
-    for state in ("running", "failed", "partial"):
+    await save_assessment(db, REF, assess(source_for(REF, REQUEST)))
+    for state in ("running", "failed"):
         if state == "failed":
             await transition_scan(db, REF, "failed", START)
-        elif state == "partial":
-            await db.runs.update_one(
-                {"_id": REF.run_id}, {"$set": {"state": "partial"}}
-            )
         result = Review.model_validate_json(
             (await client.get("/v1/runs/example")).content
         )
@@ -1404,13 +1453,9 @@ async def test_project_summaries_keep_the_last_completed_review(
     db: Database, client: AsyncClient, orders: ObjectId
 ) -> None:
     # An overlapping run was requested later but finished first. Only the most
-    # recent finish should supply the link, date and scale.
+    # recent finish should supply the link, date and counts.
     other = ScanRef(run_id="overlap")
-    request = ScanRequest(
-        repository=REQUEST.repository,
-        config=ScanConfig(scope="full", provider="fixture", model="scripted"),
-    )
-    await run_direct(db, other, request)
+    await run_direct(db, other, REQUEST)
     await db.runs.update_one({"_id": other.run_id}, {"$set": {"projectId": orders}})
     overlap = await load_scan(db, other)
     assert overlap.finished_at
@@ -1460,15 +1505,14 @@ async def test_project_summaries_keep_the_last_completed_review(
     assert archived["review"] == row["review"] | {"scopeChanged": True}
 
 
-async def test_legacy_summary_follows_original_owner_and_scale(
+async def test_summary_follows_project_id_not_the_repository_name(
     db: Database, client: AsyncClient
 ) -> None:
-    request = ScanRequest(
-        repository=HELLO_WEB.repository,
-        config=ScanConfig(scope="full", provider="fixture", model="scripted"),
-    )
+    owner = await project_catalog.identity(db, "hello-web")
+    assert owner
+    request = ScanRequest(repository=HELLO_WEB.repository, config=REQUEST.config)
     await run_direct(db, REF, request)
-    await db.runs.update_one({"_id": REF.run_id}, {"$unset": {"projectId": ""}})
+    await db.runs.update_one({"_id": REF.run_id}, {"$set": {"projectId": owner}})
     await run_direct(db, ScanRef(run_id="standalone"), request)
     await db.projects.update_one(
         {"slug": "hello-web"}, {"$set": {"repositories.0.repository": "example/new"}}
@@ -1476,7 +1520,7 @@ async def test_legacy_summary_follows_original_owner_and_scale(
     rows = (await client.get(SUMMARIES)).json()
     review = next(row["review"] for row in rows if row["id"] == "hello-web")
     assert review["runId"] == REF.run_id and review["scopeChanged"]
-    assert review["counts"]["critical"] is None
+    assert review["counts"]["critical"] == 0
     assert review["counts"]["informational"] == 1
 
 
@@ -1485,9 +1529,9 @@ async def mapped_report(
 ) -> None:
     await create_scan(db, ref, REQUEST, START, project_id=owner)
     await transition_scan(db, ref, "running", START)
-    assessment = await assess(source_for(ref, REQUEST), MODELS["assess"])
+    assessment = assess(source_for(ref, REQUEST))
     await save_assessment(db, ref, assessment)
-    await publish_review(db, ref, await propose(assessment), cwe={"OBS-001": result})
+    await publish_review(db, ref, propose(assessment), cwe={"OBS-001": result})
 
 
 @pytest.fixture
@@ -1685,40 +1729,25 @@ async def test_cwe_permissions_and_scope(
 
 
 @pytest.mark.usefixtures("scripted_report")
-async def test_historical_publication_survives_export_and_redelivery(
+async def test_publication_survives_export_and_redelivery(
     db: Database, client: AsyncClient
 ) -> None:
     docs = await load_report(db, REF)
     progress = docs[-2].content
     assert isinstance(progress, Progress) and progress.outcome == "complete"
     assert progress.unassessed
-    # Recreate the pre-change record and its original digest independently of replay.
-    old = (
-        docs[-2]
-        .model_dump_json()
-        .replace('"outcome":"complete"', '"outcome":"partial"')
-    )
-    await db.report_entries.update_one(
-        {"ref.key": "00-progress"}, {"$set": {"content.outcome": "partial"}}
-    )
-    await db.project_reviews.update_one(
-        {"documents.key": "00-progress"},
-        {"$set": {"documents.$.sha256": sha256(old.encode()).hexdigest()}},
-    )
     path = "/v1/runs/example"
-    assert (await client.get(path)).status_code == 409  # scan still says complete
-    await db.runs.update_one({"_id": REF.run_id}, {"$set": {"state": "partial"}})
     history = (await client.get("/v1/projects/orders/runs")).json()[0]
-    assert history["state"] == "partial"
+    assert history["state"] == "complete"
     assert history["documents"][-1]["key"] == "13-validation"
     rows = (await client.get(SUMMARIES)).json()
     row = next(r for r in rows if r["id"] == "orders")
     assert row["state"] == "complete" and row["review"]["runId"] == REF.run_id
     export = await client.get(path)
-    assert export.json()["scan"]["state"] == "partial"
-    assert export.json()["report"][-2]["content"]["outcome"] == "partial"
-    assessment = await assess(source_for(REF, REQUEST), MODELS["assess"])
-    assert await publish_review(db, REF, await propose(assessment)) == REF
+    assert export.json()["scan"]["state"] == "complete"
+    assert export.json()["report"][-2]["content"]["outcome"] == "complete"
+    assessment = assess(source_for(REF, REQUEST))
+    assert await publish_review(db, REF, propose(assessment)) == REF
     assert (await client.get(path)).content == export.content
     await db.report_entries.update_one(
         {"ref.key": "00-progress"}, {"$set": {"content.unassessed": []}}
@@ -1751,7 +1780,9 @@ async def test_damaged_summary_does_not_hide_other_projects(
     healthy = ScanRef(run_id="healthy")
     request = ScanRequest(repository=HELLO_WEB.repository, config=REQUEST.config)
     await run_direct(db, healthy, request)
-    await db.runs.update_one({"_id": healthy.run_id}, {"$unset": {"projectId": ""}})
+    owner = await project_catalog.identity(db, "hello-web")
+    assert owner
+    await db.runs.update_one({"_id": healthy.run_id}, {"$set": {"projectId": owner}})
     target = {"ref.runId": REF.run_id, "ref.key": "09-executive-summary"}
     for change in ({"content.summary": "Altered"}, {"content.breakdown": None}, None):
         if change:

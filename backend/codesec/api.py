@@ -25,7 +25,6 @@ from starlette.middleware.base import RequestResponseEndpoint
 from temporalio.service import RPCError
 
 from codesec import capacity, catalog, cwe_mcp, discovery, manual, project_catalog
-from codesec.debug import Capture, Part, capture_key
 from codesec.discovery import discover
 from codesec.domain import (
     HostedModel,
@@ -37,25 +36,20 @@ from codesec.domain import (
     Scan,
     ScanRef,
     ScanValue,
-    SeverityScale,
 )
 from codesec.finding_store import Head, Tracking, heads_for, tracking
 from codesec.findings import Resolution, Sighting
 from codesec.manual import (
-    DEFAULT_ENGINE,
     CancelOutcome,
-    EngineConflict,
-    ManualEngine,
     PreparationError,
+    RunConflict,
     cancel_run,
     checked_model,
     enqueue,
     permission,
-    sharing_allowed,
 )
 from codesec.project_plan import ProjectChanged, ProjectPlan, RepositoryPlan
 from codesec.projects import (
-    CATALOG,
     AttemptLog,
     AttemptStage,
     Execution,
@@ -68,8 +62,7 @@ from codesec.publication import _manifest, load_report, read_record
 from codesec.rechecks import Inconclusive
 from codesec.report import Index, Progress, ReportDocument, Summary
 from codesec.review import ObservationTag
-from codesec.review_contract import EngineRoute
-from codesec.stages import FIXED_ENGINE
+from codesec.review_contract import STAGES
 from codesec.storage import (
     _UTC,
     MONGO_URI,
@@ -90,9 +83,6 @@ if preview := os.environ.get("CODESEC_PREVIEW_ORIGIN"):
 
 class ManualRun(ScanValue):
     enabled: bool
-    threat_model: Literal["absent", "local", "optional"] | None = Field(
-        default=None, exclude_if=lambda v: v is None
-    )
     repositories: tuple[project_catalog.ProjectRepository, ...] = Field(
         default=(), exclude_if=lambda value: not value
     )
@@ -107,13 +97,11 @@ class ManualRun(ScanValue):
 
 class FullReview(ScanValue):
     scope: Literal["full"]
-    engine: ManualEngine = DEFAULT_ENGINE
     provider_id: Identifier
     model: HostedModel
-    # Older clients could only confirm the original unedited configuration.
+    # Omission confirms only the original unedited configuration.
     project_revision: int = Field(default=1, strict=True, gt=0)
     confirmed_scope: str | None = None
-    threat_destination: str | None = None
 
 
 class Project(ScanValue):
@@ -132,7 +120,7 @@ class ProjectScope(ScanValue):
 
 
 class SeverityCounts(ScanValue):
-    critical: int | None
+    critical: int = 0
     high: int = 0
     medium: int = 0
     low: int = 0
@@ -141,10 +129,10 @@ class SeverityCounts(ScanValue):
     @classmethod
     def from_heads(cls, heads: list[Head]) -> SeverityCounts:
         counts = Counter(h.last_seen.severity for h in heads if not h.resolution)
-        return cls.model_validate({"critical": 0, **counts})
+        return cls.model_validate(counts)
 
     @classmethod
-    def from_summary(cls, summary: Summary, scale: SeverityScale) -> SeverityCounts:
+    def from_summary(cls, summary: Summary) -> SeverityCounts:
         # Publication reconciles these buckets against the canonical index, not
         # register entries, duplicates, groups or recommendations.
         counts: dict[str, int] = {}
@@ -156,11 +144,7 @@ class SeverityCounts(ScanValue):
             counts[bucket.label] = bucket.count
         if sum(counts.values()) != summary.observations:
             raise ValueError("Inconsistent severity counts")
-        if scale == "four-level" and "critical" in counts:
-            raise ValueError("Unexpected Critical observations")
-        return cls.model_validate(
-            {"critical": None if scale == "four-level" else 0, **counts}
-        )
+        return cls.model_validate(counts)
 
 
 class CompletedReview(ScanValue):
@@ -190,13 +174,10 @@ class HistoryEntry(Scan):
     project_scope: ProjectScope | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
-    engine: Identifier | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
     cost: Cost | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
-type ThreatStatus = Literal["absent", "withheld", "authorized", "included", "uncertain"]
+type ThreatStatus = Literal["absent", "unsent", "included", "uncertain"]
 
 
 class ThreatContext(ScanValue):
@@ -216,7 +197,6 @@ class ReviewProgress(ScanValue):
 
 
 class QueueCheckpoint(ScanValue):
-    engine: EngineRoute | None = None
     completed: int = 0
     stage_timings: dict[AttemptStage, StageTiming] = Field(default_factory=dict)
     reader_updates: tuple[ReaderUpdate, ...] = Field(default=(), max_length=3)
@@ -234,15 +214,11 @@ def running_progress(details: Execution | QueueCheckpoint) -> ReviewProgress:
         "report": "Writing the executive summary and recommendations",
         "recheck": "Rechecking previous findings",
     }
-    engine = (
-        details.job.plan.engine if isinstance(details, Execution) else details.engine
-    )
-    plan = (engine or FIXED_ENGINE.route).stages
     timings = details.stage_timings
     # Optional work isn't guaranteed even when configured (e.g. no findings).
-    stages = [stage for stage in messages if stage in plan or stage in timings]
+    stages = [stage for stage in messages if stage in STAGES or stage in timings]
     current: AttemptStage | None = (
-        plan[details.completed] if details.completed < len(plan) else None
+        STAGES[details.completed] if details.completed < len(STAGES) else None
     )
     if (
         current == "classify"
@@ -293,9 +269,6 @@ class Review(ScanValue):
         default=None, exclude_if=lambda v: v is None
     )
     project_scope: ProjectScope | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
-    engine: Identifier | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     report: tuple[ReportDocument, ...] | None
@@ -611,28 +584,18 @@ async def archive_project(body: Archive, db: DB, item: CurrentProject) -> None:
 @app.get("/v1/projects")
 async def projects(db: DB) -> list[Project]:
     entries: list[Project] = []
-    projection = {"threatModel": {"$ne": [{"$ifNull": ["$threatModel", ""]}, ""]}}
-    async for row in await db.projects.aggregate(
-        [{"$sort": {"_id": 1}}, {"$set": projection}]
-    ):
-        has_threat = row.pop("threatModel")
+    async for row in db.projects.find({}, {"threatModel": 0}).sort("_id"):
         project = project_catalog.saved(row)
         repository = project.primary.repository
         manual = None
         if not project.archived:
-            scope = permission(project.slug, project.id, project.repositories)
             manual = ManualRun(
                 enabled=True,
-                threat_model=(
-                    "absent"
-                    if not has_threat
-                    else "optional"
-                    if sharing_allowed(scope)
-                    else "local"
-                ),
                 project_revision=project.revision,
                 repositories=project.repositories,
-                confirmed_scope=scope,
+                confirmed_scope=permission(
+                    project.slug, project.id, project.repositories
+                ),
             )
         entries.append(
             Project(
@@ -665,21 +628,18 @@ async def new_run(
             db,
             project,
             idempotency_key,
-            body.engine,
             body.provider_id,
             version,
             body.model,
             body.project_revision,
-            engine_defaulted="engine" not in body.model_fields_set,
             confirmed_scope=body.confirmed_scope,
-            threat_destination=body.threat_destination,
         )
     except ProjectChanged:
         raise HTTPException(
             412,
             "The project changed or its scope is unavailable. Reload before continuing.",
         ) from None
-    except EngineConflict:
+    except RunConflict:
         raise HTTPException(
             409, "Another run took precedence. Reload to check its progress."
         ) from None
@@ -692,29 +652,16 @@ async def new_run(
     return scan
 
 
-async def requested_engines(db: Database, ids: list[str]) -> dict[str, str]:
-    # A manual run can wait or stop before the worker saves its execution.
-    # Receipts survive replacement of the project's queue slot.
-    if not ids:
-        return {}
-    return {
-        str(row["runId"]): str(row.get("engine", FIXED_ENGINE.pin.id))
-        async for row in db.manual_requests.find(
-            {"runId": {"$in": ids}}, {"runId": 1, "engine": 1}
-        )
-    }
-
-
 def threat_context(plan: ProjectPlan, details: Execution | None) -> ThreatContext:
     status: ThreatStatus
-    if not plan.approved_threat_digest:
-        status = "withheld" if plan.threat_ref else "absent"
+    if plan.threat_ref is None:
+        status = "absent"
     elif details and details.assumptions is not None:
         status = "included"
     elif details and any(a.stage == "assumptions" for a in details.attempts):
         status = "uncertain"
     else:
-        status = "authorized"
+        status = "unsent"
     return ThreatContext(revision=plan.project_revision, status=status)
 
 
@@ -745,39 +692,24 @@ async def latest_runs(
 ) -> dict[ObjectId, LatestRuns]:
     if not projects:
         return {}
-    # run_filter excludes explicit null owners (standalone). Only missing owners
-    # can fall back to the original catalog, never the current repository name.
-    legacy = []
-    for project in projects:
-        if original := CATALOG.get(project.slug):
-            match = {"$eq": ["$request.repository.name", original.repository.name]}
-            legacy.append({"$cond": [match, project.id, None]})
+    owners = [project.id for project in projects]
     published = {"$in": ["13-validation", "$documents.key"]}
-    # As in run history, legacy partial scans are complete only when published.
     state = {
-        "$switch": {
-            "branches": [
-                {
-                    "case": "$cancelRequestedAt",
-                    "then": {"$cond": ["$finishedAt", "cancelled", "cancelling"]},
-                },
-                {
-                    "case": {"$eq": ["$state", "partial"]},
-                    "then": {"$cond": [published, "complete", "failed"]},
-                },
-            ],
-            "default": "$state",
-        }
+        "$cond": [
+            "$cancelRequestedAt",
+            {"$cond": ["$finishedAt", "cancelled", "cancelling"]},
+            "$state",
+        ]
     }
-    completed = {"$and": [{"$in": ["$state", ["complete", "partial"]]}, published]}
+    completed = {"$and": [{"$eq": ["$state", "complete"]}, published]}
     runs = db.get_collection("runs", codec_options=_UTC)
     cursor = await runs.aggregate(
         [
-            {"$match": {"kind": "scan", "$or": [p.run_filter() for p in projects]}},
+            {"$match": {"kind": "scan", "projectId": {"$in": owners}}},
             {"$set": {"completedAt": {"$cond": [completed, "$finishedAt", None]}}},
             {
                 "$group": {
-                    "_id": {"$ifNull": ["$projectId", *legacy, None]},
+                    "_id": "$projectId",
                     "state": {
                         "$top": {
                             "sortBy": {"requestedAt": -1, "_id": -1},
@@ -843,9 +775,7 @@ async def review_counts(db: Database, scans: list[Scan]) -> dict[str, SeverityCo
         doc = summaries.get(scan.run_id)
         if doc and isinstance(doc.content, Summary):
             try:
-                counts[scan.run_id] = SeverityCounts.from_summary(
-                    doc.content, scan.request.config.severity_scale
-                )
+                counts[scan.run_id] = SeverityCounts.from_summary(doc.content)
             except ValueError:
                 continue
     return counts
@@ -1087,14 +1017,13 @@ class QueueEntry(QueueTarget):
     waiting_for_provider: HostedProvider | None = None
     provider: Identifier
     model: str
-    engine: Identifier | None
     cancellable: bool
     cancelling: bool
 
 
 class FinishedEntry(QueueTarget):
     name: str
-    state: Outcome | Literal["partial"]
+    state: Outcome
     started_at: AwareDatetime | None
     finished_at: AwareDatetime
     cancel_requested_at: AwareDatetime | None
@@ -1118,15 +1047,7 @@ async def queue_scans(
     }
     if not projects:
         return []
-    legacy = {
-        CATALOG[p.slug].repository.name: p
-        for p in projects.values()
-        if p.slug in CATALOG
-    }
-    query: Record = {
-        "kind": "scan",
-        "$or": [p.run_filter() for p in projects.values()],
-    }
+    query: Record = {"kind": "scan", "projectId": {"$in": list(projects)}}
     runs = db.get_collection("runs", codec_options=_UTC)
     if finished:
         query["finishedAt"] = {"$type": "date"}
@@ -1134,15 +1055,7 @@ async def queue_scans(
     else:
         query["state"] = {"$in": ["queued", "running"]}
         rows = runs.find(query).sort([("requestedAt", 1), ("_id", 1)])
-    scans = []
-    async for row in rows:
-        owner = projects.get(row.get("projectId"))
-        scan = _parse_scan(row)
-        if not owner and not isinstance(scan.request, ProjectRequest):
-            owner = legacy.get(scan.request.repository.name)
-        if owner:
-            scans.append((owner, scan))
-    return scans
+    return [(projects[row["projectId"]], _parse_scan(row)) async for row in rows]
 
 
 @app.get("/v1/queue/recent")
@@ -1168,10 +1081,8 @@ async def scan_queue(db: DB) -> list[QueueEntry]:
     scans = await queue_scans(db, finished=False)
     ids = [scan.run_id for _, scan in scans]
     slots = {
-        slot["runId"]: slot
-        async for slot in db.manual_queue.find(
-            {"runId": {"$in": ids}}, {"runId": 1, "engine": 1}
-        )
+        slot["runId"]: slot["_id"]
+        async for slot in db.manual_queue.find({"runId": {"$in": ids}}, {"runId": 1})
     }
     checkpoints = {
         row["_id"]: QueueCheckpoint.model_validate(_payload(row))
@@ -1179,7 +1090,6 @@ async def scan_queue(db: DB) -> list[QueueEntry]:
             {"_id": {"$in": ids}},
             {
                 "storageVersion": 1,
-                "engine": "$job.plan.engine",
                 "completed": 1,
                 "stageTimings": 1,
                 "readerUpdates": 1,
@@ -1191,14 +1101,8 @@ async def scan_queue(db: DB) -> list[QueueEntry]:
     )
     entries = []
     for owner, scan in scans:
-        slot = slots.get(scan.run_id)
-        manual = slot is not None and slot["_id"] in (owner.id, owner.slug)
+        manual = slots.get(scan.run_id) == owner.id
         checkpoint = checkpoints.get(scan.run_id)
-        engine = (
-            (checkpoint.engine or FIXED_ENGINE.route).pin.id if checkpoint else None
-        )
-        if slot and manual:
-            engine = slot.get("engine", FIXED_ENGINE.pin.id)
         entries.append(
             QueueEntry.model_validate(
                 {
@@ -1214,7 +1118,6 @@ async def scan_queue(db: DB) -> list[QueueEntry]:
                     "waitingForProvider": waits.get(scan.run_id),
                     "provider": scan.request.config.provider,
                     "model": scan.request.config.model,
-                    "engine": engine,
                     "cancellable": manual and not scan.cancel_requested_at,
                     "cancelling": bool(scan.cancel_requested_at),
                 }
@@ -1247,26 +1150,17 @@ async def history(project: Identifier, db: DB) -> list[HistoryEntry]:
     scopes = await project_scopes(db, scans)
     ids = [s.run_id for s in scans if s.request.config.provider != "fixture"]
     costs: dict[str, Cost] = {}
-    engines: dict[str, str] = {}
     if ids:
         async for record in db.hosted_runs.find(
             {"_id": {"$in": ids}},
-            {
-                "storageVersion": 1,
-                "simulated": 1,
-                "attempts": 1,
-                "engine": "$job.plan.engine.pin.id",
-            },
+            {"storageVersion": 1, "simulated": 1, "attempts": 1},
         ):
             run_id = str(record["_id"])
-            engines[run_id] = str(record.pop("engine", FIXED_ENGINE.pin.id))
             log = AttemptLog.model_validate(_payload(record))
             costs[run_id] = cost(log.attempts, log.simulated)
-    engines.update(await requested_engines(db, [i for i in ids if i not in engines]))
     return [
         HistoryEntry(
             **s.model_dump(),
-            engine=engines.get(s.run_id),
             cost=costs.get(s.run_id),
             project_scope=scopes.get(s.run_id),
         )
@@ -1427,22 +1321,6 @@ async def raw_document(scan: DebugScan, key: Identifier, db: DB) -> ReportDocume
     raise HTTPException(404, "No saved report document available.")
 
 
-@app.get("/v1/debug/{run_id}/calls/{slot}/{part}", include_in_schema=False)
-async def raw_call(scan: DebugScan, slot: int, part: Part, db: DB) -> Capture:
-    ref = ScanRef(run_id=scan.run_id)
-    details = await execution(db, ref)
-    if (
-        not details
-        or details.job.plan.request != scan.request
-        or not 0 <= slot < len(details.attempts)
-    ):
-        raise HTTPException(404, "Attempt not found.")
-    record = await db.debug_captures.find_one({"_id": capture_key(ref, slot, part)})
-    if not record:
-        raise HTTPException(404, "No capture available for this attempt.")
-    return Capture.model_validate(_payload(record))
-
-
 @app.get("/v1/runs/{run_id}")
 async def review(
     run_id: Identifier, db: DB, project: Identifier | None = None
@@ -1461,22 +1339,16 @@ async def review(
                 409, "The published report is missing a required record."
             ) from None
     details = None
-    engine = None
     if scan.request.config.provider != "fixture":
         details = await execution(db, ref)
-        if details:
-            engine = (details.job.plan.engine or FIXED_ENGINE.route).pin.id
-        else:
-            engine = (await requested_engines(db, [run_id])).get(run_id)
     context = None
     scope = None
     row = await db.project_plans.find_one({"_id": run_id})
     if row:
         plan = ProjectPlan.model_validate(_payload(row))
-        if isinstance(scan.request, ProjectRequest):
-            if plan.combined_job().plan.request != scan.request:
-                raise ValueError("Project plan differs from the accepted request")
-            scope = ProjectScope(name=plan.name, repositories=plan.repositories)
+        if plan.combined_job().plan.request != scan.request:
+            raise ValueError("Project plan differs from the accepted request")
+        scope = ProjectScope(name=plan.name, repositories=plan.repositories)
         context = threat_context(plan, details)
     finding_ids = {}
     if project and report and (owner := await project_catalog.find(db, project)):
@@ -1500,7 +1372,6 @@ async def review(
         else None,
         project_scope=scope,
         threat_context=context,
-        engine=engine,
         report=report,
         execution=details,
         usage=summarize(details) if details else None,

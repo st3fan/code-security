@@ -49,7 +49,7 @@ def _scan_record(scan: Scan, project_id: ObjectId | None) -> Record:
 
 
 async def _save_scan(db: Database, scan: Scan, session: AsyncClientSession) -> None:
-    # Only lifecycle fields can change. Never replace ownership or backfill old runs.
+    # Only lifecycle fields can change. Never replace ownership.
     fields = scan.model_dump(
         include={"state", "started_at", "finished_at", "documents"}
     )
@@ -71,7 +71,9 @@ def _payload(record: Record | None) -> Record:
 
 def _parse_scan(record: Record) -> Scan:
     run_id = record["_id"]
-    project_id = record.pop("projectId", None)
+    if "projectId" not in record:
+        raise ValueError("Missing project identity")
+    project_id = record.pop("projectId")
     if project_id is not None and not isinstance(project_id, ObjectId):
         raise ValueError("Invalid project identity")
     scan = Scan.model_validate({**_payload(record), "runId": run_id})
@@ -130,9 +132,7 @@ async def create_scan(
         await db.runs.insert_one(_scan_record(scan, project_id))
     except DuplicateKeyError:
         row = await _scan_row(db, ref)
-        # Legacy scans predate projectId. A retry must not assign them a new owner.
-        owner = row.get("projectId", project_id)
-        if owner != project_id or _parse_scan(row).request != request:
+        if row.get("projectId") != project_id or _parse_scan(row).request != request:
             raise ValueError("Conflicting scan request") from None
     return ref
 

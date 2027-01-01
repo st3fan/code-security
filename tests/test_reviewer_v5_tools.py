@@ -9,44 +9,10 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
-from codesec.citations import ReadContext
-from codesec.domain import ProjectRequest, ScanRef
-from codesec.fixtures import REQUEST
-from codesec.inventory import inventory
 from codesec.projects import ProviderFailure
-from codesec.reader import ReadLog
-from codesec.review import project_scope
-from codesec.reviewer_v3.agent import explore
-from codesec.reviewer_v3.session import RepositoryInfo, Review, Session
-from codesec.workspace import Scratch
-from examples.inventory import mixed_tree
-
-
-def fixture(root: Path, session: Session | None = None) -> Review:
-    tree = mixed_tree()
-    ref = ScanRef(run_id="example")
-    request = ProjectRequest(
-        version=2,
-        project_id="a" * 24,
-        project="orders",
-        project_revision=1,
-        plan_digest="b" * 64,
-        config=REQUEST.config,
-    )
-    scope = project_scope(ref, request, tree.pin, "scan")
-    repo = RepositoryInfo(
-        repository_id=7,
-        name=tree.pin.repository.name,
-        mode="scan",
-        pin=tree.pin,
-        problem=None,
-    )
-    return Review(
-        (repo,),
-        {7: ReadContext(tree, inventory(tree), scope, ReadLog(scope=scope, spans=()))},
-        session or Session(version=3, scan=ref, request=request),
-        Scratch(root),
-    )
+from codesec.reviewer_v5.agent import explore
+from codesec.reviewer_v5.session import Session
+from tests.test_reviewer_v5_reader import fixture
 
 
 @pytest.mark.asyncio
@@ -82,7 +48,7 @@ async def test_agent_checks_computed_leads_against_source_and_resumes(
                     ]
                 )
             case 1:
-                assert "src/orders.py" in last and "legacy.txt" not in last
+                assert "index.txt" in last and "logo.png" not in last
                 correction = messages[-1].parts[1]
                 assert (
                     isinstance(correction, ToolReturnPart)
@@ -92,7 +58,7 @@ async def test_agent_checks_computed_leads_against_source_and_resumes(
                 call = ToolCallPart(
                     "run_code",
                     {
-                        "code": "text = await analysis_text(repository_id=7, path='src/orders.py', start=1, end=3)\nawait analysis_scratch(action='write', name='TODO.md', text='private reminder')\ntext.count('email') + 41"
+                        "code": "text = await analysis_text(repository_id=7, path='index.txt', start=1, end=3)\nawait analysis_scratch(action='write', name='TODO.md', text='private reminder')\ntext.count('beta') + 41"
                     },
                 )
                 return ModelResponse(
@@ -111,17 +77,23 @@ async def test_agent_checks_computed_leads_against_source_and_resumes(
                 )
                 call = ToolCallPart(
                     "read_lines",
-                    {"repository_id": 7, "path": "src/orders.py", "start": 2, "end": 2},
+                    {
+                        "repository_id": 7,
+                        "path": "index.txt",
+                        "start": 2,
+                        "end": 2,
+                        "focus": "data handling",
+                    },
                 )
             case 3:
                 assert (
                     "resumingWithEmptyScratch" in last
                     and "private reminder" not in last
-                    and "Omit email" in last
+                    and "beta" in last
                 )
                 call = ToolCallPart("recall", {"evidence_id": "E1"})
             case 4:
-                assert "Omit email" in last
+                assert "beta" in last
                 call = ToolCallPart("reconsider", {"gaps": "No deployment evidence."})
             case 5:
                 call = ToolCallPart(finish, {**handoff, "evidenceIds": ["E2"]})
@@ -135,30 +107,41 @@ async def test_agent_checks_computed_leads_against_source_and_resumes(
     model = FunctionModel(respond)
     pending = await explore(review, model, acknowledge=save)
     assert (tmp_path / "first/TODO.md").read_text() == "private reminder"
+    assert review.focus == "data handling"
     assert not saved[1].receipts and not pending.finished
     encoded = pending.model_dump_json()
-    assert "private reminder" not in encoded and "Omit email" not in encoded
+    assert "private reminder" not in encoded and "beta" not in encoded
 
     while not pending.finished:
         resumed = fixture(
-            tmp_path / str(pending.calls), Session.model_validate_json(encoded)
+            tmp_path / str(pending.calls), saved=Session.model_validate_json(encoded)
         )
         pending = await explore(resumed, model, acknowledge=save)
         encoded = pending.model_dump_json()
-        assert "Omit email" not in encoded and "E2" not in encoded
+        assert "beta" not in encoded and "E2" not in encoded
     assert pending.calls == 7 and "lastTurn" not in encoded
-    assert resumed.text == {"E1": "# Omit email."}
+    assert resumed.text == {"E1": "beta"}
     assert pending.receipts == saved[2].receipts
     with pytest.raises(ValueError, match="receipts"):
         fixture(
             tmp_path / "third",
-            Session.model_validate_json(encoded.replace('"start":2', '"start":1')),
+            saved=Session.model_validate_json(
+                encoded.replace('"start":2', '"start":1')
+            ),
         )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool", ["recall", "final_result"])
-async def test_resume_does_not_refill_retry_budget(tmp_path: Path, tool: str) -> None:
+@pytest.mark.parametrize(
+    "tool,reason",
+    [
+        ("recall", "tool corrections exhausted: missing primary evidence"),
+        ("final_result", "handoff validation corrections exhausted"),
+    ],
+)
+async def test_resume_does_not_refill_retries(
+    tmp_path: Path, tool: str, reason: str
+) -> None:
     def invalid(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[ToolCallPart(tool, {"bad": "private"})])
 
@@ -169,11 +152,11 @@ async def test_resume_does_not_refill_retry_budget(tmp_path: Path, tool: str) ->
     saved = None
     for i in range(3):
         saved = await explore(
-            fixture(tmp_path / str(i), saved), model, acknowledge=pause
+            fixture(tmp_path / str(i), saved=saved), model, acknowledge=pause
         )
         assert "private" not in saved.model_dump_json()
-    with pytest.raises(ProviderFailure, match="corrections exhausted"):
-        await explore(fixture(tmp_path / "last", saved), model, acknowledge=pause)
+    with pytest.raises(ProviderFailure, match=reason):
+        await explore(fixture(tmp_path / "last", saved=saved), model, acknowledge=pause)
 
 
 @pytest.mark.asyncio
@@ -185,7 +168,7 @@ async def test_resume_does_not_refill_retry_budget(tmp_path: Path, tool: str) ->
         ("'x' * 100000000", "MemoryError"),
         ("'x' * 40000", "exceeded 32 KiB"),
         (
-            "await read_lines(repository_id=7, path='src/orders.py', start=1, end=1)",
+            "await read_lines(repository_id=7, path='index.txt', start=1, end=1)",
             "unresolved-reference",
         ),
     ],

@@ -1,16 +1,15 @@
-"""One SDK dispatch per reserved attempt, with provider-specific wire checks."""
+"""Strict structured responses for private assumptions and repair checks."""
 
 import json
 import logging
 import os
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterable, Mapping
+from collections.abc import AsyncIterable
 from copy import deepcopy
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import httpx2
-from pydantic import ValidationError
 from pydantic_ai import (
     Agent,
     AgentStreamEvent,
@@ -19,20 +18,19 @@ from pydantic_ai import (
     ToolOutput,
     UsageLimits,
 )
+from pydantic_ai.capabilities import Hooks, RawOutput
 from pydantic_ai.exceptions import (
     ModelRequestTimeout,
     ModelTimeoutError,
     OutputRetriesExceeded,
 )
-from pydantic_ai.messages import ModelResponse
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.openai import OpenAIChatModelSettings
+from pydantic_ai.output import OutputContext
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ObjectJsonSchema
 
-from codesec.debug import Capture, Part, capture, development
 from codesec.domain import (
-    LEGACY_TARGETS,
     HostedProtocol,
     ModelSelection,
     ProviderTarget,
@@ -40,14 +38,31 @@ from codesec.domain import (
     ScanValue,
     supported_model,
 )
-from codesec.projects import ProviderFailure, ReviewBudget, Usage
+from codesec.projects import ProviderFailure, Usage
 from codesec.provider_http import ProviderHTTP
-from codesec.review import OutputRule, RejectedOutput
-from codesec.reviewer_v1.reading import Move, ReadingIssue, reading_issue
-from codesec.reviewer_v4.context import Context, estimate, schema_problem
+from codesec.review import OutputRule, RejectedOutput, check_json_keys
+from codesec.reviewer_v5 import REVIEW_RULES
+from codesec.reviewer_v5.context import Context, estimate, schema_problem
 
 if TYPE_CHECKING:
     from codesec.homelab import HomelabStream
+
+
+async def _check_keys(
+    ctx: RunContext[None], *, output_context: OutputContext, output: RawOutput
+) -> RawOutput:
+    # JSON decoders otherwise silently keep the last value for a repeated ID.
+    if isinstance(output, str):
+        check_json_keys(output)
+    return output
+
+
+_agent = Agent[None, str](
+    name="review_checks",
+    instructions=REVIEW_RULES,
+    retries=0,
+    capabilities=[Hooks(before_output_validate=_check_keys)],
+)
 
 
 def with_reasoning_effort(
@@ -96,28 +111,8 @@ def credential(token_env: str) -> str:
 
 def stage_schema(schema: ObjectJsonSchema, ids: list[str]) -> ObjectJsonSchema:
     schema = deepcopy(schema)
-    properties = schema["properties"]
-    no_pairs = "assignments" in properties and len(ids) < 2
-    for field in ("ratings", "assignments", "recommendations"):
-        if field not in properties:
-            continue
-        item = (
-            {"type": "null"} if no_pairs else properties[field]["additionalProperties"]
-        )
-        properties[field] = {
-            "type": "object",
-            # SDK schema transforms consume nested keys such as anyOf in place.
-            "properties": {key: deepcopy(item) for key in ids},
-            "required": ids,
-            "additionalProperties": False,
-        }
     if "Identifier" in schema.get("$defs", {}) and ids:
         schema["$defs"]["Identifier"] = {"type": "string", "enum": ids}
-    if not ids or no_pairs:
-        for name, prop in properties.items():
-            # The reader can open a question before it has any evidence.
-            if name != "edits" and prop.get("type") == "array":
-                prop["maxItems"] = 0
     return schema
 
 
@@ -133,17 +128,13 @@ def native_schema(
         or params.native_tools
     ):
         raise ProviderFailure("Expected a strict output schema without tools")
-    # Close the dynamic maps before the SDK enforces strict object schemas.
     schema = stage_schema(output.json_schema, ids)
     return replace(params, output_object=replace(output, json_schema=schema))
 
 
 class ProviderCall(ABC):
-    default_selection: ModelSelection | None = None
-    context: Context | None = None
     protocol: HostedProtocol
     path: str
-    output_instructions: Mapping[type[ScanValue], str] = {}
 
     @property
     def read_timeout(self) -> float:
@@ -151,34 +142,27 @@ class ProviderCall(ABC):
 
     def __init__(
         self,
-        budget: ReviewBudget,
         transport: httpx2.AsyncBaseTransport | None,
         *,
-        selection: ModelSelection | None = None,
-        target: ProviderTarget | None = None,
+        selection: ModelSelection,
+        target: ProviderTarget,
+        context: Context,
         reasoning_effort: ReasoningEffort = None,
     ) -> None:
-        selection = selection or self.default_selection
-        if (
-            selection is None
-            or selection.protocol != self.protocol
-            or selection != supported_model(selection.provider, selection.model)
-            or (target is None and selection != self.default_selection)
+        if selection.protocol != self.protocol or selection != supported_model(
+            selection.provider, selection.model
         ):
             raise ProviderFailure("Unsupported hosted model selection")
         self.selection = selection
         self.reasoning_effort = reasoning_effort
-        self.target = target or LEGACY_TARGETS[selection.provider]
-        self.legacy = target is None
-        self.budget = budget
+        self.target = target
+        self.context = context
         self.stream: HomelabStream | None = None
         self.usage: Usage | None = None
-        self.reading_issue: ReadingIssue | None = None
-        self.captures: dict[Part, Capture] = {}
         self.http = ProviderHTTP(
             transport,
             provider=selection.provider,
-            retry=budget == "development",
+            retry=True,
             secrets=secrets(),
         )
 
@@ -190,56 +174,30 @@ class ProviderCall(ABC):
     @abstractmethod
     def check_response(
         self, response: httpx2.Response, output: type[ScanValue]
-    ) -> str | ReadingIssue | None: ...
+    ) -> str | None: ...
 
     def usage_problem(self) -> str | None:
         if self.usage is None:
             return "Provider did not complete the response"
-        if self.budget != "development" and (
-            self.usage.prompt_tokens > self.budget.input_tokens
-            or self.usage.completion_tokens > self.budget.output_tokens
-        ):
-            return "Provider token limit reached"
         return None
-
-    def check_configuration(self, selected: ModelSelection) -> str:
-        suffix = self.selection.provider.upper()
-        if selected != self.selection or (
-            self.legacy
-            and (
-                os.getenv(f"LLM_BASE_URL_{suffix}") != self.target.endpoint
-                or os.getenv(f"LLM_MODEL_{suffix}") != self.selection.model
-            )
-        ):
-            raise ProviderFailure("Hosted model configuration mismatch")
-        return credential(self.target.token_env)
 
     async def generate[T: ScanValue](
         self,
-        agent: Agent[None, str],
         data: str,
         ids: list[str],
         task: str,
         output: type[T],
         *,
-        selected: ModelSelection,
-        private: bool = False,
         output_limit: int | None = None,
     ) -> T:
-        if private and logging.getLogger("openai._base_client").isEnabledFor(
-            logging.DEBUG
-        ):
+        if logging.getLogger("openai._base_client").isEnabledFor(logging.DEBUG):
             raise ProviderFailure(
                 "Disable provider SDK debug logging before sharing private context"
             )
-        record = not private and development()
-        key = self.check_configuration(selected)
+        key = credential(self.target.token_env)
         sensitive = secrets()
-        if instruction := self.output_instructions.get(output):
-            task += " " + instruction
         if any(s in data or s in task or s in self.selection.model for s in sensitive):
             raise ProviderFailure("Missing or unsafe provider credential")
-        budget = self.budget
         limits = UsageLimits(request_limit=1)
         failure = "Provider request failed or returned invalid output"
         sent = False
@@ -265,28 +223,17 @@ class ProviderCall(ABC):
             ):
                 raise ProviderFailure()
             # Include the output schema and headroom for provider framing.
-            if (
-                budget != "development"
-                and len(request.content) + 1024 > budget.input_tokens
-            ):
-                failure = "Provider input budget exceeded"
-                raise ProviderFailure()
-            if self.context:
-                if selected.provider == "openai":
-                    schema = json.loads(request.content)["text"]["format"]["schema"]
-                    if problem := schema_problem(schema):
-                        failure = problem
-                        raise ProviderFailure()
-                room = self.context.room(
-                    estimate(request.content.decode()), self.context.stage_output
-                )
-                if room is not None and room < 0:
-                    failure = (
-                        "Estimated stage input and response exceed the context limit"
-                    )
+            if self.selection.provider == "openai":
+                schema = json.loads(request.content)["text"]["format"]["schema"]
+                if problem := schema_problem(schema):
+                    failure = problem
                     raise ProviderFailure()
-            if record:
-                self.captures["prompt"] = capture(request.content, sensitive)
+            room = self.context.room(
+                estimate(request.content.decode()), self.context.stage_output
+            )
+            if room is not None and room < 0:
+                failure = "Estimated stage input and response exceed the context limit"
+                raise ProviderFailure()
             sent = True
 
         async def after(response: httpx2.Response) -> None:
@@ -325,11 +272,7 @@ class ProviderCall(ABC):
             raw = await response.aread()
             if any(s.encode() in raw for s in sensitive):
                 raise ProviderFailure()
-            if record:
-                self.captures["response"] = capture(raw, sensitive)
-            problem = self.check_response(response, output)
-            if problem is None or isinstance(problem, ReadingIssue):
-                problem = self.usage_problem() or problem
+            problem = self.check_response(response, output) or self.usage_problem()
             if problem:
                 failure = problem
                 raise ProviderFailure()
@@ -343,14 +286,10 @@ class ProviderCall(ABC):
                 event_hooks={"request": [before], "response": [after]},
             ) as http:
                 model, settings, result_type = self.configure(http, key, ids, output)
-                if budget != "development":
-                    settings["max_tokens"] = budget.output_tokens
-                    limits.input_tokens_limit = budget.input_tokens
-                    limits.output_tokens_limit = budget.output_tokens
-                elif output_limit is not None:
+                if output_limit is not None:
                     settings["max_tokens"] = output_limit
                     limits.output_tokens_limit = output_limit
-                result = await agent.run(
+                result = await _agent.run(
                     data,
                     model=model,
                     instructions=task,
@@ -367,15 +306,10 @@ class ProviderCall(ABC):
                     for s in sensitive
                 ):
                     raise ProviderFailure()
-                if self.stream:
-                    if not self.stream.complete:
-                        raise ProviderFailure()
-                    if record:
-                        self.captures["response"] = capture(encoded.encode(), sensitive)
+                if self.stream and not self.stream.complete:
+                    raise ProviderFailure()
                 return result.output
-        except RejectedOutput as exc:
-            if issubclass(output, Move) and exc.rule == OutputRule.SCHEMA:
-                self.reading_issue = ReadingIssue.JSON
+        except RejectedOutput:
             raise
         except (ModelRequestTimeout, ModelTimeoutError) as exc:
             problem = "Provider request timed out"
@@ -390,35 +324,12 @@ class ProviderCall(ABC):
                 and exc.last_cause == "validation_error"
                 and (not self.stream or self.stream.complete)
             ):
-                if record and self.stream and exc.conversation:
-                    # The SDK separates assistant text from thinking and SSE metadata.
-                    response = exc.conversation.messages[-1]
-                    if (
-                        isinstance(response, ModelResponse)
-                        and response.state == "complete"
-                        and response.text
-                    ):
-                        self.captures["response"] = capture(
-                            response.text.encode(), sensitive
-                        )
-                if issubclass(output, Move):
-                    cause = exc.__cause__
-                    while cause is not None and not isinstance(cause, ValidationError):
-                        cause = cause.__cause__
-                    self.reading_issue = (
-                        reading_issue(cause)
-                        if cause is not None
-                        else ReadingIssue.SCHEMA
-                    )
                 raise RejectedOutput(OutputRule.SCHEMA) from None
             raise ProviderFailure(
                 "Provider returned no usable structured output"
             ) from None
         except Exception:  # noqa: BLE001 - never propagate SDK headers or response bodies
             # The SDK wraps exceptions from HTTP response hooks.
-            if isinstance(failure, ReadingIssue):
-                self.reading_issue = failure
-                raise RejectedOutput(OutputRule.SCHEMA) from None
             if self.stream and self.stream.problem:
                 failure = self.stream.problem
             raise ProviderFailure(failure) from None

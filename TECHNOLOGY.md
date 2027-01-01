@@ -20,37 +20,43 @@ Run Code Security from a Git checkout. Store current project settings in MongoDB
 
 Serve the local UI with FastAPI, Uvicorn and plain HTML, CSS and JavaScript. Bind to loopback only. Show projects, run history, progress, coverage gaps and observations with their evidence. Open each review at its executive summary. Link the recommendations, supporting chapters and checks even when the review has no findings. The MVP has no accounts or authentication; everyone who can reach it has the same development access.
 
-The anonymous development user has all application permissions, including editing Projects, Providers, model catalogs, the default review model and eligible observations' CWE corrections, and reading saved DEBUG data. No separate edit or DEBUG access switch is required. This user can add and review any public GitHub repository without an operator allow-list; `CODESEC_MANUAL_PROJECTS` does not restrict anonymous runs. Keep same-origin, public-source validation and revision checks on writes. Server-managed OIDC configuration and secrets are not editable settings. Require independent, explicit approval for private-threat-model sharing. DEBUG capture remains opt-in on the worker.
+The anonymous development user has all application permissions, including editing Projects, Providers, model catalogs, the default review model and eligible observations' CWE corrections, and reading saved DEBUG data. No separate edit or DEBUG access switch is required. This user can add and review any public GitHub repository without an operator allow-list; `CODESEC_MANUAL_PROJECTS` does not restrict anonymous runs. Keep same-origin, public-source validation and revision checks on writes. Server-managed OIDC configuration and secrets are not editable settings. Show model attempt status and usage without storing raw prompts or responses.
 
 Trust the configured review provider and optional [CWE MCP service](docs/guide.md#configure-cwe-mcp) without per-run confirmation. At submission, validate the project scope and review model, resolve the latest commit on each configured branch and freeze the provider, endpoint, protocol, exact model ID and worker’s CWE MCP endpoint. When configured, the service receives observations and cited public evidence even when the review model is local. Otherwise skip mapping.
 
-Seed an empty project catalog from [projects.json](backend/codesec/projects.json). Use a native BSON ObjectId for ownership and a permanent unique slug for links. Keep threat models local by default. Project edits cannot start a run or move earlier reviews.
+Seed an empty project catalog from [projects.json](backend/codesec/projects.json). Use a native BSON ObjectId for ownership and a permanent unique slug for links. Project edits cannot start a run or move earlier reviews.
+
+Freeze any saved [threat model](docs/guide.md#use-a-private-threat-model) at submission. When discovery produces observations, automatically send them and the verified snapshot to the selected review model in a separate request. Keep the private Markdown out of discovery, CWE mapping, reports, DEBUG and Workflow history.
 
 Store provider settings and static model IDs in MongoDB. Seed only an empty catalog at startup. Trust catalog editors to choose the HTTPS endpoint and `LLM_API_KEY_*` variable. Discovery uses the saved settings. Inference uses the settings frozen at submission. Keep credentials in the worker and refuse redirects for both operations. Discovery sends no source code.
 
 ## Workflows and scheduling
 
-Use [Temporal Schedules and Workflows](docs/05-scheduling-and-recovery.md) to trigger reviews, coordinate long-running work and recover after interruption. Use Pydantic AI's [TemporalDurability](https://ai.pydantic.dev/durable_execution/temporal/) in the worker. Keep Workflow code deterministic. Run model requests, tool calls, repository reads and database writes in Activities.
+Use [Temporal Schedules and Workflows](docs/05-scheduling-and-recovery.md) to trigger reviews, coordinate long-running work and recover after interruption. Keep Workflow code deterministic. Run Pydantic AI model requests, tool calls, repository reads and database writes in Activities. Checkpoint accepted turns in MongoDB so Workflow history needs no source text or model conversations.
 
-Bound retries and timeouts. A worker can reuse recorded results on replay, but an interrupted Activity may run again. Make writes safe to repeat. Keep credentials out of workflow history and protect retained model messages like review data.
+Bound retries and timeouts. A worker can reuse recorded results on replay, but an interrupted Activity may run again. Make writes safe to repeat. Never resend an unconfirmed model request. Keep credentials out of Workflow history.
 
 ## Review Engine
 
-Use the [V4 defensive review prompt](https://github.com/st3fan/local-ai-code-review-results/blob/498377af4798a6e926aa5fb108fd5bed5c2db2e1/REVIEW_PROMPT_V4.md) as the review method. Assess existing controls across source, tests, documentation, dependency manifests, build and release workflows, configuration and deployment files. Distinguish repository defaults from actual deployment.
+Use [Conversational V5](backend/codesec/reviewer_v5) for every project, including a single repository. It applies the [V4 defensive review method](https://github.com/st3fan/local-ai-code-review-results/blob/498377af4798a6e926aa5fb108fd5bed5c2db2e1/REVIEW_PROMPT_V4.md). Assess existing controls across source, tests, documentation, dependency manifests, build and release workflows, configuration and deployment files. Distinguish repository defaults from actual deployment.
+
+Keep the [review version](backend/codesec/review_contract.py) internal. Record it as a number in the frozen plan and worker checkpoint. Reject missing or incompatible versions on recovery. The API and browser expose provider and model choices only.
 
 Review a pinned commit of each configured public GitHub repository using read-only access. Verify public visibility and numeric repository identity at submission and whenever acquiring source, including unfinished reader retries. Download source anonymously. The reader may use a dedicated public-read token (`CODESEC_GITHUB_TOKEN`) for GitHub REST metadata to increase quota. Keep the token out of model inputs, review data, workflow history and logs.
 
 V5 establishes public access when the worker acquires the pinned source over anonymous Git. Once the reader seals the evidence, the same active run may continue sending those excerpts to approved destinations and publish its report without rechecking GitHub, even if visibility or ownership later changes. Verify the seal, frozen scope, approvals and active run locally. Never use the seal to authorize another run or additional source. A new repair comparison still verifies the public repository before querying GitHub.
 
-Conversational V3 acquires the pinned source with anonymous Git over HTTPS instead of per-file downloads. Filter before requesting blobs. Do not check out or execute repository files. Keep local Git data separate from the agent's private, writable scratch directory. Workspace retention is an explicit worker debugging option. Reports and recovery must not depend on retained directories.
+Filter before requesting blobs over Git HTTPS. Do not check out or execute repository files. Keep local Git data separate from the agent's private, writable scratch directory. Workspace retention is an explicit worker debugging option. Reports and recovery must not depend on retained directories.
 
-Use Pydantic AI's Agent loop and typed tools for V3. Harness CodeMode runs optional analysis scripts in Monty with resource limits and no filesystem mounts, external modules or network. Expose only bounded source text and scratch operations to scripts. Only direct line reads issue evidence. Checkpoint verified receipts and the structured handoff, never the agent transcript or working files.
+Use Pydantic AI's Agent loop and typed tools for reading. Harness CodeMode runs optional analysis scripts in Monty with resource limits and no filesystem mounts, external modules or network. Expose only bounded source text and scratch operations to scripts. Only direct line reads issue evidence. Checkpoint verified receipts and the structured handoff, never the agent transcript or working files. Assess and report in bounded pages over the sealed evidence.
 
 Cite paths and lines at that commit. The optional local knowledge base explains recommended practices; only project evidence establishes what the project does. Treat both as untrusted data. Never execute project code, install its dependencies or perform active testing.
 
 Use Pydantic AI with a provider and model selected for each run. Local inference and hosted services are both supported choices. Require explicit configuration for remote processing. Never fall back to a hosted provider when a local run fails. Keep provider credentials out of review inputs, reports and logs.
 
 ## Review data
+
+Start V5-only installations with fresh MongoDB and Temporal state. Do not migrate old reports, backfill findings or reuse prior Workflow histories. Preserve recovery and immutable history within the new installation.
 
 Use [MongoDB](docs/04-data-model.md#mongodb-persistence-and-concurrency) with async PyMongo from the first MVP. Store versioned BSON records and validate them with Pydantic. MongoDB owns review history. Temporal owns workflow execution. A reader must be able to open a completed report from MongoDB alone.
 

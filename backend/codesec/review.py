@@ -1,4 +1,4 @@
-"""Immutable V4 proposals. A saved stage includes its validated inputs, not a chat."""
+"""Immutable review proposals and their validated inputs."""
 
 import graphlib
 import json
@@ -47,7 +47,6 @@ class OutputRule(StrEnum):
     COVERAGE = auto()
     RECONSIDER = auto()
     PAGE = auto()
-    READING_ACTION = auto()
     NOTE_EDIT = auto()
     ASSESS_NEXT = auto()
     ASSESS_IDS = auto()
@@ -58,20 +57,17 @@ class OutputRule(StrEnum):
     ASSESS_SKIP = auto()
     REVIEW_DECISION = auto()
     EVIDENCE_PROGRESS = auto()
-    DRAFT_PROGRESS = auto()
     CHOOSE_EVIDENCE = auto()
     CHAPTER_PROGRESS = auto()
     QUESTION_PROGRESS = auto()
     FIRST_NOTE = auto()
     REPORT_BATCH = auto()
-    REPORT_LOOKUP = auto()  # Earlier attempts did not distinguish lookup errors.
     LOOKUP_EARLY = auto()
     LOOKUP_CHAINED = auto()
     LOOKUP_WITH_FINISH = auto()
     LOOKUP_UNKNOWN_ID = auto()
     LOOKUP_REPEATED_ID = auto()
     REPORT_PROGRESS = auto()
-    SELECTION = auto()
     UNASSESSED = auto()
     CHAPTER_EVIDENCE = auto()
     MISSING_LIMITATION = auto()
@@ -99,7 +95,6 @@ _FEEDBACK = {
     OutputRule.COVERAGE: "Open an original from every readable scan repository and open or explicitly skip each remaining ID",
     OutputRule.RECONSIDER: "Resolve questions or turn them into limitations. Reconsider contradictions and omissions. Finish only on the last page with reconsidered true and no edits, or revise with a changed note",
     OutputRule.PAGE: "Request a valid page. Use more only when this view has remaining rows",
-    OutputRule.READING_ACTION: "Choose an allowed action in the current phase and a listed repository, eligible range or known E ID",
     OutputRule.NOTE_EDIT: "Add with a null noteId or change an active note once. Cite previously delivered E IDs for statements",
     OutputRule.ASSESS_NEXT: 'Include next. Use {} for the index, an object with ids or view for another page, "more" to continue or null to request review',
     OutputRule.ASSESS_IDS: 'Set next.ids to an array of 1 to 256 distinct E ID strings from the index, for example ["E1"]',
@@ -110,20 +105,17 @@ _FEEDBACK = {
     OutputRule.ASSESS_SKIP: "Return skips as an array. Each skip needs a positive integer repositoryId, either ids or paths, and nonblank reason and limitation text of at most 2048 characters each",
     OutputRule.REVIEW_DECISION: "Set decision to more, finish or revise. Use a boolean for reconsidered. Only revise allows edits",
     OutputRule.EVIDENCE_PROGRESS: "Select listed IDs to open in next.ids or explain a skip for a listed pending ID. If only skipped IDs are shown, reopen one to cover a missing primary repository",
-    OutputRule.DRAFT_PROGRESS: "Cover a missing chapter or resolve an open question by noteId. Cite supporting E IDs for a strength or concern, or record a limitation stating what remains unknown. Keep completed chapters covered",
     OutputRule.CHOOSE_EVIDENCE: 'Set action to an object with ids (1 to 256 distinct delivered E IDs) to reread, "more" if the index has another page, or one edit that resolves target now',
     OutputRule.CHAPTER_PROGRESS: 'While more is true, return {"edits":[]}. On the last page add one edit for target.chapter with null noteId and empty supersedes. Cite supporting E IDs for a strength or concern, or record a limitation stating what remains unknown',
     OutputRule.QUESTION_PROGRESS: 'Return only edits for target.noteId, with supersedes empty. While more is true, send {"edits":[]} or update the question. On the last page replace it with one strength or concern citing supporting E IDs, or a limitation stating what remains unknown',
     OutputRule.FIRST_NOTE: "You have seen these originals at least twice. In edits, save a strength or concern with a supporting E ID, or a limitation stating what remains unknown. No finding is required",
     OutputRule.REPORT_BATCH: "Edit assigned IDs or revise prior decisions. Set finish false while more pages or later batches remain. The worker advances automatically",
-    OutputRule.REPORT_LOOKUP: "Ask one specific question about distinct known IDs on the last work page, with finish false. A lookup cannot request another lookup",
     OutputRule.LOOKUP_EARLY: "More work pages remain. Set lookup to null and finish to false until more is false",
     OutputRule.LOOKUP_CHAINED: "This page already answers a lookup. Set lookup to null and decide from the supplied details on the last page",
     OutputRule.LOOKUP_WITH_FINISH: "A lookup cannot finish the stage. Set lookup to null to finish, or set finish to false to request missing details",
     OutputRule.LOOKUP_UNKNOWN_ID: "lookup.ids contains an unknown ID. Use only listed register IDs (REG) in observe or listed observation IDs (OBS) in later stages, or set lookup to null",
     OutputRule.LOOKUP_REPEATED_ID: "lookup.ids repeats an ID. List each ID only once or set lookup to null",
     OutputRule.REPORT_PROGRESS: "Resolve at least one assigned ID in edits. A reasoned exclusion counts in observation. Set finish true when the stage is complete. Include a summary in the final report",
-    OutputRule.SELECTION: "Select known E IDs once each, with evidence from every readable scan repository",
     OutputRule.UNASSESSED: "An unassessed section needs a limitation, not claims",
     OutputRule.CHAPTER_EVIDENCE: "A concern cannot cite evidence outside its chapters",
     OutputRule.MISSING_LIMITATION: "An unsupported concern needs a limitation",
@@ -266,7 +258,6 @@ class ReviewInput(ScanValue):
     knowledge_base: Literal["unavailable", "disabled"]
     prompt_revision: Literal["498377af4798a6e926aa5fb108fd5bed5c2db2e1"]
     schema_version: Literal[1, 2] = 1
-    # Existing scripted manifests hash the JSON without this field.
     provenance: Provenance | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -291,21 +282,13 @@ class ReviewInput(ScanValue):
                 self.scan, self.request, self.evidence, self.coverage
             )
         elif (
-            self.schema_version != 1
+            config.provider != "fixture"
+            or config.model != "scripted"
+            or self.schema_version != 1
             or self.coverage
             or any(e.origin for e in self.evidence)
         ):
-            raise ValueError("Unexpected project data in a single repository review")
-        elif supported_model(config.provider, config.model) is not None:
-            if (
-                self.provenance is None
-                or not self.evidence
-                or self.provenance.reads.scope.scan != self.scan
-                or self.provenance.reads.scope.pin.repository != self.request.repository
-            ):
-                raise ValueError("Hosted reviews need matching source reads")
-        elif config.provider != "fixture" or config.model != "scripted":
-            raise ValueError("Expected fixture/scripted or an approved hosted model")
+            raise ValueError("Expected fixture/scripted input without project data")
         if not self.evidence and not self.missing:
             raise ValueError("Explain the missing evidence")
         return self
@@ -494,11 +477,6 @@ class Exclusion(ScanValue):
     follow_up: Text
 
 
-class ObservationDraft(ScanValue):
-    decisions: tuple[Decision, ...]
-    exclusions: tuple[Exclusion, ...]
-
-
 class Observation(Decision):
     id: Identifier
 
@@ -538,7 +516,7 @@ class ObservationRef(ScanValue):
     observation_id: Identifier
 
 
-class _Rating[S](ScanValue):
+class Rating(ObservationRef):
     type: Literal[
         "security-defect",
         "control-gap",
@@ -551,12 +529,11 @@ class _Rating[S](ScanValue):
         "requires-human-review",
     ]
     area: Text
-    severity: S
+    severity: Severity
     confidence: Level
     engineering_value: Level
     effort: Literal["small", "medium", "large"]
     rationale: Text
-    # Omit empty tags so older checkpoints and sealed report bytes round-trip.
     tags: tuple[ObservationTag, ...] = Field(
         default_factory=tuple, exclude_if=lambda tags: not tags
     )
@@ -571,54 +548,12 @@ class _Rating[S](ScanValue):
         return tags
 
 
-# Keep the original schema and tool names for unmarked runs.
-class RatingDraft(_Rating[Level | Literal["informational"]]):
-    pass
-
-
-class FiveLevelRatingDraft(_Rating[Severity]):
-    pass
-
-
-class _Classification[R: RatingDraft | FiveLevelRatingDraft](ScanValue):
-    ratings: dict[str, R]
-
-    def bind(self, observations: Observations) -> Classified:
-        if self.ratings.keys() != {item.id for item in observations.items}:
-            raise RejectedOutput(OutputRule.RATINGS)
-        return Classified(
-            observations=observations,
-            ratings=tuple(
-                Rating(observation_id=item.id, **self.ratings[item.id].model_dump())
-                for item in observations.items
-            ),
-        )
-
-
-class ClassificationDraft(_Classification[RatingDraft]):
-    pass
-
-
-class FiveLevelClassificationDraft(_Classification[FiveLevelRatingDraft]):
-    pass
-
-
-class Rating(FiveLevelRatingDraft, ObservationRef):
-    """Keep observationId first for existing report manifests."""
-
-
 class Classified(ScanValue):
     ratings: tuple[Rating, ...]
     observations: Observations
 
     @model_validator(mode="after")
     def check_set(self) -> Self:
-        if (
-            self.observations.assessment.source.request.config.severity_scale
-            == "four-level"
-            and any(r.severity == "critical" for r in self.ratings)
-        ):
-            raise ValueError("Critical is outside the approved severity scale")
         if _unique(tuple(r.observation_id for r in self.ratings)) != {
             item.id for item in self.observations.items
         }:

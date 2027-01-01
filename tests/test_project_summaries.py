@@ -23,27 +23,16 @@ def test_severity_counts_exclude_groups_duplicates_and_other_dimensions() -> Non
             Bucket(dimension="confidence", label="high", count=3),
         ),
     )
-    assert SeverityCounts.from_summary(summary, "five-level") == SeverityCounts(
-        critical=1, medium=2
-    )
-    with pytest.raises(ValueError, match="Critical"):
-        SeverityCounts.from_summary(summary, "four-level")
+    assert SeverityCounts.from_summary(summary) == SeverityCounts(critical=1, medium=2)
     with pytest.raises(ValueError, match="Inconsistent"):
-        SeverityCounts.from_summary(
-            summary.model_copy(update={"breakdown": ()}), "five-level"
-        )
+        SeverityCounts.from_summary(summary.model_copy(update={"breakdown": ()}))
 
 
-def test_measured_zero_is_distinct_from_unrated_critical() -> None:
+def test_empty_summary_has_zero_counts() -> None:
     empty = Summary(
         summary="Empty", observations=0, groups=0, duplicates=0, breakdown=()
     )
-    assert SeverityCounts.from_summary(empty, "five-level") == SeverityCounts(
-        critical=0
-    )
-    assert SeverityCounts.from_summary(empty, "four-level") == SeverityCounts(
-        critical=None
-    )
+    assert SeverityCounts.from_summary(empty).critical == 0
 
 
 def test_scope_tracks_sources_not_display_name_or_repository_order() -> None:

@@ -2,11 +2,13 @@
 
 [Design index](README.md) / Code Security v1.20
 
-Temporal runs the work. MongoDB records which reviews the application accepted, their order, the evidence collected and the published results. A reader can open a completed review without contacting Temporal. A worker can restart without asking a model to repeat a response already recorded in Workflow history.
+The application accepts [manual full reviews](03-architecture-and-standalone-review.md#trace-a-manual-command). The worker checks MongoDB for queued runs and cancellation requests every five seconds. It starts a `HostedScan` Workflow as `review:<runId>`. A lost start acknowledgment cannot create a second Workflow under that ID. MongoDB stores the accepted plan, [checkpoints](04-data-model.md#review-checkpoints-and-reports), evidence and reports. Reading a published report does not require Temporal.
+
+Recovery applies to active reviews on the current installation. Start with [fresh MongoDB and Temporal state](04-data-model.md#schema-ownership-and-migrations). A failed or cancelled run keeps its records but cannot resume.
 
 ## Scheduling by local time
 
-The MVP defines projects and their calendar rules in Python. The full v1 API exposes the same values:
+**Planned scheduling.** The calendar and deadline rules below describe the full v1 design. The proposed project API would expose these values:
 
 ```json
 {
@@ -52,38 +54,40 @@ Set `nextScheduledFull` on creation, resume or scope change. Consume it only whe
 
 ## When does recovery need GitHub?
 
-Submission and an unfinished V5 reader verify public visibility and numeric repository identity before acquiring the pinned source anonymously. After the reader seals its evidence, assessment through publication and their retries verify the saved excerpts, receipts and inventories locally. A GitHub outage or later visibility change does not block those stages.
+Submission and an unfinished V5 reader verify public visibility and numeric repository identity before acquiring the pinned source anonymously. When the reader finishes, the worker [seals the original excerpts and receipts](04-data-model.md#review-checkpoints-and-reports) for that run. Assessment through publication and their retries verify the saved excerpts, receipts and inventories locally. A GitHub outage or later visibility change does not block those stages or revoke permission to send those excerpts to the approved destinations.
 
 An optional repair check needs GitHub only for a new commit comparison. Before reserving provider capacity, V5 verifies the public repository and records successful comparisons by run, numeric repository ID and ordered commit pair. Recovery checks finding eligibility and fresh evidence again, reusing a matching positive result locally. A failed or inconclusive comparison, or a crash before saving a positive result, can require another GitHub request.
 
 ## Which run is allowed to write?
 
-Apply strict first-in, first-out (FIFO) order to scans and reassessments within a project. The future manual API commits a queued run and replay response together. It can request dispatch immediately after commit. Only missed scheduled dates combine.
+**Current manual queue.** One project can have one outstanding review. The API commits a queued run and replay response together. A matching submission returns that run; a conflicting request cannot replace it. The worker checks the accepted job, run state and attempt slot before saving a result. It [publishes the report and finding changes](04-data-model.md#publishing-a-review) together.
 
-- Claim the lowest unfinished sequence in a transaction. Verify the run is still eligible, pin commits and prior findings, and save the review budget. A retry uses the same inputs and position. A second project may proceed during backoff.
+The [local scan queue](09-web-interface-and-api.md#local-scan-queue) records a cancellation request and revokes the matching manual slot in one transaction. A queued scan closes immediately. For a running scan the worker requests cancellation of the matching Temporal execution and checks again after a restart or lost reply. Keep the project occupied until cleanup or confirmed workflow closure. Check for cancellation before every model dispatch, including HTTP retries, and in the transaction that publishes the report.
+
+**Planned multi-run queue.** Apply strict first-in, first-out (FIFO) order to scans and reassessments within a project. Only missed scheduled dates combine.
+
+- Claim the lowest unfinished sequence in a transaction. Verify the run is still eligible, use the accepted commits, pin prior findings and save the review budget. A retry uses the same inputs and position. A second project may proceed during backoff.
 - Check the active run, execution generation and plan revision on every result write. A replacement worker replaying the same Workflow keeps the generation. Invalidate it before replacing a closed execution. Reject late writes and deduplicate unit results, observations and events by [stable keys](04-data-model.md#keys-that-protect-writes).
 - Publish the final report and terminal run state together. Clear only the matching outstanding ID. A repeat after commit returns the recorded outcome. Verify source lineage before advancing current evidence. An older commit cannot silently replace newer evidence.
 
 If a Workflow closed without recording a terminal outcome, inspect its status and the committed units. Record cancellation or exhaustion once. Recover other interrupted work only within its remaining budget, under a new generation and explicit recovery ID. Do not restart a healthy workflow because an Activity is slow. A terminal MongoDB run rejects new work even after Temporal history expires.
 
-The [local scan queue](09-web-interface-and-api.md#local-scan-queue) records a cancellation request and revokes the matching manual slot in one transaction. A queued scan closes immediately. For a running scan the worker requests cancellation of the matching Temporal execution and checks again after a restart or lost reply. Keep the project occupied until cleanup or confirmed workflow closure. Check for cancellation before every model dispatch, including HTTP retries, and in the transaction that publishes the report.
-
 ## Retry policy and observable outcomes
 
-Keep orchestration deterministic. Use [durable agent execution](06-agent-led-security-review.md#durable-agent-execution) for model and tool calls. Activities perform I/O. Temporal replays recorded results, but an Activity that did work before losing its acknowledgment may execute again.
+The [Workflow](../backend/codesec/hosted_workflow.py) coordinates stages. [Pydantic AI runs inside Activities](06-agent-led-security-review.md#durable-agent-execution). Temporal replays recorded Activity results, but an Activity that did work before losing its acknowledgment may execute again.
 
 | Situation | Worker behaviour |
 | :---- | :---- |
-| **Transient failure** | Set per-Activity timeouts and at most four attempts including the first. Back off from 30 seconds, cap at 10 minutes and honour longer provider delays within the run deadline. Disable overlapping provider retry loops. Fail invalid input immediately. |
-| **Long operation** | Heartbeat during lengthy reads. Set a heartbeat timeout where progress is observable. Bound a model call with a request timeout and an Activity timeout. Cancellation stops new calls and preserves validated units and gaps. |
-| **Capacity wait** | Wait in the Workflow without occupying an Activity slot. Rotate among ready projects for each provider. Reserve [budget](11-decisions-and-delivery-plan.md#g12-scheduling-on-a-single-host) for each actual call, including retries. A lost response may still cost money. |
-| **Database unavailable** | Do not advance a deadline or report completion without a commit. Retry within limits and reconcile the unfinished run when storage returns. |
+| **Activity failure** | Allow at most two attempts per `hosted_stage` invocation. Do not retry provider or validation failures through Temporal. |
+| **Long operation** | Heartbeat with a ten-second timeout. Each stage Activity has a start-to-close timeout of three minutes for DeepSeek, 30 minutes otherwise. Yield between acknowledged calls and continue in a new Activity. |
+| **Capacity wait** | Wait in the Workflow without occupying an Activity slot. Reserve provider capacity and record the attempt before dispatch. A lost response may still cost money. |
+| **Database unavailable** | Do not report completion without a commit. Retry dispatch for queued work. On redelivery check the durable state before making any call. |
 
 The hosted runner does not resend an uncertain model request, even when Temporal redelivers the Activity. On redelivery it recovers the previous timeout category from Temporal when available, so the checkpoint guard does not hide an earlier heartbeat or execution timeout. Terminal timeout handling also preserves the category. Only fixed diagnostic categories leave the Activity; provider bodies, exception text and agent transcripts do not.
 
-Development inference permits one retry loop for HTTP 5xx from any provider and HTTP 429 explicitly reporting Kimi throttling or overload. These responses share three total HTTP attempts, with 2- and 4-second waits inside the original deadlines. Respect a longer Kimi `Retry-After` on a retryable 429 or stop if the wait cannot fit. Insufficient quota and ambiguous 429s stop immediately. Keep SDK retries disabled.
+The [HTTP adapter](../backend/codesec/provider_http.py) permits one retry loop for HTTP 5xx from any provider and HTTP 429 explicitly reporting Kimi throttling or overload. These responses share three total HTTP attempts, with 2- and 4-second waits inside the original deadlines. Respect a longer Kimi `Retry-After` on a retryable 429 or stop if the wait cannot fit. Insufficient quota and ambiguous 429s stop immediately. Keep SDK retries disabled.
 
-The runner never retries uncertain transport failures, timeouts, broken streams, cancellation, capped budgets or optional fix rechecks. It counts dispatches separately from returned usage and retains only bounded status/timing metadata and sanitized correlation IDs. A server error can still follow upstream work, so a retry can duplicate work and charges. See the [hosted runner guide](guide.md#run-an-approved-hosted-review).
+The worker never retries uncertain transport failures, timeouts, broken streams, cancellation or optional fix rechecks. It counts dispatches separately from returned usage and retains only bounded HTTP status and timing metadata and sanitized correlation IDs. A server error can still follow upstream work, so a retry can duplicate work and charges. There is no application spending cap.
 
 ### Provider capacity and worker loss
 
@@ -92,6 +96,8 @@ The hosted worker checks the current `maxConcurrentRequests` before reserving a 
 After a crash, abandoned waiters expire after two minutes. An in-flight reservation expires after 16 minutes, beyond the 15-minute model deadline and the worker’s 15½-minute safety timeout. Reclaiming capacity never authorizes replay of an uncertain attempt. A provider can continue processing after the client disconnects.
 
 ### Translate execution into the API
+
+The full v1 design includes comparable baselines and scheduled skips. A completed V5 review can have coverage gaps today.
 
 | Outcome | Public behaviour |
 | :---- | :---- |
@@ -102,10 +108,10 @@ After a crash, abandoned waiters expire after two minutes. An in-flight reservat
 
 ## Recovery tests
 
-**G1 verification pending.** Use [local services](guide.md#local-development), two workers and scripted inference. A failed case blocks release.
+**G1 verification pending.** These release tests include planned scheduling and ordering. Use [local services](guide.md#local-development), two workers and simulated provider responses.
 
 1. Roll back acceptance. Require no run or deadline change. Then stop immediately after commit and before Workflow start. Race two dispatches and require one review under the original ID.
-2. Replace a worker after a recorded model response and during a tool retry. Require no repeat of the completed request. Interrupt an unacknowledged call separately and verify retry limits and budget accounting.
+2. Replace a worker after an accepted turn and during a tool retry. Require no repeat of the completed request. Interrupt an unacknowledged call separately and verify the worker does not resend it. Test source recovery on both sides of the evidence seal.
 3. Stop after MongoDB commits publication but before the Activity returns. Retry it. Require one immutable report, unchanged counts and citations, no duplicate events and the correct next deadline. Reject a late write from an obsolete generation.
 4. Test both Toronto clock changes, missed Sunday, pause and scope changes. Delay the first of three runs and verify [project ordering](11-decisions-and-delivery-plan.md#g1-and-g2--one-recovery-and-ordering-test) while another project makes progress.
 5. Restart each service independently. Check cancellation, exhaustion, restore and a long healthy review. With Temporal offline, read completed reports from MongoDB alone.

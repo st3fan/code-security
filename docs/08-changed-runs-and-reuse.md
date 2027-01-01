@@ -4,6 +4,8 @@
 
 ## Which code needs another reading?
 
+**Planned changed runs.** Today every [manual review](03-architecture-and-standalone-review.md#trace-a-manual-command) uses full scope. The daily and weekly rules below describe the scheduling design, not options in the application. For recovery within an active V5 run, see [what survives a retry](#what-survives-a-retry).
+
 Compare the pinned source and threat model with the last successful review. Apply the [same filters](11-decisions-and-delivery-plan.md#g15-file-selection-and-review-order) to every read. Broaden uncertain scope only within the selected files. Include reassessments and unfinished work.
 
 ### Select work for the daily run
@@ -28,22 +30,22 @@ Issue the [same documents](12-standard-review-documents.md#when-work-is-incomple
 
 ## What survives a retry?
 
-A delivery retry may repeat part of the same run. A later scheduled scan asks a new question about the current source. Store enough information to distinguish those operations and explain which work the service actually performed.
+A delivery retry may repeat part of the same active run. A later submission asks a new question about the current source. It cannot reuse the earlier seal, even at the same commits. Failed and cancelled runs retain their saved work but do not resume.
 
 ### Reuse a completed step within one run
 
-1. **Match the inputs.** Recheck visibility and repository ID when acquiring source. After [V5 seals the evidence](05-scheduling-and-recovery.md#when-does-recovery-need-github), verify the saved inputs locally. Match the [file list](11-decisions-and-delivery-plan.md#g15-file-selection-and-review-order), configuration, policy, schema, `packetDigest` and [engine identity and build](03-architecture-and-standalone-review.md#testing-and-replacing-the-engine). Keep [profiles](11-decisions-and-delivery-plan.md#g14-optional-independent-verification), providers and models fixed. Never reuse results across runs.
-2. **Check the result.** Reuse only a saved, validated result for that exact step. Reject output with missing citations or an incomplete required check. A timeout cannot stand in for a completed reading.
-3. **Commit once.** Verify the [active execution generation](05-scheduling-and-recovery.md#which-run-is-allowed-to-write) and unit ID. A replay can reuse a validated result for the same inputs. It cannot increment the completed count again, add an observation, refresh a date or append another decision.
+1. **Match the inputs.** Keep the accepted [project plan](04-data-model.md#frozen-inputs-and-the-source-inventory), provider and exact model. Recheck public visibility and numeric repository ID when acquiring source. After [V5 seals the evidence](05-scheduling-and-recovery.md#when-does-recovery-need-github), verify the saved inventories, original excerpts, receipts and digest locally.
+2. **Check the result.** Restore the [reader checkpoint or journal](04-data-model.md#review-checkpoints-and-reports) against the saved attempts. Scratch space starts empty. Reuse only validated work for this run. Never resend an uncertain model request.
+3. **Commit once.** Check the [active run](05-scheduling-and-recovery.md#which-run-is-allowed-to-write) and attempt slot. Complete any pending document write without repeating inference. Repeated publication cannot add another observation, refresh a date or append another decision.
 
 ### Keep the review snapshot stable
 
-Pin the threat revision on acceptance. Snapshot the project’s finding versions when the scan first reaches the head of the queue. Preserve context through retries. If a human edits the target in the meantime, the conditional write must protect that newer decision.
+Freeze the project revision, selected model and any [private threat document](07-public-repositories-and-local-review-data.md#inputs-for-the-primary-reviewer) at submission. Snapshot open finding versions when the scan starts. Preserve these inputs through retries. Check each target again at publication to protect newer decisions.
 
-**Orders example** · A scan using revision 3 stays on revision 3 after a retry. Publishing revision 4 queues reassessment. A later scan uses revision 4 and the earlier F-104 history. The same source can warrant a different proposed severity. Neither publication nor retry refreshes a citation by itself.
+**Orders example** · A scan using revision 3 stays on revision 3 after a retry. A later scan uses revision 4 if that is the current revision at submission. The same source can warrant a different severity. Neither a settings change nor retry refreshes a citation by itself.
 
 ### A branch moves during a retry
 
-The first attempt pinned the Orders API at `9bc71af`. A reader retry uses that commit even if the branch has advanced. If access or identity cannot be verified during acquisition, leave a gap. Never substitute another repository or commit.
+Submission pinned the Orders API at `9bc71af`. A reader retry uses that commit even if the branch has advanced. If access or identity cannot be verified during acquisition, stop rather than substitute another repository or commit.
 
 [Previous 07](07-public-repositories-and-local-review-data.md) / [Design index](README.md) / [Next 09](09-web-interface-and-api.md)

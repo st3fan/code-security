@@ -33,10 +33,9 @@ def test_scratch_is_scoped_and_disposable(monkeypatch: pytest.MonkeyPatch) -> No
     assert not a.exists() and not b.exists()
 
 
-def test_debug_retention_is_independent_of_capture(
+def test_retention_keeps_only_run_workspaces(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setenv("CODESEC_DEBUG", "0")
     monkeypatch.setenv("CODESEC_KEEP_WORKSPACES", "1")
     monkeypatch.setenv("CODESEC_WORKSPACE_ROOT", str(tmp_path))
     with workspace() as preview:

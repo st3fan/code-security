@@ -1,4 +1,4 @@
-"""V4 admits complete batches before Pydantic AI dispatches ordered tools."""
+"""Admit complete reader batches before Pydantic AI dispatches ordered tools."""
 
 import asyncio
 import json
@@ -25,13 +25,12 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness import CodeMode
 
-from codesec import reader_resume
 from codesec.projects import ProviderFailure
 from codesec.reader import DEFAULT_LIMITS, Limits, Matches, SourceReader
 from codesec.review_contract import ReadingFocus
-from codesec.reviewer_v4.context import estimate
-from codesec.reviewer_v4.reporting import assessment_problem
-from codesec.reviewer_v4.session import Brief, Handoff, OversizedRead, Review, Session
+from codesec.reviewer_v5 import reader_resume
+from codesec.reviewer_v5.context import estimate
+from codesec.reviewer_v5.session import Brief, Handoff, OversizedRead, Review, Session
 from codesec.snapshot import MAX_SNAPSHOT_BYTES
 from codesec.workspace import MAX_FILE_BYTES, MAX_FILES
 
@@ -206,7 +205,7 @@ class Admission(AbstractCapability[Review]):
 async def admit(review: Review, response: ModelResponse) -> str | None:
     """Preview reads on immutable logs. Never open scratch or run a script here."""
     calls = response.tool_calls
-    reserve = min(4096, (review.context.window or 32768) // 8)
+    reserve = review.context.reader_output
     # The next prompt replays the assistant's calls as JSON, including the
     # encoded argument strings. Reported output alone can omit this framing.
     replay = estimate(
@@ -252,9 +251,7 @@ async def admit(review: Review, response: ModelResponse) -> str | None:
         if room is not None:
             remaining = room - framing - len(calls) * estimate(json.dumps(reason))
             if remaining < 0:
-                raise ProviderFailure(
-                    f"V{review.session.version} reader context cannot fit batch correction"
-                )
+                raise ProviderFailure("Reader context cannot fit batch correction")
             review.session = review.session.model_copy(update={"room": remaining})
         return reason
 
@@ -374,26 +371,16 @@ async def admit(review: Review, response: ModelResponse) -> str | None:
         review.session = review.session.model_copy(
             update={"room": max(0, room - tokens)}
         )
-    if len(proposed.text) > len(review.text):
-        fixed = review.session.version == 4
-        if fixed and (problem := assessment_problem(proposed)):
-            if assessment_problem(review):
-                raise ProviderFailure(
-                    f"assess: {problem}; required evidence cannot fit"
-                )
-            return narrow(f"{problem}. Request fewer or shorter ranges.")
-        if review.fits_worker and not review.fits_worker(proposed.session):
-            if not review.fits_worker(review.session):
-                review.session = review.session.model_copy(
-                    update={"closing": "worker capacity"}
-                )
-            return narrow(
-                "Batch exceeds worker storage. Request fewer ranges or finish."
-            )
-        if fixed and not proposed.missing and assessment_problem(proposed, extra=1):
+    if (
+        len(proposed.text) > len(review.text)
+        and review.fits_worker
+        and not review.fits_worker(proposed.session)
+    ):
+        if not review.fits_worker(review.session):
             review.session = review.session.model_copy(
-                update={"closing": "assessment capacity"}
+                update={"closing": "worker capacity"}
             )
+        return narrow("Batch exceeds worker storage. Request fewer ranges or finish.")
     return None
 
 
@@ -402,11 +389,9 @@ def progress(
 ) -> str:
     session = review.session
     recent, repeats, closing = session.recent, session.repeats, session.closing
-    turn = reader_resume.checkpoint(review, parts, narrowed=review.narrow)
+    turn = reader_resume.checkpoint(review, parts)
     if turn.retries.get("final_result", 0) > _RETRIES:
-        raise ProviderFailure(
-            f"V{session.version} handoff validation corrections exhausted"
-        )
+        raise ProviderFailure("Reader handoff validation corrections exhausted")
     corrections = (
         session.corrections + 1 if review.narrow or not parts or turn.corrections else 0
     )
@@ -421,7 +406,7 @@ def progress(
     elif corrections > _RETRIES:
         if was_closing or not review.narrow:
             raise ProviderFailure(
-                f"V{session.version} corrections exhausted: {review.narrow or 'invalid tool or handoff'}"
+                f"Reader corrections exhausted: {review.narrow or 'invalid tool or handoff'}"
             )
         closing = closing or "repeated results"
     if closing is None:
@@ -462,9 +447,7 @@ def progress(
     )
     if closing:
         if review.missing:
-            raise ProviderFailure(
-                f"V{session.version} {closing}: missing primary evidence"
-            )
+            raise ProviderFailure(f"{closing}: missing primary evidence")
         return f"Closing ({closing}). " + (
             "Submit the handoff." if session.reconsideration else "Reconsider gaps now."
         )
@@ -481,7 +464,7 @@ def reviewer(*, monty: bool = True) -> Agent[Review, Handoff]:
     if monty:
         instructions += " Use run_code for optional Python analysis of approved text as data. Its results are leads; verify them with read_lines."
     agent = Agent(
-        name="reviewer_v4",
+        name="reviewer_v5_reader",
         deps_type=Review,
         output_type=Handoff,
         instructions=instructions,
@@ -534,10 +517,10 @@ async def explore(
     agent = reviewer(monty=monty)
     saved = review.session
     if saved.finished:
-        raise ValueError(f"Closed V{saved.version} review")
+        raise ValueError("Closed V5 review")
     if review.missing - review.primary_reserve.keys():
         raise ProviderFailure(
-            f"V{saved.version} cannot obtain nonblank evidence from every primary"
+            "Reader cannot obtain nonblank evidence from every primary"
         )
     prompt = reader_resume.prompt(
         review,
@@ -559,10 +542,6 @@ async def explore(
             "closing": saved.closing,
             "repeatedResults": saved.repeats,
         },
-        input_limit=review.context.room(
-            0, min(4096, (review.context.window or 32768) // 8)
-        ),
-        closing=bool(saved.closing),
     )
     # A turn can contain several calls, but they share scratch and assign E IDs in order.
     with agent.parallel_tool_call_execution_mode("sequential"):

@@ -3,16 +3,14 @@
 import asyncio
 import sys
 
-from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
 from pymongo import AsyncMongoClient
 from temporalio import activity
-from temporalio.client import Client
 
 from codesec.activities import ScanActivities
 from codesec.domain import DocumentRef, ScanRef
 from codesec.review import Assessment
 from codesec.storage import MONGO_URI, Record, load_scan
-from examples.temporal_scan import worker
+from examples.temporal_scan import connect, worker
 
 
 class PausedWorker(ScanActivities):
@@ -28,7 +26,7 @@ class PausedWorker(ScanActivities):
 
 
 async def main(name: str) -> None:
-    client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
+    client = await connect()
     async with AsyncMongoClient[Record](MONGO_URI) as mongo:
         await worker(client, PausedWorker(mongo[name]), name).run()
 

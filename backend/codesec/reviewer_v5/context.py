@@ -56,6 +56,11 @@ class Context(ScanValue):
         return min(self.max_input or self.window, self.window - reserved) - inputs
 
     @property
+    def reader_output(self) -> int:
+        # Admission, resume and wire preflight must reserve the same reply room.
+        return min(4096, (self.window or 32768) // 8)
+
+    @property
     def stage_output(self) -> int:
         # Forecast one structured response, never impose a generation limit.
         return min(8192, (self.window or 65536) // 8, self.max_output or 8192)

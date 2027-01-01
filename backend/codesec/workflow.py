@@ -1,4 +1,4 @@
-"""Deterministic orchestration for a scripted scan. No live inference."""
+"""Exercise the storage lifecycle in Temporal with deterministic synthetic data."""
 
 import asyncio
 from datetime import timedelta
@@ -9,13 +9,10 @@ from temporalio.exceptions import ActivityError, ApplicationError
 
 with workflow.unsafe.imports_passed_through():
     from pydantic import ValidationError
-    from pydantic_ai import AgentRunError, UserError
-    from pydantic_ai.durable_exec.temporal import PydanticAIWorkflow
 
     from codesec.activities import ScanActivities
     from codesec.domain import ScanRef, ScanRequest
-    from codesec.scripted import MODELS, source_for
-    from codesec.stages import agent, assess, propose
+    from codesec.scripted import assess, propose, source_for
 
 
 _OPTIONS: workflow.ActivityConfig = {
@@ -38,9 +35,7 @@ def _check_cancellation() -> None:
 
 
 @workflow.defn(failure_exception_types=[ValidationError, ValueError])
-class FixtureScan(PydanticAIWorkflow):
-    __pydantic_ai_agents__ = (agent,)
-
+class FixtureScan:
     @workflow.run
     async def run(self, request: ScanRequest) -> ScanRef:
         if request.config.provider != "fixture" or request.config.model != "scripted":
@@ -54,24 +49,17 @@ class FixtureScan(PydanticAIWorkflow):
                 ScanActivities.begin_scan, args=[ref, request], **_OPTIONS
             )
             _check_cancellation()
-            assessment = await assess(source_for(ref, request), MODELS["assess"])
-            _check_cancellation()
+            assessment = assess(source_for(ref, request))
             await workflow.execute_activity_method(
                 ScanActivities.save_assessment, args=[ref, assessment], **_OPTIONS
             )
             _check_cancellation()
-            proposal = await propose(assessment)
-            _check_cancellation()
             return await workflow.execute_activity_method(
-                ScanActivities.publish_review, args=[ref, proposal], **_OPTIONS
+                ScanActivities.publish_review,
+                args=[ref, propose(assessment)],
+                **_OPTIONS,
             )
-        except (
-            ActivityError,
-            asyncio.CancelledError,
-            AgentRunError,
-            UserError,
-            ValueError,
-        ):
+        except ActivityError, asyncio.CancelledError, ValueError:
             await workflow.execute_activity_method(
                 ScanActivities.record_interruption, args=[ref, request], **_OPTIONS
             )

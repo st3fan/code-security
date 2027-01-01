@@ -1,4 +1,4 @@
-import { coverageGaps, cweLabel, cweMapping, duration, el, engineName, evidenceList, evidenceReferences, inline, label, prose, providerNames, repositoryProblems, runModel, scanStatus, scanTime, stageProgress } from './content.js';
+import { coverageGaps, cweLabel, cweMapping, duration, el, evidenceList, evidenceReferences, inline, label, prose, providerNames, repositoryProblems, runModel, scanStatus, scanTime, stageProgress } from './content.js';
 import { renderHome } from './home.js';
 import { effortLabel, modelPicker, renderCatalog } from './models.js';
 import { cweConfiguration, editableMapping, effectiveCwe } from './cwe.js';
@@ -19,7 +19,6 @@ const activeRun = document.querySelector('#active-run');
 const dialog = document.querySelector('#confirm-run');
 const picker = document.querySelector('#run-picker');
 const advanced = document.querySelector('#run-advanced');
-const engineLabel = document.querySelector('#run-engine');
 const cancelRun = document.querySelector('#cancel-run');
 const queueRun = document.querySelector('#queue-run');
 const runStatus = document.querySelector('#run-status');
@@ -59,7 +58,6 @@ const paths = {
   clock: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 7v5l3 2',
   commit: 'M2 12h5m10 0h5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0',
   scope: 'M3 8V3h5m8 0h5v5m0 8v5h-5m-8 0H3v-5M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0',
-  engine: 'M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3M19 9h3m-3 6h3',
   download: 'M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5',
   arrow: 'M4 12h16m-6-6 6 6-6 6',
   gap: 'M12 3 2 21h20zM12 10v4m0 3v.2',
@@ -199,7 +197,7 @@ function fields(values) {
   return list;
 }
 
-function metadata(scan, engine, projectScope) {
+function metadata(scan, projectScope) {
   const { repository, config, version, project, projectRevision } = scan.request;
   let revision;
   let scope = `${label(config.scope)} scan`;
@@ -218,10 +216,9 @@ function metadata(scan, engine, projectScope) {
   return el('div', 'meta', el('span', '', icon('clock'), scanTime(scan.requestedAt)),
     scan.cancelRequestedAt && scan.finishedAt ? el('span', '', 'Finished ', scanTime(scan.finishedAt)) : null,
     revision, el('span', '', icon('scope'), scope),
-    engine ? el('span', '', icon('engine'), engineName(engine)) : null,
     el('span', '', icon('models'), runModel(config)),
     config.reasoningEffort || ['openai', 'kimi'].includes(config.provider)
-      ? el('span', 'effort', `Reasoning effort: ${effortLabel(config.reasoningEffort)}`) : null);
+      ? el('span', '', `Reasoning effort: ${effortLabel(config.reasoningEffort)}`) : null);
 }
 
 function coverage(unassessed) {
@@ -285,15 +282,13 @@ function assessmentCard(execution, omissions = [], evidence) {
 }
 
 function costCard(scan, usage, execution) {
-  const plan = execution?.job.plan;
-  const cwe = plan?.cweModel?.selection;
+  const mapping = execution?.job.plan.cweMcpEndpoint;
   const review = runModel(scan.request.config);
-  const mapping = plan?.cweMcpEndpoint ? 'CWE MCP' : cwe && `${cwe[0]} · ${cwe[1]}`;
   const totals = usage?.totals;
   const cost = totals?.cost;
   const status = costLabel(scan, cost);
   const heading = el('div', 'row spread', title('Cost'), el('span', 'cost-note',
-    plan?.cweMcpEndpoint ? `Review: ${review} / CWE MCP` : cwe ? `Review: ${review} / CWE: ${mapping}` : review));
+    mapping ? `Review: ${review} / CWE MCP` : review));
   if (!cost?.attempts) return card(heading, text(status === 'Simulated' ? 'Simulated scan.' :
     active(scan) && !scan.cancelRequestedAt ? 'Waiting for the first model request.' : 'No model usage recorded.'));
 
@@ -304,7 +299,7 @@ function costCard(scan, usage, execution) {
   if (Object.keys(usage.stages).some(stage => !timings?.[stage])) {
     notes.push('A dash in Duration means the stage timing was not recorded.');
   }
-  if (plan?.cweMcpEndpoint && usage.stages.cwe) notes.push('CWE MCP token usage and costs are unknown and excluded from the totals.');
+  if (mapping && usage.stages.cwe) notes.push('CWE MCP token usage and costs are unknown and excluded from the totals.');
   if (execution && attempts > execution.attempts.length) notes.push('Request counts include retries.');
   if (reportedAttempts < attempts) {
     notes.push(reportedAttempts ? `Token subtotals cover ${reportedAttempts} of ${attempts} requests.` :
@@ -328,7 +323,7 @@ function costCard(scan, usage, execution) {
     const last = execution?.attempts.at(-1)?.stage === stage;
     const elapsed = timing && !timing.finishedAt && last && scan.state === 'running';
     const end = timing?.finishedAt ?? (last ? scan.finishedAt : null);
-    return el('tr', '', el('th', '', label(stage), mapping ? el('small', '', stage === 'cwe' ? mapping : review) : null,
+    return el('tr', '', el('th', '', label(stage), mapping ? el('small', '', stage === 'cwe' ? 'CWE MCP' : review) : null,
       count > 1 ? el('small', '', `${count} requests`) : null),
       el('td', 'duration', end || elapsed ? duration(timing?.startedAt, end) : '—', elapsed ? el('small', '', 'Elapsed') : null),
       el('td', '', tokens(group.inputTokens), partial && group.reportedAttempts ? el('small', '', 'Subtotal') : null),
@@ -352,41 +347,6 @@ function costCard(scan, usage, execution) {
 function fileList(caption, items) {
   return items.length ? el('details', '', el('summary', '', `${caption} (${items.length})`),
     el('ul', '', items.map(item => el('li', '', item)))) : null;
-}
-
-function readingCard(scan, projectScope, reading, evidence, cited) {
-  if (!reading) return null;
-  const { files, excluded, gaps, excerpts, assessmentIds } = reading;
-  const names = new Map(projectScope?.repositories.map(({ source }) => [source.repositoryId, source.repository]));
-  const stopped = !active(scan);
-  const remaining = [];
-  let full = 0, delivered = 0, total = 0;
-  for (const { repositoryId, path, lines, through } of files) {
-    total += lines;
-    delivered += through;
-    if (through === lines) full++;
-    else if (stopped) {
-      const repo = names.get(repositoryId) ?? scan.request.repository?.name ?? `Repository ${repositoryId}`;
-      const start = through + 1;
-      remaining.push(`${repo} · ${path}:${start}${start === lines ? '' : `–${lines}`}`);
-    }
-  }
-  const count = (n, unit) => `${n.toLocaleString('en-US')} ${unit}${n === 1 ? '' : 's'}`;
-  function receipts(ids) {
-    if (!ids.length) return '0 excerpts';
-    return el('details', '', el('summary', '', count(ids.length, 'excerpt')),
-      evidence?.(ids) ?? el('code', '', ids.join(', ')));
-  }
-  return card(title('Evidence delivery'), text('Delivery alone doesn’t show which lines the model understood or assessed.'),
-    el('div', 'scope-repo', fields({
-      'Primary text': files.length ? `${full.toLocaleString('en-US')} of ${count(files.length, 'eligible file')} delivered in full · ` +
-        `${delivered.toLocaleString('en-US')} of ${count(total, 'line')}` : 'No eligible primary text recorded.',
-      'Reader received': `${count(excerpts, 'excerpt')}, including any context`,
-      'Assessment received': receipts(assessmentIds),
-      'Cited in chapters': cited ? receipts([...cited]) : 'Not published',
-      Excluded: excluded ? count(excluded, 'primary path') : null,
-    }), remaining.length || gaps.length ? el('div', 'selection',
-      fileList('Remaining primary line ranges', remaining), fileList('Primary gaps', gaps)) : null));
 }
 
 function scopeCard(projectScope, coverage = [], evidence, cited, assessmentIds) {
@@ -424,8 +384,7 @@ function threatCard(scan, context, assumptions, observationId) {
   if (observationId && !links.length) return null;
   const message = {
     absent: 'No threat model was configured.',
-    withheld: 'Kept local. This review did not use the threat model.',
-    authorized: active(scan) ? 'Sharing approved for this run. No request yet.' : 'Sharing was approved, but the review did not send the threat model.',
+    unsent: active(scan) ? 'This run has not sent the threat model yet.' : 'This run did not send the threat model.',
     uncertain: active(scan) ? 'Waiting for the private assessment.' : 'The provider may have received the threat model. No assessment was saved.',
     included: links.length ? 'The review used these assumptions to assess impact and priority. Only repository evidence supports factual claims.' :
       'The review included the threat model. No assumptions were linked to observations.',
@@ -471,7 +430,7 @@ function observationFilters(base, levels) {
     severity || tags.length ? link(base, 'Clear filters') : null);
 }
 
-function renderReport({ report, scan, usage, engine, projectScope, threatContext, execution, local, findingIds }) {
+function renderReport({ report, scan, usage, projectScope, threatContext, execution, local, findingIds }) {
   const assumptions = execution?.assumptions;
   const docs = Object.fromEntries(report.map(doc => [doc.ref.key, doc.content]));
   const { '09-executive-summary': summary, '00-progress': progress, '08-recommendations': backlog,
@@ -482,8 +441,7 @@ function renderReport({ report, scan, usage, engine, projectScope, threatContext
     ...item, cwe: effectiveCwe(item.cwe, local?.corrections[item.observation.id]),
   }]));
   const ordered = backlog.recommendations.map(rec => ({ ...byId.get(rec.observationId), rec }));
-  const levels = ['high', 'medium', 'low', 'informational'];
-  if (scan.request.config.severityScale === 'five-level') levels.unshift('critical');
+  const levels = ['critical', 'high', 'medium', 'low', 'informational'];
   const { severity, tags } = page;
   const filter = observationQuery(levels.includes(severity) ? severity : null, tags);
   const currentSection = route === 'recommendations' ? 'observations' : route;
@@ -505,9 +463,6 @@ function renderReport({ report, scan, usage, engine, projectScope, threatContext
 
   section('Review', [['summary', 'Executive summary'], ['observations', 'All observations', ordered.length]]);
   const filters = el('div', 'severities');
-  if (!levels.includes('critical')) {
-    filters.append(el('span', 'unrated', el('span', 'dot'), 'Critical', el('span', '', 'Not rated')));
-  }
   for (const level of levels) {
     const count = ordered.filter(item => item.rating.severity === level).length;
     const a = reviewLink(`observations${observationQuery(level, tags)}`, el('span', `dot ${level}`), label(level), el('b', '', count));
@@ -641,19 +596,17 @@ function renderReport({ report, scan, usage, engine, projectScope, threatContext
         const { source } = register;
         const cited = new Set(chapters.flatMap(key => docs[key].evidenceIds));
         const skipped = new Set(progress.omissions?.flatMap(group => group.evidenceIds));
-        const delivered = execution?.assessmentProgress
-          ? source.evidence.map(item => item.id).filter(id => !skipped.has(id)) : execution?.reading?.assessmentIds;
+        const delivered = execution?.assessmentProgress && source.evidence.map(item => item.id).filter(id => !skipped.has(id));
         // The scope card already lists inventory gaps. Keep additional assessment gaps here.
         const inventory = new Set(source.coverage ? source.missing : []);
         return [assessmentCard(execution, progress.omissions, evidence),
-          readingCard(scan, projectScope, execution?.reading, evidence, cited), readingRejections(execution),
           threatCard(scan, threatContext, assumptions), scopeCard(projectScope, source.coverage, evidence, cited, delivered),
           readerContextCard(execution), costCard(scan, usage, execution), card(
           title(`Coverage: ${chapters.length - progress.unassessed.length} of ${chapters.length} chapters assessed`),
           progress.missing.filter(gap => !inventory.has(gap)).map(text),
           fields({ 'Next step': progress.nextStep }), chapters.map(key => el('div', 'check', chapterLink(key),
             el('span', '', assessed(key) ? 'Assessed' : 'Unassessed')))),
-          card(title('Review details'), fields({ Commit: progress.request.repository?.commit, Engine: engineName(engine),
+          card(title('Review details'), fields({ Commit: progress.request.repository?.commit,
             Provider: progress.request.config.provider, Model: progress.request.config.model,
             'CWE MCP': execution?.job.plan.cweMcpEndpoint,
             'Prompt revision': progress.promptRevision, 'Knowledge base': progress.knowledgeBase, Stage: progress.stage }))];
@@ -698,23 +651,16 @@ function confirmRun() {
   toggleMenu(false);
   const confirmation = page;
   const slug = confirmation.slug;
-  const { projectRevision, repositories, confirmedScope, threatModel } = manual;
-  const threat = document.querySelector('#run-threat');
+  const { projectRevision, repositories, confirmedScope } = manual;
   const effort = document.querySelector('#run-effort');
   effort.hidden = true;
-  threat.hidden = true;
-  const consent = el('input', '');
-  consent.type = 'checkbox';
-  consent.autocomplete = 'off';
   const enabled = manual.enabled && !!repositories?.length;
   document.querySelector('#run-title').textContent = enabled ? 'New run' : 'Manual runs unavailable';
   const details = document.querySelector('#run-details');
-  const engine = 'conversation-v4-v5';
-  engineLabel.hidden = document.querySelector('#v5-note').hidden = advanced.hidden = !enabled;
+  document.querySelector('#run-retention').hidden = advanced.hidden = !enabled;
   advanced.open = false;
   if (enabled) {
     picker.disabled = false;
-    engineLabel.replaceChildren(icon('engine'), engineName(engine));
     const [repo] = repositories;
     if (repositories.length === 1 && !repo.include.length && !repo.exclude.length) {
       details.replaceChildren(el('div', 'run-repo', icon('repo'), el('div', '', el('strong', '', repo.repository),
@@ -739,30 +685,21 @@ function confirmRun() {
   modelPicker(picker, advanced.querySelector('summary span'), (provider, model, level) => {
     effort.hidden = !level;
     effort.querySelector('strong').textContent = level;
-    consent.checked = false;
-    threat.hidden = !model || threatModel !== 'optional';
     runStatus.hidden = true;
     queueRun.disabled = !model;
-    if (!model) return;
-    selection = { providerId: provider.id, revision: provider.revision, model, endpoint: provider.endpoint };
-    if (threatModel === 'optional') {
-      threat.replaceChildren(el('label', '', consent, el('span', '', 'Share the private threat model for this run',
-        el('small', '', `Send the full text from project revision ${projectRevision} to ${provider.name} (${provider.endpoint}) using `,
-          el('code', '', model), '. Adds one request if there are observations to assess.'))));
-    }
+    selection = model && { providerId: provider.id, revision: provider.revision, model };
   });
   const key = crypto.randomUUID();
   queueRun.onclick = async () => {
-    const { providerId, revision, model, endpoint } = selection;
-    consent.disabled = picker.disabled = cancelRun.disabled = queueRun.disabled = true;
-    const threatDestination = threatModel === 'optional' && consent.checked ? endpoint : undefined;
+    const { providerId, revision, model } = selection;
+    picker.disabled = cancelRun.disabled = queueRun.disabled = true;
     queueRun.textContent = 'Preparing…';
     runStatus.hidden = false;
     runStatus.textContent = 'Preparing the selected repositories from GitHub…';
     try {
       const response = await fetch(`/v1/projects/${slug}/runs`, {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key, 'If-Match': `"${revision}"` },
-        body: JSON.stringify({ scope: 'full', engine, providerId, model, projectRevision, confirmedScope, threatDestination }),
+        body: JSON.stringify({ scope: 'full', providerId, model, projectRevision, confirmedScope }),
         signal: AbortSignal.timeout(15000 + 60000 * repositories.length),
       });
       const body = await response.json();
@@ -841,7 +778,7 @@ function temporalDetails(runId) {
   return root;
 }
 
-function rawDetails({ scan, engine, execution }, previous) {
+function rawDetails({ scan, execution }, previous) {
   const route = page.section;
   const root = el('section', 'card raw');
   root.dataset.route = `${scan.runId}/${route}`;
@@ -877,14 +814,6 @@ function rawDetails({ scan, engine, execution }, previous) {
     return node;
   }
   const path = `debug/${scan.runId}`;
-  function part(slot, key, name) {
-    const id = `calls/${slot}/${key}`;
-    return body(id, name, async () => {
-      const capture = await get(`${path}/${id}`);
-      if (capture.reason) throw new Error(capture.reason);
-      return JSON.parse(capture.body);
-    });
-  }
   const docs = scan.documents.map(({ key }) => {
     const id = `documents/${key}`;
     const doc = body(id, key, () => get(`${path}/${id}`));
@@ -893,29 +822,23 @@ function rawDetails({ scan, engine, execution }, previous) {
   });
   const stages = new Map();
   const attempts = execution?.attempts ?? [];
-  attempts.forEach(({ stage, rejection, readingIssue, usage, turnDigest }, slot) => {
+  attempts.forEach(({ stage, rejection, usage, turnDigest }, slot) => {
     if (!stages.has(stage)) stages.set(stage, []);
     const group = stages.get(stage);
     const tokens = usage ? ` · ${(usage.prompt_tokens + usage.completion_tokens).toLocaleString()} tokens` : '';
-    const paged = engine === 'conversation-v4-v5' && ['assess', 'observe', 'classify', 'consolidate', 'report'].includes(stage);
-    const accepted = stage === 'assumptions' ? !!execution.assumptions :
-      stage === 'read' ? !!usage && (execution.completed > 0 || attempts[slot + 1]?.stage === 'read') :
-      paged ? !!turnDigest :
-      stages.size - Number(stages.has('assumptions')) <= execution.completed && attempts[slot + 1]?.stage !== stage;
+    const accepted = stage === 'read' ? usage && (execution.completed > 0 || attempts[slot + 1]?.stage === 'read') : turnDigest;
+    const stopped = stage === 'read' && slot === attempts.length - 1 && !accepted && execution.problem;
     let state = active(scan) && slot === attempts.length - 1 ? 'Pending' : 'Incomplete';
     if (rejection) state = `Rejected: ${rejection}`;
     else if (accepted) state = 'Accepted';
+    else if (stopped) state = 'Stopped';
+    else if (stage === 'cwe' || stage === 'recheck') state = 'Attempted';
     const id = `calls/${stage}/${slot}`;
-    const agentRead = stage === 'read' && ['conversation-v4-v3', 'conversation-v4-v4', 'conversation-v4-v5'].includes(engine);
-    const stopped = agentRead && slot === attempts.length - 1 && !accepted && execution.problem;
-    if (stopped) state = 'Stopped';
     group.push(section(id, `Call ${group.length + 1}`, state + tokens,
-      readingIssue ? text(`${readingIssue}.`) : null,
       stopped ? text(execution.problem) : null,
-      agentRead ? text(`${engineName(engine)} does not save reading prompts or responses because they can contain workspace notes and scripts.`) :
-      paged ? text('Conversational V5 saves accepted edits without raw prompts or responses.') :
+      stage === 'read' ? text('The reader does not save prompts or responses because they can contain workspace notes and scripts.') :
       stage === 'assumptions' ? text('Private request and response are never captured.') :
-        [part(slot, 'prompt', 'Prompt'), part(slot, 'response', 'Raw response')], more(`debug/${id}`, 'Link to call')));
+        text('Raw prompts and responses are not saved.'), more(`debug/${id}`, 'Link to call')));
   });
   root.append(body('scan', 'Scan metadata', () => scan),
     section('documents', 'Review documents', docs.length, docs.length ? docs : text('No saved documents yet.')),
@@ -923,27 +846,6 @@ function rawDetails({ scan, engine, execution }, previous) {
     section('calls', 'Model calls', attempts.length, attempts.length ? Array.from(stages, ([stage, calls]) =>
       section(`calls/${stage}`, label(stage), calls.length, calls)) : text('No model calls recorded.')));
   main.append(el('div', 'stack', el('div', 'row', el('code', '', scan.runId), more('summary', 'Back to review')), root));
-}
-
-function readingRejections(execution) {
-  const rejected = new Map();
-  let turn = 1;
-  for (const [slot, attempt] of (execution?.attempts ?? []).entries()) {
-    if (attempt.stage !== 'read') break;
-    if (!attempt.rejection) {
-      turn++;
-      continue;
-    }
-    const reason = attempt.readingIssue ?? (attempt.rejection === 'repeated_id'
-      ? 'The response contained a repeated JSON key' : 'The response did not match the reading schema');
-    const key = `Turn ${turn}: ${reason}.`;
-    if (!rejected.has(key)) rejected.set(key, []);
-    const label = `Call ${slot + 1}`;
-    rejected.get(key).push(development ? reviewLink(`debug/calls/read/${slot}`, icon('debug'), label) : label);
-  }
-  if (!rejected.size) return null;
-  return card(title('Rejected reading responses'), Array.from(rejected, ([reason, calls]) =>
-    el('div', 'rejection', text(reason), el('p', 'row', calls.map(call => el('span', '', call))))));
 }
 
 function runningProgress({ scan, progress, waitingForProvider }, records) {
@@ -974,32 +876,19 @@ function progressMessage({ scan, execution }, status) {
   if (status === 'cancelled-before-start') return [title('Cancelled before start'), text('The worker did not start this scan.')];
   if (status === 'cancelled') return [title('Scan cancelled'),
     text('No report was published. Saved work and any recorded usage are shown below.')];
-  if (execution?.problem === 'Reading attempt has no checkpoint') {
-    const last = execution.attempts.at(-1);
-    if (last?.stage === 'read' && last.rejection && last.usage && !last.readingIssue) {
-      return [title('Reading stopped after a rejected response'),
-        text('This older run saved the rejection code but no field details. The reader stopped before requesting a correction.')];
-    }
+  if (execution?.problem === 'Reading attempt has no matching checkpoint') {
     return [title('Reading stopped without a checkpoint'),
       text('The worker could not verify the last reading result. It stopped to avoid sending the same request twice.')];
   }
-  if (execution?.problem?.startsWith('Reading turn ') && execution.attempts.at(-1)?.rejection) {
-    return [title('Reading stopped after validation failed'), text(execution.problem)];
-  }
-  if (execution?.problem === 'Provider returned HTTP 524') {
+  if (execution?.problem?.includes('Provider returned HTTP 524')) {
     const stages = {
       read: 'reading', assess: 'assessment', observe: 'observation', classify: 'classification',
-      consolidate: 'consolidation', report: 'report generation', assumptions: 'private assessment', cwe: 'CWE mapping',
+      consolidate: 'consolidation', report: 'report generation', assumptions: 'private assessment',
     };
     const last = execution.attempts.at(-1)?.stage;
     const stage = stages[last];
     const heading = title(`Gateway timeout${stage ? ` during ${stage}` : ''} (HTTP 524)`);
-    if (last === 'cwe' && execution.job.plan.cweMcpEndpoint) {
-      return [heading,
-        text('The gateway timed out waiting for the CWE MCP service. It may still be processing the request.')];
-    }
-    const provider = last === 'cwe' && execution.job.plan.cweModel
-      ? execution.job.plan.cweModel.selection[0] : scan.request.config.provider;
+    const provider = scan.request.config.provider;
     const name = providerNames[provider] ?? provider;
     return [heading,
       text(`The gateway timed out waiting for ${name} to respond. The model may still be processing the request.`),
@@ -1014,21 +903,18 @@ function progressMessage({ scan, execution }, status) {
 }
 
 function renderReview(review) {
-  const { scan, engine, report, execution, usage, projectScope, threatContext } = review;
-  const status = scanStatus(scan, report);
+  const { scan, report, execution, usage, projectScope, threatContext } = review;
+  const status = scanStatus(scan);
   const previous = main.querySelector('.raw');
   const debug = development && page.section.split('/')[0] === 'debug';
   const temporal = page.section === 'debug/temporal';
   const workflows = main.querySelector('.temporal');
   const debugTitle = temporal ? 'Temporal' : 'Raw scan details';
-  const details = metadata(scan, engine, projectScope);
+  const details = metadata(scan, projectScope);
   if (report && scan.finishedAt) details.append(el('span', '', 'Scan completed ', scanTime(scan.finishedAt)));
   if (execution) {
-    const { budget } = execution.job.plan;
     const count = execution.attempts.length;
-    const calls = !budget || budget === 'development'
-      ? `${count} model ${count === 1 ? 'call' : 'calls'}`
-      : `${count} of ${budget.requests} model calls`;
+    const calls = `${count} model ${count === 1 ? 'call' : 'calls'}`;
     details.append(el('span', '', icon('progress'), calls));
   }
   const heading = el('div', 'heading', el('div', '', el('div', 'row', el('h1', '', debug ? debugTitle : 'Security review'),
@@ -1051,7 +937,6 @@ function renderReview(review) {
         scan.state === 'queued' && manual ? text('If the run stays queued, check Temporal and the review worker.') : null,
         text(records), active(scan) ? text('Checking for updates every 5 seconds.') : link(historyPath(page.slug), 'Run history', icon('arrow')));
     main.append(el('div', 'stack', panel, assessmentCard(execution),
-      readingCard(scan, projectScope, execution?.reading), readingRejections(execution),
       threatCard(scan, threatContext, execution?.assumptions), scopeCard(projectScope),
       readerContextCard(execution), costCard(scan, usage, execution)));
   }
@@ -1320,7 +1205,7 @@ async function load() {
             `Cost: ${status.toLowerCase()}` : [el('small', '', status), price(cost)]);
           const time = el('span', 'run-duration', el('small', '', scan.state === 'running' ? 'Elapsed' : 'Duration'),
             duration(scan.startedAt, scan.finishedAt));
-          const a = link(runPath(selected, scan.runId), el('div', '', scan.runId, metadata(scan, scan.engine, scan.projectScope)),
+          const a = link(runPath(selected, scan.runId), el('div', '', scan.runId, metadata(scan, scan.projectScope)),
             time, amount, chip(scanStatus(scan)), icon('arrow'));
           a.className = 'run';
           return a;

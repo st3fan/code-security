@@ -1,6 +1,5 @@
 """Accept a development run once and leave dispatch to the local worker."""
 
-import os
 from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Literal
@@ -15,36 +14,9 @@ from codesec.discovery import discover, worker_configuration
 from codesec.domain import Scan, ScanRef, supported_model, transition
 from codesec.project_catalog import ProjectRepository
 from codesec.project_plan import ProjectChanged, load_plan, prepare, save_plan
-from codesec.projects import CATALOG, CweModel, Job, ProjectJob, ProviderFailure
-from codesec.reviewer_v1.reading import AGENT_ENGINE
-from codesec.reviewer_v2 import assessment as assessment_v2
-from codesec.reviewer_v3.session import ROUTE as V3
-from codesec.reviewer_v4 import ROUTE as V4
-from codesec.reviewer_v5 import ROUTE as V5
+from codesec.projects import CATALOG, ProjectJob, ProviderFailure
 from codesec.snapshot import SnapshotLimit
-from codesec.stages import FIXED_ENGINE
 from codesec.storage import _UTC, Database, Record, _parse_scan, _scan_record
-
-type ManualEngine = Literal[
-    "fixed-v4",
-    "conversation-v4",
-    "conversation-v4-v2",
-    "conversation-v4-v3",
-    "conversation-v4-v4",
-    "conversation-v4-v5",
-]
-DEFAULT_ENGINE: ManualEngine = "conversation-v4-v5"
-ENGINES = {
-    route.pin.id: route
-    for route in (
-        FIXED_ENGINE.route,
-        AGENT_ENGINE.route,
-        assessment_v2.ENGINE.route,
-        V3,
-        V4,
-        V5,
-    )
-}
 
 
 class PreparationError(Exception):
@@ -54,7 +26,7 @@ class PreparationError(Exception):
         super().__init__(f"{reason}. No run started.")
 
 
-class EngineConflict(Exception):
+class RunConflict(Exception):
     pass
 
 
@@ -84,7 +56,7 @@ async def cancel_run(db: Database, project: str, ref: ScanRef) -> CancelOutcome:
 
         # The slot can be replaced after completion. Never target it by project alone.
         slot = await db.manual_queue.update_one(
-            {"_id": {"$in": [settings.id, project]}, "runId": ref.run_id},
+            {"_id": settings.id, "runId": ref.run_id},
             {"$set": {"dispatched": True, "cancelled": True}},
             session=session,
         )
@@ -99,7 +71,7 @@ async def cancel_run(db: Database, project: str, ref: ScanRef) -> CancelOutcome:
         # Compete on the same document as a V5 turn. A late reply cannot
         # commit evidence or edits after withdrawal, even during cancellation.
         await db.hosted_runs.update_one(
-            {"_id": ref.run_id, "job.plan.engine.pin.id": V5.pin.id},
+            {"_id": ref.run_id},
             {"$set": {"interrupted": True}},
             session=session,
         )
@@ -132,12 +104,6 @@ def permission(
     return f"{slug}@{digest.hexdigest()}"
 
 
-def sharing_allowed(scope: str) -> bool:
-    return scope in {
-        s.strip() for s in os.getenv("CODESEC_SHARE_THREAT_MODELS", "").split(",")
-    }
-
-
 async def checked_model(
     db: Database, provider: catalog.SavedProvider, model: str
 ) -> catalog.Model:
@@ -155,43 +121,21 @@ async def checked_model(
     raise catalog.CatalogChanged
 
 
-def separate_destination(provider_id: str, classifier: CweModel | None) -> str | None:
-    if classifier and classifier.provider_id != provider_id:
-        return classifier.target.endpoint
-    return None
-
-
-async def approved(db: Database, ref: ScanRef, job: Job | ProjectJob) -> bool:
-    if isinstance(job, Job):
-        original = CATALOG.get(job.project)
-        plan = job.plan
-        if (
-            not original
-            or plan.pin.repository.name != original.repository.name
-            or plan.pin.repository_id != original.repository_id
-            or plan.budget != "development"
-            or plan.whole_repository_digest is None
-        ):
-            return False
+async def approved(db: Database, ref: ScanRef, job: ProjectJob) -> bool:
     owner = await project_catalog.identity(db, job.project)
-    slots = [job.project] if owner is None else [job.project, owner]
-    record = await db.manual_queue.find_one(
-        {"_id": {"$in": slots}, "runId": ref.run_id, "cancelled": {"$ne": True}}
-    )
-    if (
-        not record
-        or not record.get("job")
-        or type(job).model_validate(record["job"]) != job
-    ):
+    if owner is None:
         return False
-    if "projectRevision" not in record:
-        return (
-            isinstance(job, Job)
-            and job.plan.cwe_version is None
-            and job.plan.cwe_mcp_endpoint is None
-        )
+    record = await db.manual_queue.find_one(
+        {"_id": owner, "runId": ref.run_id, "cancelled": {"$ne": True}}
+    )
+    if not record:
+        return False
     try:
+        if ProjectJob.model_validate(record["job"]) != job:
+            return False
         frozen = await load_plan(db, ref)
+        if frozen.combined_job() != job:
+            return False
     except LookupError, ValueError:
         return False
     sources = tuple(r.source for r in frozen.repositories)
@@ -199,27 +143,12 @@ async def approved(db: Database, ref: ScanRef, job: Job | ProjectJob) -> bool:
     return (
         frozen.project_id == owner
         and frozen.project == job.project
-        and frozen.project_revision == record["projectRevision"]
-        and frozen.provider_id == record["providerId"]
-        and frozen.provider_revision == record["revision"]
-        and frozen.engine.pin.id == record["engine"]
-        and frozen.selection.model == record["model"]
+        and frozen.project_revision == record.get("projectRevision")
+        and frozen.provider_id == record.get("providerId")
+        and frozen.provider_revision == record.get("revision")
+        and frozen.selection.model == record.get("model")
         and frozen.cwe_mcp_endpoint == record.get("cweMcpEndpoint")
-        and frozen.cwe_version == record.get("cweVersion")
-        and (
-            not frozen.cwe_model
-            or frozen.cwe_model.preference_revision == record.get("cweRevision")
-        )
-        and separate_destination(frozen.provider_id, frozen.cwe_model)
-        == record.get("cweDestination")
-        and record.get("threatDestination")
-        == (frozen.target.endpoint if frozen.approved_threat_digest else None)
-        and record.get("confirmedScope", job.project) == scope
-        and (
-            frozen.matches(job)
-            if isinstance(job, Job)
-            else frozen.combined_job() == job
-        )
+        and record.get("confirmedScope") == scope
     )
 
 
@@ -227,51 +156,36 @@ async def enqueue(
     db: Database,
     project: str,
     key: UUID,
-    engine: ManualEngine,
     provider_id: str,
     revision: str,
     model: str,
     project_revision: int,
     *,
-    engine_defaulted: bool = False,
     confirmed_scope: str | None = None,
-    threat_destination: str | None = None,
 ) -> ScanRef:
     """Concurrent confirmations share one run, including after a lost response."""
     scope = confirmed_scope or project
-    choice = {
-        "engine": engine,
-        "providerId": provider_id,
-        "revision": revision,
-        "model": model,
-        "threatDestination": threat_destination,
-    }
+    choice = {"providerId": provider_id, "revision": revision, "model": model}
 
     settings = await project_catalog.find(db, project)
     if not settings:
         raise ProjectChanged
 
-    def matching_run(record: Record, *, retry: bool = False) -> ScanRef:
+    def matching_run(record: Record) -> ScanRef:
         if (
-            record.get("projectId", settings.id) != settings.id
-            or record.get("held")
-            or record.get("confirmedScope", project) != scope
-            or record.get("projectRevision", 1) != project_revision
+            record.get("projectId") != settings.id
+            or record.get("confirmedScope") != scope
+            or record.get("projectRevision") != project_revision
         ):
             raise ProjectChanged
-        expected = choice
-        if retry and engine_defaulted:
-            # Only a retry of the same key uses the default in force at acceptance.
-            original = record.get("defaultEngine", FIXED_ENGINE.pin.id)
-            expected = {**choice, "engine": original}
-        if any(record.get(field) != value for field, value in expected.items()):
-            raise EngineConflict
+        if any(record.get(field) != value for field, value in choice.items()):
+            raise RunConflict
         return ScanRef.model_validate({"runId": record["runId"]})
 
     receipt = {"_id": f"{project}:{key.hex}"}
     existing = await db.manual_requests.find_one(receipt, {"_id": 0})
     if existing:
-        return matching_run(existing, retry=True)
+        return matching_run(existing)
     if (
         settings.archived
         or settings.revision != project_revision
@@ -280,21 +194,14 @@ async def enqueue(
         raise ProjectChanged
 
     provider = await catalog.current(db, provider_id, revision)
-    if threat_destination is not None and (
-        not settings.threat_model
-        or confirmed_scope is None
-        or not sharing_allowed(scope)
-        or threat_destination != provider.endpoint
-    ):
-        raise ProjectChanged
     selected_model = await checked_model(db, provider, model)
 
     slot = {"_id": settings.id}
     projection = {
         "_id": 0,
+        "projectId": "$_id",
         "runId": 1,
         "projectRevision": 1,
-        "held": 1,
         "confirmedScope": 1,
         **dict.fromkeys(choice, 1),
     }
@@ -305,18 +212,16 @@ async def enqueue(
     }
     running = await db.runs.find_one(active, {"_id": 1})
     prepared = None
-    if not running and not (previous and previous.get("held")):
+    if not running:
         try:
             prepared = await prepare(
                 settings,
                 settings.repositories,
-                ENGINES[engine],
                 provider,
                 model,
                 discovered_window=selected_model.max_model_len
                 if provider.source == "dynamic"
                 else None,
-                share_threat=threat_destination is not None,
                 cwe_mcp_endpoint=(await worker_configuration(db)).endpoint,
             )
         except SnapshotLimit as exc:
@@ -345,7 +250,7 @@ async def enqueue(
     async def accept(session: AsyncClientSession) -> ScanRef:
         saved = await db.manual_requests.find_one(receipt, {"_id": 0}, session=session)
         if saved:
-            return matching_run(saved, retry=True)
+            return matching_run(saved)
         # Recheck after GitHub I/O. A faster tab may even have finished by now.
         if not await db.projects.find_one(
             {
@@ -365,24 +270,16 @@ async def enqueue(
         current = await db.manual_queue.find_one(slot, projection, session=session)
         other = running or await db.runs.find_one(active, {"_id": 1}, session=session)
         if other:
-            if not current:
-                current = await db.manual_queue.find_one(
-                    {"_id": project}, projection, session=session
-                )
             if not current or current["runId"] != other["_id"]:
-                raise EngineConflict
+                raise RunConflict
             ref = matching_run(current)
-        elif current and (current.get("held") or current != previous):
+        elif current and current != previous:
             ref = matching_run(current)
         else:
             assert prepared is not None
             ref = ScanRef(run_id=f"{project}-{uuid4().hex}")
             await save_plan(db, ref, prepared, settings, session)
-            job = (
-                prepared.job
-                if scope == project and prepared.job
-                else prepared.plan.combined_job()
-            )
+            job = prepared.plan.combined_job()
             scan = Scan(
                 run_id=ref.run_id,
                 request=job.plan.request,
@@ -411,7 +308,6 @@ async def enqueue(
                 "projectId": settings.id,
                 "projectRevision": project_revision,
                 "confirmedScope": scope,
-                "defaultEngine": DEFAULT_ENGINE,
                 **ref.model_dump(),
                 **choice,
             },

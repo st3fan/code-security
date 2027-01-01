@@ -12,9 +12,8 @@ from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.errors import DuplicateKeyError
 
 from codesec import snapshot
-from codesec.domain import RepositoryName, Scan, ScanRef, ScanRequest, ScanValue
+from codesec.domain import RepositoryName, Scan, ScanRef, ScanValue
 from codesec.file_rules import FilePattern, FileRules
-from codesec.projects import CATALOG
 from codesec.storage import _VERSION, Database, Record, _parse_scan, _payload, _scan_row
 
 DEFAULTS = Path(__file__).with_name("projects.json")
@@ -72,19 +71,7 @@ class SavedProject(Project):
         return next(r for r in self.repositories if r.mode == "scan")
 
     def run_filter(self) -> Record:
-        owned = {"projectId": self.id}
-        original = CATALOG.get(self.slug)
-        if not original:
-            return owned
-        return {
-            "$or": [
-                owned,
-                {
-                    "projectId": {"$exists": False},
-                    "request.repository.name": original.repository.name,
-                },
-            ]
-        }
+        return {"projectId": self.id}
 
 
 def record(project: Project) -> Record:
@@ -175,35 +162,20 @@ async def identity(db: Database, slug: str) -> ObjectId | None:
     return row["_id"]
 
 
-def owner_filter(row: Record, scan: Scan, slug: str | None = None) -> Record | None:
-    owner = row.get("projectId")
-    if "projectId" not in row:
-        if not isinstance(scan.request, ScanRequest):
-            return None
-        original = next(
-            (
-                key
-                for key, pin in CATALOG.items()
-                if pin.repository.name == scan.request.repository.name
-            ),
-            None,
-        )
-        if original is None or (slug is not None and original != slug):
-            return None
-        query: Record = {"slug": original}
-    else:
-        if owner is None:
-            return None
-        query = {"_id": owner}
-        if slug is not None:
-            query["slug"] = slug
+def owner_filter(row: Record, slug: str | None = None) -> Record | None:
+    owner = row["projectId"]
+    if owner is None:
+        return None
+    query = {"_id": owner}
+    if slug is not None:
+        query["slug"] = slug
     return query
 
 
 async def visible_scan(db: Database, ref: ScanRef, slug: str | None) -> Scan:
     row = await _scan_row(db, ref)
     scan = _parse_scan(row.copy())
-    query = owner_filter(row, scan, slug)
+    query = owner_filter(row, slug)
     if not query or not await db.projects.find_one(query, {"_id": 1}):
         raise LookupError("Unknown project")
     return scan

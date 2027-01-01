@@ -1,11 +1,12 @@
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 from pydantic import ValidationError
 
 from codesec.project_review import ProjectContext
-from codesec.review import RejectedOutput
-from codesec.reviewer_v4.session import Handoff
+from codesec.projects import Attempt, Execution, Usage
+from codesec.review import OutputRule, RejectedOutput
 from codesec.reviewer_v5.assessment import (
     Assess,
     Browse,
@@ -18,27 +19,34 @@ from codesec.reviewer_v5.assessment import (
     Support,
 )
 from codesec.reviewer_v5.evidence import Archive, Index, Open
+from codesec.reviewer_v5.journal import Journal, Turn
+from codesec.reviewer_v5.session import Handoff
 from codesec.scripted import DRAFT
-from tests.test_reviewer_v4 import fixture
+from tests.test_reviewer_v5_reader import fixture
 
 
 @pytest.fixture
-def notebook(tmp_path: Path) -> Notebook:
-    review = fixture(tmp_path / "scratch", paged=True)
+def context(tmp_path: Path) -> ProjectContext:
+    review = fixture(tmp_path / "scratch")
     review.read(7, "index.txt", 1, 2)
     review.read(7, "data.txt", 3, 3)
     review.read(7, "index.txt", 2, 4)
     handoff = Handoff(
         summary="One lead.", limitations="No runtime results.", evidence_ids=["E1"]
     )
-    context = ProjectContext(
+    return ProjectContext(
         review.session.scan,
         review.plan,
         {7: review.reads[7].inventory},
         review.reads,
         review.session.model_copy(update={"handoff": handoff}),
     )
-    return Notebook(Archive(context.source()), handoff)
+
+
+@pytest.fixture
+def notebook(context: ProjectContext) -> Notebook:
+    assert context.session.handoff
+    return Notebook(Archive(context.source()), context.session.handoff)
 
 
 SKIP = Skip(
@@ -49,6 +57,71 @@ SKIP = Skip(
 )
 REQUEST_REVIEW = Assess(next=None)
 FINISH = Review(decision="finish", reconsidered=True)
+
+
+def test_saved_turn_requires_the_current_storage_version(notebook: Notebook) -> None:
+    journal = Journal(notebook.archive.source, notebook.handoff)
+    rows = journal.work.rows()
+    turn = journal.accept(0, rows, len(rows), Assess(next=Index()))
+    saved = turn.model_dump()
+    assert Turn.model_validate(saved) == turn
+    assert saved.pop("storageVersion") == "5"
+    for invalid in (saved, {**saved, "storageVersion": "4"}):
+        with pytest.raises(ValidationError, match="storageVersion"):
+            Turn.model_validate(invalid)
+
+
+@pytest.mark.asyncio
+async def test_restore_keeps_the_focused_reread_after_a_stall(
+    context: ProjectContext, notebook: Notebook
+) -> None:
+    source = notebook.archive.source
+    journal = Journal(source, notebook.handoff)
+    question = Edit(
+        kind="question",
+        statement="Do the examples agree?",
+        chapters=(Support(chapter="04-security-controls"),),
+    )
+    overview = Browse(view="overview")
+    edits = (
+        Assess(next=Open(ids=("E1", "E2", "E3"))),
+        Assess(next=overview, edits=(question,)),
+        Assess(next=overview),
+        Assess(next=Open(ids=("E3", "E1")), include_notes=("N1",)),
+    )
+    usage = Usage(prompt_tokens=100, completion_tokens=10)
+    attempts = [Attempt(stage="read", usage=usage)]
+    turns: list[Turn] = []
+    for edit in edits:
+        rows = journal.work.rows()
+        turn = journal.accept(len(attempts), rows, len(rows), edit)
+        turns.append(turn)
+        attempts.append(Attempt(stage="assess", usage=usage, turn_digest=turn.digest))
+    rows = journal.work.rows()
+    with pytest.raises(RejectedOutput) as rejected:
+        journal.accept(len(attempts), rows, len(rows), Resolve(edits=()))
+    assert rejected.value.rule == OutputRule.QUESTION_PROGRESS
+    attempts.append(Attempt(stage="assess", usage=usage, rejection=rejected.value.rule))
+    current = Execution(
+        job=context.plan.combined_job(),
+        simulated=True,
+        completed=1,
+        attempts=tuple(attempts),
+        assessment_progress=journal.book.progress,
+    )
+    db = MagicMock()
+    cursor = db.review_turns.find.return_value.sort.return_value
+    cursor.__anext__.side_effect = [turn.model_dump() for turn in turns]
+    restored = await Journal.restore(db, source, notebook.handoff, current, "assess")
+    assert restored.stalls == journal.stalls == 2
+    assert restored.work.output is Resolve
+    assert restored.work.header() == journal.work.header()
+    assert [row["id"] for row in restored.work.rows()] == ["E3", "E1"]
+    carry = Resolve(edits=(), question="Does E1 agree with E3?")
+    slot = len(attempts)
+    expected = journal.accept(slot, rows, 1, carry)
+    assert restored.accept(slot, restored.work.rows(), 1, carry) == expected
+    assert restored.work.rows()[0]["id"] == "E1" and not restored.stalls
 
 
 def test_unseen_group_and_missing_primary_are_not_coverage(notebook: Notebook) -> None:
