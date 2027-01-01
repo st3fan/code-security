@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -12,6 +13,8 @@ import pytest
 import pytest_asyncio
 from bson import ObjectId
 from httpx2 import ASGITransport, AsyncClient, MockTransport, Request, Response
+from mcp.client import Client
+from mcp.client.stdio import StdioServerParameters
 from pydantic import TypeAdapter
 from pymongo.errors import DuplicateKeyError
 
@@ -1365,6 +1368,115 @@ async def scripted_report(db: Database, orders: ObjectId) -> None:
 async def test_empty_project_summaries(db: Database, client: AsyncClient) -> None:
     await db.projects.delete_many({})
     assert (await client.get(SUMMARIES)).json() == []
+
+
+async def test_findings_mcp_stdio(
+    db: Database, client: AsyncClient, orders: ObjectId
+) -> None:
+    # Relay only GETs to the same disposable ASGI fixture as the reader tests.
+    async def relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        request = await reader.readuntil(b"\r\n\r\n")
+        method, path, _ = request.split(b" ", 2)
+        assert method == b"GET" and path.startswith(b"/v1/")
+        response = await client.get(path.decode())
+        writer.write(
+            f"HTTP/1.1 {response.status_code} {response.reason_phrase}\r\nConnection: close\r\n\r\n".encode()
+            + response.content
+        )
+        await writer.drain()
+        writer.close()
+
+    for day in (1, 2):
+        ref, proposal, ctx = await prepared(db, orders, day)
+        data = proposal.model_dump()
+        if day == 1:
+            data["consolidated"]["classified"]["ratings"][0]["severity"] = "high"
+        await publish_review(db, ref, proposal.model_validate(data), context=ctx)
+
+    async with await asyncio.start_server(relay, "127.0.0.1", 0) as http:
+        port = http.sockets[0].getsockname()[1]
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=[
+                "-m",
+                "codesec.findings_mcp",
+                "--project",
+                "orders",
+                "--project",
+                "hello-web",
+                "--port",
+                str(port),
+            ],
+        )
+        async with Client(params) as agent:
+            tools = (await agent.list_tools()).tools
+            assert {t.name for t in tools} == {
+                "list_projects",
+                "search_findings",
+                "get_finding",
+            }
+            assert all(t.annotations and t.annotations.read_only_hint for t in tools)
+            projects = (
+                await agent.call_tool("list_projects", {"limit": 1})
+            ).structured_content
+            assert projects and projects["total"] == 2 and projects["next_offset"] == 1
+            matches = (
+                await agent.call_tool("list_projects", {"query": "DEMO/orders"})
+            ).structured_content
+            assert matches and [p["project"] for p in matches["items"]] == ["orders"]
+            filters = {
+                "project": "orders",
+                "query": "EXPORT",
+                "tags": ["test-coverage"],
+            }
+            hits = (
+                await agent.call_tool("search_findings", filters)
+            ).structured_content
+            assert hits and [h["id"] for h in hits["items"]] == ["orders:1"]
+            for extra in (
+                {"severity": "high"},
+                {"tags": ["security", "test-coverage"]},
+                {"status": "resolved"},
+            ):
+                empty = (
+                    await agent.call_tool("search_findings", {**filters, **extra})
+                ).structured_content
+                assert empty and empty["total"] == 0
+            for run, severity in ((None, "informational"), ("scan-1", "high")):
+                result = await agent.call_tool(
+                    "get_finding", {"id": "orders:1", "run_id": run}
+                )
+                assert result.structured_content
+                assessment = result.structured_content["assessment"]
+                assert (
+                    assessment["severity"] == severity
+                    and assessment["confidence"] == "high"
+                )
+                assert assessment["run_id"] == (run or "scan-2")
+                assert (
+                    assessment["evidence"][0]["permalink"]
+                    == f"https://github.com/demo/orders/blob/{'a' * 40}/policy.txt?plain=1#L1"
+                )
+                for private in (
+                    "Export policy",
+                    "Column order",
+                    "threatContext",
+                    "execution",
+                    "excerpt",
+                ):
+                    assert private not in result.model_dump_json()
+            missing = await agent.call_tool("get_finding", {"id": "orders:99"})
+            hidden = await agent.call_tool("get_finding", {"id": "eero-mcp:1"})
+            assert missing.is_error and hidden.content == missing.content
+            assert (await agent.call_tool("get_finding", {"id": "OBS-001"})).is_error
+            assert (
+                await agent.call_tool(
+                    "get_finding", {"id": "orders:1", "run_id": "other"}
+                )
+            ).is_error
+            assert (
+                await agent.call_tool("search_findings", {"project": "hello-web"})
+            ).is_error
 
 
 async def test_project_findings_outlive_reports(

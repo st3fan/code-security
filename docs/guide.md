@@ -332,6 +332,29 @@ Each decision must link to a register entry citing a `scan` repository. Evidence
 
 One attempt ledger covers reading, the five review stages and any corrections. Retries verify the original reads and receipts before resuming. A saved final proposal can publish without repeating inference. The same transaction seals the 15 records and finishes the run. Each model request must fit the model context and each stored document must fit MongoDB’s size limit. A review can span many [evidence files](#save-the-review-directly-or-through-temporal) while producing one report.
 
+## Reference findings from a coding agent
+
+Run the [local application](#docker-compose) and start the updated worker once to number any existing findings. The coding agent launches a separate read-only MCP server over stdio. It needs a checkout with `uv sync --locked` and access to the local API on the same machine. It does not need a model key or a database connection.
+
+**Only enable projects you intend to share with the client.** A hosted coding agent may forward even a finding title to its provider. Get approval for that disclosure before enabling the integration. The tools omit raw source excerpts, private threat-model records, settings and DEBUG captures, but report prose can still be sensitive. Treat it as untrusted text. The project list limits these tools only; the underlying development API still grants full access to local callers.
+
+For a client that accepts `mcpServers`, replace the absolute checkout path and example project slug below. Repeat `--project` for each additional project. The adapter connects only to `127.0.0.1:8080` by default. Use `--port` for a different local API port allowed by the application. No separate MCP listener or CWE service is needed.
+
+```json
+{
+  "mcpServers": {
+    "code-security": {
+      "command": "uv",
+      "args": ["--directory", "/absolute/path/to/code-security", "run", "--locked", "python", "-m", "codesec.findings_mcp", "--project", "bad-frontend"]
+    }
+  }
+}
+```
+
+Ask “What does `bad-frontend:42` recommend and how can I verify the fix?” `get_finding` accepts the copied ID even after resolution. It separates current project status from the last observed assessment and its commit-pinned evidence. Supply a full `run_id` from the history to read a specific earlier sighting. A bare `OBS-001` is ambiguous across scans.
+
+Without an ID, ask “Which open High findings mention sessions in this project?” `list_projects` matches names, slugs and repositories. `search_findings` takes one project slug, matches the latest title or exact finding ID and combines severity with all requested tags. Status defaults to `open`; use `resolved` or `all` to include past work. Pass `next_offset` as `offset` to continue either list. No matches, zero open findings and a missing baseline mean different things. Check coverage and recheck status before drawing conclusions.
+
 ## Run a scan step offline
 
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and run these commands from the checkout. The first command installs Python 3.15 and the locked dependencies. The [example](../examples/scan.py) uses synthetic data. It never fetches a repository, runs a model or writes to storage.
