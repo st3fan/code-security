@@ -31,7 +31,15 @@ from pymongo.errors import DuplicateKeyError, PyMongoError
 from starlette.middleware.base import RequestResponseEndpoint
 from temporalio.service import RPCError
 
-from codesec import capacity, catalog, cwe_mcp, discovery, manual, project_catalog
+from codesec import (
+    capacity,
+    catalog,
+    cwe_mcp,
+    discovery,
+    findings_mcp,
+    manual,
+    project_catalog,
+)
 from codesec.discovery import discover
 from codesec.domain import (
     HostedModel,
@@ -306,6 +314,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 app = FastAPI(
     lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url="/v1/openapi.json"
 )
+findings_mcp.register(app)
 
 
 def database(request: Request) -> Database:
@@ -324,7 +333,7 @@ async def local_only(request: Request, call_next: RequestResponseEndpoint) -> Re
     ):
         return Response(status_code=403)
     if request.method not in ("GET", "HEAD"):
-        path = request.url.path
+        path = request.scope["path"]
         if path.startswith("/v1/providers/") and path.endswith("/discover"):
             allowed = request.method == "POST"
         elif path.startswith("/v1/providers"):
@@ -337,10 +346,10 @@ async def local_only(request: Request, call_next: RequestResponseEndpoint) -> Re
             allowed = request.method == "POST"
         if not allowed:
             return Response(status_code=405, headers={"Allow": "GET, HEAD"})
-        if (
-            not origin
-            or request.headers.get("sec-fetch-site", "same-origin") != "same-origin"
-        ):
+        # Native MCP clients send JSON POSTs without a browser Origin.
+        if (not origin and path != "/mcp") or request.headers.get(
+            "sec-fetch-site", "same-origin"
+        ) != "same-origin":
             return Response(status_code=403)
         if (
             request.method != "DELETE"

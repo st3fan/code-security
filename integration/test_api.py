@@ -11,7 +11,10 @@ from uuid import uuid4
 import pytest
 import pytest_asyncio
 from bson import ObjectId
+from fastapi import FastAPI
 from httpx2 import ASGITransport, AsyncClient, MockTransport, Request, Response
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
 from pydantic import TypeAdapter
 from pymongo.errors import DuplicateKeyError
 
@@ -19,12 +22,13 @@ from codesec import (
     catalog,
     cwe_mcp,
     discovery,
+    findings_mcp,
     manual,
     project_catalog,
     project_plan,
     snapshot,
 )
-from codesec.api import Review, app, build_links, database
+from codesec.api import Review, app, build_links, database, local_only
 from codesec.cwe_result import CweResult
 from codesec.domain import Repository, Scan, ScanRef, ScanRequest
 from codesec.findings import VerifiedResolution
@@ -1365,6 +1369,142 @@ async def scripted_report(db: Database, orders: ObjectId) -> None:
 async def test_empty_project_summaries(db: Database, client: AsyncClient) -> None:
     await db.projects.delete_many({})
     assert (await client.get(SUMMARIES)).json() == []
+
+
+@pytest.mark.parametrize("token", [None, "", "   "])
+async def test_findings_mcp_disabled_without_token(
+    monkeypatch: pytest.MonkeyPatch, token: str | None
+) -> None:
+    monkeypatch.setenv("CWE_MCP_BEARER_TOKEN", "cwe-test-token")
+    if token is None:
+        monkeypatch.delenv("CODESEC_MCP_BEARER_TOKEN", raising=False)
+    else:
+        monkeypatch.setenv("CODESEC_MCP_BEARER_TOKEN", token)
+    server = FastAPI()
+    findings_mcp.register(server)
+    async with AsyncClient(transport=ASGITransport(app=server)) as http:
+        response = await http.post("http://127.0.0.1:8080/mcp", json={})
+        assert response.status_code == 404
+
+
+async def test_findings_mcp_http(
+    db: Database, client: AsyncClient, orders: ObjectId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CODESEC_MCP_BEARER_TOKEN", "findings-test-token")
+    monkeypatch.setenv("CWE_MCP_BEARER_TOKEN", "cwe-test-token")
+    server = FastAPI()
+    server.state.database = db
+    server.middleware("http")(local_only)
+    findings_mcp.register(server)
+    for day in (1, 2):
+        ref, proposal, ctx = await prepared(db, orders, day)
+        data = proposal.model_dump()
+        if day == 1:
+            data["consolidated"]["classified"]["ratings"][0]["severity"] = "high"
+        await publish_review(db, ref, proposal.model_validate(data), context=ctx)
+
+    async with (
+        server.router.lifespan_context(server),
+        AsyncClient(
+            transport=ASGITransport(app=server), base_url=client.base_url
+        ) as http,
+    ):
+        for headers in (
+            {},
+            {"Authorization": "Basic findings-test-token"},
+            {"Authorization": "Bearer cwe-test-token"},
+        ):
+            denied = await http.post("/mcp", headers=headers, json={})
+            assert denied.status_code == 401
+            assert denied.headers["WWW-Authenticate"].startswith("Bearer")
+            assert "test-token" not in denied.text
+        http.headers["Authorization"] = "Bearer findings-test-token"
+        for headers in (
+            {"Host": "other.test:8080"},
+            {"Origin": "https://other.test"},
+            {"Sec-Fetch-Site": "cross-site"},
+        ):
+            assert (
+                await http.post("/mcp", headers=headers, json={})
+            ).status_code == 403
+        assert (await http.post("/mcp", content="{}")).status_code == 415
+        assert (await client.post(SETTINGS, json={})).status_code == 403
+        async with (
+            streamable_http_client(
+                "http://127.0.0.1:8080/mcp", http_client=http
+            ) as streams,
+            ClientSession(*streams) as agent,
+        ):
+            await agent.initialize()
+            tools = (await agent.list_tools()).tools
+            assert {t.name for t in tools} == {
+                "list_projects",
+                "search_findings",
+                "get_finding",
+            }
+            assert all(t.annotations and t.annotations.read_only_hint for t in tools)
+            projects = (
+                await agent.call_tool("list_projects", {"limit": 1})
+            ).structured_content
+            assert projects and projects["total"] == len(CATALOG) + 1
+            assert projects["next_offset"] == 1
+            matches = (
+                await agent.call_tool("list_projects", {"query": "DEMO/orders"})
+            ).structured_content
+            assert matches and [p["project"] for p in matches["items"]] == ["orders"]
+            filters = {
+                "project": "orders",
+                "query": "EXPORT",
+                "tags": ["test-coverage"],
+            }
+            hits = (
+                await agent.call_tool("search_findings", filters)
+            ).structured_content
+            assert hits and [h["id"] for h in hits["items"]] == ["orders:1"]
+            for extra in (
+                {"severity": "high"},
+                {"tags": ["security", "test-coverage"]},
+                {"status": "resolved"},
+            ):
+                empty = (
+                    await agent.call_tool("search_findings", {**filters, **extra})
+                ).structured_content
+                assert empty and empty["total"] == 0
+            for run, severity in ((None, "informational"), ("scan-1", "high")):
+                result = await agent.call_tool(
+                    "get_finding", {"id": "orders:1", "run_id": run}
+                )
+                assert result.structured_content
+                assessment = result.structured_content["assessment"]
+                assert (
+                    assessment["severity"] == severity
+                    and assessment["confidence"] == "high"
+                )
+                assert assessment["run_id"] == (run or "scan-2")
+                assert (
+                    assessment["evidence"][0]["permalink"]
+                    == f"https://github.com/demo/orders/blob/{'a' * 40}/policy.txt?plain=1#L1"
+                )
+                for private in (
+                    "Export policy",
+                    "Column order",
+                    "threatContext",
+                    "execution",
+                    "excerpt",
+                ):
+                    assert private not in result.model_dump_json()
+            missing = await agent.call_tool("get_finding", {"id": "orders:99"})
+            unknown = await agent.call_tool("get_finding", {"id": "unknown:1"})
+            assert missing.is_error and unknown.is_error
+            assert (await agent.call_tool("get_finding", {"id": "OBS-001"})).is_error
+            assert (
+                await agent.call_tool(
+                    "get_finding", {"id": "orders:1", "run_id": "other"}
+                )
+            ).is_error
+            assert (
+                await agent.call_tool("search_findings", {"project": "hello-web"})
+            ).is_error
 
 
 async def test_project_findings_outlive_reports(

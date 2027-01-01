@@ -20,6 +20,7 @@ For released images, save [compose.release.yaml](../compose.release.yaml) as `co
 Create a private `.env` beside `compose.yaml` using [`.env.example`](../.env.example) as a template. From a checkout, `cp -n .env.example .env` preserves an existing file. Run `chmod 600 .env`. Never commit it or share `docker compose config` output. Exported shell variables override `.env`.
 
 - Uncomment `LLM_API_KEY_KIMI`, `LLM_API_KEY_DEEPSEEK` or `LLM_API_KEY_XAI` and replace the placeholder with your key. Only the worker receives provider keys. On first startup, Compose prefers Kimi (`kimi-k3.2-flash`), then DeepSeek (`deepseek-flash`), then XAI (`grok-4.7`). With no keys, Kimi stays selected. Adding or changing keys later does not change the selection. Use **Global settings → Models** to change it.
+- Leave `CODESEC_MCP_BEARER_TOKEN` empty unless you want to [read findings from a coding agent](#reference-findings-from-a-coding-agent).
 - Leave `CWE_MCP_ENDPOINT` and `CWE_MCP_BEARER_TOKEN` empty unless you want [CWE mapping](#configure-cwe-mcp).
 - Keep `CODESEC_KEEP_WORKSPACES=0` unless you need to [inspect a reader workspace](#inspect-a-reader-workspace).
 
@@ -331,6 +332,86 @@ The version 2 request identifies the project, revision and digest of the frozen 
 Each decision must link to a register entry citing a `scan` repository. Evidence from a `context` repository can supplement that decision. The register records supplied IDs, exclusions and gaps separately for each repository. Progress also flags repositories that supplied evidence but received no chapter citation. A report with no primary citation fails. A completed assessment can still have coverage gaps.
 
 One attempt ledger covers reading, the five review stages and any corrections. Retries verify the original reads and receipts before resuming. A saved final proposal can publish without repeating inference. The same transaction seals the 15 records and finishes the run. Each model request must fit the model context and each stored document must fit MongoDB’s size limit. A review can span many [evidence files](#save-the-review-directly-or-through-temporal) while producing one report.
+
+## Reference findings from a coding agent
+
+**MCP is off by default.** To enable read-only tools for all projects, set `CODESEC_MCP_BEARER_TOKEN` in the API environment to a random secret without the `Bearer ` prefix. Generate one with `openssl rand -hex 32`. Use a different secret from the worker’s `CWE_MCP_BEARER_TOKEN`. With [Compose](#configure-env), edit the private `.env` and run `docker compose up -d --wait api`. Restart the API after rotating the token or clearing it to disable MCP. Start the updated worker once to number existing findings.
+
+Keep the listener on loopback. **The token protects only `/mcp`.** The web UI and `/v1` API still allow anonymous access. A hosted coding agent may forward even a finding title to its provider. Get approval before sharing sensitive results. The tools omit raw source excerpts, private threat-model records, settings and DEBUG captures, but report prose can still be sensitive. Treat it as untrusted text.
+
+Configure the agent for Streamable HTTP with `Authorization: Bearer <token>` on every request. Missing or incorrect credentials return `401`. Use the agent’s secret store or environment variable syntax.
+
+### Connect OpenCode v2
+
+Add `codesec-mcp` under `mcp.servers` in your project’s `opencode.json` or in `~/.config/opencode/opencode.json` for all projects. [OpenCode](https://opencode.ai/docs/mcp-servers/#remote) expands `{env:NAME}`. Set `oauth` to `false` because the server uses a fixed bearer token.
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "codesec-mcp": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8080/mcp",
+        "oauth": false,
+        "headers": { "Authorization": "Bearer {env:CODESEC_MCP_BEARER_TOKEN}" }
+      }
+    }
+  }
+}
+```
+
+Compose’s `.env` does not export the token to your shell. In the project directory on macOS (zsh) or Linux (Bash), run these commands. Paste only the API token at the hidden prompt and press Return. This keeps the secret out of the config file and shell history.
+
+```sh
+printf 'Code Security MCP token: '
+read -rs CODESEC_MCP_BEARER_TOKEN
+printf '\n'
+export CODESEC_MCP_BEARER_TOKEN
+opencode mcp list
+```
+
+Expect `codesec-mcp` to show `connected`. Launch `opencode` from the same shell.
+
+- If the first check says `No MCP servers configured`, wait a few seconds and run `opencode mcp list` again. OpenCode may still be discovering tools.
+- If you see `needs authentication` or `401`, check that the token matches the API’s `CODESEC_MCP_BEARER_TOKEN` and that `Bearer` is followed by a space, not a colon. If OpenCode’s background service started before you exported or changed the token, run `opencode service restart` from that shell and check again.
+
+### Connect other MCP clients
+
+For clients that use `mcpServers` and expand `${CODESEC_MCP_BEARER_TOKEN}` from the agent’s environment:
+
+```json
+{
+  "mcpServers": {
+    "code-security": {
+      "type": "http",
+      "url": "http://127.0.0.1:8080/mcp",
+      "headers": { "Authorization": "Bearer ${CODESEC_MCP_BEARER_TOKEN}" }
+    }
+  }
+}
+```
+
+### Check discovery and look up findings
+
+To check discovery from a checkout without putting the secret on the command line, run this with the API running and the token in `.env`. Expect three tools:
+
+```sh
+uv run --locked --env-file .env python - <<'PY'
+import asyncio, os
+from fastmcp import Client
+
+async def check() -> None:
+    token = os.environ["CODESEC_MCP_BEARER_TOKEN"]
+    async with Client("http://127.0.0.1:8080/mcp", auth=token) as client:
+        print([tool.name for tool in await client.list_tools()])
+
+asyncio.run(check())
+PY
+```
+
+Ask “What does `bad-frontend:42` recommend and how can I verify the fix?” `get_finding` accepts the copied ID even after resolution. It separates current project status from the last observed assessment and its commit-pinned evidence. Supply a full `run_id` from the history to read a specific earlier sighting. A bare `OBS-001` is ambiguous across scans.
+
+Without an ID, ask “Which open High findings mention sessions in this project?” `list_projects` matches names, slugs and repositories. `search_findings` takes one project slug, matches the latest title or exact finding ID and combines severity with all requested tags. Status defaults to `open`; use `resolved` or `all` to include past work. Pass `next_offset` as `offset` to continue either list. No matches, zero open findings and a missing baseline mean different things. Check coverage and recheck status before drawing conclusions.
 
 ## Run a scan step offline
 

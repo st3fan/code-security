@@ -15,6 +15,7 @@ services:
     <<: *app
     environment:
       <<: *environment
+      CODESEC_MCP_BEARER_TOKEN: ${CODESEC_MCP_BEARER_TOKEN:-}
       CODESEC_HAS_KIMI: ${LLM_API_KEY_KIMI:+1}
       CODESEC_HAS_DEEPSEEK: ${LLM_API_KEY_DEEPSEEK:+1}
       CODESEC_HAS_XAI: ${LLM_API_KEY_XAI:+1}
