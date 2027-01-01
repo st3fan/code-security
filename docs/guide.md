@@ -26,6 +26,14 @@ Create a private `.env` beside `compose.yaml` using [`.env.example`](../.env.exa
 
 After edits, run `docker compose up -d --wait` to apply them. [Queue a review](#queue-a-one-off-review-during-development) only when ready. Anyone who can reach the app can view saved DEBUG data and incur model charges. There is no login or spending cap. Keep port 8080 on loopback. For a remote host, run `ssh -N -L 8080:127.0.0.1:8080 user@server` with your SSH destination and open [Code Security](http://127.0.0.1:8080/) locally.
 
+### Use a reverse proxy
+
+Keep the API bound to loopback and restrict access at the proxy. **The UI and API have no login.** TLS alone does not control who can read reports or start paid reviews.
+
+Set `CODESEC_ALLOWED_ORIGINS=https://reviews.example.org` in `.env` using the address you open in the browser, not the upstream address. Separate multiple origins with commas and include any non-default port. Use HTTP or HTTPS without paths or wildcards. The two local addresses on port 8080 remain available. Invalid entries prevent API startup.
+
+Have the proxy preserve `Host` and `Origin`, as Caddy does with an HTTP upstream. Browser writes must come from the matching origin. If you copied an older Compose file, add `CODESEC_ALLOWED_ORIGINS: ${CODESEC_ALLOWED_ORIGINS:-}` under `services.api.environment` and keep your existing port mapping. Run `docker compose up -d --wait` to apply the change.
+
 ### Check startup and stop
 
 Run `docker compose ps -a`. Expect `api`, `worker`, `mongo` and `temporal` to be healthy. If startup fails, check `docker compose logs --tail 50` for the failing service. If the app image cannot be pulled, check the published version and registry access, or build from a checkout. If port 8080 is busy, stop the other stack first.
