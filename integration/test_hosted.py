@@ -5249,6 +5249,10 @@ async def test_local_rechecks_preserve_fresh_discovery_and_replay(
     "case",
     [
         "fixed",
+        "v5-fixed",
+        "v5-diverged",
+        "v5-ineligible",
+        "v5-corrupt",
         "no-longer-present",
         "quote",
         "duplicate",
@@ -5264,11 +5268,14 @@ async def test_local_rechecks_preserve_fresh_discovery_and_replay(
 async def test_recheck_requires_new_primary_evidence_and_survives_replay(
     db: Database,
     provider: Double,
+    complete_v5: AgentDouble,
     monkeypatch: pytest.MonkeyPatch,
     case: str,
     clones: dict[str, Remote],
     clone_transport: httpx2.MockTransport,
 ) -> None:
+    paged = case.startswith("v5-")
+    case = case.removeprefix("v5-")
     repo = clones["api"].source
     line = (
         "Replaced all exports with aggregate totals."
@@ -5330,10 +5337,18 @@ async def test_recheck_requires_new_primary_evidence_and_survives_replay(
     git(repo, "commit", "-qam", "Update export checks")
     clones["api"] = Remote(repo, "example/api", 12, GITHUB_SECRET)
     new = clones["api"].pin
+    comparisons = 0
+    denied = False
 
     def github_after(request: httpx2.Request) -> httpx2.Response:
+        nonlocal comparisons
         path = request.url.path.removeprefix("/repos/")
+        if denied and path == "example/api":
+            return httpx2.Response(403)
         if path == f"example/api/compare/{old}...{new}":
+            comparisons += 1
+            if case == "corrupt" and comparisons > 1:
+                return httpx2.Response(503)
             return httpx2.Response(
                 200,
                 json={
@@ -5355,7 +5370,7 @@ async def test_recheck_requires_new_primary_evidence_and_survives_replay(
         db,
         settings.slug,
         uuid4(),
-        "conversation-v4-v3",
+        "conversation-v4-v5" if paged else "conversation-v4-v3",
         plan.provider_id,
         plan.provider_revision,
         plan.selection.model,
@@ -5384,16 +5399,20 @@ async def test_recheck_requires_new_primary_evidence_and_survives_replay(
         {"summary": "No actions proposed.", "recommendations": {}},
         {"confirmations": [decision, decision] if case == "duplicate" else [decision]},
     ]
+    if paged:
+        agent = complete_v5
+        agent.outputs = [None] * len(agent.calls) + [{"confirmations": [decision]}]
+    discovery = 9 if paged else 8
 
     async def respond(request: httpx2.Request) -> httpx2.Response:
-        if len(agent.requests) >= 8 and case == "503":
+        if len(agent.requests) >= discovery and case == "503":
             agent.failure = "http"
         return await agent.respond(request)
 
     steps = HostedSteps(db, github=transport, provider=httpx2.MockTransport(respond))
     for stage in next_job.plan.stages[:-1]:
         await steps.run_stage(second, next_job, stage)
-    if case == "fixed":
+    if case in ("fixed", "ineligible", "corrupt"):
         # The report can finish before the recheck obtains a provider slot.
         with monkeypatch.context() as busy:
 
@@ -5410,7 +5429,31 @@ async def test_recheck_requires_new_primary_evidence_and_survives_replay(
             assert waiting.waiting_for_provider == next_job.plan.selection.provider
             assert waiting.progress and waiting.progress.current == "recheck"
             assert waiting.progress.stages[-1] == "recheck"
-            assert len(agent.requests) == 8
+            assert len(agent.requests) == discovery
+        if paged:
+            assert comparisons == 1
+            steps = HostedSteps(
+                db, github=transport, provider=httpx2.MockTransport(respond)
+            )
+            denied = True
+            with pytest.raises(ProviderFailure, match="Cannot verify public access"):
+                await steps.run_stage(second, next_job, "report")
+            assert len(agent.requests) == discovery
+            denied = False
+            if case == "ineligible":
+                await db.findings.update_one({"_id": key}, {"$inc": {"version": 1}})
+                original = await db.findings.find_one({"_id": key})
+            if case == "corrupt":
+                changed = await db.review_ancestry.update_one(
+                    {
+                        "_id.runId": second.run_id,
+                        "_id.repositoryId": 12,
+                        "_id.base": old,
+                        "_id.head": new,
+                    },
+                    {"$set": {"sha256": "0" * 64}},
+                )
+                assert changed.modified_count == 1
     # Lose the worker after the final provider acknowledgment, before publication.
     with monkeypatch.context() as fault:
 
@@ -5428,13 +5471,17 @@ async def test_recheck_requires_new_primary_evidence_and_survives_replay(
     for _ in range(2):
         await steps.run_stage(second, next_job, "report")
     sent = case not in (
+        "ineligible",
+        "corrupt",
         "private",
         "diverged",
         "oversized",
         "prior-gap",
         "embedded-source",
     )
-    assert len(agent.requests) == 8 + int(sent)
+    if paged:
+        assert comparisons == {"diverged": 2, "corrupt": 3}.get(case, 1)
+    assert len(agent.requests) == discovery + int(sent)
     if sent:
         request = agent.requests[-1]
         body = json.loads(request.content)

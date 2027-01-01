@@ -54,6 +54,8 @@ Set `nextScheduledFull` on creation, resume or scope change. Consume it only whe
 
 Submission and an unfinished V5 reader need the pinned source. Once the reader seals its evidence, assessment through publication use the saved excerpts, receipts and inventories. Each activation still checks the public visibility and numeric identity of each readable repository on GitHub. A failed metadata check stops the stage before dispatch or publication. Optional repair checks may also need a commit comparison.
 
+Before reserving provider capacity, V5 records successful ancestry checks by run, numeric repository ID and ordered commit pair. Recovery checks access, finding eligibility and fresh evidence again. A failed or inconclusive comparison, or a crash before saving a positive result, can require another GitHub request.
+
 ## Which run is allowed to write?
 
 Apply strict first-in, first-out (FIFO) order to scans and reassessments within a project. The future manual API commits a queued run and replay response together. It can request dispatch immediately after commit. Only missed scheduled dates combine.
