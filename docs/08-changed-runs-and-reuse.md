@@ -32,7 +32,7 @@ A delivery retry may repeat part of the same run. A later scheduled scan asks a 
 
 ### Reuse a completed step within one run
 
-1. **Match the inputs.** Recheck visibility and repository ID. Match the [file list](11-decisions-and-delivery-plan.md#g15-file-selection-and-review-order), configuration, policy, schema, `packetDigest` and [engine identity and build](03-architecture-and-standalone-review.md#testing-and-replacing-the-engine). Keep [profiles](11-decisions-and-delivery-plan.md#g14-optional-independent-verification), providers and models fixed. Never reuse results across runs.
+1. **Match the inputs.** Recheck visibility and repository ID when acquiring source. After [V5 seals the evidence](05-scheduling-and-recovery.md#when-does-recovery-need-github), verify the saved inputs locally. Match the [file list](11-decisions-and-delivery-plan.md#g15-file-selection-and-review-order), configuration, policy, schema, `packetDigest` and [engine identity and build](03-architecture-and-standalone-review.md#testing-and-replacing-the-engine). Keep [profiles](11-decisions-and-delivery-plan.md#g14-optional-independent-verification), providers and models fixed. Never reuse results across runs.
 2. **Check the result.** Reuse only a saved, validated result for that exact step. Reject output with missing citations or an incomplete required check. A timeout cannot stand in for a completed reading.
 3. **Commit once.** Verify the [active execution generation](05-scheduling-and-recovery.md#which-run-is-allowed-to-write) and unit ID. A replay can reuse a validated result for the same inputs. It cannot increment the completed count again, add an observation, refresh a date or append another decision.
 
@@ -44,6 +44,6 @@ Pin the threat revision on acceptance. Snapshot the project’s finding versions
 
 ### A branch moves during a retry
 
-The first attempt pinned the Orders API at `9bc71af`. If the same public repository is available after a retry, use that commit even if the branch has advanced. If access or identity cannot be verified, leave a gap. Never substitute another repository or commit.
+The first attempt pinned the Orders API at `9bc71af`. A reader retry uses that commit even if the branch has advanced. If access or identity cannot be verified during acquisition, leave a gap. Never substitute another repository or commit.
 
 [Previous 07](07-public-repositories-and-local-review-data.md) / [Design index](README.md) / [Next 09](09-web-interface-and-api.md)

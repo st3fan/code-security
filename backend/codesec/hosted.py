@@ -883,7 +883,7 @@ class HostedSteps:
                         scan, current, saved_session, stage
                     )
                     project = await VerifiedInput.restore(
-                        self.db, job, journal.book.archive.source, self.github
+                        self.db, job, journal.book.archive.source
                     )
                     checkpoint = journal.work.result
                     if checkpoint is None and isinstance(journal.work, Reporting):

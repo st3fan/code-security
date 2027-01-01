@@ -30,19 +30,19 @@ Use only explicitly configured public GitHub repositories. The API checks [repos
 ### One rule for primary and supporting repositories
 
 1. **Validate the list.** Accept only repositories with public visibility. Record each numeric repository ID. A license declaration is separate from visibility. Private and internal repositories are outside v1.
-2. **Confirm access.** Before each attempt, verify visibility and identity. Pin the branch to a full commit on first use. Retries keep that commit. If access fails, stop using the affected source and record a [coverage gap](06-agent-led-security-review.md#how-the-backend-determines-completion).
+2. **Confirm access.** Before each source acquisition, verify visibility and identity. Pin the branch to a full commit on first use. Retries keep that commit. If access fails, stop using the affected source and record a [coverage gap](06-agent-led-security-review.md#how-the-backend-determines-completion).
 3. **Build the file list.** Apply the [pinned filters](11-decisions-and-delivery-plan.md#g15-file-selection-and-review-order) and source rules. Save the sorted paths. Supply only eligible source, with line numbers and run-specific IDs. Bound calls and bytes. Report incomplete reads.
 4. **Check references.** Verify the project, run, repository, commit, path, lines and digest against code supplied to this reader. Reject unread or excluded ranges.
 
 ### When visibility changes
 
-If a repository becomes private, disappears or changes identity, do not use an old checkout to continue the review. Preserve earlier findings and mark affected evidence historical. A temporary lookup failure follows the [retry policy](05-scheduling-and-recovery.md#retry-policy-and-observable-outcomes).
+If a repository becomes private, disappears or changes identity, never substitute an old checkout for a new read. A temporary lookup failure follows the [retry policy](05-scheduling-and-recovery.md#retry-policy-and-observable-outcomes). An active V5 run that already sealed its public evidence can finish using those excerpts without contacting GitHub again.
 
 ### What the reviewer sees
 
 The service builds a [GitHub permalink](https://docs.github.com/en/repositories/working-with-files/using-files/getting-permanent-links-to-files) from the approved repository, full commit, file path and inclusive line range. Keep each source reference beside the statement it supports. Preserve older references as historical when their repository cannot be refreshed.
 
-**Example** · If the platform repository stops being public, the last review of its access rule remains in history. The current review cannot use that rule to support a new claim.
+**Example** · If the platform repository stops being public after V5 seals its evidence, that review can still cite the pinned access rule. The next review cannot borrow the earlier seal.
 
 ## Code evidence for every claim
 

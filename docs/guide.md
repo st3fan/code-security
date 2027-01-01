@@ -274,7 +274,7 @@ New UI runs ignore `LLM_PROVIDER`, `LLM_MODEL_*` and `LLM_BASE_URL_*`.
 
 If a run stays queued, check Temporal and start or restart the matching manual worker. It checks for pending work every five seconds and reuses `review:<runId>` after an uncertain start. Closing the browser does not cancel an accepted run. Disabling new submissions does not erase queued work. The separate command-line runner still uses the explicit `HOSTED` plans below.
 
-The [project planner](../backend/codesec/project_plan.py) stores the project revision, engine, destination and repository settings in `project_plans` under the run ID. Each repository has its own branch, GitHub ID, commit, tree and inventory digest or an explicit preparation problem. `project_inventories` separates paths by run and repository ID and stores no source text. A retry rechecks public access, identity and inventory at the original commit, even after the branch moves.
+The [project planner](../backend/codesec/project_plan.py) stores the project revision, engine, destination and repository settings in `project_plans` under the run ID. Each repository has its own branch, GitHub ID, commit, tree and inventory digest or an explicit preparation problem. `project_inventories` separates paths by run and repository ID and stores no source text. A source acquisition retry rechecks public access, identity and inventory at the original commit, even after the branch moves.
 
 ### View and cancel scans
 
@@ -448,7 +448,9 @@ The worker checks decisions, exclusions, ratings, duplicates, dependencies and r
 
 **The five stages after reading target at most 65,536 estimated input tokens per request.** The worker checks the serialized SDK request including tools, escaping and correction feedback. A smaller known window reduces the limit to leave reply room. An unknown window stays unknown. The provider can still refuse a request. The worker splits pages before dispatch and stops with a stage and reason if a single item will not fit. Private interpretation, CWE and finding rechecks keep their own limits and permissions.
 
-**Only active runs resume.** A replacement worker checks approval, public visibility, pins, receipts and saved edits, then continues with empty scratch or retries a pending document write. It never repeats an uncertain model call. The [bounded development retry](#run-an-approved-hosted-review) applies to HTTP 5xx and to Kimi 429s that explicitly report throttling or overload. A failed or cancelled run keeps its attempts and last confirmed counts. Starting a new run requires a new submission.
+**V5 checks public access when it reads source.** An unfinished reader verifies visibility and repository identity again on restart. After sealing, the worker can still send the saved excerpts to approved destinations and finish the report if the repository becomes private or disappears. Only a [new repair comparison](05-scheduling-and-recovery.md#when-does-recovery-need-github) needs GitHub at that point.
+
+**Only active runs resume.** A replacement worker checks approval, pins, receipts and saved edits, then continues with empty scratch or retries a pending document write. It never repeats an uncertain model call. The [bounded development retry](#run-an-approved-hosted-review) applies to HTTP 5xx and to Kimi 429s that explicitly report throttling or overload. A failed or cancelled run keeps its attempts and last confirmed counts. Starting a new run requires a new submission.
 
 #### Compare V4 and V5 offline
 

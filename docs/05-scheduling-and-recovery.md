@@ -52,9 +52,9 @@ Set `nextScheduledFull` on creation, resume or scope change. Consume it only whe
 
 ## When does recovery need GitHub?
 
-Submission and an unfinished V5 reader need the pinned source. Once the reader seals its evidence, assessment through publication use the saved excerpts, receipts and inventories. Each activation still checks the public visibility and numeric identity of each readable repository on GitHub. A failed metadata check stops the stage before dispatch or publication. Optional repair checks may also need a commit comparison.
+Submission and an unfinished V5 reader verify public visibility and numeric repository identity before acquiring the pinned source anonymously. After the reader seals its evidence, assessment through publication and their retries verify the saved excerpts, receipts and inventories locally. A GitHub outage or later visibility change does not block those stages.
 
-Before reserving provider capacity, V5 records successful ancestry checks by run, numeric repository ID and ordered commit pair. Recovery checks access, finding eligibility and fresh evidence again. A failed or inconclusive comparison, or a crash before saving a positive result, can require another GitHub request.
+An optional repair check needs GitHub only for a new commit comparison. Before reserving provider capacity, V5 verifies the public repository and records successful comparisons by run, numeric repository ID and ordered commit pair. Recovery checks finding eligibility and fresh evidence again, reusing a matching positive result locally. A failed or inconclusive comparison, or a crash before saving a positive result, can require another GitHub request.
 
 ## Which run is allowed to write?
 

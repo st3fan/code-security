@@ -149,8 +149,8 @@ class _Ancestry(ScanValue):
         end: Pin,
         github: httpx2.AsyncBaseTransport | None,
     ) -> bool:
-        # The V5 activation has just checked public access and identity. Only
-        # the positive ancestry fact survives a wait, never candidate eligibility.
+        # A saved positive comparison needs no GitHub access. New comparisons
+        # still verify the public repository in descendant().
         if start.repository_id != end.repository_id:
             return False
         pair = cls(

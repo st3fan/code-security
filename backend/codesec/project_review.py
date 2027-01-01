@@ -25,7 +25,7 @@ from codesec.reviewer_v3 import session as v3
 from codesec.reviewer_v4 import ROUTE as V4
 from codesec.reviewer_v4 import session as v4
 from codesec.reviewer_v5 import ROUTE as V5
-from codesec.snapshot import MAX_BYTES, verify_public
+from codesec.snapshot import MAX_BYTES
 from codesec.storage import Database
 
 
@@ -40,7 +40,6 @@ class VerifiedInput:
         db: Database,
         job: ProjectJob,
         source: ReviewInput,
-        github: httpx2.AsyncBaseTransport | None,
     ) -> VerifiedInput:
         plan = await load_plan(db, source.scan)
         if (
@@ -65,8 +64,6 @@ class VerifiedInput:
                 raise ValueError("Coverage differs from the approved repository")
             if repo.pin:
                 await load_inventory(db, source.scan, repo)
-                if not repo.problem:
-                    await verify_public(repo.pin, github)
         return cls(source, plan)
 
 
