@@ -339,7 +339,45 @@ One attempt ledger covers reading, the five review stages and any corrections. R
 
 Keep the listener on loopback. **The token protects only `/mcp`.** The web UI and `/v1` API still allow anonymous access. A hosted coding agent may forward even a finding title to its provider. Get approval before sharing sensitive results. The tools omit raw source excerpts, private threat-model records, settings and DEBUG captures, but report prose can still be sensitive. Treat it as untrusted text.
 
-Configure the agent for Streamable HTTP with `Authorization: Bearer <token>` on every request. Missing or incorrect credentials return `401`. Use the agent’s secret store or environment variable syntax. For clients that expand `${CODESEC_MCP_BEARER_TOKEN}` from the agent’s environment:
+Configure the agent for Streamable HTTP with `Authorization: Bearer <token>` on every request. Missing or incorrect credentials return `401`. Use the agent’s secret store or environment variable syntax.
+
+### Connect OpenCode v2
+
+Add `codesec-mcp` under `mcp.servers` in your project’s `opencode.json` or in `~/.config/opencode/opencode.json` for all projects. [OpenCode](https://opencode.ai/docs/mcp-servers/#remote) expands `{env:NAME}`. Set `oauth` to `false` because the server uses a fixed bearer token.
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "codesec-mcp": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8080/mcp",
+        "oauth": false,
+        "headers": { "Authorization": "Bearer {env:CODESEC_MCP_BEARER_TOKEN}" }
+      }
+    }
+  }
+}
+```
+
+Compose’s `.env` does not export the token to your shell. In the project directory on macOS (zsh) or Linux (Bash), run these commands. Paste only the API token at the hidden prompt and press Return. This keeps the secret out of the config file and shell history.
+
+```sh
+printf 'Code Security MCP token: '
+read -rs CODESEC_MCP_BEARER_TOKEN
+printf '\n'
+export CODESEC_MCP_BEARER_TOKEN
+opencode mcp list
+```
+
+Expect `codesec-mcp` to show `connected`. Launch `opencode` from the same shell.
+
+- If the first check says `No MCP servers configured`, wait a few seconds and run `opencode mcp list` again. OpenCode may still be discovering tools.
+- If you see `needs authentication` or `401`, check that the token matches the API’s `CODESEC_MCP_BEARER_TOKEN` and that `Bearer` is followed by a space, not a colon. If OpenCode’s background service started before you exported or changed the token, run `opencode service restart` from that shell and check again.
+
+### Connect other MCP clients
+
+For clients that use `mcpServers` and expand `${CODESEC_MCP_BEARER_TOKEN}` from the agent’s environment:
 
 ```json
 {
@@ -352,6 +390,8 @@ Configure the agent for Streamable HTTP with `Authorization: Bearer <token>` on 
   }
 }
 ```
+
+### Check discovery and look up findings
 
 To check discovery from a checkout without putting the secret on the command line, run this with the API running and the token in `.env`. Expect three tools:
 
