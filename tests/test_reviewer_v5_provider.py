@@ -9,7 +9,7 @@ import pytest
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import ModelRequestTimeout
 
-from codesec import provider_http
+from codesec import provider_http, tool_provider
 from codesec.domain import (
     DEEPSEEK_FLASH,
     DEEPSEEK_PRO,
@@ -22,11 +22,10 @@ from codesec.domain import (
     ScanValue,
 )
 from codesec.projects import CombinedPlan, ProjectJob, ProviderFailure, Usage
-from codesec.reviewer_v3.provider import connection
-from codesec.reviewer_v3.session import ROUTE
-from codesec.reviewer_v4 import ROUTE as V4
-from codesec.reviewer_v4.context import Context
-from codesec.reviewer_v4.provider import connection as v4_connection
+from codesec.review import OutputRule, RejectedOutput
+from codesec.reviewer_v5.context import Context
+from codesec.reviewer_v5.evidence import Window
+from codesec.reviewer_v5.provider import connection
 from tests.test_provider_adapters import TARGETS
 
 KIMI = ModelSelection("kimi", "kimi-k3", "chat-strict")
@@ -194,7 +193,6 @@ def keys(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OPENAI_ORG_ID", "ambient-org")
     monkeypatch.setenv("OPENAI_PROJECT_ID", "ambient-project")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://ambient.invalid")
-    monkeypatch.setenv("CODESEC_DEBUG", "1")
 
 
 def job(
@@ -218,8 +216,7 @@ def job(
                     reasoning_effort=effort,
                 ),
             ),
-            engine=V4 if context else ROUTE,
-            context=context,
+            context=context or Context.resolve(selection),
             selection=selection,
             target=TARGETS[selection.provider],
         )
@@ -425,44 +422,36 @@ async def test_agent_tools_correction_and_per_request_usage(
 @pytest.mark.parametrize(
     "changes",
     [
-        {
-            "engine": ROUTE.model_copy(
-                update={"pin": ROUTE.pin.model_copy(update={"build": "other"})}
-            )
-        },
+        {"context": None},
         {"selection": KIMI._replace(protocol="responses-strict")},
         {"selection": KIMI._replace(model="kimi-k3.1-pro")},
     ],
 )
-async def test_only_frozen_v3_selection(changes: dict[str, object]) -> None:
+async def test_reader_requires_frozen_approval(changes: dict[str, object]) -> None:
     other = ProjectJob(plan=job(KIMI).plan.model_copy(update=changes))
     with pytest.raises(ProviderFailure):
         async with connection(other, None):
-            pytest.fail("Opened a connection without the pinned V3 selection")
+            pytest.fail("Opened a connection without the pinned V5 approval")
 
 
 @pytest.mark.asyncio
-async def test_reader_connections_require_their_own_route_and_v4_context() -> None:
-    v4 = job(LOCAL, Context.resolve(LOCAL))
-    with pytest.raises(ProviderFailure, match="V3"):
-        async with connection(v4, None):
-            pytest.fail("Opened a V3 connection for V4")
-    missing = v4.model_copy(
-        update={"plan": v4.plan.model_copy(update={"context": None})}
-    )
-    for other in (job(LOCAL), missing):
-        with pytest.raises(ProviderFailure, match="V4"):
-            async with v4_connection(other, None):
-                pytest.fail("Opened a connection without a pinned V4 approval")
-
-
-@pytest.mark.asyncio
-async def test_v3_homelab_timeout_is_still_configured_on_reader(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "selection,seconds",
+    [
+        (LOCAL, 0.25),
+        (DEEPSEEK_FLASH, 60),
+        (OPENAI_SOL, 300),
+        (KIMI, 300),
+        (KIMI._replace(model="kimi-k3.1-pro"), 900),
+        (KIMI._replace(model="kimi-k3.2-flash"), 900),
+    ],
+)
+async def test_reader_request_timeout(
+    selection: ModelSelection, seconds: float, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("codesec.reviewer_v3.provider.HOMELAB_REQUEST_TIMEOUT", 0.25)
-    async with connection(job(LOCAL), None) as conn:
-        assert conn.settings["request_timeout"] == 0.25
+    monkeypatch.setattr("codesec.tool_provider.HOMELAB_REQUEST_TIMEOUT", 0.25)
+    async with connection(job(selection), None) as conn:
+        assert conn.settings["request_timeout"] == seconds
 
 
 @pytest.mark.asyncio
@@ -565,7 +554,7 @@ async def test_later_failure_does_not_retry_leak_or_reuse_usage(
         "secret",
         "handoff",
         "oversize",
-        "too_many",
+        "empty",
     ],
 )
 async def test_invalid_tool_call_stops_before_execution(
@@ -614,14 +603,15 @@ async def test_invalid_tool_call_stops_before_execution(
             del calls[0]["id"]
     if fault == "duplicate":
         calls.append(calls[-1])
-    if fault in ("handoff", "oversize", "too_many", "json", "name", "secret"):
+    if fault == "empty":
+        calls.clear()
+    if fault in ("handoff", "oversize", "json", "name", "secret"):
         # A valid first call must not execute if a later one fails validation.
-        for i in range(5 if fault == "too_many" else 1):
-            other = reply(selection, i + 2).json()
-            if selection == OPENAI_SOL:
-                calls.insert(1, other["output"][-1])
-            else:
-                calls.insert(0, other["choices"][0]["message"]["tool_calls"][0])
+        other = reply(selection, 2).json()
+        if selection == OPENAI_SOL:
+            calls.insert(1, other["output"][-1])
+        else:
+            calls.insert(0, other["choices"][0]["message"]["tool_calls"][0])
     if fault == "handoff":
         function.update(name="final_result", arguments='{"evidence":"E1"}')
     if fault == "oversize":
@@ -654,7 +644,7 @@ async def test_invalid_tool_call_stops_before_execution(
             "duplicate": "duplicate tool call ID",
             "handoff": "handoff",
             "oversize": "128 KiB",
-            "too_many": "6 tool calls",
+            "empty": "0 tool calls",
             "id": "malformed function call",
             "name": "unknown tool",
             "json": "arguments",
@@ -667,7 +657,7 @@ async def test_invalid_tool_call_stops_before_execution(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("selection", [LOCAL, OPENAI_SOL])
 @pytest.mark.parametrize("malformed", [False, True])
-async def test_v4_checks_all_six_calls_before_execution(
+async def test_checks_all_six_calls_before_execution(
     selection: ModelSelection, malformed: bool
 ) -> None:
     executed: list[str] = []
@@ -696,8 +686,7 @@ async def test_v4_checks_all_six_calls_before_execution(
         return httpx2.Response(200, json=body)
 
     agent = Agent(output_type=Answer, tools=[read_lines])
-    approved = job(selection, Context.resolve(selection))
-    async with v4_connection(approved, httpx2.MockTransport(respond)) as conn:
+    async with connection(job(selection), httpx2.MockTransport(respond)) as conn:
         if malformed:
             with pytest.raises(ProviderFailure, match="arguments"):
                 await agent.run(
@@ -726,9 +715,40 @@ async def test_v4_checks_all_six_calls_before_execution(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("malformed", [False, True])
+async def test_single_output_checks_every_call_before_rejecting_the_page(
+    malformed: bool,
+) -> None:
+    approved = job(OPENAI_SOL)
+    window = Window(approved.plan.context, True)
+    body = reply(OPENAI_SOL, name="final_result", arguments='{"evidence":"E1"}').json()
+    second = reply(
+        OPENAI_SOL,
+        2,
+        name="final_result",
+        arguments="{}" if malformed else '{"evidence":"E2"}',
+    ).json()
+    body["output"].append(second["output"][-1])
+    transport = httpx2.MockTransport(lambda _: httpx2.Response(200, json=body))
+    async with tool_provider.connection(
+        approved, transport, preflight=window.preflight, single_output=Answer
+    ) as conn:
+        assert conn.settings["parallel_tool_calls"] is False
+        with pytest.raises(ProviderFailure if malformed else RejectedOutput) as error:
+            await Agent(output_type=Answer).run(
+                "review", model=conn.model, model_settings=conn.settings
+            )
+        assert conn.model.estimated_input and conn.usage
+        if isinstance(error.value, RejectedOutput):
+            assert error.value.rule == OutputRule.MULTIPLE_CALLS
+        else:
+            assert "output schema" in str(error.value)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("selection", [LOCAL, OPENAI_SOL])
 @pytest.mark.parametrize("window", [64, 4096])
-async def test_v4_context_preflight_includes_framing_and_reported_prefix(
+async def test_context_preflight_includes_framing_and_reported_prefix(
     selection: ModelSelection, window: int
 ) -> None:
     requests: list[httpx2.Request] = []
@@ -743,7 +763,7 @@ async def test_v4_context_preflight_includes_framing_and_reported_prefix(
         return httpx2.Response(200, json=body)
 
     approved = job(selection, Context(source="discovered", window=window))
-    async with v4_connection(approved, httpx2.MockTransport(respond)) as conn:
+    async with connection(approved, httpx2.MockTransport(respond)) as conn:
         with pytest.raises(ProviderFailure, match="context limit"):
             await Agent(output_type=Answer, tools=[read_lines]).run(
                 "review", model=conn.model, model_settings=conn.settings
@@ -753,14 +773,14 @@ async def test_v4_context_preflight_includes_framing_and_reported_prefix(
 
 
 @pytest.mark.asyncio
-async def test_v4_new_prompt_ignores_previous_reported_count() -> None:
+async def test_new_prompt_ignores_previous_reported_count() -> None:
     def respond(request: httpx2.Request) -> httpx2.Response:
         body = reply(LOCAL, name="final_result", arguments='{"evidence":"E1"}').json()
         body["usage"].update(prompt_tokens=3584, total_tokens=3585)
         return httpx2.Response(200, json=body)
 
     approved = job(LOCAL, Context.resolve(LOCAL, 4096))
-    async with v4_connection(approved, httpx2.MockTransport(respond)) as conn:
+    async with connection(approved, httpx2.MockTransport(respond)) as conn:
         agent = Agent(output_type=Answer)
         for prompt in ("review", "new conversation with a different prefix"):
             await agent.run(prompt, model=conn.model, model_settings=conn.settings)
@@ -768,7 +788,7 @@ async def test_v4_new_prompt_ignores_previous_reported_count() -> None:
 
 
 @pytest.mark.asyncio
-async def test_v4_provider_context_rejection_is_safe_when_window_unknown() -> None:
+async def test_provider_context_rejection_is_safe_when_window_unknown() -> None:
     def respond(request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(
             400,
@@ -780,8 +800,7 @@ async def test_v4_provider_context_rejection_is_safe_when_window_unknown() -> No
             },
         )
 
-    approved = job(LOCAL, Context.resolve(LOCAL))
-    async with v4_connection(approved, httpx2.MockTransport(respond)) as conn:
+    async with connection(job(LOCAL), httpx2.MockTransport(respond)) as conn:
         with pytest.raises(ProviderFailure, match="context window exceeded") as exc:
             await Agent(output_type=Answer).run(
                 "review", model=conn.model, model_settings=conn.settings

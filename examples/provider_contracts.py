@@ -1,28 +1,47 @@
-"""Make one paid request per fixed V4 stage for each configured provider."""
+"""Check one synthetic V5 page per post-reading stage and configured provider."""
 
 import argparse
 import asyncio
 import json
 import logging
 import os
+from collections.abc import Iterator
+from copy import deepcopy
 from time import monotonic
 
 import httpx2
 from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
-from codesec import catalog
-from codesec.deepseek import DeepSeekCall
-from codesec.domain import LEGACY_TARGETS, ScanValue, supported_model
-from codesec.inference import outbound, stage_ids
-from codesec.projects import Budget, ProviderFailure, Stage
-from codesec.provider import ProviderCall
-from codesec.review import OutputRule, RejectedOutput, check_json_keys
-from codesec.scripted import SOURCE
-from codesec.sol import SolCall
-from codesec.stages import FIXED_ENGINE, agent, scripted_inference
+from codesec import catalog, tool_provider
+from codesec.domain import (
+    DEEPSEEK_FLASH,
+    OPENAI_SOL,
+    ProjectRequest,
+    ProviderTarget,
+    Repository,
+    ScanConfig,
+)
+from codesec.projects import CombinedPlan, ProjectJob, ProviderFailure
+from codesec.reader import span_for
+from codesec.review import (
+    Origin,
+    OutputRule,
+    RejectedOutput,
+    RepositoryCoverage,
+    ReviewInput,
+    check_json_keys,
+    project_scope,
+)
+from codesec.reviewer_v5.assessment import Assess, Edit, Review, Support
+from codesec.reviewer_v5.context import Context
+from codesec.reviewer_v5.evidence import Open, Window
+from codesec.reviewer_v5.journal import Journal
+from codesec.reviewer_v5.reporting import Reporting
+from codesec.reviewer_v5.session import Handoff
+from codesec.scripted import DRAFT, SOURCE, propose
+from codesec.snapshot import Pin
 
-CHECKS: dict[str, type[ProviderCall]] = {"openai": SolCall, "deepseek": DeepSeekCall}
 # The opt-in Sol contract is independent of the first-install catalog.
 SOL = catalog.Provider(
     name="OpenAI",
@@ -32,7 +51,95 @@ SOL = catalog.Provider(
     source="static",
     models=(catalog.Model(id="gpt-6.2-sol"),),
 )
-LIMITS = Budget(requests=5, input_tokens=32_000, output_tokens=4096, seconds=90)
+CHECKS = {
+    "openai": (OPENAI_SOL, SOL.target),
+    "deepseek": (
+        DEEPSEEK_FLASH,
+        ProviderTarget(
+            endpoint="https://api.deepseek.com", token_env="LLM_API_KEY_DEEPSEEK"
+        ),
+    ),
+}
+
+
+def pages(request: ProjectRequest) -> Iterator[Journal]:
+    """Build every page from the same two synthetic receipts, never a live reply."""
+    pin = Pin(
+        repository=Repository(name="example/exports", commit="a" * 40),
+        repository_id=1,
+        tree="b" * 40,
+    )
+    scope = project_scope(SOURCE.scan, request, pin, "scan")
+    evidence = []
+    for i, item in enumerate(SOURCE.evidence, 1):
+        span = span_for(
+            scope, i, item.path, item.line, item.line, item.excerpt.encode()
+        )
+        evidence.append(
+            item.model_copy(update={"origin": Origin.from_span(pin, "scan", span)})
+        )
+    ids = tuple(e.id for e in evidence)
+    source = ReviewInput(
+        scan=SOURCE.scan,
+        request=request,
+        schema_version=2,
+        evidence=tuple(evidence),
+        missing=SOURCE.missing,
+        knowledge_base="disabled",
+        prompt_revision=SOURCE.prompt_revision,
+        coverage=(
+            RepositoryCoverage(
+                repository_id=1,
+                repository=pin.repository.name,
+                mode="scan",
+                pin=pin,
+                excluded=(),
+                gaps=SOURCE.missing,
+                supplied=ids,
+            ),
+        ),
+    )
+    journal = Journal(
+        source,
+        Handoff(
+            summary="Check the export policy.",
+            limitations=source.missing[0],
+            evidence_ids=list(ids),
+        ),
+    )
+    rows = journal.work.rows()
+    journal.accept(0, rows, len(rows), Assess(next=Open(ids=ids)))
+    yield deepcopy(journal)
+
+    (concern,) = DRAFT.concerns
+    edits = (
+        Edit(
+            kind="concern",
+            statement=concern.concern,
+            chapters=tuple(
+                Support(chapter=s.chapter, supporting=s.evidence_ids)
+                for s in concern.support
+            ),
+        ),
+        Edit(
+            kind="limitation",
+            statement=source.missing[0],
+            chapters=tuple(Support(chapter=gap.chapter) for gap in DRAFT.limitations),
+        ),
+    )
+    for slot, edit in enumerate(
+        (Assess(next=None, edits=edits), Review(decision="finish", reconsidered=True)),
+        1,
+    ):
+        rows = journal.work.rows()
+        journal.accept(slot, rows, len(rows), edit)
+    book = journal.book
+    assert book.result
+    consolidated = propose(book.result).consolidated
+    classified = consolidated.classified
+    for previous in (book.result, classified.observations, classified, consolidated):
+        journal.work = Reporting(book, previous, None)
+        yield deepcopy(journal)
 
 
 class ContractTransport(httpx2.AsyncBaseTransport):
@@ -47,22 +154,11 @@ class ContractTransport(httpx2.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         self.schema = "invalid-request"
         body = json.loads(request.content)
-        if self.provider == "openai":
-            fmt = body["text"]["format"]
-            if fmt["type"] != "json_schema" or fmt["strict"] is not True:
-                raise ProviderFailure()
-            schema = fmt["schema"]
-        else:
-            (tool,) = body["tools"]
-            function = tool["function"]
-            if (
-                tool["type"] != "function"
-                or function["strict"] is not True
-                or body["tool_choice"]
-                != {"type": "function", "function": {"name": function["name"]}}
-            ):
-                raise ProviderFailure()
-            schema = function["parameters"]
+        (tool,) = body["tools"]
+        function = tool.get("function", tool)
+        if tool["type"] != "function" or body["parallel_tool_calls"] is not False:
+            raise ProviderFailure()
+        schema = function["parameters"]
         Draft202012Validator.check_schema(schema)
         self.schema = "not-checked"
         response = await self.backend.handle_async_request(request)
@@ -72,17 +168,18 @@ class ContractTransport(httpx2.AsyncBaseTransport):
             await response.aread()
             reply = response.json()
             if self.provider == "openai":
-                (message,) = [
-                    item for item in reply["output"] if item["type"] == "message"
+                (call,) = [
+                    item for item in reply["output"] if item["type"] == "function_call"
                 ]
-                (part,) = message["content"]
-                text = part["text"]
             else:
                 (choice,) = reply["choices"]
-                (call,) = choice["message"]["tool_calls"]
-                text = call["function"]["arguments"]
+                (result,) = choice["message"]["tool_calls"]
+                call = result["function"]
+            text = call["arguments"]
             check_json_keys(text)
-            if Draft202012Validator(schema).is_valid(json.loads(text)):
+            if call["name"] == function["name"] and Draft202012Validator(
+                schema
+            ).is_valid(json.loads(text)):
                 self.schema = "passed"
         return response
 
@@ -91,24 +188,27 @@ class ContractTransport(httpx2.AsyncBaseTransport):
 
 
 async def check_stage(
-    stage: Stage, previous: ScanValue, adapter: ProviderCall, wire: ContractTransport
+    job: ProjectJob, journal: Journal, wire: ContractTransport
 ) -> bool:
-    async def infer[T: ScanValue](inputs: ScanValue, task: str, output: type[T]) -> T:
-        return await adapter.generate(
-            agent,
-            outbound(inputs, SOURCE),
-            stage_ids(inputs),
-            task,
-            output,
-            selected=adapter.selection,
-        )
-
+    stage = journal.work.stage
+    window = Window(job.plan.context, wire.provider == "openai")
     started = monotonic()
     application = "passed"
     rule = None
+    usage = None
     try:
-        async with asyncio.timeout(LIMITS.seconds):
-            await FIXED_ENGINE.advance(stage, previous, infer)
+        async with (
+            asyncio.timeout(90),
+            tool_provider.connection(
+                job, wire, preflight=window.preflight, single_output=journal.work.output
+            ) as conn,
+        ):
+            conn.model.http.retry = False
+            conn.settings["max_tokens"] = 4096
+            try:
+                await journal.propose(0, conn, window, None)
+            finally:
+                usage = conn.usage
     except RejectedOutput as exc:
         rule = exc.rule
     except ValidationError as exc:
@@ -123,7 +223,6 @@ async def check_stage(
     except ProviderFailure:
         application = "provider-error"
 
-    usage = adapter.usage
     if rule:
         application = rule.value
     warning = rule is not None and rule != OutputRule.SCHEMA
@@ -139,7 +238,7 @@ async def check_stage(
         else "usage=unknown"
     )
     print(
-        f"{status} {adapter.selection.provider} {stage} http={wire.status or '-'} "
+        f"{status} {wire.provider} {stage} http={wire.status or '-'} "
         f"schema={wire.schema} application={application} {tokens} seconds={monotonic() - started:.3f}",
         flush=True,
     )
@@ -153,18 +252,15 @@ async def run(
     providers["openai"] = SOL
     passed = True
     for name in (provider,) if provider else CHECKS:
-        adapter_type = CHECKS[name]
+        selection, target = CHECKS[name]
         config = providers.get(name)
         # This paid CLI check exercises the original vendor contract, not user settings.
-        if not config or config.problem or config.target != LEGACY_TARGETS[name]:
+        if not config or config.problem or config.target != target:
             print(f"FAIL {name}: missing or untrusted catalog configuration")
             passed = False
             continue
         # The seed may also list other models (e.g. Pro). Never switch by list order.
-        selection = adapter_type.default_selection
-        if not selection or selection not in [
-            supported_model(name, m.id) for m in config.models
-        ]:
+        if selection.model not in [m.id for m in config.models]:
             print(f"FAIL {name}: expected model missing from catalog")
             passed = False
             continue
@@ -172,22 +268,31 @@ async def run(
             print(f"::notice::SKIP {name}: {config.token_env} unavailable")
             continue
 
-        previous: ScanValue = SOURCE
-        for stage in FIXED_ENGINE.stages:
+        request = ProjectRequest(
+            version=2,
+            project="exports",
+            project_id="a" * 24,
+            project_revision=1,
+            plan_digest="b" * 64,
+            config=ScanConfig(scope="full", provider=name, model=selection.model),
+        )
+        job = ProjectJob(
+            plan=CombinedPlan(
+                request=request,
+                selection=selection,
+                target=target,
+                context=Context(
+                    source="published", window=36_096, max_input=32_000, max_output=4096
+                ),
+            )
+        )
+        for journal in pages(request):
             wire = ContractTransport(
                 name, transport or httpx2.AsyncHTTPTransport(trust_env=False)
             )
-            adapter = adapter_type(
-                LIMITS, wire, selection=selection, target=config.target
-            )
-            if not await check_stage(stage, previous, adapter, wire):
+            if not await check_stage(job, journal, wire):
                 passed = False
                 break
-            # Never use a live reply to construct another request.
-            if stage != "report":
-                previous = await FIXED_ENGINE.advance(
-                    stage, previous, scripted_inference(stage)
-                )
     return passed
 
 

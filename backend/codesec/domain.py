@@ -39,10 +39,7 @@ class Repository(ScanValue):
     commit: GitId
 
 
-# Unmarked plans and requests must still serialize to their original sealed bytes.
-SeverityScale = Annotated[
-    Literal["four-level", "five-level"], Field(exclude_if=lambda v: v == "four-level")
-]
+type SeverityScale = Literal["five-level"]
 CURRENT_SEVERITY_SCALE: SeverityScale = "five-level"
 ReasoningEffort = Annotated[
     Literal["low", "medium", "high", "xhigh", "max"] | None,
@@ -63,7 +60,7 @@ class ScanConfig(ScanValue):
     scope: Literal["full", "changed"]
     provider: Identifier
     model: str = Field(pattern=r"^\S+$")
-    severity_scale: SeverityScale = "four-level"
+    severity_scale: SeverityScale = CURRENT_SEVERITY_SCALE
     reasoning_effort: ReasoningEffort = None
 
     @model_validator(mode="after")
@@ -77,9 +74,7 @@ class ScanConfig(ScanValue):
 
 type HostedProvider = Literal["deepseek", "openai", "kimi", "homelab", "xai"]
 type HostedModel = Annotated[str, Field(pattern=r"^[^\s\p{Cc}]+$", max_length=512)]
-type HostedProtocol = Literal[
-    "responses", "beta-strict", "responses-strict", "chat-strict"
-]
+type HostedProtocol = Literal["beta-strict", "responses-strict", "chat-strict"]
 
 
 class ProviderTarget(ScanValue):
@@ -101,17 +96,6 @@ class ProviderTarget(ScanValue):
                 "Use an HTTPS base URL without credentials, query or fragment"
             )
         return str(url).rstrip("/")
-
-
-# Legacy CLI plans predate saved provider targets.
-LEGACY_TARGETS: dict[str, ProviderTarget] = {
-    "openai": ProviderTarget(
-        endpoint="https://api.openai.com/v1", token_env="LLM_API_KEY_OPENAI"
-    ),
-    "deepseek": ProviderTarget(
-        endpoint="https://api.deepseek.com", token_env="LLM_API_KEY_DEEPSEEK"
-    ),
-}
 
 
 class ModelSelection(NamedTuple):
@@ -173,8 +157,7 @@ class Scan(ScanValue):
     run_id: Identifier
     kind: Literal["scan"] = "scan"
     request: Request
-    # Historical records retain their original state, including on retry.
-    state: Literal["queued", "running", "partial"] | Outcome = "queued"
+    state: Literal["queued", "running"] | Outcome = "queued"
     requested_at: AwareDatetime
     started_at: AwareDatetime | None = None
     finished_at: AwareDatetime | None = None
@@ -201,8 +184,8 @@ class Scan(ScanValue):
         ):
             raise ValueError("A scan cannot finish before it starts")
 
-        if self.state in ("complete", "partial") and not self.documents:
-            raise ValueError("A complete or partial scan must link to its output")
+        if self.state == "complete" and not self.documents:
+            raise ValueError("A complete scan must link to its output")
         if self.cancel_requested_at and self.state not in (
             "running",
             "failed",

@@ -40,6 +40,15 @@ async def test_verified_locations_still_need_a_relevance_check() -> None:
     assert "provenance" not in SOURCE.model_dump()
 
 
+async def test_hosted_input_cannot_use_standalone_citations() -> None:
+    context = await read_example(REF)
+    citation = Citation(id="E1", span_id=context.log.spans[0].id)
+    source = verify_citations(context, REQUEST, (citation,)).model_dump()
+    source["request"]["config"].update(provider="deepseek", model="deepseek-flash")
+    with pytest.raises(ValidationError, match="fixture/scripted"):
+        ReviewInput.model_validate(source)
+
+
 async def test_require_the_exact_reader_run_and_pin() -> None:
     ctx = await read_example(REF)
     ref = Citation(id="E1", span_id=ctx.log.spans[0].id)

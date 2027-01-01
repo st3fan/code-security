@@ -4,7 +4,11 @@
 
 ## How the agent leads a review
 
-The [engine](03-architecture-and-standalone-review.md#the-review-engine-contract) receives the sorted file list, optional threat model and relevant earlier findings. The host directs the [shared runtime](03-architecture-and-standalone-review.md#one-runtime-for-two-hosts). [Independent verification](11-decisions-and-delivery-plan.md#g14-optional-independent-verification) is off by default.
+[Conversational V5](03-architecture-and-standalone-review.md#the-review-engine-contract) applies the V4 defensive review method to one repository or a combined project. The worker uses the provider and model frozen at submission. The reader starts from the public inventory, without earlier findings or private threat text. It chooses what to inspect. The worker checks each direct read and [seals the original excerpts](05-scheduling-and-recovery.md#when-does-recovery-need-github) for this run.
+
+The assessor pages through the originals, edits a notebook and accounts for omissions. The worker saves [seven assessment chapters and a concern register](04-data-model.md#review-documents). The model proposes decisions or explains exclusions. If there are observations, the worker uses any [saved threat model](07-public-repositories-and-local-review-data.md#inputs-for-the-primary-reviewer) to assess their impact before classification. The worker checks ratings, duplicate links, groups and recommendations, requests CWE mappings if configured and [rechecks earlier findings](#how-the-agent-verifies-a-fix) before publishing.
+
+**Full v1 design.** The diagram and Orders examples below illustrate proposed component reviews, a separate challenge step and human triage. They are not the [six worker stages](#how-the-worker-calls-the-engine).
 
 ![Project mapping, review, optional challenge and reconciliation lead to a proposal, queue entry or held or refuted draft.](images/review-stages.png)
 
@@ -83,7 +87,9 @@ Only repositories in `scan` mode can originate observations. A `context` reposit
 
 ## Which previous findings belong in a review?
 
-Give the primary agent a short history for the work it is reviewing. Include open and resolved findings from the same project. Ask what has changed, whether a resolved concern has returned and which previous assumptions still hold.
+V5 keeps discovery independent. The worker freezes open finding versions at the start, then matches fresh observations at publication. Only a separate [repair check](#how-the-agent-verifies-a-fix) may send eligible prior concerns to the provider. A fresh sighting can reopen a resolved finding without showing the model the earlier verdict.
+
+**Planned history-assisted review.** The following design would give a reviewer a short history for the component being reviewed. Compare its effect on [first and repeat reviews](10-operations-and-evaluation.md#first-reviews-and-repeat-reviews) before relying on it.
 
 ### Select context for each component
 
@@ -120,7 +126,7 @@ Send the finding ID and version, concise claim, earlier rationale and dispositio
 
 ## From the file list to review results
 
-The [runtime](03-architecture-and-standalone-review.md#one-runtime-for-two-hosts) generates [one sorted list](11-decisions-and-delivery-plan.md#g15-file-selection-and-review-order) from the pinned commits and project filters. Reviewers use that list throughout the run. The threat model and history provide context without changing which paths qualify.
+The worker verifies [sorted inventories](11-decisions-and-delivery-plan.md#g15-file-selection-and-review-order) against the pinned commits and project filters. The threat model and history cannot change which paths qualify. The following example assumes the planned history, independent checks and parallel file assignments.
 
 ### Returning to Orders after a threat model change
 
@@ -144,7 +150,7 @@ The [runtime](03-architecture-and-standalone-review.md#one-runtime-for-two-hosts
 
 ## When a second reading is required
 
-[Independent verification](11-decisions-and-delivery-plan.md#g14-optional-independent-verification) is off by default. If enabled, a fresh reader gets the exact claim, current references and labelled threat assumptions. Withhold earlier findings and the first reader’s rationale, confidence and rating.
+[Independent verification](11-decisions-and-delivery-plan.md#g14-optional-independent-verification) is a proposal, not a V5 setting. If enabled in the full design, a fresh reader gets the exact claim, current references and labelled threat assumptions. Withhold earlier findings and the first reader’s rationale, confidence and rating.
 
 ### What can actually be established?
 
@@ -213,7 +219,7 @@ When F-104 first appears, E1 and E2 support two facts. Revision 3 informs severi
 
 ## From a draft to a review decision
 
-Build `ReviewRecord` 1.7 from a valid proposal and the frozen context. The service owns routing. Store [component results](04-data-model.md#proposals-and-immutable-review-records) separately. A recheck can refresh evidence without proposing or queuing a finding.
+V5 reconciles register entries with observations or explained exclusions. The proposed triage design adds a `ReviewRecord` for each valid proposal and its frozen context. The service owns routing. Store [component results](04-data-model.md#proposals-and-immutable-review-records) separately. A recheck can refresh evidence without proposing or queuing a finding.
 
 | Record field | Owner and contents |
 | :---- | :---- |
@@ -239,7 +245,7 @@ A severity edit requires `expectedVersion`, `assessmentId`, severity and a note.
 
 ## When an observation needs a severity
 
-A reviewer can be confident about what the code does and still lack the facts needed to rate its impact. G5 gives this case a visible place in [Needs Review](09-web-interface-and-api.md#needs-review). The service never assigns Low as a fallback.
+V5 requires a severity for every observation: Informational, Low, Medium, High or Critical. Confidence is separate. A reviewer can be confident about what the code does and still lack the facts needed to rate its impact. G5 proposes a [Needs Review](09-web-interface-and-api.md#needs-review) queue for unrated cases, as illustrated below. Never assign Low as a fallback.
 
 ### Which result goes where?
 
@@ -268,35 +274,33 @@ On repeat scans, update the pending item in place. A later supported rating can 
 
 ## How the worker calls the engine
 
-The worker invokes the [shared runtime](03-architecture-and-standalone-review.md#one-runtime-for-two-hosts). The default engine uses one Pydantic AI reader. A project can opt into a fresh checker for [selected claims](#when-a-second-reading-is-required).
+The [HostedScan Workflow](../backend/codesec/hosted_workflow.py) runs the V5 stages in order: `read`, `assess`, `observe`, `classify`, `consolidate`, `report`. It takes the same `ProjectJob` for one or many repositories and returns only a `ScanRef`.
 
 ### Durable agent execution
 
-Configure the worker's Pydantic AI `Agent` with [TemporalDurability](https://ai.pydantic.dev/durable_execution/temporal/). Declare the agents on `PydanticAIWorkflow` and register `PydanticAIPlugin` on the Temporal client. Run the agent loop in Workflow code. Model requests and supported tools run as Activities so a worker can replay completed steps individually. The offline CLI uses the same engine without the durability capability.
+Pydantic AI runs **inside Temporal Activities**. The [worker](../backend/codesec/hosted.py) resolves credentials, acquires source, runs the agent and tools, validates output and stores progress in MongoDB. Workflow code coordinates the Activities, including capacity waits and optional `MapCwe` child Workflows. It does not run an agent loop or carry evidence, private Markdown or model conversations through Workflow history.
 
-Use stable agent and model identifiers. Replay representative histories before changing Workflow code and keep compatible workers for in-flight runs. Bound each conversation to a review unit. Pass IDs for bulk data and checkpoint accepted units in MongoDB. For large reviews, use Continue-As-New between units before approaching history limits. Carry the same application run ID, pinned inputs and remaining budget forward.
-
-Activity arguments and results can persist in Temporal history, including model messages and tool output. Minimize excerpts, bound payloads and restrict access to history, the Temporal UI and backups. Resolve provider credentials inside Activities. Never pass them through the Workflow. Do not copy raw conversations to the review report or diagnostics.
-
-| Work | Responsibility |
-| :---- | :---- |
-| `scan_project` | Pin inputs. Use the runtime to reconcile the proposed map and validate component results and rechecks. Save units, check [fix evidence](#how-the-agent-verifies-a-fix) and finalize coverage. |
-| `review_finding` | Call `review_unit` for an independent check with the pinned profile and fresh context. Withhold earlier verdicts. An `EvidenceCheck` cannot confirm a repair. |
-| `reassess_project` | Mark affected findings and components for the next scan when the threat model changes. This task does not run inference or refresh evidence. |
+An Activity can yield between acknowledged calls. The next Activity checks the approved job and [saved attempts and edits](04-data-model.md#review-checkpoints-and-reports). It can complete a pending document write without another inference request. It never resends a request whose outcome is uncertain. Protect the Temporal UI, history and backups as local operational data.
 
 ### Keep review steps durable
 
-Store the engine ID, build, interface revision, model, prompt and policy versions, input digest, evidence, threat revision, earlier finding versions and usage with the run and its units. Keep this [history](11-decisions-and-delivery-plan.md#g11-review-history-and-backups) in MongoDB after Temporal history expires. Only the backend changes plans and coverage.
+The [reader](../backend/codesec/reviewer_v5/agent.py) lists and searches eligible paths. Only `read_lines` issues an evidence ID for original text, up to 500 lines and 32 KiB per read. Recall, bounded scratch space and optional sandboxed analysis cannot create citations. A replacement reader reopens the pinned public source, verifies earlier reads and resumes with empty scratch. Keep every accepted original and receipt, not just those cited in the report.
+
+After sealing, the [assessor](../backend/codesec/reviewer_v5/assessment.py) requests originals by ID. The worker delivers them in bounded pages and saves accepted notebook edits and remaining selections. Each ID must be delivered or skipped with a reason. Require at least one original from every readable primary, address all seven chapters and resolve open questions or explain the limitations.
+
+The [reporting stages](../backend/codesec/reviewer_v5/reporting.py) work through outstanding IDs in batches. The worker validates each turn against the saved inputs. Rebuild accepted work from the [journal](../backend/codesec/reviewer_v5/journal.py), not from raw model prompts or responses.
 
 ### Bound each conversation
 
-The worker enforces the [review budget](11-decisions-and-delivery-plan.md#g12-scheduling-on-a-single-host) and reserves capacity before a call. Charge reads, retries, corrections and checks. The reference engine also uses Pydantic AI [request limits](https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits). If required work cannot finish, record the gap.
+The worker checks request size, provider capacity, deadlines and [retry limits](05-scheduling-and-recovery.md#retry-policy-and-observable-outcomes). It records attempts, timings and available usage. Corrections and retries can incur charges. These controls are not a spending cap.
 
-**Access** · The worker checks source requests against the pinned inventory. The agent cannot fetch arbitrary documents, read the database, schedule jobs or execute commands. See [the input rules](07-public-repositories-and-local-review-data.md#public-source-and-local-project-context).
+**Access** · The worker checks source requests against the pinned inventory. The agent cannot fetch arbitrary documents, read the database, schedule jobs, run shell commands or execute project code. See [the input rules](07-public-repositories-and-local-review-data.md#public-source-and-local-project-context).
 
 ## How the backend determines completion
 
-The backend uses the [runtime](03-architecture-and-standalone-review.md#one-runtime-for-two-hosts) to [reconcile the inventory](11-decisions-and-delivery-plan.md#g13-source-inventory-and-map-quality) when planning and before finalizing every review. It checks each required unit against a saved result. A complete run can have zero findings and still miss issues.
+The current worker requires a [validated report](12-standard-review-documents.md#how-to-check-a-report) tied to the saved assessment and sealed input. Report missing repositories, unread ranges and explained omissions separately. Publication does not certify that every eligible line was read or that the review found every issue.
+
+**Planned unit accounting.** The full design would also [reconcile the inventory](11-decisions-and-delivery-plan.md#g13-source-inventory-and-map-quality) when planning and before finalization, checking each required unit against a saved result. The unit counts and Orders example below illustrate that design.
 
 ### Build the plan from the selected scope
 
@@ -339,11 +343,11 @@ Give the engineering team one answer at project level, even when there are no ne
 
 **Review coverage** counts completed units by kind. The [run detail](09-web-interface-and-api.md#reading-coverage-from-the-api) lists each gap and reason. The missing code blocks U-3. A pending human decision about O-27 has no effect on coverage.
 
-Link the summary and [standard documents](12-standard-review-documents.md#example-from-orders) through the [published manifest](04-data-model.md#publishing-a-review) in `project_reviews`. The [Runs view](09-web-interface-and-api.md#runs-and-coverage) keeps `newFindings` and `newObservations` separate. Neither counter includes register rows, groups or assurance work. Later decisions change the pending total and leave the documents and historical counts intact.
+Link the summary and [standard documents](12-standard-review-documents.md#example-from-orders) through the [published manifest](04-data-model.md#publishing-a-review) in `project_reviews`. The proposed [Runs view](09-web-interface-and-api.md#runs-and-coverage) keeps `newFindings` and `newObservations` separate. Neither counter includes register rows or groups. Later decisions change the pending total and leave the documents and historical counts intact.
 
 ## How the agent verifies a fix
 
-A full scan explicitly revisits each open finding. This recheck remains mandatory even when [independent verification](11-decisions-and-delivery-plan.md#g14-optional-independent-verification) is off. The service checks current evidence and coverage before applying any transition.
+The worker freezes open finding versions when the scan starts. A fresh, unambiguous match can establish that the behaviour persists. After discovery, a [separate repair check](../backend/codesec/verification.py) may send one bounded batch of eligible unmatched concerns and current public excerpts to the frozen provider and model. This is not an independent reader or a second discovery pass.
 
 ### Three outcomes for the original claim
 
@@ -355,15 +359,15 @@ A full scan explicitly revisits each open finding. This recheck remains mandator
 
 ### When is a scan comparable?
 
-1. **Recheck the original behaviour.** Use a later full scan of the same project. Verify that the primary commit is the fix or a descendant. Revisit all relevant supporting code at the commits pinned for this run. Verify each repository’s lineage separately.
-2. **Account for changed scope.** Follow moved code. For removal, verify the change and cite current code showing why the earlier behaviour is gone. A missing file, an exclusion or a failed read leaves a gap unless the change can be established.
-3. **Explain the result.** Compare relevant changes in review policy, instructions, model and threat assumptions. Identical versions are unnecessary. A narrower review or a change of assumptions alone cannot prove a repair. Unrelated pending observations do not block confirmation.
+1. **Compare scope.** Require a later full review of the same project with comparable roles, branches, filters and reads for the affected files. Missing files, gaps, ambiguous matches or new concerns on those paths prevent automatic confirmation.
+2. **Verify the change.** Require a changed primary file and check [commit ancestry](05-scheduling-and-recovery.md#when-does-recovery-need-github) for the relevant repositories. Skip deployment-dependent observations and cases where either run has a threat model snapshot.
+3. **Require positive evidence.** Cite a complete current line from every affected file, including a changed primary line showing the repair or replacement. An omitted observation, missing text or change of assumptions cannot establish a fix.
 
 ### Record the recheck separately
 
-Validate `FixVerification`. Tie each fact to [current code](02-projects-evidence-and-findings.md#code-evidence-for-every-claim). A decisive result requires source evidence and no gaps. An inconclusive result needs a blocker and may have no claims if nothing could be verified. Silence never verifies a fix.
+Validate each confirmation against [current code](02-projects-evidence-and-findings.md#code-evidence-for-every-claim), the sealed input and both plans. An inconclusive result names the blocker. The worker never repeats an uncertain repair request.
 
-Store the result in `fix_verifications` under project, finding and run, with the reviewed version, commit set and input digest. Publish a confirmation only after the scan finishes successfully and the service checks coverage. Expose the latest result in finding detail and retain prior checks in history.
+Store the result in `fix_verifications` for the frozen finding version and run. [Publish it with the report](04-data-model.md#project-finding-storage-in-the-current-worker) only after checking the latest finding state. Preserve the last sighting when resolving a finding.
 
 **R-92** · E1 still shows a local write. The agent cannot refresh the supporting code. Record an inconclusive recheck of the full concern and keep E2 historical. Neither incomplete coverage nor a clean inbox can qualify for a fixed resolution.
 

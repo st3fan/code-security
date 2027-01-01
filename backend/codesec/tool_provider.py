@@ -22,14 +22,13 @@ from pydantic_ai.providers.deepseek import DeepSeekModelProfile, DeepSeekProvide
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.settings import ModelSettings
 
-from codesec.chat import _KimiSchema
+from codesec.chat import HOMELAB_REQUEST_TIMEOUT, _KimiSchema
 from codesec.domain import ScanValue
 from codesec.pricing import chat_usage, deepseek_usage, sol_usage
 from codesec.projects import ProjectJob, ProviderFailure, Usage
 from codesec.provider import credential, secrets, with_reasoning_effort
 from codesec.provider_http import ProviderHTTP, provider_json
 from codesec.review import OutputRule, RejectedOutput
-from codesec.reviewer_v5 import ROUTE as V5
 
 type _Calls = list[tuple[str, str, str]]
 type Preflight = Callable[[str, dict[str, object], int | None], tuple[int, str | None]]
@@ -149,19 +148,15 @@ class _ToolModel(WrapperModel):
         job: ProjectJob,
         url: str,
         http: ProviderHTTP,
-        reader: str,
-        max_calls: int | None,
+        preflight: Preflight,
         single_output: type[ScanValue] | None,
-        preflight: Preflight | None,
     ) -> None:
         super().__init__(wrapped)
         self.plan = job.plan
         self.url = url
         self.http = http
-        self._reader = reader
-        self._max_calls = max_calls
-        self._single_output = single_output
         self._preflight = preflight
+        self._single_output = single_output
         self.estimated_input: int | None = None
         self._last_prompt: int | None = None
         self.usage: Usage | None = None
@@ -180,15 +175,11 @@ class _ToolModel(WrapperModel):
         self.http.attempts.clear()
         params = model_request_parameters
         if params.native_tools or len(params.output_tools) != 1:
-            raise ProviderFailure(
-                f"{self._reader} requires one output tool and no native tools"
-            )
+            raise ProviderFailure("Expected one output tool and no native tools")
         if self._single_output is not None and params.function_tools:
             raise ProviderFailure("Expected only the stage output tool")
         if logging.getLogger("openai._base_client").isEnabledFor(logging.DEBUG):
-            raise ProviderFailure(
-                f"Disable provider SDK debug logging for {self._reader}"
-            )
+            raise ProviderFailure("Disable provider SDK debug logging for reviews")
         self._names = set(params.declared_tool_defs)
         self._handoff = params.output_tools[0].name
         self._pending = True
@@ -243,19 +234,18 @@ class _ToolModel(WrapperModel):
             or body.get("parallel_tool_calls") is not parallel
         ):
             raise ProviderFailure()
-        if self._preflight is not None:
-            previous, self._last_prompt = self._last_prompt, None
-            self.estimated_input, problem = self._preflight(raw, body, previous)
-            if problem:
-                self._failure = problem
-                raise ProviderFailure()
+        previous, self._last_prompt = self._last_prompt, None
+        self.estimated_input, problem = self._preflight(raw, body, previous)
+        if problem:
+            self._failure = problem
+            raise ProviderFailure()
         self._pending = False
         self._failure = "Provider request failed before receiving a response"
 
     async def after(self, response: httpx2.Response) -> None:
         if response.status_code != 200:
             self._failure = self.http.status_problem(response.status_code)
-            if self._preflight is not None and response.status_code in (400, 422):
+            if response.status_code in (400, 422):
                 await response.aread()
                 if _context_error(response.json()):
                     self._failure = f"Provider context window exceeded (HTTP {response.status_code})"
@@ -266,7 +256,7 @@ class _ToolModel(WrapperModel):
         body = _object(raw.decode())
         selection = self.plan.selection
         matched = body.get("model") == selection.model
-        context_error = self._preflight is not None and _context_error(body)
+        context_error = _context_error(body)
         self._failure = (
             "Provider context window exceeded"
             if context_error
@@ -304,9 +294,6 @@ class _ToolModel(WrapperModel):
         )
         if isinstance(calls, str):
             self._failure = calls
-            raise ProviderFailure()
-        if self._max_calls is not None and not 1 <= len(calls) <= self._max_calls:
-            self._failure = f"Expected 1–{self._max_calls} tool calls, received {len(calls)} tool calls"
             raise ProviderFailure()
         if not calls:
             self._failure = "Provider returned 0 tool calls"
@@ -362,11 +349,8 @@ async def connection(
     job: ProjectJob,
     transport: httpx2.AsyncBaseTransport | None,
     *,
-    reader: str,
-    homelab_timeout: float,
-    max_calls: int | None = None,
+    preflight: Preflight,
     single_output: type[ScanValue] | None = None,
-    preflight: Preflight | None = None,
 ) -> AsyncGenerator[Connection]:
     job.plan.check_selection()
     selection = job.plan.selection
@@ -375,15 +359,15 @@ async def connection(
     if any(secret in selection.model for secret in secrets()):
         raise ProviderFailure("Missing or unsafe provider credential")
     timeout = 60 if selection.provider == "deepseek" else 300
-    if selection.provider == "kimi" and (
-        selection.model == "kimi-k3.1-pro"
-        or (job.plan.engine == V5 and selection.model == "kimi-k3.2-flash")
+    if selection.provider == "kimi" and selection.model in (
+        "kimi-k3.1-pro",
+        "kimi-k3.2-flash",
     ):
         timeout = 900
     settings: ModelSettings = {
         "parallel_tool_calls": single_output is None,
         "max_retries": 0,
-        "request_timeout": homelab_timeout
+        "request_timeout": HOMELAB_REQUEST_TIMEOUT
         if selection.provider == "homelab"
         else timeout,
     }
@@ -436,10 +420,8 @@ async def connection(
             job,
             target.endpoint + path,
             checked,
-            reader,
-            max_calls,
-            single_output,
             preflight,
+            single_output,
         )
         http.event_hooks["request"].append(model.before)
         http.event_hooks["response"].append(model.after)

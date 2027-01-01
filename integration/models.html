@@ -68,7 +68,7 @@
   let historyReads = 0;
   const reads = [];
   const saved = { stage: 'read', usage: { prompt_tokens: 12, completion_tokens: 4 } };
-  const failureDetails = { problem: 'Provider returned HTTP 524', attempts: [saved, { stage: 'assess' }] };
+  const failureDetails = { problem: 'assess: Provider returned HTTP 524 after 3 HTTP attempts', attempts: [saved, { stage: 'assess' }] };
   let readingRun;
   function response(data, status = 200) {
     const headers = new Headers(debug ? { 'X-Codesec-Development': '1' } : {});
@@ -86,8 +86,7 @@
         workflowId: 'review:old:cwe:OBS-001' }], problems: [], partial: true });
     }
     if (url === '/v1/project-summaries') {
-      const counts = { critical: null, high: 0, medium: 0, low: 0, informational: 0 };
-      const review = { runId: 'empty', finishedAt: '2026-12-12T00:00:00Z', counts };
+      const review = { runId: 'empty', finishedAt: '2026-12-12T00:00:00Z', counts: zero };
       return response([
         { id: 'z', name: 'Zero', repositories: [], archived: false, state: 'complete', review, openCounts: zero },
         { id: 'a', name: 'Alpha', repositories: [], archived: false, state: null, review: null },
@@ -97,7 +96,7 @@
     }
     if (url === '/v1/projects' && project.archived) return response([{ id: 'p', name: project.name, archived: true }]);
     if (url === '/v1/projects') return response([{ id: 'p', name: 'Project P', repository: 'a/b', manual: {
-      enabled: true, threatModel: 'optional', projectRevision: project.revision, repositories: project.repositories, confirmedScope: 'p@approved' } }]);
+      enabled: true, projectRevision: project.revision, repositories: project.repositories, confirmedScope: 'p@approved' } }]);
     if (url === '/v1/project-settings' && options.method === 'GET') return response({ editable: projectEditing, projects: [project] });
     if (url === '/v1/project-settings/p' && options.method === 'GET') {
       return response({ ...project, threatModel: '**Local** ![Image](https://example.invalid/test.png)' });
@@ -105,25 +104,24 @@
     if (url === '/v1/projects/p/runs' && !options.method) return response(runs);
     if (url === '/v1/queue/recent') {
       const done = { project: 'p', name: 'Project P', startedAt: '2026-01-01T00:03:00Z',
-        finishedAt: '2026-01-01T01:05:03Z', state: 'partial', published: true };
-      return response([{ ...done, runId: 'saved' }, { ...done, runId: 'old', published: false },
+        finishedAt: '2026-01-01T01:05:03Z', state: 'complete', published: true };
+      return response([{ ...done, runId: 'saved' }, { ...done, runId: 'old', state: 'failed', published: false },
         { ...done, runId: 'stopped', state: 'failed', published: false, cancelRequestedAt: done.finishedAt }]);
     }
     if (url === '/v1/queue') {
-      const active = { ...readingRun.scan, project: 'p', name: 'Project P', progress: readingRun.progress,
+      const active = { ...readingRun.scan, ...readingRun.scan.request.config, project: 'p', name: 'Project P', progress: readingRun.progress,
         waitingForProvider: readingRun.waitingForProvider, startedAt: new Date(Date.now() - 125000).toISOString() };
       return response([active, { ...active, state: 'queued', runId: 'queued', startedAt: null, progress: null, waitingForProvider: null }]);
     }
     if (url === '/v1/projects/p/findings' || url === `/v1/projects/p/findings?finding=${findingId}`) return response(findings);
-    if (url === '/v1/runs/old?project=p') return response({ scan: runs[0], engine: runs[0].engine, report: null, execution: {
-      job: { plan: { budget: 'development' } }, ...failureDetails,
+    if (url === '/v1/runs/old?project=p') return response({ scan: runs[0], report: null, execution: {
+      job: { plan: {} }, ...failureDetails,
     } });
     if (readingRun && url === `/v1/runs/${readingRun.scan.runId}?project=p`) return response(readingRun);
-    for (const runId of ['saved', 'empty', 'critical', 'zero']) {
+    for (const runId of ['saved', 'empty', 'critical']) {
       if (url === `/v1/runs/${runId}?project=p`) {
         const scan = structuredClone({ ...runs[0], runId, state: 'complete' });
-        if (runId === 'critical' || runId === 'zero') scan.request.config.severityScale = 'five-level';
-        return response({ scan, engine: 'conversation-v4-v2', report: report(scan), findingIds: runId === 'critical' ? { 'OBS-001': findingId } : {} });
+        return response({ scan, report: report(scan), findingIds: runId === 'critical' ? { 'OBS-001': findingId } : {} });
       }
     }
     if (url === '/v1/providers' && options.method === 'GET') return response({ editable, discoveryEnabled, providers, reviewPreference });
@@ -270,7 +268,10 @@
   const advanced = find('#run-advanced');
   const summary = advanced.querySelector('summary');
   check(!advanced.open && !model.checkVisibility() && summary.textContent.includes(model.value), 'model controls start collapsed');
-  check(!find('[name=engine]') && find('#v5-note').checkVisibility() && find('#run-engine').innerText === 'Conversational V5', 'V5 disclosure without engine controls');
+  check(!find('[name=engine]') && !/engine|Conversational/i.test(find('#confirm-run').textContent) &&
+    find('#run-retention').checkVisibility(), 'show retention and costs without engine controls');
+  check(!find('#confirm-run input[type=checkbox]') && !/threat model/i.test(find('#confirm-run').textContent),
+    'no per-run threat model prompt');
   const effort = find('#run-effort strong');
   check(effort.checkVisibility() && effort.textContent === 'XHigh', 'effort visible with Advanced closed');
   summary.click();
@@ -279,15 +280,9 @@
   change(model, 'gpt-6.2-sol');
   check(effort.textContent === 'Provider default', 'model override updates effort');
   check(model.options[1].text !== model.options[2].text && provider.options[4].disabled, 'collisions and unsupported providers');
-  const consent = find('#run-threat input');
-  check(!consent.checked && find('#run-threat').textContent.includes(openai.endpoint), 'explicit disclosure, off by default');
-  consent.click();
   change(model, 'gpt_6.2_sol');
-  check(!effort.checkVisibility(), 'unsupported model clears effort');
-  check(!consent.checked && !queue.disabled, 'model change resets optional sharing');
-  consent.click();
+  check(!effort.checkVisibility() && !queue.disabled, 'a model without effort settings can still run');
   change(provider, dynamic.id);
-  check(!consent.checked && find('#run-threat').hidden, 'provider change resets consent');
   check(model.disabled && queue.disabled, 'loading clears selection');
   change(provider, restricted.id);
   discover(response({ models: [{ id: 'stale' }] }));
@@ -303,12 +298,8 @@
   await turn();
   check(!model.value && queue.disabled && !model.textContent.includes('old') && model.options[2].disabled, 'refresh replaces stale choices');
   change(model, exact);
-  check(find('#run-threat').innerText.includes(exact) && find('#run-threat').innerText.includes(dynamic.endpoint),
-    'private sharing identifies the exact destination');
   summary.click();
-  check(!advanced.open && summary.textContent.includes(exact) && consent.checkVisibility() &&
-    find('#run-engine').innerText === 'Conversational V5', 'collapsed override keeps engine and consent visible');
-  consent.click();
+  check(!advanced.open && summary.textContent.includes(exact), 'collapsed override keeps the model visible');
   retrySubmission = true;
   queue.click();
   await turn();
@@ -320,12 +311,12 @@
   const run = writes.at(-1);
   const payload = JSON.parse(run.body);
   check(run !== lost && run.body === lost.body && run.headers['Idempotency-Key'] === lost.headers['Idempotency-Key'],
-    'retry repeats the exact V5 request');
-  check(!Object.keys(payload).some(k => k.startsWith('cwe')), 'worker selects the mapping destination');
-  check(payload.threatDestination === dynamic.endpoint && consent.disabled, 'bind consent to the selected destination');
+    'retry repeats the exact request');
+  check(!('engine' in payload) && !('reviewVersion' in payload), 'the review version stays internal');
+  check(!Object.keys(payload).some(k => /^(cwe|threat)/.test(k)), 'server selects mapping and threat model inputs');
   check(payload.projectRevision === 3 && payload.confirmedScope === 'p@approved', 'confirmation uses the project scope shown');
   check(run.headers['If-Match'] === '"rev-A"' && run.headers['Idempotency-Key'] && payload.model === exact &&
-    payload.providerId === dynamic.id && payload.engine === 'conversation-v4-v5' && queue.hidden, 'pinned request and stale response');
+    payload.providerId === dynamic.id && queue.hidden, 'pinned request and stale response');
   find('#cancel-run').click();
   await turn();
 
@@ -333,8 +324,8 @@
   await turn();
   queue.click();
   await turn();
-  const paged = JSON.parse(writes.at(-1).body);
-  check(paged.model === 'kimi-k3.2-flash' && paged.engine === 'conversation-v4-v5' && !paged.threatDestination, 'V5 queues without sharing private text');
+  const preferred = JSON.parse(writes.at(-1).body);
+  check(preferred.model === 'kimi-k3.2-flash' && !('engine' in preferred), 'queue the default model');
   find('#cancel-run').click();
   await turn();
 
@@ -354,8 +345,6 @@
   await turn();
   const defaultRun = writes.at(-1);
   check(JSON.parse(defaultRun.body).model === 'gpt-6.2-sol', 'send the selected GPT model');
-  check(!('threatDestination' in JSON.parse(defaultRun.body)), 'never carry consent into another run');
-  check(JSON.parse(defaultRun.body).engine === 'conversation-v4-v5', 'a replacement model still uses V5');
   find('#cancel-run').click();
 
   cweConfig = unconfigured;
@@ -473,23 +462,20 @@
   await turn();
   check(autoModel.value === exact && !queue.disabled && !advanced.open, 'preselect the exact discovered ID without expanding');
   summary.click();
-  find('#run-threat input').click();
   find('#run-picker .discovery button').click();
   check(queue.disabled && !autoModel.value, 'do not queue during refresh');
   summary.click();
   discover(response({ detail: 'Missing credential' }, 503));
   await turn();
-  check(queue.disabled && summary.textContent.includes('Retry') && find('#run-threat').hidden,
-    'discovery failure replaces the collapsed selection and hides the stale destination');
+  check(queue.disabled && summary.textContent.includes('Retry'), 'discovery failure replaces the collapsed selection');
   summary.click();
   find('#run-picker .discovery button').click();
   discover(response({ models: available }));
   await turn();
-  check(autoModel.value === exact && !queue.disabled && !find('#run-threat input').checked, 'refresh restores the model without restoring consent');
-  find('#run-threat input').click();
+  check(autoModel.value === exact && !queue.disabled, 'refresh restores the model');
   change(autoProvider, openai.id);
   change(autoModel, 'gpt_6.2_sol');
-  check(!find('#run-threat input').checked && find('#run-picker').textContent.includes('This run only'), 'override clears consent');
+  check(find('#run-picker').textContent.includes('This run only'), 'override applies to this run');
   find('#run-picker .model-link').click();
   discover(response({ models: [{ id: exact.toLowerCase() }] }));
   await turn();
@@ -510,8 +496,8 @@
   queue.click();
   await turn();
   const override = JSON.parse(writes.at(-1).body);
-  check(override.engine === 'conversation-v4-v5' && override.model === 'gpt_6.2_sol' && reviewPreference.choice.model === exact,
-    'model changes and late discovery preserve V5 and the model default');
+  check(override.model === 'gpt_6.2_sol' && reviewPreference.choice.model === exact,
+    'model changes and late discovery preserve the default');
   find('#cancel-run').click();
   await turn();
   providers = [openai, restricted, { ...dynamic, revision: 'changed' }];
@@ -531,21 +517,17 @@
 
   const beforeReports = reads.length;
   debug = true;
-  runs.push({ runId: 'old', engine: 'conversation-v4', requestedAt: '2026-01-01T00:00:00Z', state: 'running', documents: [], request: { repository: { name: 'a/previous', commit: 'abc' },
-    config: { scope: 'full', provider: 'removed', model: exact } } });
-  runs.push({ ...runs[0], runId: 'saved', state: 'complete', engine: 'conversation-v4-v2',
+  runs.push({ runId: 'old', requestedAt: '2026-01-01T00:00:00Z', state: 'running', documents: [],
+    request: { version: 2, project: 'p', projectRevision: 3, config: { scope: 'full', provider: 'removed', model: exact } } });
+  runs.push({ ...runs[0], runId: 'saved', state: 'complete',
     startedAt: '2026-01-01T00:03:00Z', finishedAt: '2026-01-01T01:05:03Z' });
-  runs.push({ ...runs[1], runId: 'v4', engine: 'conversation-v4-v4' });
+  runs.push({ ...runs[1], runId: 'metered' });
   await navigate('/projects/p/runs');
   check(!find('#debug-mode').hidden && find('#debug-mode svg.debug'), 'debug badge in history');
   check(find('.run').pathname === '/projects/p/runs/old' && find('.run').textContent.includes(`removed · ${exact}`), 'pinned history');
   check(find('.run[href$="/saved"]').textContent.includes('1h 02m 03s'), 'history excludes queue time');
-  check(find('.run').textContent.includes('Conversational V1') && find('.run[href$="/saved"]').textContent.includes('Conversational V2') &&
-    find('.run[href$="/v4"]').textContent.includes('Conversational V4'),
-    'history distinguishes the original and new engines without the catalog');
   find('#active-run').click();
   await turn();
-  check(find('.meta').textContent.includes('Conversational V1'), 'active progress shows the original engine');
   check(path === '/projects/p/runs/old/progress' && find('.meta').textContent.includes(`removed · ${exact}`) &&
     !gear.hidden && !find('nav a[href^="/configuration/"]'), 'unpublished progress');
   check(!find('nav b, nav .severities'), 'no counts before publication');
@@ -553,14 +535,11 @@
   check(failure.querySelector('h2').textContent === 'Gateway timeout during assessment (HTTP 524)', 'last attempt stage');
   check(failure.textContent.includes('waiting for removed') && failure.textContent.includes('faster model'), 'pinned provider and next step');
 
-  failureDetails.problem = 'Reading attempt has no checkpoint';
-  failureDetails.attempts = [saved, { ...saved, rejection: 'schema' }];
-  await navigate('/projects/p/runs/old/progress');
-  check(find('main').textContent.includes('no field details') && find('.rejection').textContent.includes('Turn 2') &&
-    find('a[href="/projects/p/runs/old/debug/calls/read/1"]').textContent.includes('Call 2'), 'historical rejection');
-  await navigate('/projects/p/runs/old/debug/calls/read/1');
+  failureDetails.completed = 1;
+  failureDetails.attempts = [saved, { ...saved, stage: 'assess', rejection: 'schema' }];
+  await navigate('/projects/p/runs/old/debug/calls/assess/1');
   check(find('[data-key="calls/read/0"] summary').textContent.includes('Accepted'), 'earlier turn saved');
-  check(find('[data-key="calls/read/1"][open] summary').textContent.includes('Rejected: schema'), 'debug opens rejected attempt');
+  check(find('[data-key="calls/assess/1"][open] summary').textContent.includes('Rejected: schema'), 'debug opens rejected attempt');
   check(!historyReads && find('nav').textContent.includes('DEBUG (RUN)'), 'run debug is lazy');
   find('nav a[href$="/debug/temporal"]').click();
   await turn();
@@ -570,47 +549,22 @@
   check(historyReads === 2 && find('.temporal .complete').textContent === 'Completed' &&
     find('.temporal .failed').textContent === 'Failed' && find('.temporal').textContent.includes('1m 2s') &&
     find('.temporal').textContent.includes('History is incomplete'), 'refresh preserves independent workflow outcomes');
-  failureDetails.attempts.push({ stage: 'read' });
-  await navigate('/projects/p/runs/old/progress');
-  check(find('main').textContent.includes('avoid sending the same request twice'), 'uncertain delivery');
   debug = false;
   runs[0].state = 'failed';
-  failureDetails.attempts[2] = { ...saved, rejection: 'schema', readingIssue: 'The register exceeds the 2048-character limit' };
-  failureDetails.problem = 'Reading turn 2 [schema]: Three corrections exhausted.';
+  failureDetails.problem = 'Reading attempt has no matching checkpoint';
+  failureDetails.completed = 0;
+  failureDetails.attempts = [saved, { stage: 'read' }];
   await navigate('/projects/p/runs/old/progress');
-  check(find('main').textContent.includes('Turn 2: The register exceeds') && find('main').textContent.includes('Call 3') &&
-    find('main').textContent.includes('Three corrections'), 'turn vs call');
+  check(find('main').textContent.includes('avoid sending the same request twice'), 'uncertain delivery');
   check(find('#debug-mode').hidden && !find('a[href*="/debug"]'), 'no raw links outside debug');
 
-  const reading = { files: [
-    { repositoryId: 10, path: 'src/done', lines: 4, through: 4 },
-    { repositoryId: 10, path: 'src/<img>', lines: 8, through: 3 },
-    { repositoryId: 10, path: 'src/next', lines: 2, through: 0 },
-  ], excluded: 1, gaps: ['a/b: src/blank: empty or whitespace only'], excerpts: 2, assessmentIds: [] };
   readingRun = {
-    scan: { runId: 'reading', state: 'running', requestedAt: runs[0].requestedAt, documents: [],
-      request: { version: 2, project: 'p', projectRevision: 3, config: runs[0].request.config } },
+    scan: { ...runs[1], runId: 'published' },
     projectScope: { name: project.name, repositories: project.repositories.map(source => ({ source })) },
-    engine: 'conversation-v4-v2', report: null, execution: { job: { plan: {} }, attempts: [saved], reading },
+    execution: { job: { plan: {} }, attempts: [saved] },
   };
   const delivery = () => Object.fromEntries([...document.querySelectorAll('main dt')].map(dt =>
     [dt.textContent, dt.nextElementSibling.textContent]));
-  await navigate('/projects/p/runs/reading/progress');
-  const active = delivery();
-  check(active['Primary text'].includes('1 of 3 eligible files delivered in full') && active['Primary text'].includes('7 of 14 lines') &&
-    active['Reader received'].startsWith('2 excerpts') && active['Assessment received'] === '0 excerpts' &&
-    active['Cited in chapters'] === 'Not published', 'active progress distinguishes partial delivery from assessment');
-  readingRun.scan.state = 'failed';
-  await navigate('/projects/p/runs/reading/progress');
-  const missing = [...document.querySelectorAll('main details li')].map(item => item.textContent);
-  check(missing.join() === ['a/b · src/<img>:4–8', 'a/b · src/next:1–2', ...reading.gaps].join() && !find('main img') &&
-    delivery().Excluded === '1 primary path' && delivery()['Cited in chapters'] === 'Not published',
-    'exact remaining ranges, gaps and exclusions after failure');
-
-  readingRun.scan = { ...readingRun.scan, runId: 'published', state: 'complete' };
-  reading.files.forEach(file => { file.through = file.lines; });
-  reading.excerpts = 4;
-  reading.assessmentIds = ['E1', 'E3', 'E4'];
   readingRun.execution.job.plan.cweMcpEndpoint = configured.endpoint;
   readingRun.execution.stageTimings = { cwe: { startedAt: '2026-01-01T00:04:15Z', finishedAt: '2026-01-01T00:05:23Z' } };
   readingRun.execution.attempts.push({ stage: 'cwe', usage: null });
@@ -620,8 +574,8 @@
     cost: { attempts: 1, pricedAttempts: 0, estimatedNanodollars: null } };
   readingRun.usage = { totals: { ...reviewUsage, cost: { ...reviewUsage.cost, attempts: 2 } }, stages: { read: reviewUsage, cwe: mcpUsage } };
   readingRun.report = report(readingRun.scan, {
-    evidence: [...reading.files, { path: 'context.md' }].map(({ path }, i) => ({ id: `E${i + 1}`, path, line: 1 })),
-    missing: reading.gaps,
+    evidence: ['src/done', 'src/<img>', 'src/next', 'context.md'].map((path, i) => ({ id: `E${i + 1}`, path, line: 1 })),
+    missing: ['a/b: src/blank: empty or whitespace only'],
     coverage: [
       { ...project.repositories[0], supplied: ['E1', 'E2', 'E3'], excluded: [{ path: 'src/image', disposition: 'binary' }],
         gaps: ['src/blank: empty or whitespace only'] },
@@ -639,32 +593,26 @@
   check(published['CWE MCP'] === configured.endpoint && mcpRow.querySelector('small').textContent === 'CWE MCP' &&
     mcpRow.lastChild.textContent === '—' && find('.cost-stats').textContent.includes('Known subtotal') &&
     find('p.cost-note').textContent.includes('unknown'), 'MCP charges are unknown, not free or attributed to the review provider');
-  check(published['Primary text'].includes('14 of 14 lines') && published['Reader received'].startsWith('4 excerpts') &&
-    published['Assessment received'].startsWith('3 excerpts') && published['Assessment received'].includes('E4') &&
-    !published['Assessment received'].includes('E2') && published['Cited in chapters'].startsWith('1 excerpt') &&
-    find('main').textContent.includes('3 to reader · 2 to assessment · 1 cited in chapters'),
-    'published progress separates primary lines, context, assessment delivery and distinct chapter citations');
   await navigate('/projects/p/runs/published/observations');
   check(find('.cwe-mapping').textContent.includes('No CWE candidates') && !find('.cwe-mapping a'), 'no candidates is not a match or service failure');
 
   const assessmentValues = () => [...document.querySelectorAll('.assessment-stats strong')].map(node => node.textContent).join('|');
   const originalReport = readingRun.report;
   debug = true;
-  readingRun.engine = 'conversation-v4-v5';
   readingRun.execution = { job: { plan: {} }, attempts: [saved, { ...saved, stage: 'assess', turnDigest: 'saved' }],
-    readerContext: { excerpts: 4 }, inputRef: { runId: 'active-v5' } };
-  readingRun.scan = { ...readingRun.scan, runId: 'active-v5', state: 'running' };
+    readerContext: { excerpts: 4 }, inputRef: { runId: 'assessing' } };
+  readingRun.scan = { ...readingRun.scan, runId: 'assessing', state: 'running', finishedAt: null };
   readingRun.report = null;
-  await navigate('/projects/p/runs/active-v5/progress');
+  await navigate('/projects/p/runs/assessing/progress');
   check(assessmentValues() === '0|0|4|0', 'sealing the reader credits no assessment delivery');
   readingRun.execution.assessmentProgress = { delivered: 2, skipped: 1, pending: 1, cited: 1, notes: 3 };
   readingRun.scan.state = 'failed';
   readingRun.execution.problem = 'assess: Provider request timed out';
-  await navigate('/projects/p/runs/active-v5/progress');
+  await navigate('/projects/p/runs/assessing/progress');
   check(assessmentValues() === '2|1|1|1' && find('main').textContent.includes(readingRun.execution.problem), 'failure preserves confirmed counts');
-  await navigate('/projects/p/runs/active-v5/debug/calls/assess/1');
+  await navigate('/projects/p/runs/assessing/debug/calls/assess/1');
   const turnDetails = find('[data-key="calls/assess/1"][open]');
-  check(turnDetails.textContent.includes('Accepted') && !turnDetails.querySelector('details'), 'saved V5 pages have no raw conversation controls');
+  check(turnDetails.textContent.includes('Accepted') && !turnDetails.querySelector('details'), 'saved pages have no raw conversation controls');
   debug = false;
   readingRun.scan = { ...readingRun.scan, runId: 'published', state: 'complete' };
   readingRun.execution.inputRef.runId = 'published';
@@ -682,9 +630,9 @@
 
   const readerValues = () => [...document.querySelectorAll('.reader-stats strong')].map(node => node.textContent).join('|');
   const readerContext = { window: null, latestInput: null, estimatedRoom: null, excerpts: 0, closing: null };
-  readingRun = { scan: { ...runs[2], runId: 'active-v4', state: 'running', finishedAt: null }, engine: runs[2].engine, report: null,
+  readingRun = { scan: { ...runs[2], runId: 'active-reader', state: 'running', finishedAt: null }, report: null,
     execution: { job: { plan: {} }, attempts: [], readerContext } };
-  const progress = '/projects/p/runs/active-v4/progress';
+  const progress = '/projects/p/runs/active-reader/progress';
   await navigate(progress);
   check(!find('.stage-rail') && find('.review-progress').textContent.includes('first review checkpoint'),
     'no guessed stage before the first checkpoint');
@@ -692,7 +640,7 @@
     'unknown capacity and missing usage are not zero');
   Object.assign(readerContext, { window: 8192, latestInput: 6500, estimatedRoom: 0, excerpts: 23, closing: 'reader context' });
   readingRun.execution.attempts = [saved, saved];
-  readingRun.progress = { stages: ['read', 'assess', 'cwe', 'report', 'recheck'], current: 'assess', updates: [
+  readingRun.progress = { stages: ['read', 'assess', 'observe', 'classify', 'consolidate', 'report'], current: 'assess', updates: [
     { at: '2026-01-01T00:05:38Z', message: 'Assessing security controls' },
     { at: '2026-01-01T00:05:10Z', message: 'Saved 23 evidence excerpts' },
     { at: '2026-01-01T00:03:00Z', message: 'Started reading the repository' },
@@ -704,9 +652,9 @@
   check(find('.meta').textContent.includes('2 model calls') && find('.cost-table th small').textContent === '4 requests' &&
     find('p.cost-note').textContent.includes('Request counts include retries. Token subtotals cover 2 of 4 requests.'),
     'retries increase request counts without adding model calls');
-  check(find('.review-progress').textContent.includes('Stage 2 of 5') && find('.review-progress').textContent.includes('elapsed') &&
+  check(find('.review-progress').textContent.includes('Stage 2 of 6') && find('.review-progress').textContent.includes('elapsed') &&
     find('.stage-rail .done').textContent === '✓ Read' && find('.stage-rail [aria-current]').textContent === 'Assess' &&
-    find('.stage-rail li:last-child').textContent === 'Recheck', 'progress follows the actual scan stages');
+    find('.stage-rail li:last-child').textContent === 'Report', 'progress follows the actual scan stages');
   check([...document.querySelectorAll('.stage-updates time')].map(node => node.textContent).join('|') === '2:38|2:10|0:00' &&
     find('.stage-updates li').textContent.includes('Assessing security controls'), 'latest activity first, relative to scan start');
   check(readerValues() === '6,500|8,192|0|23' && find('.reader-stats').textContent.includes('Estimated room') &&
@@ -718,63 +666,61 @@
     document.querySelectorAll('.stage-updates time').length === 2, 'wait takes priority without inventing a timestamp');
   await navigate('/queue');
   const activeRow = find('.queue-scan');
-  check(activeRow.textContent.includes('Stage 2 of 5') && activeRow.textContent.includes('2m 5s elapsed') &&
+  check(activeRow.textContent.includes(`removed · ${exact}`) && !/engine|Conversational/i.test(activeRow.textContent),
+    'queue identifies the pinned model without an engine label');
+  check(activeRow.textContent.includes('Stage 2 of 6') && activeRow.textContent.includes('2m 5s elapsed') &&
     activeRow.textContent.includes('Waiting for OpenAI capacity') && !activeRow.textContent.includes('Assessing security controls') &&
     activeRow.querySelector('[aria-current=step]').textContent === 'Assess', 'queue shows stage, run duration and provider wait');
   check(!find('.queue-group:last-child .stage-rail') && !find('.queue-group:last-child .elapsed'), 'queued scans have no progress yet');
   check(find('.recent-scan a').pathname === '/projects/p/runs/saved' && find('.recent-scan').textContent.includes('1h 02m 03s'),
-    'published partial scan links to the report and shows duration');
+    'published scan links to the report and shows duration');
   find('.queue-recent button:last-child').click();
   check(document.querySelectorAll('.recent-scan').length === 1 && find('.recent-scan a').pathname === '/projects/p/runs/old/progress'
-    && activeRow.isConnected, 'failed filter includes unpublished partials, excludes cancellations and leaves active scans alone');
+    && activeRow.isConnected, 'failed filter excludes cancellations and leaves active scans alone');
   delete readingRun.waitingForProvider;
   readingRun.progress.current = null;
   await navigate(progress);
-  check(find('.review-progress').textContent.includes('Publishing') && document.querySelectorAll('.stage-rail .done').length === 5 &&
+  check(find('.review-progress').textContent.includes('Publishing') && document.querySelectorAll('.stage-rail .done').length === 6 &&
     !find('.stage-rail [aria-current]'), 'publishing after all stages');
   readingRun.scan.cancelRequestedAt = '2026-01-01T00:06:00Z';
   await navigate(progress);
   check(!find('.review-progress') && find('main').textContent.includes('Cancellation requested'), 'cancellation supersedes progress');
   delete readingRun.scan.cancelRequestedAt;
   readingRun.scan.state = 'failed';
-  readingRun.execution.problem = 'V4 reader context: missing primary evidence';
+  readingRun.execution.problem = 'reader context: missing primary evidence';
   debug = true;
   await navigate(progress);
-  check(find('main').textContent.includes(`Stop reason: ${readingRun.execution.problem}`), 'V4 stop reason');
-  await navigate('/projects/p/runs/active-v4/debug/calls/read/1');
+  check(find('main').textContent.includes(`Stop reason: ${readingRun.execution.problem}`), 'reader stop reason');
+  await navigate('/projects/p/runs/active-reader/debug/calls/read/1');
   const stopped = find('[data-key="calls/read/1"][open]');
-  check(stopped.textContent.includes('Stopped') && stopped.textContent.includes('does not save reading prompts') &&
-    !stopped.querySelector('details'), 'V4 has no raw reader prompt or response controls');
+  check(stopped.textContent.includes('Stopped') && stopped.textContent.includes('workspace notes and scripts') &&
+    !stopped.querySelector('details'), 'no raw reader prompt or response controls');
   debug = false;
   readingRun.scan = runs[2];
   readingRun.report = report(readingRun.scan);
   delete readingRun.execution.problem;
   await navigate('/projects/p/runs');
-  find('.run[href$="/v4"]').click();
+  find('.run[href$="/metered"]').click();
   await turn();
   find('nav a[href$="/progress"]').click();
   await turn();
-  check(path === '/projects/p/runs/v4/progress' && delivery().Engine === 'Conversational V4' && readerValues() === '6,500|8,192|0|23' &&
-    find('.cost-stats').textContent.includes('11,000') && !find('a[href*="/debug"]'), 'saved V4 progress from history');
+  check(path === '/projects/p/runs/metered/progress' && !('Engine' in delivery()) && readerValues() === '6,500|8,192|0|23' &&
+    find('.cost-stats').textContent.includes('11,000') && !find('a[href*="/debug"]'), 'saved progress from history');
 
   const base = '/projects/p/runs/saved';
   const list = `${base}/observations`;
   const counts = () => [...document.querySelectorAll('nav b')].map(b => b.textContent).join(',');
   const titles = () => [...document.querySelectorAll('main summary .inline')].map(s => s.textContent).join(',');
-  await navigate(`${base}/progress`);
-  check(find('main').textContent.includes('chapters assessed') && !find('main').textContent.includes('Evidence delivery') && !find('.reader-stats'),
-    'earlier V2 plans have no delivery data');
   await navigate(base);
-  check(find('.meta').textContent.includes('Conversational V2'), 'reopened report shows the selected version');
+  check(find('.meta').textContent.includes(`removed · ${exact}`), 'reopened report shows the original model');
   check([...document.querySelectorAll('.action h3 .inline')].map(s => s.textContent).join(',') === 'Item 3,Item 2,Item 1' &&
     find('main a[href$="/observations"]') && find('a[download]').pathname === '/v1/runs/saved', 'summary keeps the first three actions and export');
   await navigate(`${base}/recommendations`);
-  check(counts() === '4,1,2,0,1' && !find('nav a[href$="/recommendations"]') && !find('nav a[href$="/groups"] b'), 'one total and four severity counts');
-  check(find('.unrated').textContent.includes('Not rated') && !find('a[href*="severity=critical"]'), 'Critical is unavailable');
+  check(counts() === '4,0,1,2,0,1' && !find('nav a[href$="/recommendations"]') && !find('nav a[href$="/groups"] b'), 'one total and five severity counts');
   check(titles() === 'Item 3,Item 2,Item 1,Item 4' && find('main').textContent.includes('OBS-005 Duplicate of OBS-001'), 'priority order excludes aliases');
   find('nav a[href$="severity=medium"]').click();
   await turn();
-  check(path === `${list}?severity=medium` && titles() === 'Item 3,Item 1' && counts() === '4,1,2,0,1', 'filter preserves priority and counts');
+  check(path === `${list}?severity=medium` && titles() === 'Item 3,Item 1' && counts() === '4,0,1,2,0,1', 'filter preserves priority and counts');
   check(find('details dd').textContent === 'Current 3' && find('details dd + dt + dd').textContent === 'Step 3', 'join actions by ID');
   find('details > a').click();
   await turn();
@@ -792,6 +738,8 @@
   await navigate(`${list}?severity=low`);
   check(find('main').textContent.includes('No low observations') && !find('main details'), 'supported zero');
   await navigate(`${list}?severity=critical`);
+  check(find('main').textContent.includes('No critical observations'), 'zero critical observations');
+  await navigate(`${list}?severity=unknown`);
   check(find('main').textContent.includes('does not support that severity'), 'unsupported rating is not zero');
   find('nav a[href$="/observations"]').click();
   await turn();
@@ -801,7 +749,7 @@
   check(titles() === 'Item 3,Item 1', 'tag matches once in priority order');
   find('#tag-hardening').click();
   await turn();
-  check(titles() === 'Item 3' && counts() === '4,1,2,0,1', 'match both tags without changing totals');
+  check(titles() === 'Item 3' && counts() === '4,0,1,2,0,1', 'match both tags without changing totals');
   change(find('#observation-severity'), 'high');
   await turn();
   check(!titles() && find('main').textContent.includes('No observations match'), 'empty intersection');
@@ -819,12 +767,10 @@
   await turn();
   check(path === list && titles() === 'Item 3,Item 2,Item 1,Item 4', 'restore untagged observations');
   await navigate('/projects/p/runs/empty/observations');
-  check(counts() === '0,0,0,0,0' && find('main a[href$="/progress"]') && find('main a[href$="/empty"]'), 'empty review retains coverage and summary');
+  check(counts() === '0,0,0,0,0,0' && find('main a[href$="/progress"]') && find('main a[href$="/empty"]'), 'empty review retains coverage and summary');
 
-  await navigate('/projects/p/runs/zero/observations?severity=critical');
-  check(counts() === '4,0,1,2,0,1' && find('main').textContent.includes('No critical observations'), 'supported Critical zero');
   await navigate('/projects/p/runs/critical/observations');
-  check(counts() === '4,1,1,1,0,1' && !find('.unrated'), 'duplicate does not inflate Critical count');
+  check(counts() === '4,1,1,1,0,1', 'duplicate does not inflate Critical count');
   find('nav a[href$="severity=critical"]').click();
   await turn();
   check(titles() === 'Item 1' && find('main .chip.critical'), 'filter to Critical');
@@ -834,8 +780,6 @@
   find('.breadcrumbs a[href$="severity=critical"]').click();
   await turn();
   check(titles() === 'Item 1' && counts() === '4,1,1,1,0,1', 'return to Critical filter');
-  await navigate(list);
-  check(find('.unrated') && !find('a[href*="severity=critical"]'), 'return to earlier scale');
   check(!reads.slice(beforeReports).includes(cweUrl), 'history and reports do not read live CWE settings');
 
   await navigate('/configuration/projects');

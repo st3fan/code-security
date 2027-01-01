@@ -1,4 +1,4 @@
-"""Temporal adapters for the standalone scan steps."""
+"""Temporal storage activities for the synthetic scan example."""
 
 from datetime import UTC, datetime
 

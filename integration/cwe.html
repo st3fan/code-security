@@ -35,17 +35,16 @@
       "Sensitive Cookie in HTTPS Session Without 'Secure' Attribute",
       'The HTTPS login response sets the session cookie without Secure.',
       'The missing attribute affects a sensitive session cookie.'],
-    ['Sign-out has no regression test', 'informational', 'not-applicable', null, null,
+    ['Sign-out has no regression test', 'informational', 'no-candidates', null, null,
       'Sign-out invalidates the session, but no test checks that the old session stops working.',
       'The gap is test coverage. There is no evidence that sign-out fails.'],
     ['Authorization behavior is not visible', 'low', 'insufficient-evidence', null, null,
       'The supplied source does not include the authorization helper.',
       'The evidence cannot distinguish an absent check from an incorrect check.'],
     ['Request validation needs review', 'medium', 'unavailable', null, null,
-      'Request validation requires a follow-up review.', 'Classification did not finish within the run budget.'],
-    ['Historical observation', 'low', null, null, null, 'An older review has no saved mapping.', ''],
+      'Request validation requires a follow-up review.', 'The classification service was unavailable.'],
   ];
-  let legacy = false;
+  let mapped = true;
   let empty = false;
   const items = definitions.map(([title, severity, status, id, name, current, rationale], i) => ({
     observation: { id: `OBS-00${i + 1}`, title, current, recommendation: 'Add a focused check and verify the result.',
@@ -59,7 +58,7 @@
   const scan = { runId: 'saved', state: 'complete', requestedAt: '2026-12-24T12:00:00Z', documents: [],
     request: { repository: { name: 'example/billing', commit: 'a'.repeat(40) },
       config: { provider: 'fixture', model: 'scripted', scope: 'full' } } };
-  const manual = { enabled: true, threatModel: 'optional', projectRevision: 1, confirmedScope: 'billing@approved',
+  const manual = { enabled: true, projectRevision: 1, confirmedScope: 'billing@approved',
     repositories: [{ repository: 'example/billing', mode: 'scan', branch: null, include: [], exclude: [] }] };
   const totals = { reportedAttempts: 2, inputTokens: 80, outputTokens: 20, totalTokens: 100,
     cost: { attempts: 2, pricedAttempts: 2, simulated: true, estimatedNanodollars: 0 } };
@@ -85,7 +84,7 @@
   function report() {
     const selected = empty ? [] : items.map(item => {
       const copy = structuredClone(item);
-      if (legacy) delete copy.cwe;
+      if (!mapped) delete copy.cwe;
       return copy;
     });
     const docs = {
@@ -137,14 +136,14 @@
   const root = '/projects/billing/runs/saved';
   const view = new URLSearchParams(location.search).get('view');
   if (view) {
-    legacy = view === 'legacy';
+    mapped = view !== 'unmapped';
     empty = view === 'empty';
     if (view === 'off' || view === 'offline') config = { endpoint: null, problem: null };
     if (view === 'invalid') config = { endpoint: null, problem: 'Set a distinct CWE_MCP_BEARER_TOKEN on the worker.' };
     await navigate(['cwe', 'off', 'invalid'].includes(view) ? '/configuration/cwe' : view === 'preflight' ? '/projects/billing/runs/new' :
       view === 'summary' ? root : ['detail', 'offline'].includes(view) ? `${root}/observations/OBS-002` : `${root}/observations`);
   } else {
-    check(cweLabel() === null && cweMapping() === null, 'legacy helpers omit absent mapping');
+    check(cweLabel() === null && cweMapping() === null, 'omit absent mapping');
     const hostile = { status: 'matched', id: '1/../../evil', name: '<img src=x onerror=alert(1)>',
       rationale: '<script>unexpected()<\/script> [link](https://example.invalid)', version: '<svg onload=alert(1)>' };
     const safe = cweMapping(hostile);
@@ -154,13 +153,12 @@
     }
     await navigate(`${root}/observations`);
     const rows = [...document.querySelectorAll('.observations-list details')];
-    check(rows.length === 6, 'CWE mapping does not change observation counts');
+    check(rows.length === 5, 'CWE mapping does not change observation counts');
     check(rows[0].querySelector('summary').textContent.includes('CWE-862 · Missing Authorization'), 'collapsed ID and official name');
     check(rows[1].querySelector('summary').textContent.includes(definitions[1][4]), 'long official name');
-    check(rows[2].textContent.includes('No applicable CWE'), 'not-applicable state');
+    check(rows[2].textContent.includes('No CWE candidates found'), 'no candidates');
     check(rows[3].textContent.includes('Insufficient evidence for CWE mapping'), 'insufficient evidence is distinct');
     check(rows[4].textContent.includes('CWE unavailable'), 'unavailable state preserves the observation');
-    check(!rows[5].querySelector('.cwe-label, .cwe-mapping'), 'legacy observation does not imply classification');
     check(!rows.some(row => row.querySelector('summary a')), 'disclosure controls contain no nested links');
     for (const row of rows.slice(2, 5)) {
       check(!row.querySelector('.cwe-mapping a') && row.querySelector('.cwe-mapping p').textContent,
@@ -224,15 +222,10 @@
     await click('Cancel');
     await navigate(root);
     check(document.querySelectorAll('.action > .cwe-label').length === 3, 'summary recommendation cards');
-    await navigate(`${root}/progress`);
-    check(find('.cost-table tbody th').textContent.includes('CWE mapping'), 'CWE usage stage label');
-    execution = { attempts: [], job: { plan: { cweModel: { selection: ['previous', 'old-model', 'openai'] } } } };
-    await navigate('/projects/missing/runs');
-    await navigate(`${root}/progress`);
-    check(find('.cost-table tbody th').textContent.includes('previous · old-model'), 'frozen classifier cost attribution');
     execution = { attempts: [], job: { plan: { cweMcpEndpoint: endpoint } } };
     await navigate('/projects/missing/runs');
     await navigate(`${root}/progress`);
+    check(find('.cost-table tbody th').textContent.includes('CWE mapping'), 'CWE usage stage label');
     check(find('.cost-table tbody th').textContent.includes('CWE MCP'), 'MCP is separate from review model usage');
     await navigate('/configuration/cwe');
     check(find('.settings-tabs [aria-current=page]').textContent === 'CWE MCP' &&
@@ -249,7 +242,7 @@
     check(!queue.disabled && !find('#confirm-run').textContent.includes('CWE'), 'ready without CWE controls');
     queue.click();
     await turn();
-    check(writes[0].engine === 'conversation-v4-v5' && !writes[0].threatDestination && queue.hidden, 'V5 queues without private sharing');
+    check(!('engine' in writes[0]) && queue.hidden, 'queue without engine selection');
     find('#cancel-run').click();
     await turn();
     await navigate('/projects/missing/runs');
@@ -259,19 +252,20 @@
     change(find('#run-picker label:last-child select'), 'local');
     queue.click();
     await turn();
-    check(writes[1].model === 'local' && writes.every(body => !Object.keys(body).some(key => key.startsWith('cwe'))),
-      'neither the default nor a local override submits CWE settings');
+    check(writes[1].model === 'local' && writes.every(body => !Object.keys(body).some(key => /^(cwe|threat)/.test(key))),
+      'neither the default nor a local override submits CWE or threat model settings');
     find('#cancel-run').click();
     await turn();
-    legacy = true;
+    mapped = false;
     await navigate('/projects/missing/runs');
     await navigate(`${root}/observations`);
-    check(!find('main .cwe-label') && !find('main .cwe-mapping'), 'legacy report unchanged');
+    check(!find('main .cwe-label') && !find('main .cwe-mapping'), 'no CWE labels when mapping was disabled');
     empty = true;
     await navigate('/projects/missing/runs');
     await navigate(`${root}/observations`);
     check(find('main').textContent.includes('No observations recorded') && !find('main .cwe-label'), 'empty report');
-    empty = legacy = false;
+    empty = false;
+    mapped = true;
     await navigate('/projects/missing/runs');
     await navigate(`${root}/observations`);
     check(requests.every(url => url.startsWith('/v1/')), 'reader makes no external mapping requests');

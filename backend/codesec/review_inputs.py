@@ -11,23 +11,20 @@ from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.common import MAX_BSON_SIZE
 
 from codesec.domain import Identifier, ScanRef, ScanValue
-from codesec.reader import ReadLog, Span, span_for
+from codesec.reader import span_for
 from codesec.review import (
-    Citation,
     Evidence,
     Origin,
-    Provenance,
     RepositoryCoverage,
     ReviewInput,
     Text,
     project_scope,
 )
-from codesec.reviewer_v5 import ROUTE as V5
 from codesec.storage import Database, Record, load_scan
 
 if TYPE_CHECKING:
     from codesec.project_plan import ProjectPlan
-    from codesec.reviewer_v4.session import Review, Session
+    from codesec.reviewer_v5.session import Review, Session
 
 type _Number = Annotated[int, Field(strict=True, gt=0)]
 type _Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
@@ -53,7 +50,6 @@ class _Header(InputRef):
     excerpt_count: _Number
     # Validate the remaining ReviewInput fields together with their receipts.
     scope: Record
-    provenance: Provenance | None
     coverage: tuple[RepositoryCoverage, ...]
 
 
@@ -72,7 +68,6 @@ class _Excerpt(ScanValue):
     text: Text = Field(repr=False)
     span_id: Identifier
     digest: _Digest
-    extent: Literal["lines", "file"]
 
 
 class _File(ScanValue):
@@ -114,62 +109,13 @@ def _parts(key: _Key, excerpts: list[_Excerpt]) -> Iterator[Record]:
         part += 1
 
 
-def input_records(source: ReviewInput, ref: InputRef) -> tuple[Record, list[Record]]:
-    """Prepare the complete immutable write before opening the transaction."""
-    if InputRef.for_source(source) != ref:
-        raise ValueError("Review input differs from the acknowledged assessment")
-    proof = source.provenance
-    if proof and not (
-        len(proof.reads.spans) == len(proof.citations) == len(source.evidence)
-    ):
-        raise ValueError("Expected one citation per supplied read")
-    files: dict[_Key, list[_Excerpt]] = defaultdict(list)
+def input_header(source: ReviewInput, ref: InputRef) -> Record:
+    """Seal the receipts already stored by the reader without copying their text."""
+    files: set[tuple[int, str]] = set()
     for ordinal, item in enumerate(source.evidence, 1):
-        if item.id != f"E{ordinal}":
-            raise ValueError("Expected evidence IDs in delivery order")
-        if proof:
-            span = proof.reads.spans[ordinal - 1]
-            citation = proof.citations[ordinal - 1]
-            if citation.id != item.id or citation.span_id != span.id:
-                raise ValueError("Citation differs from the delivered read")
-            repository_id = proof.reads.scope.pin.repository_id
-            span_id, end, digest, extent = (
-                span.id,
-                span.end,
-                span.digest,
-                citation.extent,
-            )
-        elif item.origin:
-            origin = item.origin
-            repository_id = origin.pin.repository_id
-            span_id, end, digest, extent = (
-                origin.span_id,
-                origin.end,
-                origin.digest,
-                "lines",
-            )
-        else:
-            raise ValueError("Missing evidence receipt")
-        key = _Key(run_id=ref.run_id, repository_id=repository_id, path=item.path)
-        files[key].append(
-            _Excerpt(
-                id=item.id,
-                ordinal=ordinal,
-                start=item.line,
-                end=end,
-                text=item.excerpt,
-                span_id=span_id,
-                digest=digest,
-                extent=extent,
-            )
-        )
-    if proof:
-        proof = proof.model_copy(
-            update={
-                "reads": ReadLog(scope=proof.reads.scope, spans=()),
-                "citations": (),
-            }
-        )
+        if not item.origin or item.id != f"E{ordinal}":
+            raise ValueError("Expected project receipts in delivery order")
+        files.add((item.origin.pin.repository_id, item.path))
     header = _Header(
         run_id=ref.run_id,
         storage_version=ref.storage_version,
@@ -177,12 +123,11 @@ def input_records(source: ReviewInput, ref: InputRef) -> tuple[Record, list[Reco
         file_count=len(files),
         excerpt_count=len(source.evidence),
         scope=source.model_dump(exclude={"evidence", "provenance", "coverage"}),
-        provenance=proof,
         coverage=tuple(c.model_copy(update={"supplied": ()}) for c in source.coverage),
     ).model_dump()
     if len(BSON.encode(header)) > MAX_BSON_SIZE:
         raise StorageLimit("Review input metadata exceeds the BSON limit")
-    return header, [part for key, items in files.items() for part in _parts(key, items)]
+    return header
 
 
 async def _stored(
@@ -219,9 +164,7 @@ async def load_receipts(
     """Inspect an incomplete V5 reader without inventing a complete ReviewInput."""
     scan = await load_scan(db, ref)
     if (
-        plan.engine != V5
-        or saved.version != 5
-        or saved.scan != ref
+        saved.scan != ref
         or saved.request != plan.combined_job().plan.request
         or scan.request != saved.request
         or saved.finished
@@ -253,7 +196,6 @@ async def load_receipts(
             or piece.ordinal != i
             or piece.id != f"E{i}"
             or piece.end != end
-            or piece.extent != "lines"
             or piece.digest != span.digest
             or piece.span_id != span.id
         ):
@@ -295,7 +237,6 @@ async def append_receipts(
                 text=review.text[f"E{i}"],
                 span_id=span.id,
                 digest=span.digest,
-                extent="lines",
             )
         )
     new: list[Record] = []
@@ -341,62 +282,30 @@ async def load_input(
     if len(delivered) != header.excerpt_count:
         raise ValueError("Missing or unexpected evidence receipts")
     evidence: list[Evidence] = []
-    proof = header.provenance
-    spans: list[Span] = []
-    citations: list[Citation] = []
     repositories = {c.repository_id: c for c in header.coverage}
     supplied: dict[int, list[str]] = defaultdict(list)
     for ordinal, (key, piece) in enumerate(delivered, 1):
         # A unique multikey index alone allows repeated IDs inside one document.
         if piece.ordinal != ordinal or piece.id != f"E{ordinal}":
             raise ValueError("Missing, duplicate or out-of-order evidence")
-        origin = None
-        if proof:
-            scope = proof.reads.scope
-            end = piece.start + piece.text.count("\n")
-            span = span_for(
-                scope, ordinal, key.path, piece.start, end, piece.text.encode()
-            )
-            if (
-                key.repository_id != scope.pin.repository_id
-                or piece.end != end
-                or piece.span_id != span.id
-                or piece.digest != span.digest
-            ):
-                raise ValueError("Evidence differs from its supplied span")
-            spans.append(span)
-            citations.append(
-                Citation(id=piece.id, span_id=span.id, extent=piece.extent)
-            )
-        else:
-            repo = repositories.get(key.repository_id)
-            if not repo or not repo.pin or piece.extent != "lines":
-                raise ValueError("Evidence outside project scope")
-            supplied[key.repository_id].append(piece.id)
-            origin = Origin(
-                pin=repo.pin,
-                mode=repo.mode,
-                span_id=piece.span_id,
-                end=piece.end,
-                digest=piece.digest,
-            )
+        repo = repositories.get(key.repository_id)
+        if not repo or not repo.pin:
+            raise ValueError("Evidence outside project scope")
+        supplied[key.repository_id].append(piece.id)
         evidence.append(
             Evidence(
                 id=piece.id,
                 path=key.path,
                 line=piece.start,
                 excerpt=piece.text,
-                origin=origin,
+                origin=Origin(
+                    pin=repo.pin,
+                    mode=repo.mode,
+                    span_id=piece.span_id,
+                    end=piece.end,
+                    digest=piece.digest,
+                ),
             )
-        )
-    if proof:
-        if proof.reads.spans or proof.citations:
-            raise ValueError("Unexpected inline receipts")
-        proof = proof.model_copy(
-            update={
-                "reads": ReadLog(scope=proof.reads.scope, spans=tuple(spans)),
-                "citations": tuple(citations),
-            }
         )
     if any(c.supplied for c in header.coverage):
         raise ValueError("Unexpected inline coverage")
@@ -405,7 +314,6 @@ async def load_input(
         {
             **header.scope,
             "evidence": evidence,
-            "provenance": proof,
             "coverage": tuple(
                 c.model_copy(update={"supplied": tuple(supplied[c.repository_id])})
                 for c in header.coverage

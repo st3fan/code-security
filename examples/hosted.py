@@ -1,4 +1,4 @@
-"""Explicitly run an operator-approved plan. No project is enabled by default."""
+"""Dispatch queued V5 reviews and run the worker for this database."""
 
 import argparse
 import asyncio
@@ -6,9 +6,7 @@ import logging
 import os
 from datetime import UTC, datetime
 from pathlib import Path
-from uuid import uuid4
 
-from pydantic import TypeAdapter
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
 from pymongo import AsyncMongoClient
 from pymongo.errors import ConnectionFailure
@@ -20,27 +18,21 @@ from temporalio.worker import Worker
 
 from codesec import project_catalog
 from codesec.discovery import TEMPORAL_ADDRESS, DiscoveryActivity, manual_queue
-from codesec.domain import DEEPSEEK_FLASH, ScanRef
+from codesec.domain import ScanRef
 from codesec.hosted import HostedSteps
 from codesec.hosted_workflow import HostedActivities, HostedScan, MapCwe
 from codesec.manual import approved
-from codesec.projects import HOSTED, Job, ProjectJob, development_model
+from codesec.projects import ProjectJob
 from codesec.publication import initialize_findings
 from codesec.storage import MONGO_URI, Database, Record, interrupt_scan, load_scan
 
 
-def hosted_queue() -> str:
-    if development_model() == DEEPSEEK_FLASH:
-        return "codesec-hosted-v4-strict"
-    return "codesec-hosted-v4-sol"
-
-
-def worker(client: Client, steps: HostedSteps, queue: str | None = None) -> Worker:
+def worker(client: Client, steps: HostedSteps, queue: str) -> Worker:
     activities = HostedActivities(steps)
     discovery = DiscoveryActivity(steps.db, steps.provider)
     return Worker(
         client,
-        task_queue=queue or hosted_queue(),
+        task_queue=queue,
         workflows=[HostedScan, MapCwe],
         activities=[
             activities.hosted_stage,
@@ -56,22 +48,19 @@ def worker(client: Client, steps: HostedSteps, queue: str | None = None) -> Work
 
 async def submit(
     client: Client,
-    job: Job | ProjectJob,
-    queue: str | None = None,
+    job: ProjectJob,
+    queue: str,
     *,
-    run_id: str | None = None,
+    run_id: str,
 ) -> WorkflowHandle[HostedScan, ScanRef]:
     job.plan.check_selection()
     return await client.start_workflow(
         HostedScan.run,
         job,
-        id=f"review:{run_id or uuid4().hex}",
+        id=f"review:{run_id}",
         id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
-        task_queue=queue or hosted_queue(),
+        task_queue=queue,
     )
-
-
-_JOB = TypeAdapter(Job | ProjectJob)
 
 
 async def dispatch(client: Client, db: Database, queue: str) -> None:
@@ -100,10 +89,8 @@ async def dispatch(client: Client, db: Database, queue: str) -> None:
             )
 
     async for item in db.manual_queue.find({"dispatched": False}):
-        job = _JOB.validate_python(item["job"])
+        job = ProjectJob.model_validate(item["job"])
         ref = ScanRef.model_validate({"runId": item["runId"]})
-        if job.plan.target is None and job.plan.selection != development_model():
-            continue
         if not await approved(db, ref, job):
             continue
         scan = await load_scan(db, ref)
@@ -135,9 +122,7 @@ async def manual_worker(client: Client, steps: HostedSteps) -> None:
             await asyncio.sleep(5)
 
 
-async def main(command: str, project: str | None) -> None:
-    if command not in ("worker", "manual-worker") and project not in HOSTED:
-        raise SystemExit("Select a project with an approved hosted plan")
+async def main() -> None:
     async with AsyncMongoClient[Record](
         MONGO_URI, serverSelectionTimeoutMS=5000
     ) as mongo:
@@ -145,33 +130,13 @@ async def main(command: str, project: str | None) -> None:
             mongo[os.environ.get("CODESEC_DATABASE", "codesec_example")]
         )
         await project_catalog.initialize(steps.db)
-        if command in ("worker", "manual-worker"):
-            await initialize_findings(steps.db)
-            client = await Client.connect(
-                TEMPORAL_ADDRESS, plugins=[PydanticAIPlugin()]
-            )
-            if command == "manual-worker":
-                await manual_worker(client, steps)
-            else:
-                await worker(client, steps).run()
-            return
-        assert project is not None
-        job = Job(project=project, plan=HOSTED[project])
-        if command == "direct":
-            result = await steps.run(ScanRef(run_id=uuid4().hex), job)
-        else:
-            client = await Client.connect(
-                TEMPORAL_ADDRESS, plugins=[PydanticAIPlugin()]
-            )
-            result = await (await submit(client, job)).result()
-        print(result.model_dump_json())
+        await initialize_findings(steps.db)
+        client = await Client.connect(TEMPORAL_ADDRESS, plugins=[PydanticAIPlugin()])
+        await manual_worker(client, steps)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "command", choices=["direct", "submit", "worker", "manual-worker"]
-    )
-    parser.add_argument("project", nargs="?")
-    args = parser.parse_args()
-    asyncio.run(main(args.command, args.project))
+    parser.add_argument("command", choices=["manual-worker"])
+    parser.parse_args()
+    asyncio.run(main())

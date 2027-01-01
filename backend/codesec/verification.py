@@ -9,11 +9,10 @@ import httpx2
 from pydantic import Field
 
 from codesec import finding_store
-from codesec.citations import ReadContext
-from codesec.domain import GitId, Identifier, ProjectRequest, Scan, ScanRef, ScanValue
+from codesec.domain import GitId, Identifier, Scan, ScanRef, ScanValue
 from codesec.findings import Anchor, Finding, VerifiedResolution
 from codesec.project_plan import ProjectPlan, load_inventory
-from codesec.project_review import ProjectContext, VerifiedInput
+from codesec.project_review import VerifiedInput
 from codesec.publication import _check_source, load_report
 from codesec.rechecks import Confirmation, Inconclusive, check
 from codesec.report import Index, Register, ReportDocument
@@ -119,18 +118,10 @@ def confirmations(
 
 
 def _bound(source: ReviewInput, plan: ProjectPlan) -> bool:
-    if plan.approved_threat_digest or source.request.config.scope != "full":
-        return False
-    if isinstance(source.request, ProjectRequest):
-        return source.request == plan.combined_job().plan.request
-    return bool(
-        source.provenance
-        and len(plan.repositories) == 1
-        and source.provenance.reads.scope.pin == plan.repositories[0].pin
-        and not source.missing
-        and {c.span_id for c in source.provenance.citations}
-        == {s.id for s in source.provenance.reads.spans}
-        and plan.repositories[0].source.rules.empty()
+    return (
+        plan.threat_ref is None
+        and source.request.config.scope == "full"
+        and source.request == plan.combined_job().plan.request
     )
 
 
@@ -177,11 +168,11 @@ async def candidates(
     db: Database,
     scan: Scan,
     assessment: Assessment,
-    context: ReadContext | ProjectContext | VerifiedInput,
-    current: ProjectPlan,
+    context: VerifiedInput,
     github: httpx2.AsyncBaseTransport | None,
 ) -> list[Candidate]:
     source = assessment.source
+    current = context.plan
     owner = current.project_id
     if (
         source.scan != scan.ref
@@ -232,7 +223,7 @@ async def candidates(
         before = {r.source.repository_id: r for r in prior.repositories}
         if (
             paths & busy
-            or prior.approved_threat_digest
+            or prior.threat_ref is not None
             or not any(
                 a.mode == "scan"
                 and before[a.repository_id].pin != after[a.repository_id].pin
@@ -336,12 +327,9 @@ async def candidates(
             if start == end:
                 continue
             if (start, end) not in lineage:
-                if isinstance(context, VerifiedInput):
-                    lineage[start, end] = await _Ancestry.confirm(
-                        db, scan.run_id, start, end, github
-                    )
-                else:
-                    lineage[start, end] = await descendant(start, end, github)
+                lineage[start, end] = await _Ancestry.confirm(
+                    db, scan.run_id, start, end, github
+                )
             if not lineage[start, end]:
                 break
         else:

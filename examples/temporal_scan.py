@@ -5,10 +5,10 @@ import asyncio
 import sys
 from uuid import uuid4
 
-from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
 from pymongo import AsyncMongoClient
 from temporalio.client import Client, WorkflowHandle
 from temporalio.common import WorkflowIDReusePolicy
+from temporalio.contrib.pydantic import pydantic_data_converter
 from temporalio.worker import Worker
 
 from codesec.activities import ScanActivities
@@ -17,7 +17,13 @@ from codesec.fixtures import REQUEST
 from codesec.storage import MONGO_URI, Record
 from codesec.workflow import FixtureScan
 
-QUEUE = "codesec-scripted-v4"
+QUEUE = "codesec-fixture"
+
+
+async def connect() -> Client:
+    return await Client.connect(
+        "127.0.0.1:7233", data_converter=pydantic_data_converter
+    )
 
 
 async def submit(
@@ -47,7 +53,7 @@ def worker(client: Client, activities: ScanActivities, queue: str = QUEUE) -> Wo
 
 
 async def main(command: str) -> None:
-    client = await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
+    client = await connect()
     if command == "submit":
         handle = await submit(client, REQUEST)
         print(f"Synthetic workflow: {handle.id}", file=sys.stderr)

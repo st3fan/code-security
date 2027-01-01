@@ -1,24 +1,27 @@
-"""Synthetic evidence and fixed stage responses shared by both runners."""
+"""Synthetic evidence, assessment and report for offline examples and tests."""
 
-from pydantic_ai.models.test import TestModel
-
-from codesec.domain import ScanRef, ScanRequest, ScanValue
+from codesec.domain import ScanRef, ScanRequest
 from codesec.fixtures import REQUEST
 from codesec.review import (
     ActionDraft,
+    Assessment,
     AssessmentDraft,
     ChapterSupport,
-    ClassificationDraft,
+    Classified,
     ConcernDraft,
-    ConsolidationDraft,
+    Consolidated,
+    ConsolidationProposal,
     Decision,
     Evidence,
     Limitation,
-    ObservationDraft,
-    RatingDraft,
+    Observation,
+    Observations,
+    Rating,
     ReportDraft,
+    ReportProposal,
     ReviewInput,
     Strength,
+    assemble_assessment,
 )
 
 SOURCE = ReviewInput(
@@ -108,7 +111,8 @@ CHECK = Decision(
     recommendation="Add an omission check.",
     verification="The checklist explicitly checks for absence of email.",
 )
-RATING = RatingDraft(
+RATING = Rating(
+    observation_id="OBS-001",
     type="test-coverage-gap",
     area="Exports",
     severity="informational",
@@ -126,26 +130,18 @@ ACTION = ActionDraft(
 )
 
 
-def scripted(draft: ScanValue) -> TestModel:
-    return TestModel(custom_output_args=draft.model_dump(mode="json"))
+def assess(source: ReviewInput) -> Assessment:
+    return assemble_assessment(source, DRAFT)
 
 
-MODELS = {
-    "assess": scripted(DRAFT),
-    "observe": scripted(ObservationDraft(decisions=(CHECK,), exclusions=())),
-    "classify": scripted(ClassificationDraft(ratings={"OBS-001": RATING})),
-    "consolidate": scripted(
-        ConsolidationDraft(
-            equivalents=(),
-            group_goals=(),
-            assignments={"OBS-001": None},
-            relationships=(),
-        )
-    ),
-    "report": scripted(
-        ReportDraft(
-            summary="Synthetic review: the policy excludes email, but the checklist only covers column order. Add an omission check. Deployment and test results remain unknown.",
-            recommendations={"OBS-001": ACTION},
-        )
-    ),
-}
+def propose(assessment: Assessment) -> ReportProposal:
+    item = Observation(id="OBS-001", **CHECK.model_dump())
+    observations = Observations(assessment=assessment, items=(item,), exclusions=())
+    consolidated = Consolidated(
+        classified=Classified(observations=observations, ratings=(RATING,)),
+        proposal=ConsolidationProposal(groups=(), relationships=()),
+    )
+    return ReportDraft(
+        summary="Synthetic review: the policy excludes email, but the checklist only covers column order. Add an omission check. Deployment and test results remain unknown.",
+        recommendations={item.id: ACTION},
+    ).bind(consolidated)

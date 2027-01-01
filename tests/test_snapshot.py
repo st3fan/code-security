@@ -10,7 +10,6 @@ from codesec.domain import Repository, ScanRef
 from codesec.file_rules import FileRules
 from codesec.inventory import Inventory, inventory
 from codesec.project_catalog import ProjectRepository
-from codesec.projects import whole_repository_plan
 from codesec.reader import Scope, SourceReader
 from codesec.snapshot import (
     MAX_BYTES,
@@ -22,7 +21,6 @@ from codesec.snapshot import (
     public_branch,
     snapshot,
 )
-from codesec.stages import FIXED_ENGINE
 from examples.inventory import regular
 
 pytestmark = pytest.mark.asyncio
@@ -334,8 +332,6 @@ async def test_zero_match_never_falls_back_to_the_whole_repository() -> None:
         transport=public_tree((regular("main", b"text"),), reads),
     )
     assert not reads and inventory(tree).files[0].disposition == "filtered"
-    with pytest.raises(ValueError, match="No eligible primary source"):
-        whole_repository_plan(tree, "development")
 
 
 async def test_documented_default_after_first_128_files() -> None:
@@ -446,8 +442,6 @@ async def test_aggregate_size_exceeds_one_batch(
     second = await snapshot(NAME, first.pin, resume=first, transport=transport)
     assert second.files == (notes, lock) and reads == ["notes", "uv.lock", "uv.lock"]
     assert [f.disposition for f in inventory(second).files] == ["eligible", "eligible"]
-    with pytest.raises(ValueError, match="first snapshot batch"):
-        whole_repository_plan(second, "development", engine=FIXED_ENGINE.route)
     reads.clear()
     # The classification probe counts against its batch, not retained bytes.
     monkeypatch.setattr(

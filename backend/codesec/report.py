@@ -1,4 +1,4 @@
-"""V4 stage 6. Reconcile structured inputs without inference or storage."""
+"""Reconcile the assessment and report proposal without inference or storage."""
 
 from collections import Counter
 from graphlib import CycleError, TopologicalSorter
@@ -37,7 +37,7 @@ class Progress(ScanValue):
     prompt_revision: str
     knowledge_base: str
     stage: Literal["reconciled"]
-    outcome: Literal["complete", "partial", "failed"]
+    outcome: Literal["complete", "failed"]
     unassessed: tuple[Chapter, ...]
     missing: tuple[str, ...]
     next_step: str | None
@@ -207,7 +207,7 @@ def _breakdown(items: tuple[Item, ...]) -> tuple[Bucket, ...]:
     )
 
 
-def _progress(original: Assessment, *, legacy: bool = False) -> Progress:
+def _progress(original: Assessment) -> Progress:
     gaps = tuple(s.chapter for s in original.sections if not s.evidence_ids)
     missing = original.source.missing
     cited = {e for section in original.sections for e in section.evidence_ids}
@@ -216,7 +216,7 @@ def _progress(original: Assessment, *, legacy: bool = False) -> Progress:
         for repo in original.source.coverage
         if repo.supplied and cited.isdisjoint(repo.supplied)
     )
-    outcome: Literal["complete", "partial", "failed"] = "complete"
+    outcome: Literal["complete", "failed"] = "complete"
     if not cited or (
         original.source.coverage
         and not any(
@@ -225,9 +225,6 @@ def _progress(original: Assessment, *, legacy: bool = False) -> Progress:
         )
     ):
         outcome = "failed"
-    elif legacy and (gaps or missing):
-        # Reproduce the original bytes for sealed reports and lost acknowledgments.
-        outcome = "partial"
     return Progress(
         request=original.source.request,
         prompt_revision=original.source.prompt_revision,
@@ -249,7 +246,6 @@ def reconcile(
     original: Assessment,
     proposal: ReportProposal,
     *,
-    legacy: bool = False,
     cwe: dict[str, CweResult] | None = None,
 ) -> tuple[ReportDocument, ...]:
     """Compare the independently saved assessment with the handoff, then derive the indexes."""
@@ -334,7 +330,7 @@ def reconcile(
             Index(items=items, relationships=stage.proposal.relationships),
         ),
         _document(ref, "12-reconciliation", Reconciliation(rows=rows)),
-        _document(ref, "00-progress", _progress(original, legacy=legacy)),
+        _document(ref, "00-progress", _progress(original)),
     )
     checks = validate_documents(original, documents)
     checks.require_pass()
@@ -396,10 +392,6 @@ def validate_documents(
         errors.append("Assessment or ownership mismatch")
     ids = {i.observation.id for i in index.items}
     register_ids = {entry.id for entry in original.register_entries}
-    if original.source.request.config.severity_scale == "four-level" and any(
-        item.rating.severity == "critical" for item in index.items
-    ):
-        errors.append("Critical is outside the approved severity scale")
     mapped = [item.cwe for item in index.items if item.cwe is not None]
     if mapped and (
         len(mapped) != len(index.items)
@@ -476,7 +468,7 @@ def validate_documents(
             row.disposition in ("merged", "documented")
         ):
             errors.append(row.register_id)
-    if progress != _progress(original, legacy=progress.outcome == "partial"):
+    if progress != _progress(original):
         omissions.append("Coverage gaps do not match the assessment")
     return Validation(
         checks=(

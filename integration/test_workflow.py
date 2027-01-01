@@ -1,4 +1,4 @@
-"""Scripted scans on the Compose services, using a unique task queue per test."""
+"""Synthetic scans on the Compose services, using a unique task queue per test."""
 
 import asyncio
 import json
@@ -7,7 +7,6 @@ from datetime import timedelta
 
 import pytest
 import pytest_asyncio
-from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
 from temporalio import activity
 from temporalio.client import Client, WorkflowExecutionStatus, WorkflowFailureError
 from temporalio.exceptions import ApplicationError
@@ -26,14 +25,14 @@ from codesec.publication import load_report, read_record, run_direct
 from codesec.report import Register, ReportDocument
 from codesec.review import Assessment, ReportProposal
 from codesec.storage import Database, load_scan
-from examples.temporal_scan import submit, worker
+from examples.temporal_scan import connect, submit, worker
 
 pytestmark = pytest.mark.asyncio
 
 
 @pytest_asyncio.fixture
 async def client() -> Client:
-    return await Client.connect("127.0.0.1:7233", plugins=[PydanticAIPlugin()])
+    return await connect()
 
 
 def comparable(docs: tuple[ReportDocument, ...]) -> list[dict[str, object]]:
@@ -106,9 +105,8 @@ async def test_replace_worker_after_commit(db: Database, client: Client) -> None
         for event in history.events
         if event.HasField("activity_task_scheduled_event_attributes")
     ]
-    assert names.count("agent__v4_review__model_request") == 5
-    assert attempts == [1, 1, 2, 1, 1, 1, 1, 1]
-    assert names[2] == "save_assessment"
+    assert names == ["begin_scan", "save_assessment", "publish_review"]
+    assert attempts == [1, 2, 1]
     results = [
         json.loads(
             event.activity_task_completed_event_attributes.result.payloads[0].data
@@ -117,7 +115,7 @@ async def test_replace_worker_after_commit(db: Database, client: Client) -> None
         if event.HasField("activity_task_completed_event_attributes")
     ]
     assert results[0] == results[-1] == result.model_dump()
-    assert results[2] == [ref.model_dump() for ref in saved.documents]
+    assert results[1] == [ref.model_dump() for ref in saved.documents]
 
 
 async def test_direct_and_durable_outputs_match(db: Database, client: Client) -> None:

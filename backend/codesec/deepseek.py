@@ -1,6 +1,5 @@
 """DeepSeek Flash and V4 Pro with one named strict output tool."""
 
-from collections.abc import Mapping
 from dataclasses import replace
 
 import httpx2
@@ -10,24 +9,10 @@ from pydantic_ai.models.deepseek import DeepSeekChatModel
 from pydantic_ai.providers.deepseek import DeepSeekModelProfile, DeepSeekProvider
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
 
-from codesec.domain import DEEPSEEK_FLASH, LEGACY_TARGETS, ScanValue
+from codesec.domain import DEEPSEEK_FLASH, ScanValue
 from codesec.pricing import deepseek_usage
 from codesec.projects import ProviderFailure
 from codesec.provider import ProviderCall, stage_schema
-from codesec.review import ObservationDraft, check_json_keys
-from codesec.reviewer_v1.reading import Move, ProjectMove, ReadingIssue
-from codesec.reviewer_v2.reader import (
-    Changes,
-    Explore,
-    Extendable,
-    FinalPass,
-    RequiredRead,
-)
-
-_ONE_ACTION = (
-    "Make exactly one output tool call per turn. Choose one action even when several "
-    "files or repositories look useful. Wait for the result before choosing another."
-)
 
 
 class _StageModel(DeepSeekChatModel):
@@ -41,7 +26,6 @@ class _StageModel(DeepSeekChatModel):
     def customize_request_parameters(
         self, model_request_parameters: ModelRequestParameters
     ) -> ModelRequestParameters:
-        # Bind approved IDs before strict mode discards dynamic map value schemas.
         params = model_request_parameters
         if (
             len(params.output_tools) != 1
@@ -59,26 +43,8 @@ class _StageModel(DeepSeekChatModel):
 
 
 class DeepSeekCall(ProviderCall):
-    default_selection = DEEPSEEK_FLASH
     protocol = DEEPSEEK_FLASH.protocol
     path = "/beta/chat/completions"
-    base_url = LEGACY_TARGETS[DEEPSEEK_FLASH.provider].endpoint
-    endpoint = base_url + path
-    output_instructions: Mapping[type[ScanValue], str] = {
-        Move: _ONE_ACTION,
-        ProjectMove: (
-            f"{_ONE_ACTION} Sample source lines from each scan repository while turns "
-            "permit. Reserve the last turn for finish."
-        ),
-        Explore: _ONE_ACTION,
-        Extendable: _ONE_ACTION,
-        RequiredRead: _ONE_ACTION,
-        FinalPass: _ONE_ACTION,
-        ObservationDraft: (
-            "Write the decisions first. Put only the remaining register IDs in exclusions, "
-            "once each. If every register ID appears in a decision, return exclusions: []."
-        ),
-    }
 
     def configure[T: ScanValue](
         self, http: httpx2.AsyncClient, key: str, ids: list[str], output: type[T]
@@ -101,7 +67,7 @@ class DeepSeekCall(ProviderCall):
 
     def check_response(
         self, response: httpx2.Response, output: type[ScanValue]
-    ) -> str | ReadingIssue | None:
+    ) -> str | None:
         body = response.json()
         if body.get("usage") is not None:
             created = (
@@ -130,32 +96,15 @@ class DeepSeekCall(ProviderCall):
             or message.get("content") not in (None, "")
             or message.get("server_tool_calls")
             or message.get("function_call")
-            or not isinstance(calls, list)
-            or not calls
         ):
             return invalid
-        seen: set[str] = set()
-        for call in calls:
-            match call:
-                case {
+        match calls:
+            case [
+                {
                     "type": "function",
                     "id": str(call_id),
-                    "function": {"name": name, "arguments": str(arguments)},
-                } if (
-                    call_id.strip() and call_id not in seen and name == output.__name__
-                ):
-                    seen.add(call_id)
-                case _:
-                    return invalid
-            if len(calls) == 1:
+                    "function": {"name": name, "arguments": str()},
+                }
+            ] if call_id.strip() and name == output.__name__:
                 return None
-            # Never let the SDK pick a winner. Only a set of well-formed reader
-            # proposals can use the host's bounded correction path.
-            if not issubclass(output, (Move, Changes)):
-                return invalid
-            try:
-                check_json_keys(arguments)
-                output.model_validate_json(arguments, strict=True, by_name=False)
-            except ValueError:
-                return invalid
-        return ReadingIssue.MULTIPLE
+        return invalid

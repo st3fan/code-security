@@ -4,7 +4,9 @@
 
 ## From a project to a review result
 
-A project owns configuration history and review runs. A run freezes its inputs and records work against them. An observation belongs to one run. The corresponding [issue identity](#one-identity-across-repeated-observations) can persist across many runs.
+A project owns its settings and review runs. A run freezes its inputs and records work against them. An observation belongs to one run. The corresponding [issue identity](#one-identity-across-repeated-observations) can persist across many runs.
+
+**Reading this chapter.** The diagrams and Orders examples describe the full v1 design, including proposed revision history, scheduling, coverage units and human triage. For current storage, see the [project catalog](#project-configuration-and-revision-history), [V5 checkpoints](#review-checkpoints-and-reports), [report publication](#publishing-a-review) and [project findings](#project-finding-storage-in-the-current-worker). This version requires [fresh MongoDB and Temporal state](#schema-ownership-and-migrations).
 
 ![A project owns revisions and runs. Each run plans review units that can yield observations.](images/project-and-run.png)
 
@@ -34,14 +36,12 @@ Each arrow gives the number of records at its destination for one record at its 
 | [**Run and work plan**](#run-identity-and-execution-state) | What was pinned, attempted, completed or left unresolved? |
 | [**Identity and finding**](#one-identity-across-repeated-observations) | Did the reviewer see the same issue again? What changed? |
 | [**Review documents**](#review-documents) | Which evidence, decisions and limitations explain the summary and recommendations? |
-| [**Standalone data**](#standalone-files-and-hosted-projections) | Which types travel through both hosts and which stay local? |
+| [**Review checkpoints**](#review-checkpoints-and-reports) | Which records let a worker continue from the last accepted turn? |
 | [**Persistence**](#mongodb-persistence-and-concurrency) | Which facts are embedded, referenced, versioned or indexed? |
-
-**Contract status** · The API, review record and four shared fixtures retain their agreed formats. The [companion schema](#schema-ownership-and-migrations) marks new internal shapes as proposals for implementation. The [worked example](#two-outcomes-from-one-partial-review) follows two independent outcomes in one scan.
 
 ## One set of Pydantic domain models
 
-The [logical model](#from-a-project-to-a-review-result) uses Pydantic types at every boundary. The CLI, worker and API share the same meanings for IDs, facts and dates. An adapter may change the shape a consumer receives.
+The worker and API share [Pydantic domain types](../backend/codesec/domain.py) for IDs, requests, references and dates. An adapter may change the shape a consumer receives. The following table illustrates the proposed triage contract using the [Orders example](#two-outcomes-from-one-partial-review).
 
 ### Who owns each value?
 
@@ -60,7 +60,7 @@ Shared narrative fields require visible text and allow up to 1,200 characters. E
 
 ### Make contract changes visible
 
-Generate internal [JSON Schema from Pydantic](https://docs.pydantic.dev/latest/concepts/json_schema/) and OpenAPI from the routes. Check both exports in CI. The [model companion](#schema-ownership-and-migrations) identifies current definitions and draft additions. Review migrations and [fixture changes](11-decisions-and-delivery-plan.md#g10-canonical-models-and-shared-fixtures) together.
+Generate internal [JSON Schema from Pydantic](https://docs.pydantic.dev/latest/concepts/json_schema/) and OpenAPI from the routes. Review [contract](#schema-ownership-and-migrations) and [fixture changes](11-decisions-and-delivery-plan.md#g10-canonical-models-and-shared-fixtures) together.
 
 **O-27** · The queue item, stored record and HTTP response all describe the same observation. The response expands E5 and omits the internal routing decision. The text, confidence and evidence identity must survive unchanged.
 
@@ -68,7 +68,7 @@ Generate internal [JSON Schema from Pydantic](https://docs.pydantic.dev/latest/c
 
 **Local MVP.** The [project catalog](../backend/codesec/project_catalog.py) keeps one current `projects` document per project. Its `_id` is a BSON ObjectId. The public project ID is a fixed, unique `slug` reserved even after archiving. The document holds a display name, revision starting at 1, archive flag, optional private Markdown threat model and ordered repositories with numeric GitHub IDs, branches, modes and file rules. Runs and reports stay separate. The MVP does not keep a revision for every unused edit.
 
-New application runs store the ObjectId in `runs.projectId`. A standalone run stores null. Only records missing the field predate the catalog: resolve those by the [original six repository names](../backend/codesec/projects.py), never by run ID prefixes or current repository membership. Reading an old report leaves it intact. Manual queue slots use the ObjectId; workers can also finish older slots keyed by slug.
+Project runs store the ObjectId in `runs.projectId`. Manual queue slots use the same ObjectId. Never infer ownership from a slug, run ID prefix or current repository membership. A [synthetic fixture](03-architecture-and-standalone-review.md#synthetic-fixtures) without a project stores null and cannot update project findings.
 
 **Full revision design.** The examples below use string IDs and describe a separate history of every configuration change. The API accepts project commands. The application commits each change as a new `ProjectRevision` and moves one mutable `ProjectHead` forward. The read model `Project` joins them and expands its run references into summaries.
 
@@ -104,7 +104,7 @@ A project can include several primary and supporting repositories. Embed their s
 | Value | Required fields and rules |
 | :---- | :---- |
 | `Repository` | `repository` is an owner/name string, `branch` is the requested branch and `mode` is `scan` or `context`. Require a primary. Identify each public repository by its numeric ID, even after a rename. |
-| **File selection** | `include` and `exclude` are optional arrays of patterns, both empty by default. Apply [the same rules](11-decisions-and-delivery-plan.md#g15-file-selection-and-review-order) in both hosts. Preserve the requested patterns and the actual selected list separately. |
+| **File selection** | `include` and `exclude` are optional arrays of patterns, both empty by default. Apply [the same rules](11-decisions-and-delivery-plan.md#g15-file-selection-and-review-order) at submission and when the worker acquires the source. Preserve the requested patterns and the actual selected list separately. |
 | `RepositoryCheck` | Keep the requested repository, mode and branch, plus `commit`, `outcome` and a nullable diagnostic. A failed lookup can leave the commit null. Never copy the previous commit into a failed check. |
 | `ThreatModel` | Append an immutable revision for each publish or retirement. Store a UTC timestamp, the resulting project version and the ID of the reassessment. Publishing requires a matching project version. |
 
@@ -131,20 +131,19 @@ A run is one accepted request. A delivery, an attempt and a review unit have dif
 
 ### Scan document and Workflow result
 
-For a scan, the `runs` document is the scan document. Its `_id` is the application's `runId`, independent of Temporal's execution IDs. The scan Workflow takes a repository and validated scan configuration. It returns only a `ScanRef`, for example `{"runId":"R-92"}`. A caller can resolve this reference in MongoDB after the Workflow history expires.
+For a scan, the `runs` document is the scan document. Its `_id` is the application's `runId`, independent of Temporal's execution IDs. The `HostedScan` Workflow takes a `ProjectJob` for the frozen project, even for one repository. It returns only a `ScanRef`, for example `{"runId":"R-92"}`. A caller can resolve this reference in MongoDB after the Workflow history expires.
 
 Keep the scan state, timestamps, pinned input references and links to generated documents on the scan. Do not embed results. Link each output as it becomes available, including progress, inventory, coverage, register and individual report documents. Use linked manifests for growing sets such as observations and evidence. Even a failed scan must link to every output it saved. A missing output is distinct from a linked, empty result.
 
-The API assembles the public values below from the scan and its linked records. Counters, findings and coverage in an API response do not require copies in the scan document.
+The proposed API would assemble the public values below from the scan and its linked records. Counters, findings and coverage in an API response do not require copies in the scan document.
 
 ### Public values and internal control
 
 | Value | Meaning |
 | :---- | :---- |
 | `RunSummary` | Global `id`, `projectId`, `kind`, `trigger`, `scope` and `state`. Require `requestedAt`. Start, finish, message and the two result counters can be null. Zero means the count is known. |
-| `Run` | Add `projectVersion`, nullable `threatModelRevision`, repository checks, verification setting, analyzers and coverage. A reassessment has assessment scope, no reviewer versions, null verification settings and null coverage. |
-| `RunControl` | Store the project sequence, Temporal Workflow ID, execution generation, plan revision, engine pin, inventory and budget references. Scheduled runs also carry the schedule revision and first and last covered slots. Temporal tracks Activity attempts and heartbeats. |
-| `EnginePin` | Freeze the implementation ID, build, interface revision, prompt and policy versions, primary model and provider, profile revisions and optional checker profile at acceptance. Never switch builds within a run. |
+| `Run` | Add `projectVersion`, nullable `threatModelRevision`, repository checks, verification setting, analyzers and coverage. A reassessment has assessment scope, null verification settings and null coverage. |
+| `RunControl` | Store the project sequence, Temporal Workflow ID, execution generation, plan revision, inventory and budget references. Scheduled runs also carry the schedule revision and first and last covered slots. Temporal tracks Activity attempts and heartbeats. |
 
 ### RunSummary for a finished review with coverage gaps
 
@@ -158,19 +157,25 @@ The API assembles the public values below from the scan and its linked records. 
 }
 ```
 
-Start `queued`, then enter `running` on the first valid claim. Retries preserve the sequence. A capacity wait consumes no attempt. A superseded scheduled request may go directly to `skipped`. Started runs end `complete` or `failed`. Record coverage separately. A complete scan can have gaps. Keep `partial` only when reading or replaying historical records.
+Start `queued`, then enter `running` on the first valid claim. A capacity wait consumes no model attempt. An unstarted request can go directly to `skipped`. Started runs end `complete` or `failed`. Record coverage separately. A complete scan can have gaps.
 
-For a manual cancellation, `cancelRequestedAt` records the first accepted request. With `running` it means cancellation is pending. With `skipped` it means cancellation before start, and with `failed` it means a started scan stopped. Never infer user cancellation from the state alone. Earlier records omit this field.
+For a manual cancellation, `cancelRequestedAt` records the first accepted request. With `running` it means cancellation is pending. With `skipped` it means cancellation before start, and with `failed` it means a started scan stopped. Never infer user cancellation from the state alone.
 
 **One writer** · Check the active execution generation and plan revision before accepting a result. A late reply cannot alter a terminal run. A fresh review gets a new ID even if every commit is unchanged.
 
 ## Frozen inputs and the source inventory
 
-The host fixes the project settings at acceptance and pins commits and earlier finding versions on first execution. Retrying the same run must preserve both snapshots.
+At submission the API saves a [`ProjectPlan`](../backend/codesec/project_plan.py) in `project_plans` and the pinned inventories in `project_inventories`, keyed by run and numeric repository ID. The plan binds the project revision, repository settings and pins or problems, provider revision, endpoint, protocol, exact model ID, reasoning setting, five-level severity scale and optional CWE MCP endpoint. The worker freezes open finding versions when the scan starts. Retrying the same run preserves both snapshots.
+
+If the project has a threat model, the API saves its Markdown in `project_contexts` and records `threatRef` and `threatDigest` in the plan. The worker verifies the run, project, revision and document digest before sending the text to the selected review model. The job contains no private Markdown.
+
+The plan records `reviewVersion: 5` for provenance. `ProjectRequest.planDigest` covers this [internal version](03-architecture-and-standalone-review.md#the-review-engine-contract), so the job identifies the exact plan without exposing a review version in the API.
+
+The full design models additional context and component assignments as follows:
 
 | Record | What the host retains |
 | :---- | :---- |
-| `ReviewInputs` | Bind project, run, project version, threat revision or local digest, prior summaries, engine pin, verification setting, repository outcomes and inventory ID. A standalone project version can be null. |
+| `ReviewInputs` | Bind project, run, project version, threat revision, prior summaries, verification setting, repository outcomes and inventory ID. |
 | `PriorFinding` | A project-scoped finding ID and positive version, status and bounded summary. Pass only the relevant subset to a unit. Put only IDs and versions in `Binding.priorFindings`. |
 | `InventoryFile` | One row per known path and repository in this inventory. Store the commit, selection, reason, position, content digest and component IDs. A missing repository is a failed check, without invented paths. |
 | `ReadReceipt` | Record the exact run, unit, numeric repository ID, location, span digest and evidence ID. Check each claim against the spans actually supplied to its reader. |
@@ -196,7 +201,7 @@ Keep inventory rows and read receipts outside the run document. Preserve relativ
 
 ## Data exchanged with the review engine
 
-The [Python protocol](03-architecture-and-standalone-review.md#the-review-engine-contract) accepts immutable inputs. The runtime supplies the permitted context and verifies the answer. An engine can request a scoped read or model call through `ReviewServices`. Service handles never appear in JSON or BSON.
+The [current contract](03-architecture-and-standalone-review.md#the-review-engine-contract) binds the `ProjectRequest` to the frozen plan by digest. The reader produces a `ReviewInput` with coverage, original excerpts and evidence IDs. The worker checks structured edits against those originals, then validates the final `ReportProposal` against the saved assessment. The messages below describe proposed component-level planning and independent checks, not additional V5 stages.
 
 | Message | Shape and constraints |
 | :---- | :---- |
@@ -227,7 +232,7 @@ The [Python protocol](03-architecture-and-standalone-review.md#the-review-engine
 
 ## Work units, coverage and resource use
 
-The runtime calculates coverage over distinct required units. Only the hosted backend commits the result to project history. Each unit belongs to exactly one run and keeps its identity across retries.
+The proposed [unit accounting](06-agent-led-security-review.md#how-the-backend-determines-completion) measures coverage over distinct required units. Each unit belongs to exactly one run and keeps its identity across retries.
 
 ### ReviewUnit with a saved answer and a gap
 
@@ -256,7 +261,7 @@ U-3 records the inconclusive answer as FV-92. Its required supporting read faile
 
 ## Proposals and immutable review records
 
-One component review can produce several proposals. The hosted service validates each proposal and assigns a stable output slot within its unit. This prevents a retry from duplicating the first proposal or dropping the second.
+In the proposed triage model, one component review can produce several proposals. The service validates each proposal and assigns a stable output slot within its unit. This prevents a retry from duplicating the first proposal or dropping the second.
 
 ### Four distinct responsibilities
 
@@ -265,7 +270,7 @@ One component review can produce several proposals. The hosted service validates
 | `ReviewProposal` | Engine output. Keep summary, remediation, exposure, rationale, confidence, proposed severity, unknowns, claims and evidence IDs. For an unrated queue case include `unratedReason` and `informationNeeded`. The engine cannot set status. |
 | `Binding` | Host context. Identify project, run, observation, evidence and policy revisions, threat revision, prior finding versions and packet digest. A write target supplies finding ID and version together. Both are null for a new case. |
 | `EvidenceCheck` | Optional second opinion. Store the exact claim, verdict, reason, evidence IDs and missing inputs. Pin the verification setting and `checkRequired` on the binding. A null check never means supported. |
-| `ReviewRecord` | The backend freezes `schemaVersion` 1.7, binding, proposal, nullable check and route. A `ReviewEnvelope` adds run ID, unit ID and slot around that closed record for storage. |
+| `ReviewRecord` | The proposed record freezes the binding, proposal, nullable check and route. A `ReviewEnvelope` adds run ID, unit ID and slot around that record for storage. |
 
 ### Example of an independent verdict
 
@@ -374,7 +379,7 @@ A finding is the mutable head of an issue’s history. Its global ID survives mo
 | Field group | Behaviour |
 | :---- | :---- |
 | **Identity and time** | Link one project and identity. Keep `firstSeenAt` fixed. Only a later observation moves `lastSeenAt`. Start `version` at 1. Each visible change advances it once. |
-| **Rating** | `severity` is the effective rating. `severityRank` sorts Critical, High, Medium, Low as 0–3. `reviewState` is provisional, proposed or reviewed. A pending proposal leaves the effective rating intact. |
+| **Rating** | `severity` is the effective rating. `severityRank` sorts Critical, High, Medium, Low, Informational as 0–4. `reviewState` is provisional, proposed or reviewed. A pending proposal leaves the effective rating intact. |
 | **Evidence** | Reference the current assessment and primary evidence ID. `stale` describes freshness independently of status. The optional verification pointer identifies the latest recheck. |
 | **Resolution** | Open requires null. Resolved requires a reason, note and timestamp plus any [required proof](#verification-and-resolution-are-separate). Reopening clears the active resolution and keeps its event. |
 
@@ -418,63 +423,44 @@ A `still_present` result records current evidence. An `inconclusive` result name
 
 **Keep proof stable** · A resolution points to the exact run that verified it. Later rechecks can change the latest verification pointer without changing that historical decision.
 
-## Standalone files and hosted projections
+## Review checkpoints and reports
 
-Both hosts exchange typed values through the [same engine interface](03-architecture-and-standalone-review.md#the-review-engine-contract). The CLI writes a self-contained result directory. The backend adds project identity, lifecycle decisions and durable history. Neither host needs to parse the Markdown report.
+V5 stores progress and evidence separately from the report. An interrupted run can have accepted reader turns without a sealed input, or a sealed input without a published report.
 
-### How each file maps to the model
+The worker writes `hosted_runs.session.version` when it creates the first checkpoint. Before resuming a read or replaying accepted edits, it validates the checkpoint and the frozen plan against the current review version. A missing or mismatched version stops the run before another model call.
 
-| Output file | Model and lifetime |
+| Collection | What the worker saves |
 | :---- | :---- |
-| `run.json` | `RunManifest` declares the bundle version, local run ID, mode, inference source, outcome, inputs, source settings, timestamps and settings digest. All files inherit this version. |
-| `inventory.json` | `Inventory` is an ordered array of `InventoryFile` entries. Positions belong to one frozen inventory. |
-| `project-map.json` | `MapProposal` records components, relationships and unknowns. The runtime still checks actual reads. |
-| `findings.json` | `LocalFindings` contains zero or more `LocalProposal` values, each with a unit, stable slot, proposal, current evidence and nullable check. No database IDs are allocated by the hosted service. |
-| `coverage.json` | `ReviewCoverage` holds totals and gaps when a plan exists. When planning fails, use null and record failure in the manifest. |
-| `usage.json` | `Usage` retains calls, source bytes, tokens, elapsed time and nullable cost. Mark the inference source so recorded replies cannot be mistaken for fresh model output. |
-| `review.json` | `ReviewReport` links the assessment, register, actions and checks to the other records in this run. |
-| `report.md` and linked documents | Derived from validated values. Rerendering the report never calls inference or changes a project. |
+| `hosted_runs` | Accepted job, reader checkpoint, attempt reservations and acknowledgments, usage, stage timings, progress and the sealed `inputRef` once available. |
+| `review_input_files` | Original excerpts and receipts by run, numeric repository ID and path. Retain every accepted read, even if later skipped or never cited. |
+| `review_inputs` | The [seal](../backend/codesec/review_inputs.py) binds the ordered evidence, coverage and scope to the run, with counts and a digest. Incomplete reads cannot substitute for a sealed set. |
+| `review_turns` | Validated edits keyed by run and attempt slot. The [journal](../backend/codesec/reviewer_v5/journal.py) checks them against the saved attempts when resuming. |
+
+The worker saves originals with the reader checkpoint and commits each accepted edit with its attempt and progress. [Recovery](05-scheduling-and-recovery.md#when-does-recovery-need-github) does not depend on scratch files or raw model prompts and responses.
 
 ### Review documents
 
-Use one `ReviewReport` per reviewed run. The [document catalogue](12-standard-review-documents.md#what-a-reviewer-receives) fixes the required contents. Use the filename without `.md` as the document key. Keep IDs local to the run and use section IDs for links within a chapter. The host owns IDs, filenames, counts and validation results. Narrative text may use Markdown. Never recover relationships or counts by parsing prose.
+Every published run has one set of 15 [`ReportDocument`](../backend/codesec/report.py) records. The [document catalogue](12-standard-review-documents.md#what-a-reviewer-receives) fixes the keys. The worker owns IDs, counts and validation results. Narrative text may use Markdown. Never recover relationships or counts by parsing prose.
 
 | Record | Data and constraints |
 | :---- | :---- |
-| `ReviewReport` | Bind `runId` to the frozen inputs. Keep the document list, sections, register, items, groups, recommendations and checks together. Reference this run’s progress, inventory, map, coverage and usage. Include any cited recheck results and evidence needed to read the bundle offline. |
-| `ReportSection` | Document key, section ID, assessment text, scoped claim references, assumptions and limitations. Explain unassessed work. Resolve source facts through the owning unit or assessment, its `SourceClaim` and verified evidence. Scope and counts come from host records. |
-| `RegisterEntry` | Stable ID, source sections, concern, disposition, canonical item IDs, rationale and any follow-up. Derive reverse links from these entries. Require a [disposition](12-standard-review-documents.md#from-a-chapter-to-a-decision) for every concern. |
-| `ReportItem` | ID, type, area, confidence, engineering value, effort and rationale. Link to the original proposal by unit and slot, a recheck or an evidence-backed assurance section. Preserve proposed and effective ratings separately where applicable. Record aliases, related items and prerequisites by ID. |
-| `ReportGroup` and `Recommendation` | A group owns its goal and unique canonical member IDs. Derive membership in the index. Each action records its item IDs, order, benefit, applicability and verification criteria. |
-| `ReportCheck` | Record the check, method, result, counts and affected IDs or reason it could not run. Keep [report validation](12-standard-review-documents.md#how-to-check-a-report) separate from `ReviewCoverage`. |
+| `Progress` and `Section` | Record the request, prompt revision, outcome, missing inputs and omissions. Each assessment section links strengths and limitations to a chapter and its evidence IDs. |
+| `Register` and `Reconciliation` | The register binds concerns to chapters and the sealed input. A separate [disposition](12-standard-review-documents.md#from-a-chapter-to-a-decision) links each entry to canonical observations or explains its exclusion. |
+| `Index` and `Groups` | Each canonical item has an observation, rating, group and relationship links, plus any CWE result. Preserve duplicate links and distinguish group membership from prerequisites. |
+| `Backlog` and `Summary` | One ordered recommendation per canonical observation. Count observations, duplicates and groups separately. Derive the severity, confidence, value and effort breakdowns from canonical ratings. |
+| `Validation` | Record the method, result, counts and problems for structure, integrity and completeness. Keep [report validation](12-standard-review-documents.md#how-to-check-a-report) separate from source coverage. |
 
-For example, this entry links the controls chapter to the report item for [O-27](#a-pending-case-first-seen-on-r-92). The item references U-2, slot 0. The hosted record also identifies A-05. Only the hosted service can create the pending `ReviewItem`.
-
-```json
-{
-  "id": "REG-001", "sections": ["04-security-controls#export-log"],
-  "concern": "The export audit entry includes a customer email address.",
-  "disposition": "documented", "itemIds": ["OBS-001"],
-  "rationale": "C5 in the export review establishes the write.",
-  "followUp": "Confirm the audience and retention period."
-}
-```
-
-Carry structured assessment notes alongside proposals in the versioned component answer. Include the chapter, claims, assumptions, limitations and candidate concerns even for a component with no proposal. Validate the notes against that unit’s reads before assembling sections. Introduce the notes and report through reviewed engine and bundle revisions. Keep the closed `ReviewRecord` 1.7 and HTTP fixtures unchanged. Preserve earlier runs under their original versions. A missing historical report cannot be reconstructed from today’s finding state.
-
-### Context and replay files are separate
-
-`previous-findings.json` contains an array of `PriorFinding` summaries from one project. An omitted file means no history. A named file that cannot be read fails input validation.
+For example, this reconciliation row links a concern from the controls chapter to OBS-001. In the full triage design that concern would also lead to [O-27](#a-pending-case-first-seen-on-r-92).
 
 ```json
 {
-  "sequence": 1, "unitId": "U-3",
-  "inputDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "replyRef": "synthetic/absent-context"
+  "registerId": "REG-001", "disposition": "documented",
+  "observationIds": ["OBS-001"],
+  "rationale": "Linked to the proposed decision.", "followUp": null
 }
 ```
 
-The replay harness checks sequence, unit and digest before using the sanitized reply. An ordinary result directory contains no raw transcript. A mismatch stops replay without a live call.
+Preserve assessment notes, evidence and limitations even when no concern produces an observation. A missing historical report cannot be reconstructed from today’s finding state.
 
 ## MongoDB persistence and concurrency
 
@@ -482,21 +468,21 @@ Use one [async PyMongo client](https://www.mongodb.com/docs/languages/python/pym
 
 ### Publishing a review
 
-Store each generated document separately and commit its [scan link](#scan-document-and-workflow-result) in the same MongoDB transaction. Write versioned `report_sections` by run, document key and section ID. Keep register entries, items, groups, recommendations and checks in `report_entries` by run, record kind and stable ID. Link to the same run's inventory, observations and evidence. Split large lists into records so the report never has to fit in a single BSON document.
+Store each generated document separately and commit its [scan link](#scan-document-and-workflow-result) in the same MongoDB transaction. The worker first saves the seven assessment chapters in `report_sections` and the register in `report_entries`, keyed by run and document key. The register links the same sealed `inputRef` as the worker checkpoint. Each document must fit in a BSON record.
 
-Validate the frozen set of records against the [13-document catalogue](12-standard-review-documents.md), including the register, citations, counts and gaps. Publish one `project_reviews` manifest with the ordered keys, schema version and exact record revisions. Commit the manifest and terminal run update together. A retry returns the matching committed result. Reject conflicting content for the same key. Never modify a published record.
+Validate the frozen set of records against the [13-document catalogue](12-standard-review-documents.md), including the register, citations, counts and gaps. Commit the remaining `report_entries`, one `project_reviews` manifest, the terminal run update and any finding changes together. A retry returns the matching committed result. Reject conflicting content for the same key. Never modify a published record.
 
-The read-only API loads that manifest and its referenced records, rebuilds the Pydantic report and returns JSON. It needs no files, workflow history or inference. Before publication, show progress and known gaps. Missing records are an integrity error, never an empty findings list.
+The API loads that manifest and its referenced records, rebuilds the Pydantic report and returns JSON. It needs no files, workflow history or inference. Before publication, show progress and known gaps. Missing records are an integrity error, never an empty findings list.
 
 ### Project finding storage in the current worker
 
-The hosted worker initializes `finding_tracking` once per project, including archived projects. It selects the latest valid published completion by finish time, breaking ties by run ID. A sealed legacy `partial` report qualifies. Validate the manifest and pinned evidence before writing anything. Keep `startRunId` even when that scan found nothing. A missing tracking record means the project has no usable baseline yet.
+The worker creates `finding_tracking` when it first publishes a completed project review, even when that scan found nothing. Keep its `startRunId` as later publications advance the project. A missing tracking record means the project has no baseline yet.
 
 The transition from queued to running freezes one `fix_verifications` record per open finding, keyed by run and finding. It stores the project, finding version, last sighting’s run ID and a digest of the finding state. A retry uses the original records. A record without a result means the scan has not published a recheck. Failed or interrupted runs cannot change findings through these records.
 
 Publication records `still_present` with the current observation and evidence IDs only for an unambiguous repeat with comparable repository roles, branches, filters and supporting reads. Fresh observations still count as sightings independently of whether the old scope was comparable.
 
-After independent discovery, the worker can [recheck a change](guide.md) in a primary file against a prior concern. It reserves a single `recheck` attempt in `hosted_runs` before dispatch. A replacement worker never resends a reserved request. The worker checkpoints only validated confirmations with the input and plan digests, separately from the report. A lost response leaves the check inconclusive.
+After independent discovery, the worker can [recheck a change](06-agent-led-security-review.md#how-the-agent-verifies-a-fix) in a primary file against a prior concern. It reserves a single `recheck` attempt in `hosted_runs` before dispatch. A replacement worker never resends a reserved request. The worker checkpoints only validated confirmations with the input and plan digests, separately from the report. A lost response leaves the check inconclusive.
 
 Publication checks the frozen version, last sighting, both plans and current evidence again. An accepted `fix_confirmed` records the reason, explanation and current evidence IDs. It adds a resolution event without moving the last sighting. Other unmatched targets record `inconclusive` with a blocker, including stale versions, missing plans and superseded scans.
 
@@ -505,6 +491,8 @@ Publication commits the report, run, recheck results, tracking record, changed `
 Each finding stores its version, matching evidence, first and last sightings and any active resolution. Each event is unique by finding and run, and by finding and version. A sighting after resolution reopens the same finding without erasing the earlier resolution event. The run and evidence IDs point back to the sealed register for commits and excerpts. No model receives this history during publication.
 
 ### Collection ownership
+
+The remaining collection and index tables describe the **proposed scheduling and triage schema**. The current manual queue uses one `manual_queue` slot per project and `manual_requests` for request receipts.
 
 | Collection | Required invariant or query |
 | :---- | :---- |
@@ -552,14 +540,14 @@ Embed bounded settings, counts and claims with their owner. Reference growing in
 
 ## What must survive a restart?
 
-Return `202 Accepted` only after the service can recover the requested operation from MongoDB. A worker may be offline when the API accepts a scan. The request identifies the project. The worker resolves repository revisions when execution starts.
+Return `202 Accepted` only after the service can recover the requested operation from MongoDB. The API resolves repository revisions before acceptance. See the [manual submission path](03-architecture-and-standalone-review.md#trace-a-manual-command) for current behaviour. The following boundaries include planned scheduling and human decisions.
 
 ### Transaction boundaries
 
 | Operation | Commit together |
 | :---- | :---- |
 | **Create or edit a project** | Save the immutable configuration, current pointer and replay result. Only scheduling or scope changes replace an existing schedule revision and deadline. Keep earlier revisions. |
-| **Accept a scan** | Freeze repositories, filters, policy, threat revision and the [engine build](03-architecture-and-standalone-review.md#testing-and-replacing-the-engine). Commit the sequence, queued run and either the scheduled deadline advance or the manual replay response together. [Start the Workflow after commit](05-scheduling-and-recovery.md#from-a-deadline-to-a-scan). Replays return the same ID. |
+| **Accept a scan** | Freeze commits, filters, project revision, any saved threat model, review version, provider and model. Commit the sequence, queued run and either the scheduled deadline advance or the manual replay response together. [Start the Workflow after commit](05-scheduling-and-recovery.md#from-a-deadline-to-a-scan). Replays return the same ID. |
 | **Change a finding** | Match the version. For a fix, recheck the verified run and finding together. Commit the decision, event, finding and replay response atomically. |
 | **Promote or dismiss** | Check the pending version. Save the decision, event and replay result. Promotion also creates and links a rated finding in the same transaction. |
 | **Publish a threat model** | Save the revision, update the project pointer and version, and queue reassessment. The next scan revisits affected work. |
@@ -567,32 +555,17 @@ Return `202 Accepted` only after the service can recover the requested operation
 
 ### Resume from the last durable step
 
-Record the commits and snapshot of prior finding versions at the start of execution. On retry restore these inputs and the threat revision pinned at acceptance. If a required version is unavailable, record a gap. Never silently use a newer version.
+Record the open finding versions at the start of execution. On retry restore these inputs and the plan pinned at acceptance. If a required version is unavailable, record a gap. Never silently use a newer version.
 
 **Apply results once.** Persist the [unit result](#work-units-coverage-and-resource-use) and any new required checks together. Keep unit IDs stable across retries. A crashed attempt cannot erase an obligation or count the same answer twice. Only the active execution generation can finalize the run.
 
-**Recovery test** · Queue a manual scan with the worker stopped. Restart both processes, replay the request, then interrupt the worker after pinning. Advance the fixture branch. Verify one run, the original commit and a single observation after recovery.
+**Recovery test** · Queue a manual scan with the worker stopped. Restart both processes, replay the request, then interrupt the worker after an accepted read. Advance the fixture branch. Verify one run, the original commit and a single observation after recovery.
 
 ## Schema ownership and migrations
 
-Use the canonical Pydantic types to generate contracts once implementation begins. Keep the reviewed exports with the design so changes to one boundary can be checked against the others.
+**Fresh state only.** This version requires a new MongoDB database and fresh Temporal state. There is no migration for previous project records, review plans, reports, checkpoints or Workflow histories. Keep any previous installation’s backups separate. Recovery and repeat publication apply only to current-format runs.
 
-| Contract | Authority and version |
-| :---- | :---- |
-| `Code-Security-API-v1.yaml` | OpenAPI draft.12 fixes the 19 public operations and their wire formats. Run and finding details are projections assembled from several records. |
-| `Code-Security-Review-Record.schema.json` | Version 1.7 defines the closed review record and engine results. Keep storage metadata outside the payload. |
-| `Code-Security-Contract-Fixtures.json` | Version 2 pairs four internal cases with their expected JSON responses. Reuse [the same examples](11-decisions-and-delivery-plan.md#g10-canonical-models-and-shared-fixtures) in unit, storage and HTTP tests. |
-| `Code-Security-Data-Model.schema.json` | Version 1.0-draft.1 combines existing types with internal proposals. Each definition records its source and examples. |
-
-### Read a named definition
-
-Select a model under `$defs` with the enclosing schema in scope. The root accepts a validation wrapper with `model` and `value`. This wrapper is only for tests. For example, `FixVerification` is the engine answer and `FixVerificationResponse` is the expanded HTTP value.
-
-### Change storage without changing history
-
-1. **Separate versions.** Track a storage revision on the persistence envelope. Keep it distinct from a business version, schedule revision, engine build, API version or schema revision.
-2. **Read both shapes.** Validate the original revision before mapping it. Preserve IDs, times, evidence and historical meaning. Stop on an unknown revision. Never invent a missing field that changes a decision.
-3. **Upgrade safely.** First deploy compatible readers. Migrate in resumable batches with conditional writes. Rerun the fixtures and compare the expanded responses. Retire old readers only after validating counts and rollback.
+The [Pydantic types](../backend/codesec/domain.py), [review contract](../backend/codesec/review_contract.py), [report records](../backend/codesec/report.py) and [FastAPI routes](../backend/codesec/api.py) define the implemented shapes. Validate the storage version on read. Keep it separate from a project revision, finding version, review version or API version. Never invent missing identity or evidence fields.
 
 **Limit** · A schema checks structure. The application verifies relationships, source reads, coverage arithmetic and legal state changes. Database indexes protect concurrent writes.
 

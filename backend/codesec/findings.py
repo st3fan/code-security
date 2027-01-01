@@ -152,7 +152,7 @@ class ProjectFindings(ScanValue):
             project_id = request.project_id
         if (
             not project_id
-            or scan.state not in ("complete", "partial")
+            or scan.state != "complete"
             or scan.finished_at is None
             or tuple(d.ref for d in report) != scan.documents
         ):

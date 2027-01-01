@@ -1,4 +1,4 @@
-"""Offline checks at the SDK's HTTP boundary for catalog-backed inference."""
+"""Offline SDK checks for private assumptions and repair verification."""
 
 import asyncio
 import json
@@ -11,69 +11,77 @@ import httpx2
 import pytest
 from jsonschema import Draft202012Validator
 
-from codesec import provider_http
+from codesec import provider_http, verification
 from codesec.catalog import Provider, SavedProvider
 from codesec.chat import ChatCall
-from codesec.citations import ReadContext
 from codesec.discovery import fetch_models
 from codesec.domain import (
     DEEPSEEK_FLASH,
     DEEPSEEK_PRO,
-    LEGACY_TARGETS,
     OPENAI_SOL,
     XAI,
     ModelSelection,
+    ProjectRequest,
     ProviderTarget,
     ReasoningEffort,
-    ScanRef,
-    ScanValue,
+    ScanConfig,
 )
-from codesec.inference import HostedCall
-from codesec.inventory import inventory
+from codesec.inference import provider_for
 from codesec.projects import (
-    HELLO_WEB,
+    Assumption,
     Assumptions,
-    Budget,
-    Excerpt,
-    HostedPlan,
-    Job,
+    CombinedPlan,
+    ProjectJob,
     ProviderFailure,
 )
-from codesec.provider import credential, secrets
-from codesec.reader import ReadLog, Scope, span_for
-from codesec.review import (
-    AssessmentDraft,
-    ClassificationDraft,
-    ConsolidationDraft,
-    FiveLevelClassificationDraft,
-    ObservationDraft,
-    RejectedOutput,
-    ReportDraft,
-)
-from codesec.reviewer_v1.reading import Move, ProjectMove
-from codesec.scripted import MODELS
-from codesec.snapshot import Snapshot
-from codesec.stages import agent
-from examples.inventory import regular
+from codesec.provider import ProviderCall, credential, secrets
+from codesec.review import RejectedOutput
+from codesec.reviewer_v5.context import Context
 
 KIMI = ModelSelection("kimi", "kimi-k3", "chat-strict")
 LOCAL = ModelSelection("homelab", "My-Org/Qwen.3.5-Q4_K_M", "chat-strict")
-DRAFT = AssessmentDraft(strengths=(), limitations=(), concerns=())
+DEPLOYMENT = json.dumps(
+    {
+        "observations": [{"id": "OBS-001"}],
+        "sections": [{"number": 1, "markdown": "Private deployment assumptions"}],
+    }
+)
+ASSUMPTIONS = Assumptions(
+    links=(Assumption(observation_id="OBS-001", section=1, effect="uncertain"),)
+)
+CASES = json.dumps(
+    [
+        {
+            "slot": 1,
+            "concern": "Exports include email addresses.",
+            "expected": "Omit email addresses.",
+            "evidence": [{"id": "E1", "excerpt": "return user.name"}],
+        }
+    ]
+)
+VERDICTS = verification.Verdicts(
+    confirmations=(
+        verification.Decision(
+            slot=1,
+            reason="fixed",
+            explanation="Only the name is exported.",
+            citations=(
+                verification.Citation(evidence_id="E1", quote="return user.name"),
+            ),
+        ),
+    )
+)
 
 
 @pytest.fixture(autouse=True)
 def keys(monkeypatch: pytest.MonkeyPatch) -> None:
     for provider, target in TARGETS.items():
         monkeypatch.setenv(target.token_env, f"secret-{provider}")
-        monkeypatch.setenv(f"LLM_BASE_URL_{provider.upper()}", "https://other.invalid")
-        monkeypatch.setenv(f"LLM_MODEL_{provider.upper()}", "wrong")
-    monkeypatch.setenv("LLM_PROVIDER", "wrong")
     monkeypatch.setenv("CODESEC_GITHUB_TOKEN", "secret-github")
     monkeypatch.setenv("OPENAI_API_KEY", "ambient-key")
     monkeypatch.setenv("OPENAI_ORG_ID", "ambient-org")
     monkeypatch.setenv("OPENAI_PROJECT_ID", "ambient-project")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://other.invalid")
-    monkeypatch.setenv("CODESEC_DEBUG", "1")
 
 
 HOME = Provider(
@@ -84,7 +92,12 @@ HOME = Provider(
     source="dynamic",
 )
 TARGETS = {
-    **LEGACY_TARGETS,
+    "deepseek": ProviderTarget(
+        endpoint="https://api.deepseek.com", token_env="LLM_API_KEY_DEEPSEEK"
+    ),
+    "openai": ProviderTarget(
+        endpoint="https://api.openai.com/v1", token_env="LLM_API_KEY_OPENAI"
+    ),
     "homelab": HOME.target,
     "xai": ProviderTarget(endpoint="https://api.x.ai/v1", token_env="LLM_API_KEY_XAI"),
     "kimi": ProviderTarget(
@@ -187,38 +200,54 @@ def call(
     requests: list[httpx2.Request],
     response: httpx2.Response,
     *,
-    approved: bool = True,
-    legacy: bool = False,
     effort: ReasoningEffort = None,
-) -> HostedCall:
-    tree = Snapshot(HELLO_WEB, (regular("README.md", b"approved excerpt"),))
-    scope = Scope(scan=ScanRef(run_id="review"), reader="test", pin=HELLO_WEB)
-    span = span_for(scope, 1, "README.md", 1, 1, b"approved excerpt")
-    log = ReadLog(scope=scope, spans=(span,))
-    plan = HostedPlan(
-        pin=HELLO_WEB,
-        provider=selection.provider,
-        model=selection.model,
-        reasoning_effort=effort,
-        protocol=selection.protocol,
-        target=None if legacy else TARGETS[selection.provider],
-        excerpts=(Excerpt(path=span.path, start=1, end=1),),
-        budget=Budget(requests=5, input_tokens=32_768, output_tokens=1024, seconds=30),
+) -> ProviderCall:
+    plan = CombinedPlan(
+        request=ProjectRequest(
+            version=2,
+            project_id="a" * 24,
+            project="fixture",
+            project_revision=1,
+            plan_digest="b" * 64,
+            config=ScanConfig(
+                scope="full",
+                provider=selection.provider,
+                model=selection.model,
+                reasoning_effort=effort,
+            ),
+        ),
+        selection=selection,
+        context=Context.resolve(selection),
+        target=TARGETS[selection.provider],
     )
-
-    async def approval() -> bool:
-        return approved
 
     def respond(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
         return response
 
-    return HostedCall(
-        Job(project="test", plan=plan),
-        ReadContext(tree, inventory(tree), scope, log),
-        httpx2.MockTransport(respond),
-        approved=approval,
+    return provider_for(ProjectJob(plan=plan), httpx2.MockTransport(respond))
+
+
+async def link(adapter: ProviderCall) -> Assumptions:
+    return await adapter.generate(
+        DEPLOYMENT, ["OBS-001"], "Link the deployment assumptions", Assumptions
     )
+
+
+async def verify(adapter: ProviderCall) -> verification.Verdicts:
+    adapter.http.retry = False
+    return await adapter.generate(
+        CASES, ["E1"], verification.TASK, verification.Verdicts, output_limit=2048
+    )
+
+
+def check_credentials(request: httpx2.Request, selection: ModelSelection) -> None:
+    assert request.method == "POST"
+    assert request.headers["authorization"] == f"Bearer secret-{selection.provider}"
+    assert "openai-organization" not in request.headers
+    assert "openai-project" not in request.headers
+    assert not any("ambient-" in value for value in request.headers.values())
+    assert all(s.encode() not in request.content for s in secrets())
 
 
 def completion(
@@ -238,7 +267,7 @@ def completion(
                     "message": {
                         "role": "assistant",
                         "reasoning_content": "not the final answer",
-                        "content": DRAFT.model_dump_json(),
+                        "content": ASSUMPTIONS.model_dump_json(),
                         **message,
                     },
                 }
@@ -271,7 +300,7 @@ def delta(reason: str | None = None, **fields: object) -> bytes:
 
 
 START = delta(role="assistant", reasoning_content="private reasoning")
-ANSWER = delta(content=DRAFT.model_dump_json())
+ANSWER = delta(content=ASSUMPTIONS.model_dump_json())
 STOP = delta("stop")
 USAGE = frame(
     choices=[],
@@ -301,14 +330,15 @@ def stream(*frames: bytes) -> httpx2.Response:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("development", [False, True])
-async def test_homelab_stream_retries_only_explicit_5xx_within_development_budget(
-    development: bool, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("repair", [False, True])
+async def test_homelab_stream_retries_explicit_5xx_only_for_assumptions(
+    repair: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls = 0
+    delays: list[float] = []
 
     async def backoff(seconds: float) -> None:
-        assert seconds in (2, 4)
+        delays.append(seconds)
 
     monkeypatch.setattr(provider_http, "sleep", backoff)
 
@@ -322,32 +352,24 @@ async def test_homelab_stream_retries_only_explicit_5xx_within_development_budge
         return stream(START, ANSWER, STOP, USAGE, DONE)
 
     adapter = ChatCall(
-        "development"
-        if development
-        else Budget(requests=5, input_tokens=32768, output_tokens=1024, seconds=30),
         httpx2.MockTransport(respond),
         selection=LOCAL,
         target=TARGETS["homelab"],
+        context=Context.resolve(LOCAL),
     )
-    if development:
-        assert (
-            await adapter.generate(
-                agent, "{}", ["E1"], "Assess", AssessmentDraft, selected=LOCAL
-            )
-            == DRAFT
-        )
+    if repair:
+        with pytest.raises(ProviderFailure, match="HTTP 500"):
+            await verify(adapter)
+        assert adapter.usage is None and calls == 1 and not delays
+    else:
+        assert await link(adapter) == ASSUMPTIONS
         assert adapter.usage and adapter.usage.prompt_tokens == 17
         assert [a.status for a in adapter.http.diagnostics] == [500, 503, 200]
-    else:
-        with pytest.raises(ProviderFailure, match="HTTP 500"):
-            await adapter.generate(
-                agent, "{}", ["E1"], "Assess", AssessmentDraft, selected=LOCAL
-            )
-    assert calls == (3 if development else 1)
+        assert calls == 3 and delays == [2, 4]
 
 
 @pytest.mark.asyncio
-async def test_kimi_development_request_honours_retry_after_and_backoff(
+async def test_kimi_request_honours_retry_after_and_backoff(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sent: list[bytes] = []
@@ -373,25 +395,24 @@ async def test_kimi_development_request_honours_retry_after_and_backoff(
         return completion(KIMI.model)
 
     adapter = ChatCall(
-        "development",
         httpx2.MockTransport(respond),
         selection=KIMI,
         target=TARGETS["kimi"],
+        context=Context.resolve(KIMI),
     )
-    result = await adapter.generate(
-        agent, "{}", ["E1"], "Assess", AssessmentDraft, selected=KIMI
-    )
-    assert result == DRAFT and adapter.usage and adapter.usage.prompt_tokens == 4
+    assert await link(adapter) == ASSUMPTIONS
+    assert adapter.usage and adapter.usage.prompt_tokens == 4
     assert sent == [sent[0]] * 3
     assert [a.status for a in adapter.http.diagnostics] == [429, 429, 200]
     assert retry_at - time() <= delays[0] <= 30 and delays[1:] == [4]
-    assert "secret-github" not in str(adapter.captures) + str(adapter.http.diagnostics)
+    assert "secret-github" not in str(adapter.http.diagnostics)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "selection,read,total",
     [
+        (XAI, 300, 300),
         (KIMI, 300, 300),
         (KIMI._replace(model="kimi-k3.1-pro"), 900, 900),
         (KIMI._replace(model="kimi-k3.2-flash"), 900, 900),
@@ -410,15 +431,13 @@ async def test_chat_deadlines_apply_to_one_dispatch(
         raise httpx2.ReadTimeout("no response")
 
     adapter = ChatCall(
-        "development",
         httpx2.MockTransport(stall),
         selection=selection,
         target=TARGETS[selection.provider],
+        context=Context.resolve(selection),
     )
     with pytest.raises(ProviderFailure, match="timed out") as error:
-        await adapter.generate(
-            agent, "{}", ["E1"], "Assess", AssessmentDraft, selected=selection
-        )
+        await link(adapter)
     (request,) = requests
     assert deadlines == [pytest.approx(total, abs=2)]
     assert request.extensions["timeout"] == {
@@ -438,27 +457,28 @@ async def test_chat_deadlines_apply_to_one_dispatch(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "selection",
+    "selection,price",
     [
-        KIMI,
-        KIMI._replace(model="kimi-k3.1-pro"),
-        KIMI._replace(model="kimi-k3.2-flash"),
-        XAI,
-        LOCAL,
+        (KIMI, 24300),
+        (KIMI._replace(model="kimi-k3.1-pro"), 16200),
+        (KIMI._replace(model="kimi-k3.2-flash"), 2106),
+        (XAI, 12500),
+        (LOCAL, 0),
     ],
 )
 async def test_catalog_chat_uses_exact_model_native_schema_and_only_its_key(
-    selection: ModelSelection,
+    selection: ModelSelection, price: int
 ) -> None:
     requests: list[httpx2.Request] = []
+    content = VERDICTS.model_dump_json()
     reply = (
-        stream(START, ANSWER, STOP, USAGE, DONE)
+        stream(START, delta(content=content), STOP, USAGE, DONE)
         if selection == LOCAL
-        else completion(selection.model)
+        else completion(selection.model, content=content)
     )
     effort = "xhigh" if selection.model == "kimi-k3.2-flash" else None
     model = call(selection, requests, reply, effort=effort)
-    assert await model.infer(model.source, "Assess", AssessmentDraft) == DRAFT
+    assert await verify(model) == VERDICTS
     (request,) = requests
     endpoint = {
         "kimi": "https://api.moonshot.ai",
@@ -466,34 +486,33 @@ async def test_catalog_chat_uses_exact_model_native_schema_and_only_its_key(
         "homelab": "https://lab.example.org:8443",
     }[selection.provider]
     assert str(request.url) == endpoint + "/v1/chat/completions"
-    assert request.headers["authorization"] == f"Bearer secret-{selection.provider}"
-    assert "ambient-" not in str(request.headers)
-    assert all(s.encode() not in request.content for s in secrets())
+    check_credentials(request, selection)
     body = json.loads(request.content)
-    assert body["model"] == selection.model and body["max_completion_tokens"] == 1024
+    assert body["model"] == selection.model and body["max_completion_tokens"] == 2048
     if effort:
         assert body["reasoning_effort"] == "xhigh"
     else:
         assert "reasoning_effort" not in body
     assert "tools" not in body and "prompt_cache_options" not in body
-    assert "approved excerpt" in str(body["messages"])
+    assert body["messages"][-1]["content"] == CASES
     assert body["response_format"]["type"] == "json_schema"
     schema = body["response_format"]["json_schema"]
-    assert schema["strict"] is True and schema["name"] == "AssessmentDraft"
+    assert schema["strict"] is True and schema["name"] == "Verdicts"
     assert schema["schema"]["additionalProperties"] is False
     assert schema["schema"]["$defs"]["Identifier"]["enum"] == ["E1"]
     assert model.usage and model.usage.cache_write_tokens == (
         None if selection == XAI else 2
     )
-    assert model.usage.estimate is not None
+    assert model.usage.estimate and model.usage.estimate.nanodollars == price
     assert body["stream"] is (selection == LOCAL)
     if selection == LOCAL:
-        assert model.usage.estimate.nanodollars == 0
         assert body["stream_options"] == {"include_usage": True}
         assert request.headers["accept-encoding"] == "identity"
         assert (model.usage.prompt_tokens, model.usage.completion_tokens) == (17, 9)
         assert (model.usage.cached_tokens, model.usage.reasoning_tokens) == (3, 4)
-        assert model.adapter.captures["response"].body == DRAFT.model_dump_json()
+    else:
+        assert (model.usage.prompt_tokens, model.usage.completion_tokens) == (4, 1)
+        assert model.usage.cached_tokens == 1
 
 
 @pytest.mark.asyncio
@@ -548,7 +567,7 @@ async def test_discovered_homelab_models_have_no_api_charge_without_cache_detail
         )
     )
     model = call(LOCAL._replace(model=model_id), [], reply)
-    assert await model.infer(model.source, "Assess", AssessmentDraft) == DRAFT
+    assert await link(model) == ASSUMPTIONS
     assert model.usage and model.usage.estimate
     assert model.usage.estimate.nanodollars == 0
     assert (model.usage.prompt_tokens, model.usage.completion_tokens) == (17, 9)
@@ -556,55 +575,25 @@ async def test_discovered_homelab_models_have_no_api_charge_without_cache_detail
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "output,values,ids",
-    [
-        (Move, {"register": "Checked README", "action": {"kind": "finish"}}, []),
-        (
-            ProjectMove,
-            {
-                "register": "Checked README",
-                "action": {"kind": "finish"},
-                "repositoryId": None,
-            },
-            [],
-        ),
-        (AssessmentDraft, MODELS["assess"].custom_output_args, ["E1", "E2"]),
-        (ObservationDraft, MODELS["observe"].custom_output_args, ["REG-001"]),
-        (ClassificationDraft, MODELS["classify"].custom_output_args, ["OBS-001"]),
-        (
-            FiveLevelClassificationDraft,
-            MODELS["classify"].custom_output_args,
-            ["OBS-001"],
-        ),
-        (ConsolidationDraft, MODELS["consolidate"].custom_output_args, ["OBS-001"]),
-        (ReportDraft, MODELS["report"].custom_output_args, ["OBS-001"]),
-        (AssessmentDraft, DRAFT.model_dump(), []),
-        (FiveLevelClassificationDraft, {"ratings": {}}, []),
-        (
-            ReportDraft,
-            {"summary": "No supported observations", "recommendations": {}},
-            [],
-        ),
-        (Assumptions, {"links": []}, []),
-    ],
-)
-async def test_kimi_all_output_shapes_use_mfjs_without_weakening_local_validation(
-    output: type[ScanValue], values: object, ids: list[str]
+@pytest.mark.parametrize("expected", [ASSUMPTIONS, VERDICTS])
+async def test_kimi_uses_mfjs_and_binds_only_supplied_ids(
+    expected: Assumptions | verification.Verdicts,
 ) -> None:
-    expected = output.model_validate(values)
     requests: list[httpx2.Request] = []
-    model = call(
-        KIMI, requests, completion(KIMI.model, content=expected.model_dump_json())
-    )
-    result = await model.adapter.generate(
-        agent, "{}", ids, "Review supplied evidence", output, selected=KIMI
-    )
-    assert result == expected and len(requests) == 1
-    schema = json.loads(requests[0].content)["response_format"]["json_schema"]["schema"]
+    content = expected.model_dump_json()
+    model = call(KIMI, requests, completion(KIMI.model, content=content))
+    if isinstance(expected, Assumptions):
+        assert await link(model) == expected
+        identifier = "OBS-001"
+    else:
+        assert await verify(model) == expected
+        identifier = "E1"
+    (request,) = requests
+    schema = json.loads(request.content)["response_format"]["json_schema"]["schema"]
     Draft202012Validator.check_schema(schema)
     validator = Draft202012Validator(schema)
     assert validator.is_valid(expected.model_dump(mode="json"))
+    assert not validator.is_valid(json.loads(content.replace(identifier, "OTHER")))
 
     def check(node: dict[str, object]) -> None:
         # Independent list from the provider's published MFJS specification.
@@ -635,35 +624,38 @@ async def test_kimi_all_output_shapes_use_mfjs_without_weakening_local_validatio
             check(child)
 
     check(schema)
-    if issubclass(output, Move):
-        assert not validator.is_valid(
-            {**expected.model_dump(), "action": {"kind": "Lines"}}
-        )
-        assert "2048" in schema["properties"]["register"]["description"]
-    if "ratings" in schema["properties"] and ids:
-        wrong = {
-            "ratings": {"OTHER": next(iter(expected.model_dump()["ratings"].values()))}
-        }
-        assert not validator.is_valid(wrong)
+    if isinstance(expected, Assumptions):
+        assert validator.is_valid({"links": []})
+        section = schema["$defs"]["Assumption"]["properties"]["section"]
+        assert "exclusiveMinimum=0" in section["description"]
+    else:
+        assert validator.is_valid({"confirmations": []})
+        explanation = schema["$defs"]["Decision"]["properties"]["explanation"]
+        text = schema["$defs"][explanation["$ref"].removeprefix("#/$defs/")]
+        assert "maxLength=1024" in text["description"]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "content",
-    [
-        '{"register":"ok","action":{"kind":"Lines","path":"README.md","start":1,"end":2}}',
-        '{"register":"unterminated',
-        json.dumps({"register": "x" * 2049, "action": {"kind": "finish"}}),
-    ],
-)
-async def test_kimi_invalid_reading_output_still_requires_a_host_correction(
-    content: str,
+@pytest.mark.parametrize("repair", [False, True])
+async def test_kimi_locally_enforces_constraints_omitted_from_mfjs(
+    repair: bool,
 ) -> None:
+    if repair:
+        data = VERDICTS.model_dump(mode="json")
+        data["confirmations"][0]["explanation"] = "x" * 1025
+    else:
+        data = ASSUMPTIONS.model_dump(mode="json")
+        data["links"][0]["section"] = 0
     requests: list[httpx2.Request] = []
-    model = call(KIMI, requests, completion(KIMI.model, content=content))
+    model = call(KIMI, requests, completion(KIMI.model, content=json.dumps(data)))
     with pytest.raises(RejectedOutput):
-        await model.adapter.generate(agent, "{}", [], "Read", Move, selected=KIMI)
-    assert len(requests) == 1 and model.adapter.reading_issue is not None
+        if repair:
+            await verify(model)
+        else:
+            await link(model)
+    assert len(requests) == 1 and model.usage
+    schema = json.loads(requests[0].content)["response_format"]["json_schema"]["schema"]
+    assert Draft202012Validator(schema).is_valid(data)
 
 
 @pytest.mark.asyncio
@@ -708,8 +700,8 @@ async def test_invalid_stream_is_not_a_correction_or_a_partial_result(
     requests: list[httpx2.Request] = []
     model = call(LOCAL, requests, stream(*parts))
     with pytest.raises(ProviderFailure) as failure:
-        await model.infer(model.source, "Assess", AssessmentDraft)
-    assert len(requests) == 1 and "response" not in model.adapter.captures
+        await link(model)
+    assert len(requests) == 1
     if USAGE not in parts:
         assert model.usage is None
     assert "secret-" not in str(failure.value) + caplog.text
@@ -731,60 +723,22 @@ async def test_invalid_stream_is_not_a_correction_or_a_partial_result(
         ),
     ],
 )
-async def test_stream_rejection_keeps_usage_without_publishing(
-    end: bytes, problem: str
-) -> None:
+async def test_stream_rejection_keeps_usage(end: bytes, problem: str) -> None:
     requests: list[httpx2.Request] = []
     model = call(LOCAL, requests, stream(START, ANSWER, end, USAGE, DONE))
     with pytest.raises(ProviderFailure, match=problem):
-        await model.infer(model.source, "Assess", AssessmentDraft)
+        await link(model)
     assert model.usage and model.usage.completion_tokens == 9 and len(requests) == 1
     assert model.usage.estimate and model.usage.estimate.nanodollars == 0
-    assert "response" not in model.adapter.captures
 
 
 @pytest.mark.asyncio
-async def test_only_completed_streams_can_request_a_schema_correction() -> None:
+async def test_malformed_json_in_a_completed_stream_is_rejected_without_retry() -> None:
     requests: list[httpx2.Request] = []
     model = call(LOCAL, requests, stream(START, delta(content="{"), STOP, USAGE, DONE))
     with pytest.raises(RejectedOutput):
-        await model.infer(model.source, "Assess", AssessmentDraft)
-    assert (
-        model.usage and len(requests) == 1 and "response" not in model.adapter.captures
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["debug", "off", "secret", "private", "oversize"])
-async def test_rejected_stream_captures_only_safe_assistant_json(
-    mode: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("CODESEC_DEBUG", "0" if mode == "off" else "1")
-    if mode == "oversize":
-        monkeypatch.setattr("codesec.debug.MAX_BODY", 10)
-    raw = (
-        r'{"register":"secr\u0065t-github"}'
-        if mode == "secret"
-        else '{"register":"notes"}'
-    )
-    model = call(
-        LOCAL,
-        [],
-        stream(
-            START, delta(content=raw[:8]), delta(content=raw[8:]), STOP, USAGE, DONE
-        ),
-    )
-    with pytest.raises(RejectedOutput):
-        await model.adapter.generate(
-            agent, "{}", [], "Read", Move, selected=LOCAL, private=mode == "private"
-        )
-    captures = model.adapter.captures
-    if mode in ("private", "off"):
-        assert not captures
-    elif mode == "debug":
-        assert captures["response"].body == raw
-    else:
-        assert captures["response"].body is None and captures["response"].reason
+        await link(model)
+    assert model.usage and len(requests) == 1
 
 
 @pytest.mark.asyncio
@@ -794,11 +748,13 @@ async def test_rejected_stream_captures_only_safe_assistant_json(
 async def test_stream_checks_assembled_content_and_preserves_literal_tags(
     text: str,
 ) -> None:
-    prefix = '{"strengths":[],"concerns":[],"limitations":[{"chapter":"05-dependencies","reason":"'
+    prefix, suffix = VERDICTS.model_dump_json().split(
+        VERDICTS.confirmations[0].explanation
+    )
     reply = stream(
         START,
         delta(content=prefix + text[:5]),
-        delta(content=text[5:] + '"}]}'),
+        delta(content=text[5:] + suffix),
         STOP,
         USAGE,
         DONE,
@@ -806,12 +762,10 @@ async def test_stream_checks_assembled_content_and_preserves_literal_tags(
     model = call(LOCAL, [], reply)
     if text.startswith("secr"):
         with pytest.raises(ProviderFailure):
-            await model.infer(model.source, "Assess", AssessmentDraft)
-        assert "response" not in model.adapter.captures
+            await verify(model)
     else:
-        draft = await model.infer(model.source, "Assess", AssessmentDraft)
-        assert draft.limitations[0].reason == text
-        assert model.adapter.captures["response"].body == draft.model_dump_json()
+        result = await verify(model)
+        assert result.confirmations[0].explanation == text
 
 
 @pytest.mark.asyncio
@@ -845,7 +799,7 @@ async def test_interruption_closes_stream_even_after_valid_json(
     if fault == "deadline":
         monkeypatch.setattr("codesec.chat.HOMELAB_REQUEST_TIMEOUT", 0.25)
     async with asyncio.timeout(5):
-        task = asyncio.create_task(model.infer(model.source, "Assess", AssessmentDraft))
+        task = asyncio.create_task(link(model))
         await reading.wait()
         assert model.usage and model.usage.prompt_tokens == 17
         if fault == "cancel":
@@ -864,33 +818,51 @@ async def test_interruption_closes_stream_even_after_valid_json(
             assert (
                 "secret-homelab" not in message and "private reasoning" not in message
             )
-    assert (
-        closed.is_set()
-        and len(requests) == 1
-        and "response" not in model.adapter.captures
-    )
+    assert closed.is_set() and len(requests) == 1
 
 
 @pytest.mark.asyncio
-async def test_stream_respects_wire_and_token_limits(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_stream_rejects_repairs_above_the_requested_output_limit() -> None:
     oversized = frame(
         choices=[],
-        usage={"prompt_tokens": 17, "completion_tokens": 1025, "total_tokens": 1042},
+        usage={"prompt_tokens": 17, "completion_tokens": 2049, "total_tokens": 2066},
     )
-    model = call(LOCAL, [], stream(START, ANSWER, STOP, oversized, DONE))
-    with pytest.raises(ProviderFailure, match="token limit"):
-        await model.infer(model.source, "Assess", AssessmentDraft)
-    assert model.usage and model.usage.completion_tokens == 1025
+    answer = delta(content=VERDICTS.model_dump_json())
+    model = call(LOCAL, [], stream(START, answer, STOP, oversized, DONE))
+    with pytest.raises(ProviderFailure):
+        await verify(model)
+    assert model.usage and model.usage.completion_tokens == 2049
     assert model.usage.estimate and model.usage.estimate.nanodollars == 0
-    for limit in ("MAX_EVENT_BYTES", "MAX_STREAM_BYTES"):
-        with monkeypatch.context() as context:
-            context.setattr(f"codesec.homelab.{limit}", len(ANSWER) // 2)
-            model = call(LOCAL, [], stream(START, ANSWER, STOP, USAGE, DONE))
-            with pytest.raises(ProviderFailure, match="stream"):
-                await model.infer(model.source, "Assess", AssessmentDraft)
-            assert not model.usage and "response" not in model.adapter.captures
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", ["MAX_EVENT_BYTES", "MAX_STREAM_BYTES"])
+async def test_stream_respects_wire_limits(
+    limit: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(f"codesec.homelab.{limit}", len(ANSWER) // 2)
+    model = call(LOCAL, [], stream(START, ANSWER, STOP, USAGE, DONE))
+    with pytest.raises(ProviderFailure, match="stream"):
+        await link(model)
+    assert model.usage is None
+
+
+def deepseek_reply(model: str) -> httpx2.Response:
+    return completion(
+        model,
+        reason="tool_calls",
+        content=None,
+        tool_calls=[
+            {
+                "type": "function",
+                "id": "call_1",
+                "function": {
+                    "name": "Assumptions",
+                    "arguments": ASSUMPTIONS.model_dump_json(),
+                },
+            }
+        ],
+    )
 
 
 @pytest.mark.asyncio
@@ -901,31 +873,28 @@ async def test_catalog_deepseek_keeps_one_strict_named_tool(
     selection: ModelSelection, price: int
 ) -> None:
     requests: list[httpx2.Request] = []
-    response = completion(
-        selection.model,
-        reason="tool_calls",
-        content=None,
-        tool_calls=[
-            {
-                "type": "function",
-                "id": "call_1",
-                "function": {
-                    "name": "AssessmentDraft",
-                    "arguments": DRAFT.model_dump_json(),
-                },
-            }
-        ],
-    )
-    model = call(selection, requests, response)
-    assert await model.infer(model.source, "Assess", AssessmentDraft) == DRAFT
+    model = call(selection, requests, deepseek_reply(selection.model))
+    assert await link(model) == ASSUMPTIONS
     (request,) = requests
     assert str(request.url) == "https://api.deepseek.com/beta/chat/completions"
-    assert request.headers["authorization"] == "Bearer secret-deepseek"
+    check_credentials(request, selection)
     body = json.loads(request.content)
     assert body["model"] == selection.model
+    assert body["messages"][-1]["content"] == DEPLOYMENT
+    assert body["thinking"] == {"type": "disabled"}
+    assert "response_format" not in body and "reasoning_effort" not in body
+    assert "max_tokens" not in body and "max_completion_tokens" not in body
+    assert body["parallel_tool_calls"] is False
     (tool,) = body["tools"]
-    assert tool["function"]["strict"] is True
-    assert body["tool_choice"]["function"]["name"] == "AssessmentDraft"
+    assert tool["type"] == "function" and tool["function"]["strict"] is True
+    assert tool["function"]["name"] == "Assumptions"
+    schema = tool["function"]["parameters"]
+    assert schema["additionalProperties"] is False
+    assert schema["$defs"]["Identifier"]["enum"] == ["OBS-001"]
+    assert body["tool_choice"] == {
+        "type": "function",
+        "function": {"name": "Assumptions"},
+    }
     assert (
         model.usage
         and model.usage.estimate
@@ -937,6 +906,9 @@ async def test_catalog_deepseek_keeps_one_strict_named_tool(
 @pytest.mark.parametrize(
     "fault",
     [
+        "model",
+        "multiple",
+        "missing",
         "name",
         "id",
         "arguments",
@@ -946,48 +918,45 @@ async def test_catalog_deepseek_keeps_one_strict_named_tool(
         "refusal",
         "length",
         "usage",
-        "tokens",
     ],
 )
-async def test_multiple_reader_calls_must_be_complete_and_accounted_for(
-    fault: str,
-) -> None:
-    args = '{"register":"Review docs","action":{"kind":"list"}}'
-    first = {
-        "id": "call_1",
-        "type": "function",
-        "function": {"name": "Move", "arguments": args},
-    }
-    second = {
-        "id": "call_1" if fault == "id" else "call_2",
-        "type": "function",
-        "function": {
-            "name": "ProjectMove" if fault == "name" else "Move",
-            "arguments": {
-                "arguments": {},
-                "json": "{}",
-                "duplicate": '{"register":"ignored",' + args[1:],
-            }.get(fault, args),
-        },
-    }
-    body = completion(
-        DEEPSEEK_FLASH.model,
-        reason="length" if fault == "length" else "tool_calls",
-        content="more" if fault == "text" else None,
-        refusal="no" if fault == "refusal" else None,
-        tool_calls=[first, second],
-    ).json()
-    if fault == "usage":
-        del body["usage"]
-    if fault == "tokens":
-        body["usage"].update(completion_tokens=1025, total_tokens=1029)
+async def test_deepseek_rejects_ambiguous_or_invalid_tool_output(fault: str) -> None:
+    body = deepseek_reply(DEEPSEEK_FLASH.model).json()
+    choice = body["choices"][0]
+    message = choice["message"]
+    tool = message["tool_calls"][0]
+    match fault:
+        case "model":
+            body["model"] = DEEPSEEK_PRO.model
+        case "multiple":
+            message["tool_calls"].append({**tool, "id": "call_2"})
+        case "missing":
+            message["tool_calls"] = []
+        case "name":
+            tool["function"]["name"] = "Verdicts"
+        case "id":
+            tool["id"] = " "
+        case "arguments":
+            tool["function"]["arguments"] = {}
+        case "json":
+            tool["function"]["arguments"] = "{}"
+        case "duplicate":
+            tool["function"]["arguments"] = '{"links":[],"links":[]}'
+        case "text":
+            message["content"] = "more"
+        case "refusal":
+            message["refusal"] = "no"
+        case "length":
+            choice["finish_reason"] = "length"
+        case "usage":
+            del body["usage"]
     requests: list[httpx2.Request] = []
     model = call(DEEPSEEK_FLASH, requests, httpx2.Response(200, json=body))
-    with pytest.raises(ProviderFailure):
-        await model.adapter.generate(
-            agent, "{}", [], "Read", Move, selected=DEEPSEEK_FLASH
-        )
-    assert len(requests) == 1 and model.adapter.reading_issue is None
+    with pytest.raises(
+        RejectedOutput if fault in ("json", "duplicate") else ProviderFailure
+    ):
+        await link(model)
+    assert len(requests) == 1
     assert (model.usage is None) == (fault == "usage")
 
 
@@ -998,7 +967,9 @@ async def test_multiple_reader_calls_must_be_complete_and_accounted_for(
         (completion("kimi-k3.1-pro"), "Unexpected provider model"),
         (
             completion(
-                KIMI.model, content=None, reasoning_content=DRAFT.model_dump_json()
+                KIMI.model,
+                content=None,
+                reasoning_content=ASSUMPTIONS.model_dump_json(),
             ),
             "final message",
         ),
@@ -1011,7 +982,9 @@ async def test_multiple_reader_calls_must_be_complete_and_accounted_for(
             "HTTP 307",
         ),
         (
-            httpx2.Response(429, json={"error": {"type": "rate_limit_reached_error"}}),
+            httpx2.Response(
+                429, json={"error": {"type": "exceeded_current_quota_error"}}
+            ),
             "HTTP 429",
         ),
         (
@@ -1029,25 +1002,31 @@ async def test_chat_does_not_fall_back_retry_or_leak_credentials(
     requests: list[httpx2.Request] = []
     model = call(KIMI, requests, response)
     with pytest.raises(ProviderFailure, match=problem) as exc:
-        await model.infer(model.source, "Assess", AssessmentDraft)
+        await link(model)
     assert len(requests) == 1
     if problem == "Unexpected provider model":
         assert model.usage and model.usage.estimate is None
-    assert "secret-" not in str(exc.value) + caplog.text + str(model.adapter.captures)
+    assert "secret-" not in str(exc.value) + caplog.text + str(model.http.diagnostics)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "content", ["{}", "<think>note</think>" + DRAFT.model_dump_json()]
+    "content",
+    [
+        "{}",
+        '{"links":',
+        '{"links":[],"links":[]}',
+        "<think>note</think>" + ASSUMPTIONS.model_dump_json(),
+    ],
 )
 async def test_chat_validates_final_json_not_reasoning(content: str) -> None:
     response = completion(
-        KIMI.model, content=content, reasoning_content=DRAFT.model_dump_json()
+        KIMI.model, content=content, reasoning_content=ASSUMPTIONS.model_dump_json()
     )
     requests: list[httpx2.Request] = []
     model = call(KIMI, requests, response)
     with pytest.raises(RejectedOutput):
-        await model.infer(model.source, "Assess", AssessmentDraft)
+        await link(model)
     assert len(requests) == 1 and model.usage
 
 
@@ -1056,7 +1035,7 @@ async def test_kimi_does_not_price_unexpected_cache_ttl() -> None:
     response = completion(KIMI.model)
     response.headers["Msh-Usage-Cache-Write-Tokens-1h"] = "2"
     model = call(KIMI, [], response)
-    assert await model.infer(model.source, "Assess", AssessmentDraft) == DRAFT
+    assert await link(model) == ASSUMPTIONS
     assert model.usage and model.usage.cache_write_tokens == 2
     assert model.usage.estimate is None
 
@@ -1076,7 +1055,7 @@ async def test_unsafe_keys_never_dispatch(
     requests: list[httpx2.Request] = []
     model = call(LOCAL, requests, completion(LOCAL.model))
     with pytest.raises(ProviderFailure, match="credential"):
-        await model.infer(model.source, "Assess", AssessmentDraft)
+        await link(model)
     assert not requests
 
 
@@ -1088,31 +1067,98 @@ def test_only_llm_credentials_and_supported_models_are_accepted() -> None:
         ProviderTarget(endpoint="http://lab.invalid", token_env=HOME.token_env)
     with pytest.raises(ProviderFailure, match="Unsupported"):
         ChatCall(
-            "development",
             None,
             selection=KIMI._replace(model="kimi-unknown"),
             target=TARGETS["kimi"],
+            context=Context.resolve(KIMI),
         )
 
 
+def sol_reply() -> httpx2.Response:
+    return httpx2.Response(
+        200,
+        json={
+            "id": "resp_1",
+            "object": "response",
+            "model": OPENAI_SOL.model,
+            "status": "completed",
+            "created_at": 1797966000,
+            "service_tier": "default",
+            "output": [
+                {"type": "reasoning", "id": "rs_1", "summary": []},
+                {
+                    "type": "message",
+                    "id": "msg_1",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": VERDICTS.model_dump_json(),
+                            "annotations": [],
+                        }
+                    ],
+                },
+            ],
+            "usage": {
+                "input_tokens": 4,
+                "output_tokens": 1,
+                "total_tokens": 5,
+                "input_tokens_details": {"cached_tokens": 1, "cache_write_tokens": 2},
+                "output_tokens_details": {"reasoning_tokens": 0},
+            },
+        },
+    )
+
+
 @pytest.mark.asyncio
-async def test_approval_and_legacy_cli_configuration_are_still_required(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_catalog_sol_uses_stateless_responses_and_a_strict_schema() -> None:
     requests: list[httpx2.Request] = []
-    model = call(KIMI, requests, completion(KIMI.model), approved=False)
-    with pytest.raises(ProviderFailure, match="approval"):
-        await model.infer(model.source, "Assess", AssessmentDraft)
-    monkeypatch.setenv("LLM_PROVIDER", "OPENAI")
-    monkeypatch.setenv("LLM_MODEL_OPENAI", OPENAI_SOL.model)
-    legacy = call(OPENAI_SOL, requests, httpx2.Response(400), legacy=True)
-    with pytest.raises(ProviderFailure, match="configuration mismatch"):
-        await legacy.infer(legacy.source, "Assess", AssessmentDraft)
-    assert not requests
-    pinned = call(OPENAI_SOL, requests, httpx2.Response(429))
-    with pytest.raises(ProviderFailure, match="HTTP 429"):
-        await pinned.infer(pinned.source, "Assess", AssessmentDraft)
+    model = call(OPENAI_SOL, requests, sol_reply(), effort="high")
+    assert await verify(model) == VERDICTS
     (request,) = requests
     assert str(request.url) == "https://api.openai.com/v1/responses"
-    assert request.headers["authorization"] == "Bearer secret-openai"
-    assert json.loads(request.content)["text"]["format"]["strict"] is True
+    check_credentials(request, OPENAI_SOL)
+    body = json.loads(request.content)
+    assert body["model"] == OPENAI_SOL.model and body["reasoning"]["effort"] == "high"
+    assert body["store"] is False and "previous_response_id" not in body
+    assert not body.get("tools") and "tool_choice" not in body
+    assert body["max_output_tokens"] == 2048
+    assert body["input"][-1]["content"] == CASES
+    fmt = body["text"]["format"]
+    assert fmt["type"] == "json_schema" and fmt["strict"] is True
+    assert fmt["name"] == "Verdicts" and fmt["schema"]["additionalProperties"] is False
+    assert fmt["schema"]["$defs"]["Identifier"]["enum"] == ["E1"]
+    assert model.usage and model.usage.estimate
+    assert model.usage.estimate.nanodollars == 17100
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fault", ["model", "incomplete", "multiple", "tool", "refusal", "usage", "json"]
+)
+async def test_sol_requires_one_completed_structured_message(fault: str) -> None:
+    body = sol_reply().json()
+    message = body["output"][-1]
+    match fault:
+        case "model":
+            body["model"] = "another-model"
+        case "incomplete":
+            body["status"] = "incomplete"
+            body["incomplete_details"] = {"reason": "max_output_tokens"}
+        case "multiple":
+            body["output"].append(message)
+        case "tool":
+            body["output"].append({"type": "function_call", "name": "unexpected"})
+        case "refusal":
+            message["content"] = [{"type": "refusal", "refusal": "no"}]
+        case "usage":
+            del body["usage"]
+        case "json":
+            message["content"][0]["text"] = "{}"
+    requests: list[httpx2.Request] = []
+    model = call(OPENAI_SOL, requests, httpx2.Response(200, json=body))
+    with pytest.raises(RejectedOutput if fault == "json" else ProviderFailure):
+        await verify(model)
+    assert len(requests) == 1
+    assert (model.usage is None) == (fault == "usage")

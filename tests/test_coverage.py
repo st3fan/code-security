@@ -1,7 +1,6 @@
 from typing import get_args
 
 import pytest
-from pydantic_ai.models import override_allow_model_requests
 
 from codesec.citations import ReadContext, verify_citations
 from codesec.coverage import coverage
@@ -9,7 +8,7 @@ from codesec.domain import ScanRef
 from codesec.file_rules import FileRules
 from codesec.fixtures import REQUEST
 from codesec.inventory import inventory
-from codesec.reader import Limits, Scope, SourceReader
+from codesec.reader import Scope, SourceReader
 from codesec.review import (
     AssessmentDraft,
     Chapter,
@@ -18,9 +17,8 @@ from codesec.review import (
     Strength,
     assemble_assessment,
 )
-from codesec.scripted import MODELS
+from codesec.scripted import assess
 from codesec.snapshot import Snapshot
-from codesec.stages import assess
 from examples.citations import read_example
 from examples.inventory import mixed_tree, regular
 
@@ -104,14 +102,11 @@ async def test_complete_requires_every_selected_text_line(*, middle: bool) -> No
     assert summary.paths[1].supplied == (((1, 3),) if middle else ((1, 1), (3, 3)))
 
 
-async def test_input_limit_is_separate_from_source_and_completion() -> None:
-    # Each half fits the scripted stage. The complete approved input does not.
+async def test_multiple_assessments_share_lines_but_finish_independently() -> None:
     tree = Snapshot(
         mixed_tree().pin,
         (
-            regular(
-                "policy", b"Exports omit email.\n" + b"a" * 34000 + b"\n" + b"b" * 34000
-            ),
+            regular("policy", b"Exports omit email.\nKeep order ID.\nKeep date.\n"),
             regular("checks", b"Column order only.\n"),
         ),
     )
@@ -119,7 +114,7 @@ async def test_input_limit_is_separate_from_source_and_completion() -> None:
 
     async def inputs(name: str, start: int, end: int) -> ReviewInput:
         scope = Scope(scan=REF, reader=name, pin=tree.pin)
-        reader = SourceReader(tree, plan, scope, Limits(bytes=80000))
+        reader = SourceReader(tree, plan, scope)
         await reader.read_lines("policy", start, end)
         await reader.read_lines("checks", 1, 1)
         return verify_citations(
@@ -131,18 +126,12 @@ async def test_input_limit_is_separate_from_source_and_completion() -> None:
             ),
         )
 
-    whole = await inputs("whole", 1, 3)
     first, second = await inputs("a", 1, 2), await inputs("b", 3, 3)
-    with override_allow_model_requests(False):
-        with pytest.raises(ValueError, match="refusing to truncate"):
-            await assess(whole, MODELS["assess"])
-        refused = coverage(tree, plan, approved=(whole,))
-        assert refused.available_lines == 4 and refused.supplied_lines == 0
-        assert not refused.complete and not refused.finished
-        a = await assess(first, MODELS["assess"])
-        b = await assess(second, MODELS["assess"])
-
     pair = (first, second)
+    planned = coverage(tree, plan, approved=pair)
+    assert planned.available_lines == 4 and planned.supplied_lines == 0
+    assert not planned.complete and not planned.finished
+    a, b = assess(first), assess(second)
     partial = coverage(tree, plan, approved=pair, supplied=pair, completed=(b,))
     assert [p.supplied for p in partial.paths] == [((1, 1),), ((1, 3),)]
     assert partial.available_lines == partial.supplied_lines == 4

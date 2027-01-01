@@ -79,16 +79,6 @@ def rate_label(selection: ModelSelection) -> str:
     return f"${ordinary / 1000:g} uncached input / ${output / 1000:g} output per million tokens{qualifier}"
 
 
-def pilot_estimate(
-    sol_input: int, sol_output: int, flash_input: int, flash_output: int
-) -> float:
-    """USD at full allowances, default short-context Sol and peak uncached Flash."""
-    sol = sol_input * _SHORT.write_12h + sol_output * _SHORT.output
-    rates = _DEEPSEEK[DEEPSEEK_FLASH]
-    flash = 2 * (flash_input * rates.miss + flash_output * rates.output)
-    return (sol + flash) / 1_000_000_000
-
-
 def _count(details: object, key: str, limit: int) -> int | None:
     value = details.get(key) if isinstance(details, dict) else None
     return value if type(value) is int and 0 <= value <= limit else None

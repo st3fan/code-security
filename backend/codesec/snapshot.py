@@ -374,7 +374,7 @@ async def snapshot(
     complete: bool = False,
     clone_dir: Path | None = None,
 ) -> Snapshot:
-    """Read HTTP batches, or acquire a complete V3 clone in a fresh workspace path."""
+    """Read HTTP batches or acquire a complete filtered clone in a fresh workspace."""
     if clone_dir is not None and resume is not None:
         raise ValueError("A local clone must start from a fresh pin, not a batch")
     if resume and revision != resume.pin:

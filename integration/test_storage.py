@@ -5,12 +5,11 @@ import subprocess
 import sys
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
-from hashlib import sha256
 
 import pytest
 from bson import ObjectId
 from pymongo.asynchronous.client_session import AsyncClientSession
-from pymongo.errors import DuplicateKeyError, OperationFailure
+from pymongo.errors import OperationFailure
 
 from codesec import project_catalog
 from codesec.citations import ReadContext, verify_citations
@@ -46,14 +45,12 @@ from codesec.review import (
     ReportProposal,
     assemble_assessment,
 )
-from codesec.review_inputs import InputRef
-from codesec.scripted import DRAFT, MODELS, source_for
+from codesec.review_inputs import StorageLimit
+from codesec.scripted import DRAFT, assess, propose, source_for
 from codesec.snapshot import MAX_BYTES, Snapshot
-from codesec.stages import assess, propose
 from codesec.storage import (
     _UTC,
     Database,
-    Record,
     create_scan,
     load_document,
     load_scan,
@@ -124,12 +121,14 @@ async def prepared(
             Citation(id=f"E{i}", span_id=s.id) for i, s in enumerate(ctx.log.spans, 1)
         ),
     )
-    assessment = assemble_assessment(
-        source, DRAFT.model_copy(update={"concerns": ()}) if empty else DRAFT
+    assessment = (
+        assemble_assessment(source, DRAFT.model_copy(update={"concerns": ()}))
+        if empty
+        else assess(source)
     )
     await save_assessment(db, ref, assessment, context=ctx)
     if not empty:
-        return ref, await propose(assessment), ctx
+        return ref, propose(assessment), ctx
     observations = Observations(assessment=assessment, items=(), exclusions=())
     return (
         ref,
@@ -145,88 +144,34 @@ async def prepared(
     )
 
 
-@pytest.mark.parametrize("empty,startup", [(True, True), (False, True), (False, False)])
-async def test_tracking_starts_at_latest_valid_completion(
-    db: Database, empty: bool, startup: bool
+@pytest.mark.parametrize("empty", [True, False])
+async def test_tracking_starts_with_the_first_owned_completion(
+    db: Database, empty: bool
 ) -> None:
     owner = await orders(db)
-    # Create historical reports without running the new project publisher.
-    for day in (1, 2, 3):
-        ref, proposal, ctx = await prepared(db, None, day, empty=day == 2 and empty)
-        await publish_review(db, ref, proposal, context=ctx)
-    await db.runs.update_many(
-        {"_id": {"$in": ["scan-1", "scan-2"]}}, {"$set": {"projectId": owner}}
-    )
-    # The latest completion was requested first. Only finish order selects the seed.
-    await db.runs.update_one({"_id": "scan-2"}, {"$set": {"requestedAt": START}})
-    failed, _, _ = await prepared(db, owner, 4)
-    await transition_scan(db, failed, "failed", END + timedelta(days=1))
-    first = ScanRef(run_id="scan-1")
-    historical = await load_report(db, first)
-    correction: Record = {
-        "_id": "scan-1:OBS-001",
-        "storageVersion": "1",
-        "revision": 1,
-        "action": "clear",
-        "id": None,
-        "name": None,
-        "version": None,
-    }
-    await db.cwe_corrections.insert_one(correction)
-    if startup:
-        await asyncio.gather(initialize_findings(db), initialize_findings(db))
-        assert await db.finding_tracking.find_one(
-            {
-                "_id": owner,
-                "startRunId": "scan-2",
-                "runId": "scan-2",
-                "size": int(not empty),
-            }
-        )
-    ref, proposal, ctx = await prepared(db, owner, 5, empty=True)
-    await publish_review(db, ref, proposal, context=ctx)
+    await orders(db, "same-repository")
     await initialize_findings(db)
-    assert await db.finding_events.distinct("event.runId") == (
-        [] if empty else ["scan-2"]
-    )
+    unowned, proposal, ctx = await prepared(db, None, 1)
+    await publish_review(db, unowned, proposal, context=ctx)
+    failed, _, _ = await prepared(db, owner, 2)
+    await transition_scan(db, failed, "failed", END + timedelta(days=1))
+    assert not await db.finding_tracking.find_one({})
+    assert not await db.findings.find_one({})
+
+    ref, proposal, ctx = await prepared(db, owner, 3, empty=empty)
+    await publish_review(db, ref, proposal, context=ctx)
+    assert await db.finding_tracking.distinct("_id") == [owner]
     assert await db.finding_tracking.find_one(
         {
             "_id": owner,
-            "startRunId": "scan-2",
-            "runId": "scan-5",
+            "startRunId": ref.run_id,
+            "runId": ref.run_id,
             "size": int(not empty),
         }
     )
     assert await db.findings.count_documents(
-        {"resolution": None, "firstSeen.runId": "scan-2"}
+        {"projectId": owner, "resolution": None, "firstSeen.runId": ref.run_id}
     ) == int(not empty)
-    assert await load_report(db, first) == historical
-    assert await db.cwe_corrections.find_one({}) == correction
-
-
-async def test_legacy_baseline_needs_a_sealed_report_and_catalog_owner(
-    db: Database, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    original = await orders(db)
-    other = await orders(db, "same-repository")
-    ref, proposal, ctx = await prepared(db, None, 1)
-    monkeypatch.setitem(project_catalog.CATALOG, "orders", ctx.snapshot.pin)
-    await publish_review(db, ref, proposal, context=ctx)
-    await initialize_findings(db)
-    assert not await db.finding_tracking.find_one({})  # explicit null owner
-    await db.runs.update_one({"_id": ref.run_id}, {"$unset": {"projectId": ""}})
-    damaged, proposal, ctx = await prepared(db, None, 2)
-    await publish_review(db, damaged, proposal, context=ctx)
-    await db.runs.update_one({"_id": damaged.run_id}, {"$set": {"projectId": other}})
-    await db.report_entries.delete_one(
-        {"ref.runId": damaged.run_id, "ref.key": "observation-register"}
-    )
-    await initialize_findings(db)
-    assert await db.finding_tracking.distinct("_id") == [original]
-    assert await db.findings.find_one(
-        {"projectId": original, "lastSeen.runId": ref.run_id}
-    )
-    assert "projectId" not in (await db.runs.find_one({"_id": ref.run_id}) or {})
 
 
 async def test_overlapping_publications_advance_only_in_request_order(
@@ -349,9 +294,9 @@ async def test_check_citations_before_save_and_publish(db: Database) -> None:
             Citation(id="E2", span_id=checklist.id),
         ),
     )
-    assessment = await assess(source, MODELS["assess"])
+    assessment = assess(source)
     assert assessment.register_entries[0].evidence_ids == ("E1", "E2")
-    proposal = await propose(assessment)
+    proposal = propose(assessment)
     altered = proposal.model_dump()
     saved_input = altered["consolidated"]["classified"]["observations"]["assessment"][
         "source"
@@ -385,7 +330,7 @@ async def test_check_citations_before_save_and_publish(db: Database) -> None:
     assert progress.missing == source.missing
 
 
-async def test_file_backed_assessment_is_atomic_and_reopens_in_delivery_order(
+async def test_assessment_is_atomic_and_reopens_in_delivery_order(
     db: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await start(db)
@@ -405,25 +350,19 @@ async def test_file_backed_assessment_is_atomic_and_reopens_in_delivery_order(
         ),
         assumptions=("Check the default separately.",),
     )
-    assessment = await assess(source, MODELS["assess"])
-    proposal = await propose(assessment)
+    assessment = assess(source)
+    proposal = propose(assessment)
     expected = reconcile(assessment, proposal)
-    ref = InputRef.for_source(source)
 
     async def save() -> None:
-        await save_assessment(db, REF, assessment, context=ctx, input_ref=ref)
+        await save_assessment(db, REF, assessment, context=ctx)
 
     await db.command("collMod", "runs", validator={"documents": {"$size": 0}})
     with pytest.raises(OperationFailure):
         await save()
     assert not (await load_scan(db, REF)).documents
-    for name in (
-        "review_inputs",
-        "review_input_files",
-        "report_sections",
-        "report_entries",
-    ):
-        assert await db[name].count_documents({}) == 0
+    assert await db.report_sections.count_documents({}) == 0
+    assert await db.report_entries.count_documents({}) == 0
     await db.command("collMod", "runs", validator={})
 
     commit = AsyncClientSession.commit_transaction
@@ -437,56 +376,25 @@ async def test_file_backed_assessment_is_atomic_and_reopens_in_delivery_order(
         with pytest.raises(ConnectionError, match="lost assessment reply"):
             await save()
     await save()
-    assert len((await load_scan(db, REF)).documents) == 8
-    assert await db.review_inputs.count_documents({}) == 1
-    assert await db.review_input_files.count_documents({}) == 2
-    assert await db.report_entries.find_one(
-        {
-            "content.inputRef": {
-                "runId": REF.run_id,
-                "storageVersion": "1",
-                "sha256": sha256(source.model_dump_json().encode()).hexdigest(),
-            },
-            "content.source": {"$exists": False},
-        }
-    )
-    row = await db.review_input_files.find_one(
-        {"_id.runId": REF.run_id, "excerpts.id": "E11"}, {"excerpts.$": 1}
-    )
-    assert row and row["_id"] == {
-        "runId": REF.run_id,
-        "repositoryId": 7,
-        "path": "src/orders.py",
-    }
-    assert isinstance(row["excerpts"], list)
-    (piece,) = row["excerpts"]
-    assert piece["id"] == "E11" and piece["text"] == "# Export policy\n# Omit email."
-    with pytest.raises(DuplicateKeyError):
-        await db.review_input_files.insert_one(
-            {**row, "_id": {"runId": REF.run_id, "path": "another"}}
-        )
+    scan = await load_scan(db, REF)
+    assert len(scan.documents) == 8
+    assert await db.report_sections.count_documents({}) == 7
+    assert await db.report_entries.count_documents({}) == 1
+    saved = (await read_record(db, scan.documents[-1])).content
+    assert isinstance(saved, Register) and saved.source == source
 
     await publish_review(db, REF, proposal, context=ctx)
     assert [d.model_dump_json() for d in await load_report(db, REF)] == [
         d.model_dump_json() for d in expected
     ]
-    # The multikey index cannot catch a duplicate ID within a single file.
-    for change in (
-        {"id": "E1"},
-        {"id": "E3", "ordinal": 4},
-        {"ordinal": 3, "text": "unsupplied text"},
-    ):
-        await db.review_input_files.update_one(
-            {"_id": row["_id"]},
-            {"$set": {f"excerpts.1.{k}": v for k, v in change.items()}},
-        )
-        with pytest.raises(ValueError):
-            await load_report(db, REF)
-    with pytest.raises(ValueError):
-        await save()
-    await db.review_input_files.delete_one({"_id": row["_id"]})
-    with pytest.raises(ValueError):
+    await db.report_entries.update_one(
+        {"ref.key": "observation-register"},
+        {"$set": {"content.source.evidence.10.excerpt": "unsupplied text"}},
+    )
+    with pytest.raises(ValueError, match="manifest"):
         await load_report(db, REF)
+    with pytest.raises(ValueError, match="Conflicting assessment"):
+        await save()
 
 
 async def test_competing_assessments_never_mix_evidence(db: Database) -> None:
@@ -503,13 +411,7 @@ async def test_competing_assessments_never_mix_evidence(db: Database) -> None:
             ),
             assumptions=(assumption,),
         )
-        await save_assessment(
-            db,
-            REF,
-            assemble_assessment(source, DRAFT),
-            context=ctx,
-            input_ref=InputRef.for_source(source),
-        )
+        await save_assessment(db, REF, assess(source), context=ctx)
 
     attempts = ("first", "second", "second", "first")
     results = await asyncio.gather(*(save(a) for a in attempts), return_exceptions=True)
@@ -521,10 +423,10 @@ async def test_competing_assessments_never_mix_evidence(db: Database) -> None:
             assert result is None
         else:
             assert isinstance(result, ValueError)
-    assert await db.review_input_files.count_documents({}) == 2
+    assert await db.report_entries.count_documents({}) == 1
 
 
-async def test_oversized_file_splits_only_between_whole_receipts(db: Database) -> None:
+async def test_oversized_inline_register_rolls_back_its_sections(db: Database) -> None:
     await start(db)
     scope = (await read_example(REF)).expected
     # Four overlapping reads of a legal 4 MiB blob fit in raw bytes. Their
@@ -543,28 +445,17 @@ async def test_oversized_file_splits_only_between_whole_receipts(db: Database) -
             Citation(id=f"E{i}", span_id=s.id) for i, s in enumerate(ctx.log.spans, 1)
         ),
     )
-    links = await save_assessment(
-        db,
-        REF,
-        assemble_assessment(source, DRAFT),
-        context=ctx,
-        input_ref=InputRef.for_source(source),
-    )
-    assert (
-        await db.review_inputs.count_documents({"fileCount": 1, "excerptCount": 4}) == 1
-    )
-    assert set(await db.review_input_files.distinct("_id.part")) == {1, 2}
-    content = (await read_record(db, links[-1])).content
-    assert isinstance(content, Register) and content.source == source
-    await db.review_input_files.delete_one({"_id.part": 1})
-    with pytest.raises(ValueError, match="continuation"):
-        await read_record(db, links[-1])
+    with pytest.raises(StorageLimit, match="observation-register"):
+        await save_assessment(db, REF, assess(source), context=ctx)
+    assert not (await load_scan(db, REF)).documents
+    assert not await db.report_sections.find_one({})
+    assert not await db.report_entries.find_one({})
 
 
 async def test_publication_rollback_retry_and_conflict(db: Database) -> None:
     await start(db)
-    assessment = await assess(source_for(REF, REQUEST), MODELS["assess"])
-    proposal = await propose(assessment)
+    assessment = assess(source_for(REF, REQUEST))
+    proposal = propose(assessment)
     links = await save_assessment(db, REF, assessment)
     await db.command("collMod", "runs", validator={"state": "running"})
     with pytest.raises(OperationFailure) as error:
@@ -588,11 +479,11 @@ async def test_publication_rollback_retry_and_conflict(db: Database) -> None:
 
 async def test_cwe_is_part_of_the_sealed_report(db: Database) -> None:
     await start(db)
-    assessment = await assess(source_for(REF, REQUEST), MODELS["assess"])
+    assessment = assess(source_for(REF, REQUEST))
     await save_assessment(db, REF, assessment)
-    proposal = await propose(assessment)
+    proposal = propose(assessment)
     result = CweResult(
-        status="not-applicable",
+        status="no-candidates",
         id=None,
         name=None,
         version="5.0",
@@ -612,15 +503,10 @@ async def test_cwe_is_part_of_the_sealed_report(db: Database) -> None:
         await load_report(db, REF)
 
 
-async def test_fresh_reader_and_repeat_need_no_inference(
-    db: Database, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_fresh_reader_and_repeat_verify_the_sealed_report(db: Database) -> None:
     await run_direct(db, REF, REQUEST)
     docs = await load_report(db, REF)
-    with monkeypatch.context() as patch:
-        for key in tuple(MODELS):
-            patch.delitem(MODELS, key)
-        assert await run_direct(db, REF, REQUEST) == REF
+    assert await run_direct(db, REF, REQUEST) == REF
     output = await asyncio.to_thread(
         subprocess.check_output,
         [
@@ -644,6 +530,8 @@ async def test_fresh_reader_and_repeat_need_no_inference(
     )
     with pytest.raises(ValueError, match="manifest"):
         await load_report(db, REF)
+    with pytest.raises(ValueError, match="manifest"):
+        await run_direct(db, REF, REQUEST)
     await db.report_entries.delete_one({"ref.key": "10-groups"})
     with pytest.raises(LookupError, match="Missing"):
         await load_report(db, REF)

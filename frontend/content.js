@@ -180,7 +180,6 @@ export function inline(value) {
 export function cweLabel(cwe) {
   if (!cwe) return null;
   const labels = {
-    'not-applicable': 'No applicable CWE',
     'insufficient-evidence': 'Insufficient evidence for CWE mapping',
     'no-candidates': 'No CWE candidates found',
     unavailable: 'CWE unavailable',
@@ -205,16 +204,6 @@ export function cweMapping(cwe) {
   return el('div', 'cwe-mapping', reference, cwe.rationale && el('p', '', cwe.rationale),
     cwe.version && el('small', '', `CWE catalog ${cwe.version}`),
     cwe.original && el('div', 'cwe-original', el('strong', '', 'Original assessment'), cweMapping(cwe.original)));
-}
-
-export function engineName(id) {
-  if (id === 'fixed-v4') return 'Fixed V4';
-  if (id === 'conversation-v4') return 'Conversational V1';
-  if (id === 'conversation-v4-v2') return 'Conversational V2';
-  if (id === 'conversation-v4-v3') return 'Conversational V3';
-  if (id === 'conversation-v4-v4') return 'Conversational V4';
-  if (id === 'conversation-v4-v5') return 'Conversational V5';
-  return id;
 }
 
 export const label = value => value === 'cwe' ? 'CWE mapping' : value[0].toUpperCase() + value.slice(1).replaceAll('-', ' ');
@@ -252,16 +241,13 @@ export function scanTime(iso) {
   return time;
 }
 
-export function scanStatus(scan, report) {
+export function scanStatus(scan) {
   if (scan.cancelRequestedAt) {
     if (scan.state === 'running') return 'cancelling';
     if (scan.state === 'skipped') return 'cancelled-before-start';
     if (scan.state === 'failed') return 'cancelled';
   }
-  if (scan.state !== 'partial') return scan.state;
-  // History has only links. The final validation link commits with the manifest.
-  const published = report === undefined ? scan.published ?? scan.documents.some(d => d.key === '13-validation') : report !== null;
-  return published ? 'complete' : 'failed';
+  return scan.state;
 }
 
 export const repositoryProblems = {

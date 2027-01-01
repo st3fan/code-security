@@ -1,6 +1,5 @@
 """Freeze a project at confirmation and verify the same sources on replay."""
 
-from contextlib import nullcontext
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -28,20 +27,9 @@ from codesec.domain import (
 from codesec.inventory import Inventory, inventory
 from codesec.pricing import rate_label
 from codesec.project_catalog import ProjectRepository, SavedProject, Slug
-from codesec.projects import (
-    CombinedPlan,
-    CweModel,
-    Job,
-    ProjectJob,
-    reading_policy,
-    whole_repository_plan,
-)
-from codesec.review_contract import EngineRoute
-from codesec.reviewer_v2.conversation import ROUTE, Policy
-from codesec.reviewer_v3.session import ROUTE as V3
-from codesec.reviewer_v4 import ROUTE as V4
-from codesec.reviewer_v4.context import Context
-from codesec.reviewer_v5 import ROUTE as V5
+from codesec.projects import CombinedPlan, ProjectJob
+from codesec.review_contract import REVIEW_VERSION, ReviewVersion
+from codesec.reviewer_v5.context import Context
 from codesec.snapshot import (
     BranchHead,
     Pin,
@@ -95,10 +83,9 @@ class RepositoryPlan(ScanValue):
 
     async def reopen(
         self,
-        transport: httpx2.AsyncBaseTransport | None = None,
+        transport: httpx2.AsyncBaseTransport | None,
         *,
-        complete: bool = False,
-        clone_dir: Path | None = None,
+        clone_dir: Path,
     ) -> Snapshot:
         """Never consult a branch, reuse cached source or fall back to a smaller set."""
         if not self.pin or self.problem:
@@ -108,7 +95,7 @@ class RepositoryPlan(ScanValue):
             self.pin,
             rules=self.source.rules,
             transport=transport,
-            complete=complete,
+            complete=True,
             clone_dir=clone_dir,
         )
         self.check_inventory(inventory(tree))
@@ -116,45 +103,28 @@ class RepositoryPlan(ScanValue):
 
 
 class ProjectPlan(ScanValue):
-    context: Context | None = Field(default=None, exclude_if=lambda v: v is None)
-    cwe_mcp_endpoint: str | None = Field(default=None, exclude_if=lambda v: v is None)
-    cwe_version: str | None = Field(default=None, exclude_if=lambda v: v is None)
-    cwe_model: CweModel | None = Field(default=None, exclude_if=lambda v: v is None)
-    quoted_rates: dict[Literal["review", "cwe"], str] | None = Field(
-        default=None, exclude_if=lambda v: v is None
-    )
+    context: Context
+    cwe_mcp_endpoint: str | None = None
+    quoted_rates: dict[Literal["review"], str] | None = None
     project_id: InstanceOf[ObjectId]
     project: Slug
     project_revision: PositiveInt
     name: str
-    engine: EngineRoute
-    policy: Policy | None = Field(default=None, exclude_if=lambda v: v is None)
-    severity_scale: SeverityScale = "four-level"
+    review_version: ReviewVersion
+    severity_scale: SeverityScale = CURRENT_SEVERITY_SCALE
     provider_id: Identifier
     provider_revision: Identifier
     selection: ModelSelection
     reasoning_effort: ReasoningEffort = None
     target: ProviderTarget
     threat_ref: InstanceOf[ObjectId] | None
-    approved_threat_digest: str | None = Field(
-        default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda v: v is None
-    )
+    threat_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     repositories: tuple[RepositoryPlan, ...]
 
     @model_validator(mode="after")
     def check_scope(self) -> Self:
-        if (
-            self.cwe_model
-            and self.cwe_model.provider_id == self.provider_id
-            and (
-                self.cwe_model.provider_revision != self.provider_revision
-                or self.cwe_model.target != self.target
-                or self.cwe_model.selection.provider != self.selection.provider
-            )
-        ):
-            raise ValueError("Inconsistent destinations for the same provider")
-        if self.approved_threat_digest and not self.threat_ref:
-            raise ValueError("Missing approved threat model reference")
+        if (self.threat_ref is None) != (self.threat_digest is None):
+            raise ValueError("Expected both threat model reference and digest")
         ids = [r.source.repository_id for r in self.repositories]
         if ids != sorted(set(ids)) or not any(
             r.source.mode == "scan" for r in self.repositories
@@ -184,35 +154,10 @@ class ProjectPlan(ScanValue):
             plan=CombinedPlan(
                 context=self.context,
                 cwe_mcp_endpoint=self.cwe_mcp_endpoint,
-                cwe_version=self.cwe_version,
-                cwe_model=self.cwe_model,
                 request=request,
-                engine=self.engine,
-                policy=self.policy,
                 selection=self.selection,
                 target=self.target,
             )
-        )
-
-    def matches(self, job: Job) -> bool:
-        if len(self.repositories) != 1 or self.approved_threat_digest:
-            return False
-        (repo,) = self.repositories
-        return (
-            not repo.problem
-            and self.project == job.project
-            and self.cwe_mcp_endpoint == job.plan.cwe_mcp_endpoint
-            and self.cwe_version == job.plan.cwe_version
-            and self.cwe_model == job.plan.cwe_model
-            and self.engine == job.plan.engine
-            and self.policy == job.plan.policy
-            and self.severity_scale == job.plan.severity_scale
-            and self.selection == job.plan.selection
-            and self.reasoning_effort == job.plan.reasoning_effort
-            and self.target == job.plan.target
-            and repo.pin == job.plan.pin
-            and repo.source.rules == job.plan.rules
-            and repo.inventory_digest == job.plan.whole_repository_digest
         )
 
 
@@ -220,15 +165,14 @@ class ProjectPlan(ScanValue):
 class Prepared:
     plan: ProjectPlan
     inventories: tuple[Inventory, ...]
-    job: Job | None
 
 
 def threat_digest(ref: ObjectId, markdown: str) -> str:
     return sha256(ref.binary + markdown.encode()).hexdigest()
 
 
-async def approved_markdown(db: Database, ref: ScanRef, plan: ProjectPlan) -> str:
-    if plan.threat_ref and plan.approved_threat_digest:
+async def load_threat_model(db: Database, ref: ScanRef, plan: ProjectPlan) -> str:
+    if plan.threat_ref:
         row = await db.project_contexts.find_one(
             {
                 "_id": plan.threat_ref,
@@ -241,45 +185,40 @@ async def approved_markdown(db: Database, ref: ScanRef, plan: ProjectPlan) -> st
         text = row.get("threatModel") if row else None
         if (
             isinstance(text, str)
-            and threat_digest(plan.threat_ref, text) == plan.approved_threat_digest
+            and threat_digest(plan.threat_ref, text) == plan.threat_digest
         ):
             return text
-    raise ValueError("Approved threat model unavailable")
+    raise ValueError("Frozen threat model unavailable")
 
 
 async def prepare(
     project: SavedProject,
     allowed: tuple[ProjectRepository, ...],
-    engine: EngineRoute,
     provider: SavedProvider,
     model: str,
     *,
     discovered_window: int | None = None,
-    share_threat: bool = False,
     cwe_mcp_endpoint: str | None = None,
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> Prepared:
     """Check the entire trusted scope before the first read, including context."""
     if project.archived or set(project.repositories) != set(allowed):
         raise ProjectChanged
-    threat_ref = ObjectId() if project.threat_model else None
-    digest = None
-    if share_threat:
-        if not threat_ref or not project.threat_model:
-            raise ProjectChanged
+    if project.threat_model:
+        threat_ref = ObjectId()
         digest = threat_digest(threat_ref, project.threat_model)
+    else:
+        threat_ref = digest = None
     selection = supported_model(provider.name.lower(), model)
     if not selection or provider.problem:
         raise ValueError("Unapproved model selection")
     effort = next((m.reasoning_effort for m in provider.models if m.id == model), None)
     repositories: list[RepositoryPlan] = []
     manifests: list[Inventory] = []
-    complete = engine in (ROUTE, V3, V4, V5)
     retained = 0
-    job = None
     for source in sorted(project.repositories, key=lambda r: r.repository_id):
         try:
-            with workspace() if engine in (V3, V4, V5) else nullcontext() as root:
+            with workspace() as root:
                 tree = await snapshot(
                     source.repository,
                     BranchHead(
@@ -287,8 +226,8 @@ async def prepare(
                     ),
                     rules=source.rules,
                     transport=transport,
-                    complete=complete,
-                    clone_dir=root / "clone" if root else None,
+                    complete=True,
+                    clone_dir=root / "clone",
                 )
         except SnapshotLimit:
             # A host limit must not turn a required repository into an optional gap.
@@ -309,10 +248,9 @@ async def prepare(
             for f in tree.files
             if f.entry.path in eligible
         )
-        if complete:
-            total = tree.require_complete(retained if usable else 0)
-            if usable:
-                retained = total
+        total = tree.require_complete(retained if usable else 0)
+        if usable:
+            retained = total
         repositories.append(
             RepositoryPlan(
                 source=source,
@@ -322,50 +260,25 @@ async def prepare(
                 problem=None if usable else "no-source",
             )
         )
-        # Only the combined job binds consent to its request digest.
-        if (
-            engine not in (V3, V4, V5)
-            and not share_threat
-            and len(project.repositories) == 1
-            and usable
-            and not source.branch
-            and source.rules.empty()
-        ):
-            job = Job(
-                project=project.slug,
-                plan=whole_repository_plan(
-                    tree,
-                    "development",
-                    engine=engine,
-                    selection=selection,
-                    reasoning_effort=effort,
-                    target=provider.target,
-                    cwe_mcp_endpoint=cwe_mcp_endpoint,
-                ),
-            )
     plan = ProjectPlan(
-        context=Context.resolve(selection, discovered_window)
-        if engine in (V4, V5)
-        else None,
+        context=Context.resolve(selection, discovered_window),
         cwe_mcp_endpoint=cwe_mcp_endpoint,
         quoted_rates={"review": rate_label(selection)},
         project_id=project.id,
         project=project.slug,
         project_revision=project.revision,
         name=project.name,
-        engine=engine,
-        policy=reading_policy(engine, selection, "development"),
-        severity_scale=CURRENT_SEVERITY_SCALE,
+        review_version=REVIEW_VERSION,
         provider_id=provider.id,
         provider_revision=provider.revision,
         selection=selection,
         reasoning_effort=effort,
         target=provider.target,
         threat_ref=threat_ref,
-        approved_threat_digest=digest,
+        threat_digest=digest,
         repositories=tuple(repositories),
     )
-    return Prepared(plan, tuple(manifests), job)
+    return Prepared(plan, tuple(manifests))
 
 
 async def save_plan(
