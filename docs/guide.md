@@ -334,11 +334,11 @@ One attempt ledger covers reading, the five review stages and any corrections. R
 
 ## Reference findings from a coding agent
 
-The [local application](#docker-compose) serves read-only MCP tools over **Streamable HTTP** at `http://127.0.0.1:8080/mcp`. The endpoint returns 404 until you enable at least one project. The agent needs no checkout, subprocess, model key or database connection to query it.
+The [local application](#docker-compose) serves read-only MCP tools for **all projects** over **Streamable HTTP** at `http://127.0.0.1:8080/mcp`. No server configuration is needed. Start the updated worker once to number existing findings. The agent needs no checkout, subprocess, model key or database connection to query them.
 
-**Only enable projects you intend to share with every local MCP client.** A hosted coding agent may forward even a finding title to its provider. Get approval for that disclosure before enabling the integration. The tools omit raw source excerpts, private threat-model records, settings and DEBUG captures, but report prose can still be sensitive. Treat it as untrusted text. Keep the listener on loopback. The project list limits these tools only; the underlying development API still grants full access to local callers.
+Keep the listener on loopback. A hosted coding agent may forward even a finding title to its provider. Get approval before sharing sensitive results. The tools omit raw source excerpts, private threat-model records, settings and DEBUG captures, but report prose can still be sensitive. Treat it as untrusted text.
 
-Set `CODESEC_MCP_PROJECTS=bad-frontend` in the Compose `.env` file, substituting your project slug. Separate multiple slugs with commas. Recreate the API service after changing the list and start the updated worker once to number existing findings. For a standalone API, set the same environment variable before starting Uvicorn. Leave it empty to disable MCP. This setting is independent of the optional CWE service.
+To check discovery from a checkout, run `uv run --locked fastmcp list http://127.0.0.1:8080/mcp`. Expect three tools. Opening the URL in a browser sends a GET request and can return 404 even when the MCP client works.
 
 For a coding agent that accepts `mcpServers` with HTTP URLs, use:
 

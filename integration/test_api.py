@@ -1373,10 +1373,6 @@ async def test_findings_mcp_http(
     db: Database, client: AsyncClient, orders: ObjectId, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("CODESEC_DATABASE", db.name)
-    monkeypatch.delenv("CODESEC_MCP_PROJECTS", raising=False)
-    async with app.router.lifespan_context(app):
-        assert (await client.post("/mcp", json={})).status_code == 404
-
     for day in (1, 2):
         ref, proposal, ctx = await prepared(db, orders, day)
         data = proposal.model_dump()
@@ -1384,7 +1380,6 @@ async def test_findings_mcp_http(
             data["consolidated"]["classified"]["ratings"][0]["severity"] = "high"
         await publish_review(db, ref, proposal.model_validate(data), context=ctx)
 
-    monkeypatch.setenv("CODESEC_MCP_PROJECTS", "orders, hello-web")
     async with app.router.lifespan_context(app):
         for headers in (
             {"Host": "other.test:8080"},
@@ -1413,7 +1408,8 @@ async def test_findings_mcp_http(
             projects = (
                 await agent.call_tool("list_projects", {"limit": 1})
             ).structured_content
-            assert projects and projects["total"] == 2 and projects["next_offset"] == 1
+            assert projects and projects["total"] == len(CATALOG) + 1
+            assert projects["next_offset"] == 1
             matches = (
                 await agent.call_tool("list_projects", {"query": "DEMO/orders"})
             ).structured_content
@@ -1460,8 +1456,8 @@ async def test_findings_mcp_http(
                 ):
                     assert private not in result.model_dump_json()
             missing = await agent.call_tool("get_finding", {"id": "orders:99"})
-            hidden = await agent.call_tool("get_finding", {"id": "eero-mcp:1"})
-            assert missing.is_error and hidden.content == missing.content
+            unknown = await agent.call_tool("get_finding", {"id": "unknown:1"})
+            assert missing.is_error and unknown.is_error
             assert (await agent.call_tool("get_finding", {"id": "OBS-001"})).is_error
             assert (
                 await agent.call_tool(

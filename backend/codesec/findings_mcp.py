@@ -157,8 +157,6 @@ def register(app: FastAPI) -> None:
     )
 
     async def findings(project: str, number: int | None = None) -> FindingsView | None:
-        if project not in app.state.mcp_projects:
-            raise ToolError(NOT_FOUND)
         db = app.state.database
         try:
             owner = await api.project_by_slug(project, db)
@@ -172,7 +170,7 @@ def register(app: FastAPI) -> None:
     async def list_projects(
         query: Query = "", offset: NonNegativeInt = 0, limit: Limit = 20
     ) -> Result:
-        """Find enabled projects by name, slug or repository. Use the project slug with search_findings. Pass next_offset as offset for another page."""
+        """Find projects by name, slug or repository. Use the project slug with search_findings. Pass next_offset as offset for another page."""
         entries = await api.project_summaries(app.state.database)
         matches: list[Result] = [
             {
@@ -183,8 +181,7 @@ def register(app: FastAPI) -> None:
                 "open_counts": p.open_counts.model_dump() if p.open_counts else None,
             }
             for p in entries
-            if p.id in app.state.mcp_projects
-            and any(
+            if any(
                 query.casefold() in value.casefold()
                 for value in (p.name, p.id, *p.repositories)
             )

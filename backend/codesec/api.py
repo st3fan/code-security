@@ -300,10 +300,6 @@ class Review(ScanValue):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
-    slugs = os.getenv("CODESEC_MCP_PROJECTS", "").split(",")
-    app.state.mcp_projects = TypeAdapter(
-        frozenset[project_catalog.Slug]
-    ).validate_python([s.strip() for s in slugs if s.strip()])
     async with AsyncMongoClient[Record](
         MONGO_URI, serverSelectionTimeoutMS=3000
     ) as mongo:
@@ -336,11 +332,8 @@ async def local_only(request: Request, call_next: RequestResponseEndpoint) -> Re
         urlsplit(url).netloc == host and origin in (None, url) for url in ORIGINS
     ):
         return Response(status_code=403)
-    is_mcp = request.scope["path"] == "/mcp"
-    if is_mcp and not request.app.state.mcp_projects:
-        return Response(status_code=404)
     if request.method not in ("GET", "HEAD"):
-        path = request.url.path
+        path = request.scope["path"]
         if path.startswith("/v1/providers/") and path.endswith("/discover"):
             allowed = request.method == "POST"
         elif path.startswith("/v1/providers"):
@@ -354,7 +347,7 @@ async def local_only(request: Request, call_next: RequestResponseEndpoint) -> Re
         if not allowed:
             return Response(status_code=405, headers={"Allow": "GET, HEAD"})
         # Native MCP clients send JSON POSTs without a browser Origin.
-        if (not origin and not is_mcp) or request.headers.get(
+        if (not origin and path != "/mcp") or request.headers.get(
             "sec-fetch-site", "same-origin"
         ) != "same-origin":
             return Response(status_code=403)
