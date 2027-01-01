@@ -10,7 +10,7 @@ from codesec.chat import ChatCall
 from codesec.citations import ReadContext, verify_citations
 from codesec.deepseek import DeepSeekCall
 from codesec.domain import ProjectRequest, ScanValue
-from codesec.project_review import ProjectContext
+from codesec.project_review import ProjectContext, VerifiedInput
 from codesec.projects import (
     Assumptions,
     HostedPlan,
@@ -177,7 +177,7 @@ class HostedCall:
     def __init__(
         self,
         job: Job | ProjectJob,
-        context: ReadContext | ProjectContext | Reader,
+        context: ReadContext | ProjectContext | VerifiedInput | Reader,
         transport: httpx2.AsyncBaseTransport | None = None,
         *,
         approved: Callable[[], Awaitable[bool]],
@@ -194,7 +194,11 @@ class HostedCall:
         self.round: Round | None = None
         self.register: str | None = None
         self._source: ReviewInput | None = None
-        if isinstance(context, Reader):
+        if isinstance(context, VerifiedInput):
+            if context.plan.combined_job() != job:
+                raise ValueError("Mismatched verified project")
+            self._source = context.source
+        elif isinstance(context, Reader):
             if (
                 plan.engine != context.session.route
                 or context.policy != plan.policy

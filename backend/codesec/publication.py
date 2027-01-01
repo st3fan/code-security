@@ -22,7 +22,7 @@ from codesec.domain import (
     transition,
 )
 from codesec.findings import ProjectFindings, VerifiedResolution
-from codesec.project_review import ProjectContext
+from codesec.project_review import ProjectContext, VerifiedInput
 from codesec.report import (
     Progress,
     Register,
@@ -113,10 +113,12 @@ async def _insert(
 
 
 def _check_source(
-    source: ReviewInput, context: ReadContext | ProjectContext | None
+    source: ReviewInput, context: ReadContext | ProjectContext | VerifiedInput | None
 ) -> None:
     provenance = source.provenance
-    if isinstance(context, ProjectContext):
+    if isinstance(context, VerifiedInput):
+        expected = context.source
+    elif isinstance(context, ProjectContext):
         expected = context.source()
     elif (
         context is None
@@ -144,12 +146,15 @@ async def save_assessment(
     ref: ScanRef,
     assessment: Assessment,
     *,
-    context: ReadContext | ProjectContext | None = None,
+    context: ReadContext | ProjectContext | VerifiedInput | None = None,
     input_ref: InputRef | None = None,
 ) -> tuple[DocumentRef, ...]:
     _check_source(assessment.source, context)
     docs = assessment_documents(assessment)
-    sealed = isinstance(context, ProjectContext) and context.plan.engine == V5
+    sealed = (
+        isinstance(context, (ProjectContext, VerifiedInput))
+        and context.plan.engine == V5
+    )
     records = (
         input_records(assessment.source, input_ref)
         if input_ref and not sealed
@@ -352,7 +357,7 @@ async def publish_review(
     ref: ScanRef,
     proposal: ReportProposal,
     *,
-    context: ReadContext | ProjectContext | None = None,
+    context: ReadContext | ProjectContext | VerifiedInput | None = None,
     cwe: dict[str, CweResult] | None = None,
     verified: tuple[VerifiedResolution, ...] = (),
 ) -> ScanRef:

@@ -49,7 +49,7 @@ Use a small synthetic project with distinctive text in each input. Inspect every
 | **Read-only behaviour** | Put a command or URL in each input type. Require zero execution and no outside requests, scanner calls or vulnerability feed access. |
 | **Citation integrity** | Reject a prior verdict, threat section, stale ID or unread location as evidence. Swap E1 and E2. Valid line numbers must still fail the meaning check. |
 | **Citation scope** | Reject a function name without its lines, a range outside the file and a whole-file claim from a partial read. Accept two spans if both are needed to support one fact. |
-| **Visibility change** | Make a repository unavailable before a retry. Reject cached copies and a replacement with the same name but a different ID. Keep the affected unit unfinished. |
+| **Visibility change** | Before a reader retry, reject cached copies and a replacement with the same name but a different ID. After V5 seals the evidence, finish that run from the verified records even if GitHub becomes unavailable. |
 | **Cancellation** | Stop a review mid-call. Discard late output, release temporary buffers and retain the coverage gap. |
 
 ### What to retain

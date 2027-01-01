@@ -34,7 +34,7 @@ from codesec.inference import HostedCall, provider_for
 from codesec.inventory import inventory
 from codesec.manual import approved, permission, sharing_allowed
 from codesec.project_plan import approved_markdown, load_plan
-from codesec.project_review import ProjectContext, read_project
+from codesec.project_review import ProjectContext, VerifiedInput, read_project
 from codesec.projects import (
     HOSTED,
     Assumptions,
@@ -68,6 +68,7 @@ from codesec.review import (
     Assessment,
     Consolidated,
     Observations,
+    Origin,
     RejectedOutput,
     ReportProposal,
     canonical_set,
@@ -423,22 +424,15 @@ class HostedSteps:
             )
         if paged:
             assert isinstance(session, v4.Session)
-            if reading:
-                if current.input_ref:
-                    raise ValueError("Unexpected early seal")
-                await load_receipts(
-                    self.db, ref, await load_plan(self.db, ref), session
-                )
-                await self.db.review_input_files.create_index(
-                    [("_id.runId", 1), ("excerpts.id", 1)], unique=True
-                )
-                await self.db.review_turns.create_index(
-                    [("_id.runId", 1), ("_id.slot", 1)], unique=True
-                )
-            elif not current.input_ref or current.input_ref.run_id != ref.run_id:
-                raise ValueError("Missing sealed evidence")
-            else:
-                await load_input(self.db, current.input_ref)
+            if not reading or current.input_ref:
+                raise ValueError("Unexpected early seal")
+            await load_receipts(self.db, ref, await load_plan(self.db, ref), session)
+            await self.db.review_input_files.create_index(
+                [("_id.runId", 1), ("excerpts.id", 1)], unique=True
+            )
+            await self.db.review_turns.create_index(
+                [("_id.runId", 1), ("_id.slot", 1)], unique=True
+            )
         with workspace(ref if reading else None) as root:
             project = await read_project(
                 self.db, ref, job, self.github, None, root=root
@@ -477,12 +471,6 @@ class HostedSteps:
                 await self._explore(ref, current, review, pause_at, row, project)
             project.reads = review.reads
             project.session = review.session
-            if (
-                paged
-                and not reading
-                and InputRef.for_source(project.source()) != current.input_ref
-            ):
-                raise ValueError("Sealed evidence differs from approved reads")
             return project
 
     async def _explore(
@@ -713,8 +701,12 @@ class HostedSteps:
     ) -> Journal:
         session = v4.Session.model_validate(saved_session)
         link = current.input_ref
+        prior = [a for a in current.attempts if a.stage == "read"]
         if (
             not link
+            or session.calls != len(prior)
+            or current.attempts[: len(prior)] != tuple(prior)
+            or any(a.usage is None or a.rejection for a in prior)
             or link.run_id != scan.run_id
             or session.version != 5
             or not session.handoff
@@ -737,6 +729,28 @@ class HostedSteps:
             source = saved[-1].content.source
         if source.scan != scan.ref or source.request != scan.request:
             raise ValueError("V5 evidence belongs to a different review")
+        selected = set(session.handoff.evidence_ids)
+        if (
+            not session.reconsideration
+            or len(selected) != len(session.handoff.evidence_ids)
+            or not selected <= {e.id for e in source.evidence}
+            or any(
+                c.mode == "scan" and c.supplied and selected.isdisjoint(c.supplied)
+                for c in source.coverage
+            )
+        ):
+            raise ValueError("Invalid reader handoff")
+        for receipt, item in zip(session.receipts, source.evidence, strict=True):
+            span = receipt.span
+            if (
+                not item.origin
+                or item.origin.pin.repository_id != receipt.repository_id
+                or item.path != span.path
+                or item.line != span.start
+                or item.origin
+                != Origin.from_span(item.origin.pin, item.origin.mode, span)
+            ):
+                raise ValueError("Sealed evidence differs from approved reads")
         journal = await Journal.restore(
             self.db, source, session.handoff, current, stage
         )
@@ -861,7 +875,20 @@ class HostedSteps:
                 input_ref = None
                 project = None
                 journal = None
-                if route in (v3.ROUTE, V4, V5):
+                if route == V5 and stage != "read":
+                    if checkpoint is not None or not isinstance(job, ProjectJob):
+                        raise ValueError("Expected a V5 turn journal")
+                    input_ref = current.input_ref
+                    journal = await self._v5_journal(
+                        scan, current, saved_session, stage
+                    )
+                    project = await VerifiedInput.restore(
+                        self.db, job, journal.book.archive.source
+                    )
+                    checkpoint = journal.work.result
+                    if checkpoint is None and isinstance(journal.work, Reporting):
+                        checkpoint = journal.work.previous
+                elif route in (v3.ROUTE, V4, V5):
                     project = await self._agent_project(
                         ref, current, saved_session, pause_at, row
                     )
@@ -918,23 +945,15 @@ class HostedSteps:
                     session = (
                         ProjectSession if isinstance(job, ProjectJob) else Session
                     ).model_validate(saved_session)
-                if route == V5:
-                    if checkpoint is not None or not project:
-                        raise ValueError("Expected a V5 turn journal")
-                    input_ref = current.input_ref
-                    journal = await self._v5_journal(
-                        scan, current, project.session, stage
-                    )
-                    checkpoint = journal.work.result
-                    if checkpoint is None and isinstance(journal.work, Reporting):
-                        checkpoint = journal.work.previous
-                elif file_backed and current.completed >= 2:
+                if not journal and file_backed and current.completed >= 2:
                     # Keep the exact compact row for sizing the next write.
                     checkpoint = deepcopy(checkpoint)
                     input_ref = await self._expand_checkpoint(
                         scan,
                         checkpoint,
-                        pending_save=(project or reader)
+                        pending_save=(
+                            project if isinstance(project, ProjectContext) else reader
+                        )
                         if stage == "assess" and current.completed == 2
                         else None,
                     )
@@ -1032,7 +1051,7 @@ class HostedSteps:
         scan: Scan,
         job: Job | ProjectJob,
         assessment: Assessment,
-        context: ReadContext | ProjectContext,
+        context: ReadContext | ProjectContext | VerifiedInput,
     ) -> None:
         # Leave explicit CLI budgets alone. Only a catalog-approved project
         # has both a frozen destination and a comparable history.
@@ -1072,7 +1091,7 @@ class HostedSteps:
         scan: Scan,
         job: Job | ProjectJob,
         assessment: Assessment,
-        context: ReadContext | ProjectContext,
+        context: ReadContext | ProjectContext | VerifiedInput,
     ) -> None:
         ref = scan.ref
         runs = self.db.hosted_runs
@@ -1155,14 +1174,14 @@ class HostedSteps:
 
     async def _private_input(
         self,
-        context: ReadContext | ProjectContext,
+        context: ReadContext | ProjectContext | VerifiedInput,
         stage: Stage,
         previous: object,
         attempts: tuple[Attempt, ...],
         assumptions: Assumptions | None,
     ) -> tuple[Observations, str] | None:
         if (
-            not isinstance(context, ProjectContext)
+            not isinstance(context, (ProjectContext, VerifiedInput))
             or not context.plan.approved_threat_digest
         ):
             if assumptions is not None:
@@ -1184,7 +1203,13 @@ class HostedSteps:
         if not observations.items:
             return None
         try:
-            return observations, await approved_markdown(self.db, context.ref, frozen)
+            return observations, await approved_markdown(
+                self.db,
+                context.source.scan
+                if isinstance(context, VerifiedInput)
+                else context.ref,
+                frozen,
+            )
         except ValueError:
             raise ProviderFailure(
                 "The approved threat model is missing or changed. No private text was sent."
@@ -1203,9 +1228,12 @@ class HostedSteps:
         pause_at: float | None,
         worker: Record | None,
         input_ref: InputRef | None,
-        project: ProjectContext | None,
+        project: ProjectContext | VerifiedInput | None,
         journal: Journal | None,
-    ) -> tuple[ScanValue, ReadContext | ProjectContext, InputRef | None] | None:
+    ) -> (
+        tuple[ScanValue, ReadContext | ProjectContext | VerifiedInput, InputRef | None]
+        | None
+    ):
         job = current.job
         plan = job.plan
         runs = self.db.hosted_runs
@@ -1251,6 +1279,7 @@ class HostedSteps:
                         raise TypeError("Expected a fresh project checkpoint")
                     session = context.session
                 else:
+                    assert isinstance(context, ReadContext)
                     session = Session(log=context.log)
             if not await self._approved(ref, job):
                 raise ProviderFailure("Hosted review approval changed")
@@ -1362,6 +1391,7 @@ class HostedSteps:
                             raise TypeError("Expected a repository-qualified action")
                         result = await answer(context, move)
                     else:
+                        assert isinstance(context, ReadContext)
                         assert isinstance(session, Session)
                         if not isinstance(move, Move):
                             raise TypeError("Expected a read proposal")

@@ -2631,21 +2631,8 @@ async def test_v5_large_frozen_comparison(
         print(label, n, len(requests), max(inputs), sum(inputs), round(seconds, 2))
 
 
-async def test_v5_manual_review_through_temporal(
-    db: Database,
-    v4_agent: AgentDouble,
-    monkeypatch: pytest.MonkeyPatch,
-    clone_transport: httpx2.MockTransport,
-) -> None:
-    ref, job = await queued_project(
-        db,
-        monkeypatch,
-        "conversation-v4-v5",
-        names=("web", "api"),
-        selection=DEEPSEEK_FLASH,
-        github_transport=clone_transport,
-    )
-    plan = await load_plan(db, ref)
+@pytest.fixture
+def complete_v5(v4_agent: AgentDouble) -> AgentDouble:
     v4_agent.calls.extend(
         [
             [("assess", {"next": {"ids": ["E1", "E2"]}})],
@@ -2666,6 +2653,139 @@ async def test_v5_manual_review_through_temporal(
             ],
         ]
     )
+    return v4_agent
+
+
+@pytest.mark.parametrize("resume", [False, True])
+async def test_v5_source_requests_stop_at_seal(
+    db: Database,
+    complete_v5: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    resume: bool,
+) -> None:
+    requests: list[httpx2.URL] = []
+
+    def github(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request.url)
+        return clone_transport.handle_request(request)
+
+    transport = httpx2.MockTransport(github)
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v5",
+        names=("web", "api"),
+        selection=DEEPSEEK_FLASH,
+        github_transport=transport,
+    )
+    assert len(requests) == 12
+    for stage in job.plan.stages:
+        while True:
+            steps = HostedSteps(
+                db, github=transport, provider=httpx2.MockTransport(complete_v5.respond)
+            )
+            start = len(requests)
+            more = await steps.run_stage(
+                ref, job, stage, pause_at=0 if resume else None
+            )
+            assert len(requests) - start == (12 if stage == "read" else 0)
+            if not more:
+                break
+    if not resume:
+        assert len(requests) == 24
+        assert sum(url.host == "api.github.com" for url in requests) == 12
+    assert len(complete_v5.requests) == 9
+    assert len(await load_report(db, ref)) == 15
+
+
+@pytest.mark.parametrize("change", ["receipt", "handoff", "inventory", "excerpt"])
+async def test_v5_rejects_changed_seal_before_assessment(
+    db: Database,
+    v4_agent: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    change: str,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v5",
+        names=("web", "api"),
+        github_transport=clone_transport,
+    )
+    provider = httpx2.MockTransport(v4_agent.respond)
+    steps = HostedSteps(db, github=clone_transport, provider=provider)
+    await steps.run_stage(ref, job, "read")
+    if change == "inventory":
+        await db.project_inventories.delete_one({"_id.repositoryId": 12})
+    elif change == "excerpt":
+        await db.review_input_files.update_one(
+            {"_id.repositoryId": 12}, {"$set": {"excerpts.0.text": "changed"}}
+        )
+    else:
+        update = (
+            {"session.receipts.1.repositoryId": 11}
+            if change == "receipt"
+            else {"session.handoff.evidenceIds": ["E1"]}
+        )
+        await db.hosted_runs.update_one({"_id": ref.run_id}, {"$set": update})
+
+    with pytest.raises(ProviderFailure, match="^assess:"):
+        await steps.run_stage(ref, job, "assess")
+    assert len(v4_agent.requests) == 2
+    assert not (await load_scan(db, ref)).documents
+
+
+@pytest.mark.parametrize("change", ["private", "replaced"])
+async def test_v5_unfinished_read_requires_same_public_repository(
+    db: Database,
+    v4_agent: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    change: str,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v5",
+        names=("web", "api"),
+        github_transport=clone_transport,
+    )
+    provider = httpx2.MockTransport(v4_agent.respond)
+    reader = HostedSteps(db, github=clone_transport, provider=provider)
+    assert await reader.run_stage(ref, job, "read", pause_at=0)
+
+    def github(request: httpx2.Request) -> httpx2.Response:
+        response = clone_transport.handle_request(request)
+        if request.url.path == "/repos/example/api":
+            altered = {"private": True} if change == "private" else {"id": 99}
+            return httpx2.Response(200, json={**response.json(), **altered})
+        return response
+
+    steps = HostedSteps(db, github=httpx2.MockTransport(github), provider=provider)
+    with pytest.raises(ProviderFailure, match="Cannot verify public access"):
+        await steps.run_stage(ref, job, "read")
+    assert len(v4_agent.requests) == 1
+    assert not await db.review_inputs.find_one({"_id": ref.run_id})
+
+
+async def test_v5_manual_review_through_temporal(
+    db: Database,
+    complete_v5: AgentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+) -> None:
+    v4_agent = complete_v5
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        "conversation-v4-v5",
+        names=("web", "api"),
+        selection=DEEPSEEK_FLASH,
+        github_transport=clone_transport,
+    )
+    plan = await load_plan(db, ref)
     retries: list[bytes] = []
 
     async def respond(request: httpx2.Request) -> httpx2.Response:
@@ -5130,6 +5250,10 @@ async def test_local_rechecks_preserve_fresh_discovery_and_replay(
     "case",
     [
         "fixed",
+        "v5-fixed",
+        "v5-diverged",
+        "v5-ineligible",
+        "v5-corrupt",
         "no-longer-present",
         "quote",
         "duplicate",
@@ -5145,11 +5269,14 @@ async def test_local_rechecks_preserve_fresh_discovery_and_replay(
 async def test_recheck_requires_new_primary_evidence_and_survives_replay(
     db: Database,
     provider: Double,
+    complete_v5: AgentDouble,
     monkeypatch: pytest.MonkeyPatch,
     case: str,
     clones: dict[str, Remote],
     clone_transport: httpx2.MockTransport,
 ) -> None:
+    paged = case.startswith("v5-")
+    case = case.removeprefix("v5-")
     repo = clones["api"].source
     line = (
         "Replaced all exports with aggregate totals."
@@ -5211,10 +5338,17 @@ async def test_recheck_requires_new_primary_evidence_and_survives_replay(
     git(repo, "commit", "-qam", "Update export checks")
     clones["api"] = Remote(repo, "example/api", 12, GITHUB_SECRET)
     new = clones["api"].pin
+    comparisons = 0
+    offline = False
 
     def github_after(request: httpx2.Request) -> httpx2.Response:
+        nonlocal comparisons
+        assert not offline, "A saved V5 comparison should survive without GitHub"
         path = request.url.path.removeprefix("/repos/")
         if path == f"example/api/compare/{old}...{new}":
+            comparisons += 1
+            if case == "corrupt" and comparisons > 1:
+                return httpx2.Response(503)
             return httpx2.Response(
                 200,
                 json={
@@ -5236,7 +5370,7 @@ async def test_recheck_requires_new_primary_evidence_and_survives_replay(
         db,
         settings.slug,
         uuid4(),
-        "conversation-v4-v3",
+        "conversation-v4-v5" if paged else "conversation-v4-v3",
         plan.provider_id,
         plan.provider_revision,
         plan.selection.model,
@@ -5265,16 +5399,20 @@ async def test_recheck_requires_new_primary_evidence_and_survives_replay(
         {"summary": "No actions proposed.", "recommendations": {}},
         {"confirmations": [decision, decision] if case == "duplicate" else [decision]},
     ]
+    if paged:
+        agent = complete_v5
+        agent.outputs = [None] * len(agent.calls) + [{"confirmations": [decision]}]
+    discovery = 9 if paged else 8
 
     async def respond(request: httpx2.Request) -> httpx2.Response:
-        if len(agent.requests) >= 8 and case == "503":
+        if len(agent.requests) >= discovery and case == "503":
             agent.failure = "http"
         return await agent.respond(request)
 
     steps = HostedSteps(db, github=transport, provider=httpx2.MockTransport(respond))
     for stage in next_job.plan.stages[:-1]:
         await steps.run_stage(second, next_job, stage)
-    if case == "fixed":
+    if case in ("fixed", "ineligible", "corrupt"):
         # The report can finish before the recheck obtains a provider slot.
         with monkeypatch.context() as busy:
 
@@ -5291,7 +5429,27 @@ async def test_recheck_requires_new_primary_evidence_and_survives_replay(
             assert waiting.waiting_for_provider == next_job.plan.selection.provider
             assert waiting.progress and waiting.progress.current == "recheck"
             assert waiting.progress.stages[-1] == "recheck"
-            assert len(agent.requests) == 8
+            assert len(agent.requests) == discovery
+        if paged:
+            assert comparisons == 1
+            steps = HostedSteps(
+                db, github=transport, provider=httpx2.MockTransport(respond)
+            )
+            offline = case != "corrupt"
+            if case == "ineligible":
+                await db.findings.update_one({"_id": key}, {"$inc": {"version": 1}})
+                original = await db.findings.find_one({"_id": key})
+            if case == "corrupt":
+                changed = await db.review_ancestry.update_one(
+                    {
+                        "_id.runId": second.run_id,
+                        "_id.repositoryId": 12,
+                        "_id.base": old,
+                        "_id.head": new,
+                    },
+                    {"$set": {"sha256": "0" * 64}},
+                )
+                assert changed.modified_count == 1
     # Lose the worker after the final provider acknowledgment, before publication.
     with monkeypatch.context() as fault:
 
@@ -5309,13 +5467,17 @@ async def test_recheck_requires_new_primary_evidence_and_survives_replay(
     for _ in range(2):
         await steps.run_stage(second, next_job, "report")
     sent = case not in (
+        "ineligible",
+        "corrupt",
         "private",
         "diverged",
         "oversized",
         "prior-gap",
         "embedded-source",
     )
-    assert len(agent.requests) == 8 + int(sent)
+    if paged:
+        assert comparisons == {"diverged": 2, "corrupt": 3}.get(case, 1)
+    assert len(agent.requests) == discovery + int(sent)
     if sent:
         request = agent.requests[-1]
         body = json.loads(request.content)

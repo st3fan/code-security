@@ -50,6 +50,12 @@ On schedule or scope change, pause or resume, replace the schedule revision and 
 
 Set `nextScheduledFull` on creation, resume or scope change. Consume it only when the first matching scheduled review starts. Recheck scope at first claim and upgrade to full if needed. Set `fullDue` after a failed full scan or one with coverage gaps for the current scope. Clear it only on a comparable success with full coverage. A manual success leaves `nextScheduledFull` intact.
 
+## When does recovery need GitHub?
+
+Submission and an unfinished V5 reader verify public visibility and numeric repository identity before acquiring the pinned source anonymously. After the reader seals its evidence, assessment through publication and their retries verify the saved excerpts, receipts and inventories locally. A GitHub outage or later visibility change does not block those stages.
+
+An optional repair check needs GitHub only for a new commit comparison. Before reserving provider capacity, V5 verifies the public repository and records successful comparisons by run, numeric repository ID and ordered commit pair. Recovery checks finding eligibility and fresh evidence again, reusing a matching positive result locally. A failed or inconclusive comparison, or a crash before saving a positive result, can require another GitHub request.
+
 ## Which run is allowed to write?
 
 Apply strict first-in, first-out (FIFO) order to scans and reassessments within a project. The future manual API commits a queued run and replay response together. It can request dispatch immediately after commit. Only missed scheduled dates combine.

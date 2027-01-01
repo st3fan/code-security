@@ -2,6 +2,7 @@
 
 from collections import Counter
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import Literal
 
 import httpx2
@@ -9,10 +10,10 @@ from pydantic import Field
 
 from codesec import finding_store
 from codesec.citations import ReadContext
-from codesec.domain import Identifier, ProjectRequest, Scan, ScanRef, ScanValue
+from codesec.domain import GitId, Identifier, ProjectRequest, Scan, ScanRef, ScanValue
 from codesec.findings import Anchor, Finding, VerifiedResolution
 from codesec.project_plan import ProjectPlan, load_inventory
-from codesec.project_review import ProjectContext
+from codesec.project_review import ProjectContext, VerifiedInput
 from codesec.publication import _check_source, load_report
 from codesec.rechecks import Confirmation, Inconclusive, check
 from codesec.report import Index, Register, ReportDocument
@@ -133,11 +134,50 @@ def _bound(source: ReviewInput, plan: ProjectPlan) -> bool:
     )
 
 
+class _Ancestry(ScanValue):
+    run_id: Identifier
+    repository_id: int = Field(gt=0)
+    base: GitId
+    head: GitId
+
+    @classmethod
+    async def confirm(
+        cls,
+        db: Database,
+        run_id: str,
+        start: Pin,
+        end: Pin,
+        github: httpx2.AsyncBaseTransport | None,
+    ) -> bool:
+        # A saved positive comparison needs no GitHub access. New comparisons
+        # still verify the public repository in descendant().
+        if start.repository_id != end.repository_id:
+            return False
+        pair = cls(
+            run_id=run_id,
+            repository_id=end.repository_id,
+            base=start.repository.commit,
+            head=end.repository.commit,
+        )
+        key = {"_id": pair.model_dump()}
+        proof = {
+            **key,
+            "storageVersion": "1",
+            "sha256": sha256(pair.model_dump_json().encode()).hexdigest(),
+        }
+        if await db.review_ancestry.find_one(key) == proof:
+            return True
+        if not await descendant(start, end, github):
+            return False
+        await db.review_ancestry.replace_one(key, proof, upsert=True)
+        return True
+
+
 async def candidates(
     db: Database,
     scan: Scan,
     assessment: Assessment,
-    context: ReadContext | ProjectContext,
+    context: ReadContext | ProjectContext | VerifiedInput,
     current: ProjectPlan,
     github: httpx2.AsyncBaseTransport | None,
 ) -> list[Candidate]:
@@ -293,8 +333,15 @@ async def candidates(
             start, end = before[key].pin, after[key].pin
             if not start or not end:
                 break
+            if start == end:
+                continue
             if (start, end) not in lineage:
-                lineage[start, end] = await descendant(start, end, github)
+                if isinstance(context, VerifiedInput):
+                    lineage[start, end] = await _Ancestry.confirm(
+                        db, scan.run_id, start, end, github
+                    )
+                else:
+                    lineage[start, end] = await descendant(start, end, github)
             if not lineage[start, end]:
                 break
         else:

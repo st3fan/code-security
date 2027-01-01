@@ -37,7 +37,7 @@ The service keeps review results local. G10 defines the [shared contract tests](
 | **G6 · Comparable coverage** | [Start tracking](04-data-model.md#project-finding-storage-in-the-current-worker) at the latest valid completed report. [#223](https://github.com/st3fan/code-security/issues/223) makes project findings authoritative. Automatically resolve a fix or removal on [explicit verification](06-agent-led-security-review.md#how-the-agent-verifies-a-fix) in a later comparable full scan. Reopen on confirmed recurrence. | **Scripted worker checks.** Gaps and silence leave status unchanged. Verified changes resolve findings without changing the earlier report. Live model accuracy and project views remain unverified. |
 | **G7 · Supporting evidence** | **Decided for v1.** Link [each factual claim](02-projects-evidence-and-findings.md#code-evidence-for-every-claim) to current project code at a line, function, section or file. | **Verification pending.** Swap citations. Reject unsupported delivery. Keep only C1 current on R-92. |
 | **G8 · Review completion** | **Decided for v1.** The backend counts [required units](06-agent-led-security-review.md#how-the-backend-determines-completion) once. Produce the [standard documents](12-standard-review-documents.md) independently of finding count. Pending human decisions do not delay completion. | **Verification pending.** Replay a result. Check [3 of 4 on R-92](09-web-interface-and-api.md#reading-coverage-from-the-api), full success, total failure and a legitimate skip. Test report completeness separately. |
-| **G9 · Public repositories** | **Decided for v1.** Require [public access](02-projects-evidence-and-findings.md#from-a-public-repository-to-a-citation) for both repository modes, even with a host token for REST quota. | **Verification pending.** Reject a mixed list. Change visibility before retry. Verify a gap and unchanged history. |
+| **G9 · Public repositories** | **Decided for v1.** Require [public access](02-projects-evidence-and-findings.md#from-a-public-repository-to-a-citation) when acquiring either repository mode, even with a host token for REST quota. | Reject non-public reads. Verify that V5 can finish from sealed evidence without GitHub. |
 
 ### G9 / A simpler boundary for v1
 
@@ -47,7 +47,7 @@ The service keeps review results local. G10 defines the [shared contract tests](
 
 **Local results.** A public project can still have an unpublished finding or a private threat model. Keep reports, assumptions and reviewer notes local. Leave the existing read-only and no-execution rules in place.
 
-**Example** · The Orders project has two public repositories. If the platform repository becomes private, stop using it. The primary review can still finish its independent work. Report the affected recheck as a gap.
+**Example** · The Orders project has two public repositories. If the platform repository becomes private after V5 seals its excerpts, the same review can still use them. A new repair comparison that cannot verify public access leaves the finding open.
 
 ## G10. Canonical models and shared fixtures
 
