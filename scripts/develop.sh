@@ -8,6 +8,10 @@ fi
 
 cd "$(dirname "$0")/.."
 export COMPOSE_FILE="$PWD/compose.yaml"
+if [[ -e .git ]]; then
+    CODESEC_REVISION=$(git describe --tags --always --long --abbrev=40 --match 'v[0-9]*')
+    export CODESEC_REVISION
+fi
 
 if (( $# == 1 )); then
     docker compose down --volumes

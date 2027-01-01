@@ -23,7 +23,7 @@ Follow the logs in your terminal. Press Ctrl+C to stop the stack and keep your d
 To run in the background instead:
 
 ```sh
-docker compose up --build -d --wait
+CODESEC_REVISION=$(git describe --tags --always --long --abbrev=40 --match 'v[0-9]*') docker compose up --build -d --wait
 ```
 
 Open [Code Security](http://127.0.0.1:8080/).
@@ -38,3 +38,5 @@ docker compose up -d --wait
 ```
 
 Open [Code Security](http://127.0.0.1:8080/). See the [guide](docs/guide.md#docker-compose) for `.env`, your first review and troubleshooting.
+
+Maintainers: [release from a tested commit on main](VERSIONS.md).

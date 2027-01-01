@@ -3,6 +3,8 @@
 set -Eeuo pipefail
 
 export CODESEC_VERSION=${1:-smoke}
+commit=$(git rev-parse HEAD)
+export CODESEC_REVISION=${CODESEC_REVISION:-$commit}
 image=ghcr.io/st3fan/code-security:$CODESEC_VERSION
 standalone=$(mktemp -d)
 cp compose.release.yaml "$standalone/compose.yaml"
@@ -16,7 +18,17 @@ trap 'docker compose down -v; rm -r "$standalone"' EXIT
 
 check_install() {
     docker compose up -d --wait --wait-timeout 180 "$@"
-    local url=http://127.0.0.1:8080/v1 before after
+    local url=http://127.0.0.1:8080/v1 before after home
+    home=$(curl -fsS "${url%v1}")
+    grep -Fq "/commit/$commit\"" <<<"$home"
+    grep -Fq ">${commit:0:7}</a>" <<<"$home"
+    if [[ $CODESEC_VERSION == smoke ]]; then
+        [[ $home != *'/releases/tag/'* ]]
+    else
+        grep -Fq "/releases/tag/v$CODESEC_VERSION\"" <<<"$home"
+        grep -Fq ">v$CODESEC_VERSION</a> · " <<<"$home"
+    fi
+
     curl -fsS "$url/projects" | jq -e 'map(.id) | sort == ["bad-backend", "bad-frontend"]'
     curl -fsS "$url/projects/bad-frontend/runs" | jq -e '. == []'
 
