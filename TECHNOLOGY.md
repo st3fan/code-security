@@ -18,7 +18,9 @@ Use `object` and narrow unknown values before use. Avoid `Any`, untyped dictiona
 
 Run Code Security from a Git checkout. Store current project settings in MongoDB and keep schedule definitions in Python. Start MongoDB and Temporal with [Docker Compose](docs/guide.md#local-development). Run the Python worker separately from the API so reviews can continue when the UI is offline.
 
-Serve the local UI with FastAPI, Uvicorn and plain HTML, CSS and JavaScript. Bind to loopback only. Show projects, run history, progress, coverage gaps and observations with their evidence. Open each review at its executive summary. Link the recommendations, supporting chapters and checks even when the review has no findings. The MVP has no accounts or authentication; everyone who can reach it has the same development access.
+Serve the local UI with FastAPI, Uvicorn and plain HTML, CSS and JavaScript. Bind to loopback only. Show projects, run history, progress, coverage gaps and observations with their evidence. Open each review at its executive summary. Link the recommendations, supporting chapters and checks even when the review has no findings. The UI and `/v1` API have no accounts or authentication; everyone who can reach them has the same development access.
+
+Register the [read-only findings MCP server](docs/guide.md#reference-findings-from-a-coding-agent) at `/mcp` only when `CODESEC_MCP_BEARER_TOKEN` is nonblank. Require that bearer token on MCP requests. Keep it separate from the worker’s outgoing CWE token.
 
 The anonymous development user has all application permissions, including editing Projects, Providers, model catalogs, the default review model and eligible observations' CWE corrections, and reading saved DEBUG data. No separate edit or DEBUG access switch is required. This user can add and review any public GitHub repository without an operator allow-list; `CODESEC_MANUAL_PROJECTS` does not restrict anonymous runs. Keep same-origin, public-source validation and revision checks on writes. Server-managed OIDC configuration and secrets are not editable settings. Show model attempt status and usage without storing raw prompts or responses.
 

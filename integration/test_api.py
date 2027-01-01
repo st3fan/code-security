@@ -11,6 +11,7 @@ from uuid import uuid4
 import pytest
 import pytest_asyncio
 from bson import ObjectId
+from fastapi import FastAPI
 from httpx2 import ASGITransport, AsyncClient, MockTransport, Request, Response
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
@@ -21,12 +22,13 @@ from codesec import (
     catalog,
     cwe_mcp,
     discovery,
+    findings_mcp,
     manual,
     project_catalog,
     project_plan,
     snapshot,
 )
-from codesec.api import Review, app, build_links, database
+from codesec.api import Review, app, build_links, database, local_only
 from codesec.cwe_result import CweResult
 from codesec.domain import Repository, Scan, ScanRef, ScanRequest
 from codesec.findings import VerifiedResolution
@@ -1369,10 +1371,31 @@ async def test_empty_project_summaries(db: Database, client: AsyncClient) -> Non
     assert (await client.get(SUMMARIES)).json() == []
 
 
+@pytest.mark.parametrize("token", [None, "", "   "])
+async def test_findings_mcp_disabled_without_token(
+    monkeypatch: pytest.MonkeyPatch, token: str | None
+) -> None:
+    monkeypatch.setenv("CWE_MCP_BEARER_TOKEN", "cwe-test-token")
+    if token is None:
+        monkeypatch.delenv("CODESEC_MCP_BEARER_TOKEN", raising=False)
+    else:
+        monkeypatch.setenv("CODESEC_MCP_BEARER_TOKEN", token)
+    server = FastAPI()
+    findings_mcp.register(server)
+    async with AsyncClient(transport=ASGITransport(app=server)) as http:
+        response = await http.post("http://127.0.0.1:8080/mcp", json={})
+        assert response.status_code == 404
+
+
 async def test_findings_mcp_http(
     db: Database, client: AsyncClient, orders: ObjectId, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("CODESEC_DATABASE", db.name)
+    monkeypatch.setenv("CODESEC_MCP_BEARER_TOKEN", "findings-test-token")
+    monkeypatch.setenv("CWE_MCP_BEARER_TOKEN", "cwe-test-token")
+    server = FastAPI()
+    server.state.database = db
+    server.middleware("http")(local_only)
+    findings_mcp.register(server)
     for day in (1, 2):
         ref, proposal, ctx = await prepared(db, orders, day)
         data = proposal.model_dump()
@@ -1380,20 +1403,35 @@ async def test_findings_mcp_http(
             data["consolidated"]["classified"]["ratings"][0]["severity"] = "high"
         await publish_review(db, ref, proposal.model_validate(data), context=ctx)
 
-    async with app.router.lifespan_context(app):
+    async with (
+        server.router.lifespan_context(server),
+        AsyncClient(
+            transport=ASGITransport(app=server), base_url=client.base_url
+        ) as http,
+    ):
+        for headers in (
+            {},
+            {"Authorization": "Basic findings-test-token"},
+            {"Authorization": "Bearer cwe-test-token"},
+        ):
+            denied = await http.post("/mcp", headers=headers, json={})
+            assert denied.status_code == 401
+            assert denied.headers["WWW-Authenticate"].startswith("Bearer")
+            assert "test-token" not in denied.text
+        http.headers["Authorization"] = "Bearer findings-test-token"
         for headers in (
             {"Host": "other.test:8080"},
             {"Origin": "https://other.test"},
             {"Sec-Fetch-Site": "cross-site"},
         ):
             assert (
-                await client.post("/mcp", headers=headers, json={})
+                await http.post("/mcp", headers=headers, json={})
             ).status_code == 403
-        assert (await client.post("/mcp", content="{}")).status_code == 415
+        assert (await http.post("/mcp", content="{}")).status_code == 415
         assert (await client.post(SETTINGS, json={})).status_code == 403
         async with (
             streamable_http_client(
-                "http://127.0.0.1:8080/mcp", http_client=client
+                "http://127.0.0.1:8080/mcp", http_client=http
             ) as streams,
             ClientSession(*streams) as agent,
         ):

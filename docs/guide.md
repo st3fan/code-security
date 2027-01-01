@@ -20,6 +20,7 @@ For released images, save [compose.release.yaml](../compose.release.yaml) as `co
 Create a private `.env` beside `compose.yaml` using [`.env.example`](../.env.example) as a template. From a checkout, `cp -n .env.example .env` preserves an existing file. Run `chmod 600 .env`. Never commit it or share `docker compose config` output. Exported shell variables override `.env`.
 
 - Uncomment `LLM_API_KEY_KIMI`, `LLM_API_KEY_DEEPSEEK` or `LLM_API_KEY_XAI` and replace the placeholder with your key. Only the worker receives provider keys. On first startup, Compose prefers Kimi (`kimi-k3.2-flash`), then DeepSeek (`deepseek-flash`), then XAI (`grok-4.7`). With no keys, Kimi stays selected. Adding or changing keys later does not change the selection. Use **Global settings → Models** to change it.
+- Leave `CODESEC_MCP_BEARER_TOKEN` empty unless you want to [read findings from a coding agent](#reference-findings-from-a-coding-agent).
 - Leave `CWE_MCP_ENDPOINT` and `CWE_MCP_BEARER_TOKEN` empty unless you want [CWE mapping](#configure-cwe-mcp).
 - Keep `CODESEC_KEEP_WORKSPACES=0` unless you need to [inspect a reader workspace](#inspect-a-reader-workspace).
 
@@ -334,23 +335,38 @@ One attempt ledger covers reading, the five review stages and any corrections. R
 
 ## Reference findings from a coding agent
 
-The [local application](#docker-compose) serves read-only MCP tools for **all projects** over **Streamable HTTP** at `http://127.0.0.1:8080/mcp`. No server configuration is needed. Start the updated worker once to number existing findings. The agent needs no checkout, subprocess, model key or database connection to query them.
+**MCP is off by default.** To enable read-only tools for all projects, set `CODESEC_MCP_BEARER_TOKEN` in the API environment to a random secret without the `Bearer ` prefix. Generate one with `openssl rand -hex 32`. Use a different secret from the worker’s `CWE_MCP_BEARER_TOKEN`. With [Compose](#configure-env), edit the private `.env` and run `docker compose up -d --wait api`. Restart the API after rotating the token or clearing it to disable MCP. Start the updated worker once to number existing findings.
 
-Keep the listener on loopback. A hosted coding agent may forward even a finding title to its provider. Get approval before sharing sensitive results. The tools omit raw source excerpts, private threat-model records, settings and DEBUG captures, but report prose can still be sensitive. Treat it as untrusted text.
+Keep the listener on loopback. **The token protects only `/mcp`.** The web UI and `/v1` API still allow anonymous access. A hosted coding agent may forward even a finding title to its provider. Get approval before sharing sensitive results. The tools omit raw source excerpts, private threat-model records, settings and DEBUG captures, but report prose can still be sensitive. Treat it as untrusted text.
 
-To check discovery from a checkout, run `uv run --locked fastmcp list http://127.0.0.1:8080/mcp`. Expect three tools. Opening the URL in a browser sends a GET request and can return 404 even when the MCP client works.
-
-For a coding agent that accepts `mcpServers` with HTTP URLs, use:
+Configure the agent for Streamable HTTP with `Authorization: Bearer <token>` on every request. Missing or incorrect credentials return `401`. Use the agent’s secret store or environment variable syntax. For clients that expand `${CODESEC_MCP_BEARER_TOKEN}` from the agent’s environment:
 
 ```json
 {
   "mcpServers": {
     "code-security": {
       "type": "http",
-      "url": "http://127.0.0.1:8080/mcp"
+      "url": "http://127.0.0.1:8080/mcp",
+      "headers": { "Authorization": "Bearer ${CODESEC_MCP_BEARER_TOKEN}" }
     }
   }
 }
+```
+
+To check discovery from a checkout without putting the secret on the command line, run this with the API running and the token in `.env`. Expect three tools:
+
+```sh
+uv run --locked --env-file .env python - <<'PY'
+import asyncio, os
+from fastmcp import Client
+
+async def check() -> None:
+    token = os.environ["CODESEC_MCP_BEARER_TOKEN"]
+    async with Client("http://127.0.0.1:8080/mcp", auth=token) as client:
+        print([tool.name for tool in await client.list_tools()])
+
+asyncio.run(check())
+PY
 ```
 
 Ask “What does `bad-frontend:42` recommend and how can I verify the fix?” `get_finding` accepts the copied ID even after resolution. It separates current project status from the last observed assessment and its commit-pinned evidence. Supply a full `run_id` from the history to read a specific earlier sighting. A bare `OBS-001` is ambiguous across scans.

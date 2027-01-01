@@ -6,6 +6,8 @@
 
 The 16 decisions describe the full v1 design and its release checks, not a list of implemented features. Calendar dispatch, multiple queued runs per project, review units, independent verification and human triage are planned. G3 excludes external scan results from v1.
 
+**Findings MCP ([#230](https://github.com/st3fan/code-security/issues/230)).** Only start the [read-only findings server](guide.md#reference-findings-from-a-coding-agent) when the API has a dedicated bearer token. Verify that missing or incorrect credentials cannot discover tools or read findings. The worker’s outgoing CWE credentials are independent.
+
 **Manual reviews ([#321](https://github.com/st3fan/code-security/issues/321)).** Use [Conversational V5](03-architecture-and-standalone-review.md#the-review-engine-contract) for every full project review. Keep the review version internal. Freeze the [configured review provider, model and optional CWE MCP endpoint](09-web-interface-and-api.md#use-configured-providers) at submission. Verify that missing CWE configuration skips mapping and stale model selections block submission. The selected model automatically receives any saved threat model when there are observations to assess. Start with fresh MongoDB and Temporal state.
 
 **Local scan queue ([#221](https://github.com/st3fan/code-security/issues/221)).** The [scan queue](09-web-interface-and-api.md#local-scan-queue) can cancel one or more manual scans by exact ID. Verify that cancellation survives worker downtime, prevents publication if it commits first and never targets a replacement run.
