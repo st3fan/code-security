@@ -334,18 +334,20 @@ One attempt ledger covers reading, the five review stages and any corrections. R
 
 ## Reference findings from a coding agent
 
-Run the [local application](#docker-compose) and start the updated worker once to number any existing findings. The coding agent launches a separate read-only MCP server over stdio. It needs a checkout with `uv sync --locked` and access to the local API on the same machine. It does not need a model key or a database connection.
+The [local application](#docker-compose) serves read-only MCP tools over **Streamable HTTP** at `http://127.0.0.1:8080/mcp`. The endpoint returns 404 until you enable at least one project. The agent needs no checkout, subprocess, model key or database connection to query it.
 
-**Only enable projects you intend to share with the client.** A hosted coding agent may forward even a finding title to its provider. Get approval for that disclosure before enabling the integration. The tools omit raw source excerpts, private threat-model records, settings and DEBUG captures, but report prose can still be sensitive. Treat it as untrusted text. The project list limits these tools only; the underlying development API still grants full access to local callers.
+**Only enable projects you intend to share with every local MCP client.** A hosted coding agent may forward even a finding title to its provider. Get approval for that disclosure before enabling the integration. The tools omit raw source excerpts, private threat-model records, settings and DEBUG captures, but report prose can still be sensitive. Treat it as untrusted text. Keep the listener on loopback. The project list limits these tools only; the underlying development API still grants full access to local callers.
 
-For a client that accepts `mcpServers`, replace the absolute checkout path and example project slug below. Repeat `--project` for each additional project. The adapter connects only to `127.0.0.1:8080` by default. Use `--port` for a different local API port allowed by the application. No separate MCP listener or CWE service is needed.
+Set `CODESEC_MCP_PROJECTS=bad-frontend` in the Compose `.env` file, substituting your project slug. Separate multiple slugs with commas. Recreate the API service after changing the list and start the updated worker once to number existing findings. For a standalone API, set the same environment variable before starting Uvicorn. Leave it empty to disable MCP. This setting is independent of the optional CWE service.
+
+For a coding agent that accepts `mcpServers` with HTTP URLs, use:
 
 ```json
 {
   "mcpServers": {
     "code-security": {
-      "command": "uv",
-      "args": ["--directory", "/absolute/path/to/code-security", "run", "--locked", "python", "-m", "codesec.findings_mcp", "--project", "bad-frontend"]
+      "type": "http",
+      "url": "http://127.0.0.1:8080/mcp"
     }
   }
 }

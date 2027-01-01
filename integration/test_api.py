@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import sys
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -13,8 +12,8 @@ import pytest
 import pytest_asyncio
 from bson import ObjectId
 from httpx2 import ASGITransport, AsyncClient, MockTransport, Request, Response
-from mcp.client import Client
-from mcp.client.stdio import StdioServerParameters
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
 from pydantic import TypeAdapter
 from pymongo.errors import DuplicateKeyError
 
@@ -1370,21 +1369,13 @@ async def test_empty_project_summaries(db: Database, client: AsyncClient) -> Non
     assert (await client.get(SUMMARIES)).json() == []
 
 
-async def test_findings_mcp_stdio(
-    db: Database, client: AsyncClient, orders: ObjectId
+async def test_findings_mcp_http(
+    db: Database, client: AsyncClient, orders: ObjectId, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Relay only GETs to the same disposable ASGI fixture as the reader tests.
-    async def relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        request = await reader.readuntil(b"\r\n\r\n")
-        method, path, _ = request.split(b" ", 2)
-        assert method == b"GET" and path.startswith(b"/v1/")
-        response = await client.get(path.decode())
-        writer.write(
-            f"HTTP/1.1 {response.status_code} {response.reason_phrase}\r\nConnection: close\r\n\r\n".encode()
-            + response.content
-        )
-        await writer.drain()
-        writer.close()
+    monkeypatch.setenv("CODESEC_DATABASE", db.name)
+    monkeypatch.delenv("CODESEC_MCP_PROJECTS", raising=False)
+    async with app.router.lifespan_context(app):
+        assert (await client.post("/mcp", json={})).status_code == 404
 
     for day in (1, 2):
         ref, proposal, ctx = await prepared(db, orders, day)
@@ -1393,22 +1384,25 @@ async def test_findings_mcp_stdio(
             data["consolidated"]["classified"]["ratings"][0]["severity"] = "high"
         await publish_review(db, ref, proposal.model_validate(data), context=ctx)
 
-    async with await asyncio.start_server(relay, "127.0.0.1", 0) as http:
-        port = http.sockets[0].getsockname()[1]
-        params = StdioServerParameters(
-            command=sys.executable,
-            args=[
-                "-m",
-                "codesec.findings_mcp",
-                "--project",
-                "orders",
-                "--project",
-                "hello-web",
-                "--port",
-                str(port),
-            ],
-        )
-        async with Client(params) as agent:
+    monkeypatch.setenv("CODESEC_MCP_PROJECTS", "orders, hello-web")
+    async with app.router.lifespan_context(app):
+        for headers in (
+            {"Host": "other.test:8080"},
+            {"Origin": "https://other.test"},
+            {"Sec-Fetch-Site": "cross-site"},
+        ):
+            assert (
+                await client.post("/mcp", headers=headers, json={})
+            ).status_code == 403
+        assert (await client.post("/mcp", content="{}")).status_code == 415
+        assert (await client.post(SETTINGS, json={})).status_code == 403
+        async with (
+            streamable_http_client(
+                "http://127.0.0.1:8080/mcp", http_client=client
+            ) as streams,
+            ClientSession(*streams) as agent,
+        ):
+            await agent.initialize()
             tools = (await agent.list_tools()).tools
             assert {t.name for t in tools} == {
                 "list_projects",

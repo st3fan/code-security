@@ -31,7 +31,15 @@ from pymongo.errors import DuplicateKeyError, PyMongoError
 from starlette.middleware.base import RequestResponseEndpoint
 from temporalio.service import RPCError
 
-from codesec import capacity, catalog, cwe_mcp, discovery, manual, project_catalog
+from codesec import (
+    capacity,
+    catalog,
+    cwe_mcp,
+    discovery,
+    findings_mcp,
+    manual,
+    project_catalog,
+)
 from codesec.discovery import discover
 from codesec.domain import (
     HostedModel,
@@ -292,6 +300,10 @@ class Review(ScanValue):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
+    slugs = os.getenv("CODESEC_MCP_PROJECTS", "").split(",")
+    app.state.mcp_projects = TypeAdapter(
+        frozenset[project_catalog.Slug]
+    ).validate_python([s.strip() for s in slugs if s.strip()])
     async with AsyncMongoClient[Record](
         MONGO_URI, serverSelectionTimeoutMS=3000
     ) as mongo:
@@ -306,6 +318,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 app = FastAPI(
     lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url="/v1/openapi.json"
 )
+findings_mcp.register(app)
 
 
 def database(request: Request) -> Database:
@@ -323,6 +336,9 @@ async def local_only(request: Request, call_next: RequestResponseEndpoint) -> Re
         urlsplit(url).netloc == host and origin in (None, url) for url in ORIGINS
     ):
         return Response(status_code=403)
+    is_mcp = request.scope["path"] == "/mcp"
+    if is_mcp and not request.app.state.mcp_projects:
+        return Response(status_code=404)
     if request.method not in ("GET", "HEAD"):
         path = request.url.path
         if path.startswith("/v1/providers/") and path.endswith("/discover"):
@@ -337,10 +353,10 @@ async def local_only(request: Request, call_next: RequestResponseEndpoint) -> Re
             allowed = request.method == "POST"
         if not allowed:
             return Response(status_code=405, headers={"Allow": "GET, HEAD"})
-        if (
-            not origin
-            or request.headers.get("sec-fetch-site", "same-origin") != "same-origin"
-        ):
+        # Native MCP clients send JSON POSTs without a browser Origin.
+        if (not origin and not is_mcp) or request.headers.get(
+            "sec-fetch-site", "same-origin"
+        ) != "same-origin":
             return Response(status_code=403)
         if (
             request.method != "DELETE"
