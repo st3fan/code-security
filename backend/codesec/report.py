@@ -9,10 +9,12 @@ from pydantic import Field
 from codesec.cwe_result import CweResult
 from codesec.domain import DocumentRef, Request, ScanRef, ScanValue
 from codesec.review import (
+    MAX_READER_LEADS,
     Assessment,
     Chapter,
     Exclusion,
     GroupProposal,
+    LeadDecision,
     Observation,
     Omission,
     Rating,
@@ -30,6 +32,9 @@ class Register(ScanValue):
     source: ReviewInput
     entries: tuple[RegisterEntry, ...]
     omissions: tuple[Omission, ...] = Field(default=(), exclude_if=lambda v: not v)
+    lead_decisions: tuple[LeadDecision, ...] = Field(
+        default=(), max_length=MAX_READER_LEADS, exclude_if=lambda v: not v
+    )
 
 
 class Progress(ScanValue):
@@ -158,6 +163,7 @@ def assessment_documents(assessment: Assessment) -> tuple[ReportDocument, ...]:
                 source=assessment.source,
                 entries=assessment.register_entries,
                 omissions=assessment.omissions,
+                lead_decisions=assessment.lead_decisions,
             ),
         ),
     )

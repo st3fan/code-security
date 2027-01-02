@@ -3,17 +3,15 @@
 import json
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from typing import Annotated
 
 from pydantic import Field, NonNegativeInt, PositiveInt
 
 from codesec.domain import ScanValue
-from codesec.review import Evidence, OutputRule, RejectedOutput, ReviewInput
+from codesec.review import Evidence, EvidenceId, OutputRule, RejectedOutput, ReviewInput
 from codesec.reviewer_v5.context import Context, estimate, schema_problem
 from codesec.storage import Record
 
 TARGET = 65_536
-type EvidenceId = Annotated[str, Field(pattern=r"^E[1-9][0-9]*$")]
 
 
 @dataclass

@@ -30,7 +30,13 @@ from codesec.reader import DEFAULT_LIMITS, Limits, Matches, SourceReader
 from codesec.review_contract import ReadingFocus
 from codesec.reviewer_v5 import reader_resume
 from codesec.reviewer_v5.context import estimate
-from codesec.reviewer_v5.session import Brief, Handoff, OversizedRead, Review, Session
+from codesec.reviewer_v5.session import (
+    Brief,
+    FinalHandoff,
+    OversizedRead,
+    Review,
+    Session,
+)
 from codesec.snapshot import MAX_SNAPSHOT_BYTES
 from codesec.workspace import MAX_FILE_BYTES, MAX_FILES
 
@@ -38,7 +44,7 @@ INSTRUCTIONS = """Review existing defensive controls across the supplied public 
 
 Group related calls in one turn. Calls run in order. Wait for results before using new evidence IDs. If a batch does not fit, none of it ran. Narrow the ranges or split the work. When closing, reconsider gaps and submit the final handoff in a separate turn.
 
-Use numeric repository IDs. Read evidence from each readable scan repository. Context repositories are optional and can only qualify scan evidence. Only E IDs from read_lines can support the assessment. Use scratch for temporary notes or to-dos. Reconsider contradictory evidence and gaps after the last read, then hand off a concise summary, supporting and contrary E IDs, and limitations. Do not claim full coverage based on search or computation."""
+Use numeric repository IDs. Read evidence from each readable scan repository. Context repositories are optional and can only qualify scan evidence. Only E IDs from read_lines can support the assessment. Use scratch for temporary notes or to-dos. Reconsider contradictory evidence and gaps after the last read, then hand off a concise summary, supporting and contrary E IDs, and limitations. Put questions that need an assessor decision in leads. Questions left only in the summary get no separate decision. Do not claim full coverage based on search or computation."""
 
 
 async def list_files(
@@ -457,14 +463,14 @@ def progress(
     return message
 
 
-def reviewer(*, monty: bool = True) -> Agent[Review, Handoff]:
+def reviewer(*, monty: bool = True) -> Agent[Review, FinalHandoff]:
     instructions = INSTRUCTIONS
     if monty:
         instructions += " Use run_code for optional Python analysis of approved text as data. Its results are leads; verify them with read_lines."
     agent = Agent(
         name="reviewer_v5_reader",
         deps_type=Review,
-        output_type=Handoff,
+        output_type=FinalHandoff,
         instructions=instructions,
         capabilities=[
             *(
@@ -493,7 +499,7 @@ def reviewer(*, monty: bool = True) -> Agent[Review, Handoff]:
         agent.tool(name="analysis_scratch")(scratch)
 
     @agent.output_validator
-    def validate(ctx: RunContext[Review], result: Handoff) -> Handoff:
+    def validate(ctx: RunContext[Review], result: FinalHandoff) -> FinalHandoff:
         try:
             reader_resume.validate_handoff(ctx.deps, result.evidence_ids)
         except ValueError as exc:

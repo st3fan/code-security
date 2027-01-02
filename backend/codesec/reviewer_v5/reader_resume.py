@@ -154,7 +154,9 @@ def handoff_guidance(
         "handoff": "Use read_lines on each missingPrimary repository, then reconsider."
         if unread
         else "In final_result.evidenceIds include at least one E ID per primary. "
-        "eligibleByPrimary shows options. Other verified IDs are also valid.",
+        "eligibleByPrimary shows options. Other verified IDs are also valid. "
+        "For each question in leads, use distinct E IDs from that selection. "
+        "Use leads [] if no questions need a decision.",
     }
     if omitted:
         if tuple(sorted(set(omitted))) != omitted or any(

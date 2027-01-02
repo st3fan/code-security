@@ -33,6 +33,7 @@ async def test_agent_checks_computed_leads_against_source_and_resumes(
             "summary": "Check the example.",
             "evidenceIds": ["E1"],
             "limitations": "Deployment unknown.",
+            "leads": [],
         }
         match len(saved):
             case 0:

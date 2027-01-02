@@ -1,4 +1,5 @@
 import pytest
+from pydantic import ValidationError
 
 from codesec.cwe_result import CweResult
 from codesec.report import (
@@ -63,6 +64,48 @@ def test_deferred_concern_preserves_the_assessment_and_follow_up() -> None:
     assert isinstance(summary, Summary) and summary.observations == 0
     progress = docs["00-progress"]
     assert isinstance(progress, Progress) and progress.missing == SOURCE.missing
+
+
+def test_lead_links_survive_reconciliation_without_deciding_the_register() -> None:
+    original = assess(SOURCE)
+    assert "leadDecisions" not in original.model_dump()
+    link = {"kind": "accepted", "registerId": "REG-001"}
+    lead = {
+        "id": "L1",
+        "question": "Is the policy checked?",
+        "evidenceIds": ["E2"],
+        "outcome": link,
+    }
+    draft = {**original.model_dump(), "leadDecisions": [lead]}
+    for invalid in (
+        {**lead, "id": "L2"},
+        {**lead, "evidenceIds": ["E3"]},
+        {**lead, "outcome": {**link, "registerId": "REG-009"}},
+    ):
+        with pytest.raises(ValidationError):
+            Assessment.model_validate({**draft, "leadDecisions": [invalid]})
+    assessment = Assessment.model_validate(draft)
+    with pytest.raises(ValidationError, match="register entry"):
+        empty(assessment)
+    with pytest.raises(ValueError, match="Assessment changed"):
+        reconcile(assessment, propose(original))
+    exclusion = Exclusion(
+        register_id="REG-001",
+        disposition="insufficient-evidence",
+        rationale="Only one checklist.",
+        follow_up="Ask for the full set.",
+    )
+    for proposal, count in (
+        (propose(assessment), 1),
+        (empty(assessment, exclusions=(exclusion,)), 0),
+    ):
+        docs = reconcile(assessment, proposal)
+        assert len(docs) == 15
+        by_key = {doc.ref.key: doc.content.model_dump(mode="json") for doc in docs}
+        assert by_key["observation-register"]["leadDecisions"] == [lead]
+        assert by_key["09-executive-summary"]["observations"] == count
+        assert len(by_key["12-reconciliation"]["rows"]) == 1
+        validate_documents(assessment, docs[:-1]).require_pass()
 
 
 @pytest.mark.parametrize(

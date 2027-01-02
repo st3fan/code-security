@@ -4,6 +4,7 @@ from unittest.mock import MagicMock
 import pytest
 from pydantic import ValidationError
 
+from codesec.domain import ScanValue
 from codesec.project_review import ProjectContext
 from codesec.projects import Attempt, Execution, Usage
 from codesec.review import OutputRule, RejectedOutput
@@ -276,6 +277,135 @@ async def test_restore_keeps_the_focused_reread_after_a_stall(
     expected = journal.accept(slot, rows, 1, carry)
     assert restored.accept(slot, restored.work.rows(), 1, carry) == expected
     assert restored.work.rows()[0]["id"] == "E1" and not restored.stalls
+
+
+@pytest.mark.asyncio
+async def test_lead_pages_replay_without_promoting_skips_or_stale_concerns(
+    context: ProjectContext, notebook: Notebook
+) -> None:
+    first = {"question": "Do the examples agree?", "evidenceIds": ["E3", "E1"]}
+    second = {"question": "What does the other file show?", "evidenceIds": ["E2"]}
+    handoff = Handoff.model_validate(
+        {
+            **notebook.handoff.model_dump(),
+            "evidenceIds": ["E1", "E2", "E3"],
+            "leads": [first, second],
+        }
+    )
+    journal = Journal(notebook.archive.source, handoff)
+    history: list[Turn | OutputRule] = []
+
+    def save(edit: ScanValue, count: int | None = None) -> None:
+        rows = journal.book.rows()
+        history.append(
+            journal.accept(
+                len(history) + 1, rows, len(rows) if count is None else count, edit
+            )
+        )
+
+    def answer(lead_id: str, outcome: object) -> ScanValue:
+        return journal.book.output.model_validate(
+            {"leadId": lead_id, "outcome": outcome}
+        )
+
+    save(Assess(next=Index()))
+    save(Assess(next=Open(ids=("E1", "E3")), skips=(SKIP,)))
+    limits = Edit(
+        kind="limitation",
+        statement="Examples only.",
+        chapters=tuple(Support(chapter=gap.chapter) for gap in DRAFT.limitations),
+    )
+    save(Assess(next=None, edits=(limits,)))
+    assert [r["id"] for r in journal.book.rows()] == ["E3", "E1"]
+    target = journal.book.header()["target"]
+    assert (
+        isinstance(target, dict)
+        and target["id"] == "L1"
+        and target["question"] == first["question"]
+    )
+    uncertain = {
+        "kind": "unresolved",
+        "reason": "E2 was skipped.",
+        "followUp": "Read the other file.",
+    }
+    with pytest.raises(RejectedOutput):
+        save(answer("L1", uncertain), 1)
+    save(
+        journal.book.output.model_validate(
+            {"leadId": "L1", "outcome": "more", "question": "Compare E1 with E3."}
+        ),
+        1,
+    )
+    assert not journal.stalls
+    journal = await replay_assessment(context, journal.book, history)
+    assert journal.book.header()["target"] == target
+    assert journal.book.header()["question"] == "Compare E1 with E3."
+    assert [r["id"] for r in journal.book.rows()] == ["E1"]
+    concern = {
+        "kind": "concern",
+        "statement": "The examples differ.",
+        "chapters": [{"chapter": "04-security-controls", "supporting": ["E3"]}],
+    }
+    save(answer("L1", concern))
+    before = journal.book
+    assert before.skipped == {"E2"} and before.delivered == {"E1", "E3"}
+    assert any(
+        row.get("state") == "skipped" and row.get("id") == "E2" and "text" not in row
+        for row in before.rows()
+    )
+    for invalid in (
+        {"kind": "dismissed", "reason": "   "},
+        {"kind": "unresolved", "reason": "Unknown."},
+        {**concern, "kind": "strength"},
+    ):
+        with pytest.raises(ValidationError):
+            answer("L2", invalid)
+    link = {"kind": "accepted", "registerId": "REG-001"}
+    for invalid_answer in (
+        answer("L1", link),
+        answer("L2", {**link, "registerId": "REG-002"}),
+        answer(
+            "L2",
+            {
+                **concern,
+                "chapters": [{"chapter": "04-security-controls", "supporting": ["E2"]}],
+            },
+        ),
+    ):
+        with pytest.raises(RejectedOutput) as rejected:
+            save(invalid_answer)
+        history.append(rejected.value.rule)
+        assert journal.book is before and before.progress.notes == 2
+    journal = await replay_assessment(context, before, history)
+    save(answer("L2", uncertain))
+    assert journal.book.output is Review
+    change = journal.book.notes["N2"].model_copy(
+        update={"statement": "The examples differ in scope."}
+    )
+    save(Review(decision="revise", edits=(change,)))
+    assert journal.book.header()["target"] == target
+    assert any(
+        r.get("registerId") == "REG-001" and r.get("concern") == change.statement
+        for r in journal.book.rows()
+    )
+    save(answer("L1", link))
+    save(answer("L2", uncertain))
+    restored = await replay_assessment(context, journal.book, history)
+    assert restored.book.rows() == journal.book.rows() and not restored.stalls
+    save(FINISH)
+    result = journal.book.result
+    assert (
+        result
+        and result == restored.book.accept(restored.book.rows(), False, FINISH).result
+    )
+    assert result.model_dump(mode="json")["leadDecisions"] == [
+        {"id": "L1", **first, "outcome": link},
+        {"id": "L2", **second, "outcome": uncertain},
+    ]
+    assert result.register_entries[0].concern == change.statement
+    assert (
+        result.omissions[0].evidence_ids == ("E2",) and journal.book.progress.cited == 1
+    )
 
 
 def test_unseen_group_and_missing_primary_are_not_coverage(notebook: Notebook) -> None:

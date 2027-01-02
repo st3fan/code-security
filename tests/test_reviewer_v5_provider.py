@@ -34,7 +34,8 @@ from codesec.reviewer_v5.context import Context
 from codesec.reviewer_v5.evidence import Open, Window
 from codesec.reviewer_v5.journal import Journal
 from codesec.reviewer_v5.provider import connection
-from codesec.reviewer_v5.session import Session
+from codesec.reviewer_v5.session import Handoff, Session
+from codesec.scripted import DRAFT
 from codesec.snapshot import Snapshot
 from examples.inventory import mixed_tree, regular
 from examples.provider_contracts import pages
@@ -920,6 +921,78 @@ async def assess_page(
         single_output=journal.work.output,
     ) as conn:
         await journal.propose(slot, conn, window, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "selection,flagged",
+    [
+        (LOCAL, False),
+        (LOCAL, True),
+        (KIMI._replace(model="kimi-k3.2-flash"), True),
+        (OPENAI_SOL, True),
+    ],
+    ids=["selection-only", "homelab", "kimi", "responses"],
+)
+async def test_only_explicit_reader_questions_block_confirmation(
+    selection: ModelSelection, flagged: bool
+) -> None:
+    approved = job(selection)
+    example = next(pages(approved.plan.request)).book
+    lead = {
+        "question": "Does the checklist omit column order?",
+        "evidenceIds": ["E2", "E1"],
+    }
+    handoff = {**example.handoff.model_dump(), "summary": lead["question"]}
+    if flagged:
+        handoff["leads"] = [lead]
+    journal = Journal(example.archive.source, Handoff.model_validate(handoff))
+    overview = journal.book.rows()
+    journal.accept(0, overview, len(overview), Assess(next=Open(ids=("E1", "E2"))))
+    strength = Edit(
+        kind="strength",
+        statement="The policy names the omitted field.",
+        chapters=(Support(chapter="04-security-controls", supporting=("E1",)),),
+    )
+    limits = Edit(
+        kind="limitation",
+        statement="No runtime results supplied.",
+        chapters=tuple(Support(chapter=gap.chapter) for gap in DRAFT.limitations),
+    )
+    journal.accept(
+        1, journal.book.rows(), 2, Assess(next=None, edits=(strength, limits))
+    )
+    assert journal.book.delivered == {"E1", "E2"} and not journal.book.unaddressed
+    close = '{"decision":"finish","reconsidered":true}'
+    dismissal = {"kind": "dismissed", "reason": "E2 explicitly lists column order."}
+    if flagged:
+        before = journal.book
+        with pytest.raises(RejectedOutput) as rejected:
+            await assess_page(
+                approved, journal, 2, reply(selection, name="assess", arguments=close)
+            )
+        assert rejected.value.rule == "lead_decision" and journal.book is before
+        args = {"leadId": "L1", "outcome": dismissal}
+        response = reply(selection, name="assess", arguments=json.dumps(args))
+        await assess_page(approved, journal, 3, response)
+        body = json.loads(response.request.content)
+        (tool,) = body["tools"]
+        schema = Draft202012Validator(tool.get("function", tool)["parameters"])
+        assert schema.is_valid(args) and not schema.is_valid(json.loads(close))
+        assert not journal.book.result and journal.book.progress.cited == 1
+        assert journal.book.header()["view"] == "review"
+        assert any("leadDecision" in row for row in journal.book.rows())
+    await assess_page(
+        approved,
+        journal,
+        4 if flagged else 2,
+        reply(selection, name="assess", arguments=close),
+    )
+    assessment = journal.book.result
+    assert assessment and not assessment.register_entries
+    assert assessment.model_dump(mode="json").get("leadDecisions", []) == (
+        [{"id": "L1", **lead, "outcome": dismissal}] if flagged else []
+    )
 
 
 @pytest.mark.asyncio

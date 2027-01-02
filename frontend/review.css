@@ -201,8 +201,8 @@ main > * { max-width: 1220px; margin-inline: auto; }
 .heading .chip::before, .legend span::before { content: ''; width: 7px; height: 7px; background: currentColor; border-radius: 50%; }
 .medium { color: #975500; background: #fff1cd; }
 .failed, .high { background: #ffe6e6; color: #ac2838; }
-.chip.cancelling { color: #864500; background: #fff1d5; }
-.chip:is(.cancelled, .cancelled-before-start, .queued) { color: #48526b; background: #eff1f6; }
+.chip:is(.cancelling, .unresolved) { color: #864500; background: #fff1d5; }
+.chip:is(.cancelled, .cancelled-before-start, .queued, .dismissed) { color: #48526b; background: #eff1f6; }
 .dot.critical { color: #80002e; }
 .chip.critical { background: #80002e; color: white; }
 .complete { background: #ddf6ed; color: var(--green); }

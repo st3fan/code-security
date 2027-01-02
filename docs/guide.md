@@ -472,6 +472,8 @@ The [reader](../backend/codesec/reviewer_v5/agent.py) can list files, search, re
 
 Once reading finishes, the worker verifies and seals the input. One [assessor](../backend/codesec/reviewer_v5/assessment.py) searches its index by repository or path, opens originals by ID and revises a single notebook across files. The handoff offers leads. It cannot restrict the index or prove a claim. The assessor cannot fetch new files, run code or change the originals.
 
+The reader can flag up to eight questions in `leads`. Each names one to eight distinct excerpts from the reader's verified selection. The worker numbers the questions `L1`, `L2` and so on in handoff order. An empty list is valid. Selecting an excerpt or mentioning a question only in the summary creates no obligation to answer it.
+
 **The assessor chooses the originals. The worker pages through the selection in order.** If the assessor asks for 21 excerpts and only ten fit, the next request starts with excerpt 11 even if the reply asked for the overview. After each accepted page, the worker saves the edits and the remaining selection together. The assessor can still explain a skip for a pending, indexed excerpt.
 
 **Progress → Assessment evidence** accounts for the reader's verified excerpts:
@@ -485,7 +487,7 @@ Once reading finishes, the worker verifies and seals the input. One [assessor](.
 
 **The worker allows one reread for comparison.** Once no IDs are pending and the assessor has received an original from each readable primary, the worker checks the remaining selection. If the notebook is empty and the assessor has already received every remaining original at least twice, `assess` asks only for `edits`. The assessor must save a cited strength or concern, or a limitation explaining what remains unknown. A finding is optional.
 
-An empty list, a question or a page request triggers a `first_note` correction on the same page, subject to the [usual correction limit](#run-an-approved-hosted-review). After accepting the note, the worker finishes the selection automatically. It then returns to the index or starts final review if the notebook is complete.
+An empty list, a question or a page request triggers a `first_note` correction on the same page, subject to the [usual correction limit](#run-an-approved-hosted-review). After accepting the note, the worker finishes the selection automatically. It then returns to the index or starts the final checks if the notebook is complete.
 
 **After two turns without progress, the worker shows outstanding evidence even if the notebook is empty.** It finishes the current selection and honors requests for new originals first. Otherwise it shows pending IDs and requires the assessor to open some or explain a skip. If the assessor skipped an entire readable primary, it must reopen an original from that repository. Browsing elsewhere triggers an `evidence_progress` correction.
 
@@ -495,9 +497,21 @@ Each page keeps the target and a short working question. The assessor can update
 
 Every V5 request after reading asks for exactly one output call, including when the correction changes. For recognized assessment format errors, the worker saves a fixed code and tells the assessor which field to correct. For example, `assess_question` gives the 256-character limit for `question`. Unrecognized errors use `schema`. Corrections survive worker restarts without storing rejected replies or validation messages. The worker allows three corrections per turn and stops after six consecutive turns without progress.
 
-**The worker finishes the current selection before starting final review.** To reach review, the assessor must account for every ID, receive an original from each readable primary, address all seven chapters and resolve open questions or record limitations. The worker then shows the current notes, explained skips and unread ranges in bounded pages, even if the assessor asked for the index again.
+**The worker finishes the current selection before the final checks.** The assessor must account for every ID, receive an original from each readable primary, address all seven chapters and resolve open notebook questions or record limitations.
 
-The assessor can revise any page. A change restarts review from the first page. Saving a specific question reopens the evidence index with that question. On the last page the assessor must either revise the notebook or explicitly confirm that it has reconsidered contradictions and omissions. A repeated note, a request to browse or a finish with edits counts as a rejected reply. The worker never confirms on the assessor's behalf.
+**Each flagged reader question needs a decision before confirmation.** The worker shows one question at a time with its delivered originals and the current concerns, in bounded pages. Skipped IDs stay marked as skipped. A reader reference alone earns no citation credit. A premature finish triggers a `lead_decision` correction on the unanswered question.
+
+Open **Observation register → Reader questions** to see the decisions, including when a report has zero observations:
+
+| Decision | What it means |
+| --- | --- |
+| Accepted | The assessor linked the question to a concern or added a supported concern. Follow its `REG` ID to **Reconciliation** for the observation or the reason for exclusion. |
+| Dismissed | The assessor explained why the question did not warrant a concern. |
+| Unresolved | The assessor explained what remains unknown and how to settle it. This does not create a finding. |
+
+Reports without flagged questions, including older V5 reports, have no reader questions section. The worker does not infer decisions from earlier prose. The JSON export stores decisions in `observation-register` as `leadDecisions`.
+
+**Final review** shows the current notes, reader decisions, explained skips and unread ranges. The assessor can revise any page. Revising the notebook restarts reader decisions because a concern may have changed or disappeared. Saving a specific question reopens the evidence index with that question. On the last page the assessor must either revise the notebook or explicitly confirm that it has reconsidered contradictions and omissions. A repeated note, a request to browse or a finish with edits counts as a rejected reply. The worker never confirms on the assessor's behalf.
 
 **After assessment, the worker assigns up to eight outstanding IDs at a time.** The model decides how to address each concern, rates the observations, groups related work and prioritizes recommendations in [four separate stages](../backend/codesec/reviewer_v5/reporting.py). One decision can address several concerns. If the evidence is insufficient or the concern falls outside the review's scope, the model can explain the exclusion and say what would settle it. No finding is required.
 
@@ -515,7 +529,7 @@ The worker checks decisions, exclusions, ratings, duplicates, dependencies and r
 
 **Only active runs resume.** A replacement worker checks approval, pins, receipts and saved edits, then continues with empty scratch or retries a pending document write. It never repeats an uncertain model call. The [bounded HTTP retry](#run-an-approved-hosted-review) applies to HTTP 5xx and to Kimi 429s that explicitly report throttling or overload. A failed or cancelled run keeps its attempts and last confirmed counts. Starting a new run requires a new submission.
 
-**When upgrading workers on the same queue**, drain older workers before new workers save checkpoints. New workers replay pages accepted by earlier V5 workers and apply the redirect to the next page without an accepted reply. Older workers reject `emptyRecovery` on assessment turns and `prefixLength` on reader listings.
+**When upgrading V5 on the same queue**, drain older workers and upgrade the API before starting the new workers. Older APIs cannot read registers with `leadDecisions`. Older workers reject `leads` in handoffs, `emptyRecovery` on assessment turns and `prefixLength` on reader listings. New workers replay pages accepted by earlier V5 workers and apply the redirect to the next page without an accepted reply.
 
 **Progress → Reader context** shows the latest reported input, estimated room for more work, verified excerpt count and any reason for closing. The model window applies to one request. Cost includes earlier requests, corrections and retries. The worker pins the window at submission. If Homelab doesn't advertise a usable `max_model_len`, the window stays unknown and the provider enforces it. Even with a known window, local token estimates can be wrong.
 

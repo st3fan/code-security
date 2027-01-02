@@ -6,28 +6,33 @@ from typing import Annotated, Literal, get_args
 
 from pydantic import Field, NonNegativeInt, PositiveInt, StrictBool, ValidationError
 
-from codesec.domain import ScanValue
+from codesec.domain import Identifier, ScanValue
 from codesec.projects import AssessmentProgress
 from codesec.review import (
+    AcceptedLead,
     Assessment,
     AssessmentDraft,
     Chapter,
     ChapterSupport,
     ConcernDraft,
+    EvidenceId,
+    LeadDecision,
+    LeadOutcome,
+    LeadTarget,
     Limitation,
     Omission,
     OutputRule,
+    Question,
     RejectedOutput,
     Strength,
     Text,
     assemble_assessment,
 )
-from codesec.reviewer_v5.evidence import Archive, EvidenceId, Index, Open
+from codesec.reviewer_v5.evidence import Archive, Index, Open, original
 from codesec.reviewer_v5.session import Brief, Handoff
 from codesec.storage import Record
 
 type NoteId = Annotated[str, Field(pattern=r"^N[1-9][0-9]*$")]
-type Question = Annotated[str, Field(pattern=r"\S", max_length=256)]
 
 
 class Browse(ScanValue):
@@ -103,6 +108,12 @@ class Resolve(ScanValue):
     question: Question | None = None
 
 
+class LeadReply(ScanValue):
+    lead_id: Identifier
+    outcome: LeadOutcome | Note[Literal["concern"]] | Literal["more"]
+    question: Question | None = None
+
+
 class Review(ScanValue):
     decision: Literal["more", "finish", "revise"]
     edits: tuple[Edit, ...] = ()
@@ -117,11 +128,11 @@ Use next to choose a page: {{}} for the index (optionally repositoryId, prefix a
 
 The handoff contains leads, not proof. Only delivered originals, including this page, are citable. To skip pending indexed IDs give exact IDs or complete paths within one repository, why and what remains unknown. Skips cannot establish absence. Reopening a skipped original withdraws that skip; revisit its limitation.
 
-{EDIT_RULES} Save unresolved questions as question notes. Resolve them or turn them into limitations. Cover all seven chapters, open an original from each readable scan repository and explain any skips. Use next null when ready. The worker starts final review as soon as the draft and coverage validate, regardless of next."""
+{EDIT_RULES} Save unresolved questions as question notes. Resolve them or turn them into limitations. Cover all seven chapters, open an original from each readable scan repository and explain any skips. Use next null when ready. Once the draft and coverage validate, the worker asks about each readerLead before final review, regardless of next."""
 
-REVIEW = f"""Review the saved notebook for contradictions and omissions. Treat skipped and unread material as unknown. If more is true, choose more to advance one page. On the last page choose finish with reconsidered true only after checking the draft. Neither choice allows edits.
+REVIEW = f"""Review the saved notebook and any lead decisions for contradictions and omissions. Treat skipped and unread material as unknown. If more is true, choose more to advance one page. On the last page choose finish with reconsidered true only after checking the draft. Neither choice allows edits.
 
-To change the draft on any page, choose revise with edits and reconsidered false. To revisit evidence, save a question note stating what to check and why. The index will reopen with that question. Changes restart review at the first page. {EDIT_RULES}"""
+To change the draft on any page, choose revise with edits and reconsidered false. To revisit evidence, save a question note stating what to check and why. The index will reopen with that question. Changes restart lead decisions and review. {EDIT_RULES}"""
 
 
 class Notebook:
@@ -130,6 +141,10 @@ class Notebook:
     def __init__(self, archive: Archive, handoff: Handoff) -> None:
         self.archive = archive
         self.handoff = handoff
+        self.leads = tuple(
+            LeadTarget(id=f"L{i}", **lead.model_dump())
+            for i, lead in enumerate(handoff.leads, 1)
+        )
         self.query: Index | Open | Browse = Browse(view="overview")
         self.offset = 0
         self.question: str | None = None
@@ -148,13 +163,23 @@ class Notebook:
         self.result: Assessment | None = None
 
     @property
-    def edit_type(self) -> type[Assess | Choose | Resolve | Review]:
+    def pending_lead(self) -> LeadTarget | None:
+        if self.draft and len(self.draft.lead_decisions) < len(self.leads):
+            return self.leads[len(self.draft.lead_decisions)]
+        return None
+
+    @property
+    def edit_type(self) -> type[Assess | Choose | Resolve | LeadReply | Review]:
         if self.resolving:
             return Choose if isinstance(self.query, Index) else Resolve
+        if self.pending_lead:
+            return LeadReply
         return Review if self.draft else Assess
 
     @property
-    def output(self) -> type[FirstNote | Assess | Choose | Resolve | Review]:
+    def output(
+        self,
+    ) -> type[FirstNote | Assess | Choose | Resolve | LeadReply | Review]:
         return FirstNote if self.needs_first_note else self.edit_type
 
     @property
@@ -172,6 +197,8 @@ class Notebook:
         if cause is None:
             return OutputRule.SCHEMA
         output = self.output
+        if output is LeadReply:
+            return OutputRule.LEAD_DECISION
         rule = OutputRule.SCHEMA
         for error in cause.errors(
             include_input=False, include_context=False, include_url=False
@@ -217,8 +244,16 @@ class Notebook:
     @property
     def task(self) -> str:
         output = self.output
-        if output in (FirstNote, Choose, Resolve):
-            if output is FirstNote:
+        if output in (FirstNote, Choose, Resolve, LeadReply):
+            if output is LeadReply:
+                task = (
+                    "Answer the reader's question in target. It is not evidence. "
+                    f"{OutputRule.LEAD_DECISION.feedback}. Each page starts fresh. "
+                    "Use question to carry relevant E IDs and register IDs to the next page. "
+                    "Link an existing concern if it fits. A new concern needs supporting E IDs. "
+                    "Skipped excerpts remain unknown. No finding is required."
+                )
+            elif output is FirstNote:
                 task = (
                     f"{OutputRule.FIRST_NOTE.feedback}. "
                     "The worker assigns note IDs and advances the page automatically."
@@ -361,6 +396,13 @@ class Notebook:
                 "question": self.question,
                 "coverage": self.progress.model_dump(),
             }
+        if lead := self.pending_lead:
+            return {
+                "view": "lead",
+                "target": lead.model_dump(),
+                "question": self.question if self.reviewed else None,
+                "coverage": self.progress.model_dump(),
+            }
         if self.draft:
             return {
                 "view": "review",
@@ -423,6 +465,8 @@ class Notebook:
                 }
             yield {"readerSummary": self.handoff.summary}
             yield {"readerLimitations": self.handoff.limitations}
+            for lead in self.leads:
+                yield {"readerLead": lead.model_dump()}
             for key in self.handoff.evidence_ids:
                 yield {"lead": key}
         elif query.view == "gaps":
@@ -440,7 +484,26 @@ class Notebook:
             start = self.query.offset if isinstance(self.query, Browse) else 0
             notes = [self.notes[key].model_dump() for key in self.include]
             return (notes + list(self._entries())[start:])[self.offset :]
+        if lead := self.pending_lead:
+            rows = [
+                original(self.archive.items[key])
+                if key in self.delivered
+                else {"id": key, "state": "skipped"}
+                for key in lead.evidence_ids
+            ]
+            rows.extend(
+                {"registerId": entry.id, "concern": entry.concern}
+                for entry in self.draft.register_entries
+            )
+            return rows[self.reviewed :]
         rows = [note.model_dump() for note in self.notes.values()]
+        if self.draft.lead_decisions:
+            concerns = (row for row in rows if row["kind"] == "concern")
+            for row, entry in zip(concerns, self.draft.register_entries, strict=True):
+                row["registerId"] = entry.id
+            rows.extend(
+                {"leadDecision": d.model_dump()} for d in self.draft.lead_decisions
+            )
         rows.extend({"skipped": skip.model_dump()} for skip in self.omissions)
         rows.extend({"unread": gap} for gap in self.archive.source.missing)
         return rows[self.reviewed :]
@@ -511,6 +574,40 @@ class Notebook:
         book = copy(self)
         book.recovering_evidence = False
         book.notes = self.notes.copy()
+        if isinstance(turn, LeadReply):
+            lead = self.pending_lead
+            assert lead and self.draft
+            outcome = turn.outcome
+            if turn.lead_id != lead.id or more != (outcome == "more"):
+                raise RejectedOutput(OutputRule.LEAD_DECISION)
+            if outcome == "more":
+                book.question = turn.question or (
+                    self.question if self.reviewed else None
+                )
+                book.reviewed += len(sent)
+                return book
+            draft = self.draft
+            if isinstance(outcome, Note):
+                edit = Edit.model_validate(outcome.model_dump())
+                if not edit.conclusions:
+                    raise RejectedOutput(OutputRule.LEAD_DECISION)
+                book._edit((edit,))
+                draft = book._assemble()
+                outcome = AcceptedLead(
+                    kind="accepted", register_id=draft.register_entries[-1].id
+                )
+            elif isinstance(outcome, AcceptedLead) and not any(
+                entry.id == outcome.register_id for entry in draft.register_entries
+            ):
+                raise RejectedOutput(OutputRule.LEAD_DECISION)
+            decision = LeadDecision(**lead.model_dump(), outcome=outcome)
+            book.draft = draft.model_copy(
+                update={"lead_decisions": (*self.draft.lead_decisions, decision)}
+            )
+            book.question = None
+            book.reviewed = 0
+            return book
+
         if isinstance(turn, Review):
             if turn.decision == "finish":
                 if more or turn.edits or not turn.reconsidered:
@@ -525,6 +622,8 @@ class Notebook:
                 if turn.reconsidered or book._contents == self._contents:
                     raise RejectedOutput(OutputRule.RECONSIDER)
                 book.reviewed = 0
+                # A revision can change what a REG ID means. Decisions belong
+                # to the old draft and must not carry over to the new one.
                 book.draft = book._candidate(required=not book.questions)
                 if not book.draft:
                     book.query = Index()
