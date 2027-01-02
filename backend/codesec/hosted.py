@@ -56,6 +56,7 @@ from codesec.review import (
     Consolidated,
     Observations,
     Origin,
+    OutputRule,
     RejectedOutput,
     ReportProposal,
     canonical_set,
@@ -154,7 +155,7 @@ def _attempt_update(
     return {"$set": {**changes, f"attempts.{slot}": attempt.model_dump()}}
 
 
-def _correction(stage: Stage, attempts: tuple[Attempt, ...]) -> str | None:
+def _correction(stage: Stage, attempts: tuple[Attempt, ...]) -> OutputRule | None:
     # Each accepted page resets its own correction allowance. Journal.restore
     # has already refused any attempt without an acknowledged result or rejection.
     if (
@@ -169,7 +170,7 @@ def _correction(stage: Stage, attempts: tuple[Attempt, ...]) -> str | None:
         raise ProviderFailure(
             f"{stage} [{rule}]: {rule.feedback}. Three corrections exhausted."
         )
-    return rule.feedback
+    return rule
 
 
 class HostedSteps:

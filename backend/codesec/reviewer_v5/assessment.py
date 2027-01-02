@@ -45,11 +45,22 @@ class Support(ScanValue):
         return self.supporting + self.conflicting
 
 
-class Edit(ScanValue):
-    kind: Literal["strength", "concern", "limitation", "question"]
+class Note[Kind: str](ScanValue):
+    kind: Kind
     statement: Brief
     chapters: tuple[Support, ...] = Field(min_length=1, max_length=7)
     limitation: Brief | None = None
+
+
+class FirstNote(ScanValue):
+    """Add the first entries to the empty notebook."""
+
+    edits: tuple[Note[Literal["strength", "concern", "limitation"]], ...] = Field(
+        min_length=1
+    )
+
+
+class Edit(Note[Literal["strength", "concern", "limitation", "question"]]):
     note_id: NoteId | None = None
     supersedes: tuple[NoteId, ...] = ()
 
@@ -137,10 +148,14 @@ class Notebook:
         self.result: Assessment | None = None
 
     @property
-    def output(self) -> type[Assess | Choose | Resolve | Review]:
+    def edit_type(self) -> type[Assess | Choose | Resolve | Review]:
         if self.resolving:
             return Choose if isinstance(self.query, Index) else Resolve
         return Review if self.draft else Assess
+
+    @property
+    def output(self) -> type[FirstNote | Assess | Choose | Resolve | Review]:
+        return FirstNote if self.needs_first_note else self.edit_type
 
     @property
     def focus_rule(self) -> OutputRule:
@@ -156,18 +171,29 @@ class Notebook:
             cause = cause.__cause__
         if cause is None:
             return OutputRule.SCHEMA
+        output = self.output
         rule = OutputRule.SCHEMA
         for error in cause.errors(
             include_input=False, include_context=False, include_url=False
         ):
             loc = error["loc"]
-            if self.output is Choose or (
+            if output is Choose or (
                 self.resolving and loc in (("edits",), ("next",), ("decision",))
             ):
                 return self.focus_rule
+            if output is FirstNote and loc in (
+                ("edits",),
+                ("next",),
+                ("question",),
+                ("includeNotes",),
+                ("skips",),
+            ):
+                return OutputRule.FIRST_NOTE
             if error["type"] == "extra_forbidden":
                 continue
             match loc:
+                case ("edits", _, "kind") if output is FirstNote:
+                    return OutputRule.FIRST_NOTE
                 # The next union reports every alternative. Missing Open.ids on
                 # an invalid index or view doesn't mean the model tried to open IDs.
                 case ("next", "Open", "ids", *_) if error["type"] != "missing":
@@ -190,8 +216,14 @@ class Notebook:
 
     @property
     def task(self) -> str:
-        if self.resolving:
-            if self.output is Choose:
+        output = self.output
+        if output in (FirstNote, Choose, Resolve):
+            if output is FirstNote:
+                task = (
+                    f"{OutputRule.FIRST_NOTE.feedback}. "
+                    "The worker assigns note IDs and advances the page automatically."
+                )
+            elif output is Choose:
                 target = (
                     "replace target.noteId"
                     if self.resolving in self.notes
@@ -229,7 +261,7 @@ class Notebook:
 
     def redirect(self, *, continuing: bool = False) -> None:
         # The last turn may have selected new originals without seeing them yet.
-        if self.draft or not self.notes or self.opening_new:
+        if self.draft or self.opening_new:
             return
         if self.progress.pending or self.missing_primary:
             if not continuing:
@@ -239,6 +271,8 @@ class Notebook:
                 self.question = None
                 self.recovering_evidence = True
             return
+        if not self.notes:
+            return  # Once covered, rereads use the first-note rule.
 
         # An open selection can have paged past the requested note already.
         opening = isinstance(self.query, Open)
@@ -472,7 +506,7 @@ class Notebook:
     def accept(self, sent: list[Record], more: bool, turn: ScanValue) -> Notebook:
         # Apply delivery and all proposed edits on a candidate. One bad edit or
         # a rejected close must not change what the next turn can cite.
-        if self.result or not isinstance(turn, self.output):
+        if self.result or not isinstance(turn, self.edit_type):
             raise ValueError("Unexpected assessment edit")
         book = copy(self)
         book.recovering_evidence = False

@@ -65,10 +65,178 @@ def test_saved_turn_requires_the_current_storage_version(notebook: Notebook) -> 
     turn = journal.accept(0, rows, len(rows), Assess(next=Index()))
     saved = turn.model_dump()
     assert Turn.model_validate(saved) == turn
+    assert "emptyRecovery" not in saved  # Existing V5 turn digests must not change.
     assert saved.pop("storageVersion") == "5"
     for invalid in (saved, {**saved, "storageVersion": "4"}):
         with pytest.raises(ValidationError, match="storageVersion"):
             Turn.model_validate(invalid)
+
+
+def after_first_reread(
+    notebook: Notebook, ids: tuple[str, ...] = ("E1",), *, edits: tuple[Edit, ...] = ()
+) -> Journal:
+    journal = Journal(notebook.archive.source, notebook.handoff)
+    first = Assess(next=Open(ids=ids))
+    # The first index is new. The reread is the first turn without progress.
+    replies = (first, Assess(next=Index(), edits=edits), first, Assess(next=Index()))
+    for slot, reply in enumerate(replies):
+        rows = journal.book.rows()
+        journal.accept(slot, rows, len(rows), reply)
+    assert journal.stalls == 1
+    assert [row["id"] for row in journal.book.rows()] == ["E1", "E2", "E3"]
+    return journal
+
+
+@pytest.mark.parametrize("has_note", [False, True], ids=["empty", "partial"])
+def test_stalled_notebook_requires_pending_work(
+    notebook: Notebook, has_note: bool
+) -> None:
+    note = Edit(
+        kind="limitation",
+        statement="No examples of the output.",
+        chapters=(Support(chapter="01-project-overview"),),
+    )
+    journal = after_first_reread(notebook, edits=(note,) if has_note else ())
+    rows = journal.book.rows()
+    repeat = Assess(next=Open(ids=("E1",)), question="Compare again?")
+    journal.accept(4, rows, len(rows), repeat)
+
+    pending = journal.book.rows()
+    assert [(r["id"], r.get("state")) for r in pending] == [
+        ("E2", "pending"),
+        ("E3", "pending"),
+    ]
+    # Only E2 fits on this page. Reject browsing away without changing the page.
+    with pytest.raises(RejectedOutput) as rejected:
+        journal.accept(5, pending, 1, repeat)
+    assert rejected.value.rule == OutputRule.EVIDENCE_PROGRESS
+    assert journal.book.rows() == pending
+    journal.accept(6, pending, 1, Assess(next="more", skips=(SKIP,)))
+    remaining = journal.book.rows()
+    assert [r["id"] for r in remaining] == ["E3"]
+    journal.accept(7, remaining, 1, Assess(next=Open(ids=("E3",))))
+    assert journal.book.delivered == {"E1"}
+    journal.accept(8, journal.book.rows(), 1, Assess(next=Index()))
+    assert journal.book.delivered == {"E1", "E3"}
+    assert journal.book.skipped == {"E2"}
+    assert journal.book.progress.notes == int(has_note)
+
+
+def test_empty_notebook_keeps_a_new_selection_after_two_stalls(
+    notebook: Notebook,
+) -> None:
+    journal = after_first_reread(notebook)
+    rows = journal.book.rows()
+    journal.accept(4, rows, len(rows), Assess(next=Open(ids=("E1", "E3"))))
+    selected = journal.book.rows()
+    assert [r["id"] for r in selected] == ["E1", "E3"]
+    journal.accept(5, selected, 1, Assess(next="more"))
+    assert [r["id"] for r in journal.book.rows()] == ["E3"]
+    journal.accept(6, journal.book.rows(), 1, Assess(next=Index()))
+    assert journal.book.delivered == {"E1", "E3"} and not journal.stalls
+
+
+def test_empty_notebook_still_requires_a_first_note_when_nothing_is_pending(
+    notebook: Notebook,
+) -> None:
+    journal = after_first_reread(notebook, ("E1", "E2", "E3"))
+    rows = journal.book.rows()
+    journal.accept(4, rows, len(rows), Assess(next=Open(ids=("E3", "E1"))))
+    selected = journal.book.rows()
+    assert [r["id"] for r in selected] == ["E3", "E1"]
+    with pytest.raises(RejectedOutput) as rejected:
+        journal.accept(5, selected, len(selected), Assess(next=Index()))
+    assert rejected.value.rule == OutputRule.FIRST_NOTE
+
+
+async def replay_assessment(
+    context: ProjectContext, book: Notebook, history: list[Turn | OutputRule]
+) -> Journal:
+    usage = Usage(prompt_tokens=100, completion_tokens=10)
+    attempts = [Attempt(stage="read", usage=usage)]
+    turns: list[Turn] = []
+    for item in history:
+        if isinstance(item, Turn):
+            turns.append(item)
+            attempts.append(
+                Attempt(stage="assess", usage=usage, turn_digest=item.digest)
+            )
+        else:
+            attempts.append(Attempt(stage="assess", usage=usage, rejection=item))
+    current = Execution(
+        job=context.plan.combined_job(),
+        simulated=True,
+        completed=1,
+        attempts=tuple(attempts),
+        assessment_progress=book.progress,
+    )
+    db = MagicMock()
+    cursor = db.review_turns.find.return_value.sort.return_value
+    cursor.__anext__.side_effect = [turn.model_dump() for turn in turns]
+    return await Journal.restore(
+        db, book.archive.source, book.handoff, current, "assess"
+    )
+
+
+@pytest.mark.asyncio
+async def test_restore_preserves_old_pages_then_redirects_an_empty_notebook(
+    context: ProjectContext, notebook: Notebook
+) -> None:
+    journal = Journal(notebook.archive.source, notebook.handoff)
+    first = Assess(next=Open(ids=("E1",)))
+    overview = Assess(next=Browse(view="overview"))
+    history: list[Turn | OutputRule] = []
+    for slot, reply in enumerate((first, overview, first, overview), 1):
+        rows = journal.book.rows()
+        history.append(journal.accept(slot, rows, len(rows), reply))
+
+    # An older worker showed the original overview again after the second stall.
+    old = Journal(notebook.archive.source, notebook.handoff)
+    rows = old.book.rows()
+    previous = old.accept(5, rows, len(rows), first)
+    history.append(previous)
+    restored = await replay_assessment(context, journal.book, history)
+    pending = restored.book.rows()
+    assert restored.stalls == 3
+    assert [row["id"] for row in pending] == ["E2", "E3"]
+
+    # The next worker must replay both the old overview and the new filtered page.
+    history.append(OutputRule.EVIDENCE_PROGRESS)
+    selection = Assess(next=Open(ids=("E3",)))
+    accepted = restored.accept(7, pending, len(pending), selection)
+    history.append(accepted)
+    resumed = await replay_assessment(context, restored.book, history)
+    assert [row["id"] for row in resumed.book.rows()] == ["E3"]
+    assert resumed.book.delivered == {"E1"}
+
+    # Even a matching ledger digest cannot authorize a different page.
+    history[-1] = accepted.model_copy(update={"page_digest": previous.page_digest})
+    with pytest.raises(ValueError, match="page differs from checkpoint"):
+        await replay_assessment(context, restored.book, history)
+
+
+@pytest.mark.asyncio
+async def test_restore_preserves_a_page_chosen_with_an_older_first_note(
+    context: ProjectContext, notebook: Notebook
+) -> None:
+    journal = Journal(notebook.archive.source, notebook.handoff)
+    reread = Assess(next=Open(ids=("E1", "E2", "E3")))
+    note = Edit(
+        kind="limitation",
+        statement="No test results supplied.",
+        chapters=(Support(chapter="07-test-coverage"),),
+    )
+    # Previous workers accepted a page choice alongside the first conclusion.
+    saved = Assess(next=Browse(view="notebook"), edits=(note,))
+    history: list[Turn | OutputRule] = []
+    for slot, edit in enumerate((reread, reread, reread, saved), 1):
+        rows = journal.book.rows()
+        history.append(journal.accept(slot, rows, len(rows), edit))
+
+    restored = await replay_assessment(context, journal.book, history)
+    assert restored.book.header()["view"] == "notebook"
+    (entry,) = restored.book.rows()
+    assert entry["statement"] == note.statement
 
 
 @pytest.mark.asyncio
@@ -89,36 +257,22 @@ async def test_restore_keeps_the_focused_reread_after_a_stall(
         Assess(next=overview),
         Assess(next=Open(ids=("E3", "E1")), include_notes=("N1",)),
     )
-    usage = Usage(prompt_tokens=100, completion_tokens=10)
-    attempts = [Attempt(stage="read", usage=usage)]
-    turns: list[Turn] = []
-    for edit in edits:
+    history: list[Turn | OutputRule] = []
+    for slot, edit in enumerate(edits, 1):
         rows = journal.work.rows()
-        turn = journal.accept(len(attempts), rows, len(rows), edit)
-        turns.append(turn)
-        attempts.append(Attempt(stage="assess", usage=usage, turn_digest=turn.digest))
+        history.append(journal.accept(slot, rows, len(rows), edit))
     rows = journal.work.rows()
     with pytest.raises(RejectedOutput) as rejected:
-        journal.accept(len(attempts), rows, len(rows), Resolve(edits=()))
+        journal.accept(len(history) + 1, rows, len(rows), Resolve(edits=()))
     assert rejected.value.rule == OutputRule.QUESTION_PROGRESS
-    attempts.append(Attempt(stage="assess", usage=usage, rejection=rejected.value.rule))
-    current = Execution(
-        job=context.plan.combined_job(),
-        simulated=True,
-        completed=1,
-        attempts=tuple(attempts),
-        assessment_progress=journal.book.progress,
-    )
-    db = MagicMock()
-    cursor = db.review_turns.find.return_value.sort.return_value
-    cursor.__anext__.side_effect = [turn.model_dump() for turn in turns]
-    restored = await Journal.restore(db, source, notebook.handoff, current, "assess")
+    history.append(rejected.value.rule)
+    restored = await replay_assessment(context, journal.book, history)
     assert restored.stalls == journal.stalls == 2
     assert restored.work.output is Resolve
     assert restored.work.header() == journal.work.header()
     assert [row["id"] for row in restored.work.rows()] == ["E3", "E1"]
     carry = Resolve(edits=(), question="Does E1 agree with E3?")
-    slot = len(attempts)
+    slot = len(history) + 1
     expected = journal.accept(slot, rows, 1, carry)
     assert restored.accept(slot, restored.work.rows(), 1, carry) == expected
     assert restored.work.rows()[0]["id"] == "E1" and not restored.stalls
