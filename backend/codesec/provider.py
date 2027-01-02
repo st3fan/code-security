@@ -261,13 +261,7 @@ class ProviderCall(ABC):
                 raise ProviderFailure()
             if self.stream:
                 failure = "Provider stream interrupted or invalid"
-                media = response.headers.get("content-type", "").partition(";")[0]
-                if (
-                    media.strip().lower() != "text/event-stream"
-                    or response.headers.get("content-encoding", "identity")
-                    != "identity"
-                ):
-                    raise ProviderFailure()
+                self.stream.check_headers(response)
                 return
             raw = await response.aread()
             if any(s.encode() in raw for s in sensitive):

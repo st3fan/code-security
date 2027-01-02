@@ -236,11 +236,13 @@ Kimi returns the full answer at once. The worker allows 15 minutes per request f
 
 If a V5 model request times out, **Progress** shows `Provider request timed out`. The worker keeps earlier checkpoints, gives no credit for the unanswered request and does not resend it. The provider may still complete or charge for that request.
 
-Homelab must support non-streaming tool calls for all six stages. The worker uses streaming for separate structured text requests such as private interpretation. Each request can take up to 15 minutes in total, with at most five minutes waiting for the next HTTP read. Corrections share the same 30-minute Activity limit. A proxy can return HTTP 524 sooner if the connection goes quiet.
+**Homelab must stream Chat Completions tool calls with usage for all six V5 stages.** The worker requests `stream: true` and `stream_options.include_usage: true`. The server and any proxies must forward uncompressed `text/event-stream` responses. Periodic empty assistant events or SSE comments can keep the connection active during generation. A proxy can still time out before the first response or during a long pause. [Compare response timing offline](#time-homelab-responses-offline).
 
-For a timeout during a streamed request, **Progress** shows whether the total deadline expired or the transport timed out, the elapsed time and when the first and last stream events arrived. Keepalive comments do not count as events. The worker accepts up to 4 MiB per event and 32 MiB per stream, including reasoning and framing.
+The worker joins argument fragments by tool index. **No tool runs until the whole turn passes validation**, including the selected model, call IDs, arguments, `finish_reason: tool_calls`, one usage report and `[DONE]`. An interrupted stream fails the attempt without a retry or fallback to JSON. The worker keeps validated usage and leaves missing usage unknown.
 
-The worker requires one assistant answer from the selected model, a normal stop, token usage and `[DONE]`. It validates the final JSON before returning it. An interrupted stream fails the attempt without a retry or fallback. The worker keeps any usage it received and leaves missing usage unknown.
+Each Homelab request can take up to 15 minutes in total, with at most five minutes waiting for the next HTTP read. Corrections share the same 30-minute Activity limit. The worker accepts up to 4 MiB per event and 32 MiB per stream, including reasoning and framing.
+
+Separate structured text requests, such as private interpretation, require a normal stop and a complete JSON answer instead of tool calls. For those timeouts, **Progress** also shows the timeout type, elapsed time and when the first and last events arrived. Keepalive comments do not count as events.
 
 Discovery uses the saved HTTPS endpoint and token variable. Reviews keep the destination and variable selected at submission, even if you edit the provider later. The worker refuses redirects and never substitutes another key or endpoint. Anthropic records and unsupported models remain visible but unavailable.
 

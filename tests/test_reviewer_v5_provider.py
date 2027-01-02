@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+from collections.abc import AsyncIterator
 
 import httpx2
 import pytest
@@ -26,10 +27,19 @@ from codesec.review import OutputRule, RejectedOutput
 from codesec.reviewer_v5.context import Context
 from codesec.reviewer_v5.evidence import Window
 from codesec.reviewer_v5.provider import connection
-from tests.test_provider_adapters import TARGETS
+from tests.test_provider_adapters import (
+    DONE,
+    HOME,
+    LOCAL,
+    START,
+    TARGETS,
+    USAGE,
+    delta,
+    frame,
+    stream,
+)
 
 KIMI = ModelSelection("kimi", "kimi-k3", "chat-strict")
-LOCAL = ModelSelection("homelab", "Example/Local-Q4", "chat-strict")
 
 
 @pytest.mark.asyncio
@@ -58,7 +68,10 @@ async def test_5xx_backoff_is_bounded_and_keeps_safe_details(
                 headers={"cf-ray": "123abc-AMS", "x-request-id": "secret-homelab"},
                 text="private gateway body with secret-github",
             )
-        return reply(selection, name="final_result", arguments='{"evidence":"E1"}')
+        body = reply(
+            selection, name="final_result", arguments='{"evidence":"E1"}'
+        ).json()
+        return tool_response(request, body)
 
     async with connection(job(selection), httpx2.MockTransport(respond)) as conn:
         review = Agent(output_type=Answer)
@@ -305,6 +318,46 @@ def reply(
     )
 
 
+def tool_response(request: httpx2.Request, body: dict[str, object]) -> httpx2.Response:
+    """Stream only Homelab replies, with keepalives and interleaved arguments."""
+    if str(request.url) != HOME.endpoint + "/chat/completions":
+        return httpx2.Response(200, json=body)
+    identity = {"model": body["model"], "id": body["id"]}
+    choices = body["choices"]
+    assert isinstance(choices, list)
+    (choice,) = choices
+    message = choice["message"].copy()
+    calls = message.pop("tool_calls")
+
+    def chunk(delta: dict[str, object], finish: str | None = None) -> bytes:
+        return frame(
+            **identity, choices=[{"index": 0, "delta": delta, "finish_reason": finish}]
+        )
+
+    pulse = chunk({"role": "assistant", "content": ""})
+    frames = [pulse, pulse, chunk(message)]
+    tails = []
+    for index, call in enumerate(calls):
+        function = call["function"]
+        args = function["arguments"]
+        cut = len(args) // 2
+        first = {
+            **call,
+            "index": index,
+            "function": {**function, "arguments": args[:cut]},
+        }
+        frames.append(chunk({"tool_calls": [first]}))
+        tails.append({"index": index, "function": {"arguments": args[cut:]}})
+    if tails:
+        frames.append(chunk({"tool_calls": tails[::-1]}))
+    return stream(
+        *frames,
+        chunk({}, choice["finish_reason"]),
+        frame(**identity, choices=[], usage=body["usage"]),
+        DONE,
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "selection,path,price",
@@ -352,13 +405,14 @@ async def test_agent_tools_correction_and_per_request_usage(
                 body["choices"][0]["message"]["tool_calls"].extend(
                     second["choices"][0]["message"]["tool_calls"]
                 )
-            return httpx2.Response(200, json=body)
-        return reply(
-            selection,
-            len(requests),
-            name="final_result",
-            arguments="{}" if len(requests) == 2 else '{"evidence":"E1"}',
-        )
+        else:
+            body = reply(
+                selection,
+                len(requests),
+                name="final_result",
+                arguments="{}" if len(requests) == 2 else '{"evidence":"E1"}',
+            ).json()
+        return tool_response(request, body)
 
     agent = Agent(output_type=Answer, tools=[read_lines])
     attempts: list[Usage] = []
@@ -406,7 +460,13 @@ async def test_agent_tools_correction_and_per_request_usage(
             assert "reasoning_effort" not in body
         assert "effort" not in body.get("reasoning", {})
         assert body["parallel_tool_calls"] is True
-        assert not body.get("stream")
+        if selection == LOCAL:
+            assert body["stream"] is True and body["stream_options"] == {
+                "include_usage": True
+            }
+            assert request.headers["accept-encoding"] == "identity"
+        else:
+            assert not body.get("stream") and "stream_options" not in body
         if selection == OPENAI_SOL:
             assert body["store"] is False and "previous_response_id" not in body
             names = {tool["name"] for tool in body["tools"]}
@@ -625,7 +685,7 @@ async def test_invalid_tool_call_stops_before_execution(
     if fault == "secret":
         function["arguments"] = r'{"path":"secret\u002dgithub"}'
     agent = Agent(output_type=Answer, tools=[read_lines])
-    transport = httpx2.MockTransport(lambda _: httpx2.Response(200, json=body))
+    transport = httpx2.MockTransport(lambda request: tool_response(request, body))
     async with connection(job(selection), transport) as conn:
         with pytest.raises(ProviderFailure) as exc:
             await agent.run("review", model=conn.model, model_settings=conn.settings)
@@ -670,9 +730,10 @@ async def test_checks_all_six_calls_before_execution(
     def respond(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
         if len(requests) > 1:
-            return reply(
+            body = reply(
                 selection, 7, name="final_result", arguments='{"evidence":"E1"}'
-            )
+            ).json()
+            return tool_response(request, body)
         body = reply(selection, arguments='{"path":"1"}').json()
         for i in range(2, 7):
             arguments = "{" if malformed and i == 6 else json.dumps({"path": str(i)})
@@ -683,7 +744,7 @@ async def test_checks_all_six_calls_before_execution(
                 body["choices"][0]["message"]["tool_calls"].extend(
                     other["choices"][0]["message"]["tool_calls"]
                 )
-        return httpx2.Response(200, json=body)
+        return tool_response(request, body)
 
     agent = Agent(output_type=Answer, tools=[read_lines])
     async with connection(job(selection), httpx2.MockTransport(respond)) as conn:
@@ -714,22 +775,154 @@ async def test_checks_all_six_calls_before_execution(
     assert ids == [f"call_{i}" for i in range(1, 7)]
 
 
+READ = {
+    "id": "call_1",
+    "index": 0,
+    "type": "function",
+    "function": {"name": "read_lines", "arguments": '{"path":"README.md"}'},
+}
+CALL = delta(tool_calls=[READ])
+FINISH = delta("tool_calls")
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "parts",
+    [
+        (CALL, FINISH, DONE),
+        (CALL, USAGE, DONE),
+        (CALL, FINISH, USAGE, USAGE, DONE),
+        (CALL, FINISH, USAGE, DONE, CALL),
+        (CALL, FINISH, USAGE, b'data: {"error":{"message":"private error"}}\n\n', DONE),
+        (CALL, FINISH, USAGE, b"data: [DONE]\n"),
+        (CALL, FINISH, USAGE.replace(LOCAL.model.encode(), b"other"), DONE),
+        (CALL, FINISH, USAGE.replace(b"chatcmpl_test", b"other"), DONE),
+        (delta(tool_calls=[{**READ, "index": 1}]), FINISH, USAGE, DONE),
+        (delta(tool_calls=[{**READ, "index": False}]), FINISH, USAGE, DONE),
+        (
+            CALL,
+            delta(
+                tool_calls=[{"index": 0, "id": "other", "function": {"arguments": ""}}]
+            ),
+            FINISH,
+            USAGE,
+            DONE,
+        ),
+        (delta(content="secret-"), delta(content="github"), CALL, FINISH, USAGE, DONE),
+    ],
+)
+async def test_invalid_homelab_stream_never_dispatches_or_replays_tools(
+    parts: tuple[bytes, ...], caplog: pytest.LogCaptureFixture
+) -> None:
+    executed: list[str] = []
+    requests: list[httpx2.Request] = []
+
+    def read_lines(path: str) -> str:
+        executed.append(path)
+        return path
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return stream(START, *parts)
+
+    async with connection(job(LOCAL), httpx2.MockTransport(respond)) as conn:
+        with pytest.raises(ProviderFailure) as error:
+            await Agent(output_type=Answer, tools=[read_lines]).run(
+                "review", model=conn.model, model_settings=conn.settings
+            )
+        if USAGE in parts:
+            assert conn.usage and conn.usage.prompt_tokens == 17
+        assert not executed and len(requests) == 1
+        assert error.value.__context__ is None
+        assert all(
+            s not in str(error.value) + caplog.text for s in ("private", "secret-")
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["cancel", "deadline", "disconnect", "timeout"])
+async def test_homelab_waits_for_stream_end_even_after_usage(fault: str) -> None:
+    reading = asyncio.Event()
+    closed = asyncio.Event()
+    executed: list[str] = []
+    requests: list[httpx2.Request] = []
+
+    def read_lines(path: str) -> str:
+        executed.append(path)
+        return path
+
+    class Paused(httpx2.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield START + CALL + FINISH + USAGE
+            reading.set()
+            if fault == "disconnect":
+                raise httpx2.ReadError("secret-homelab")
+            if fault == "timeout":
+                raise httpx2.ReadTimeout("secret-homelab")
+            while True:
+                await asyncio.sleep(0.01)
+                yield b": keepalive\n\n"
+
+        async def aclose(self) -> None:
+            closed.set()
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(
+            200, headers={"content-type": "text/event-stream"}, stream=Paused()
+        )
+
+    async with (
+        asyncio.timeout(5),
+        connection(job(LOCAL), httpx2.MockTransport(respond)) as conn,
+    ):
+        if fault == "deadline":
+            conn.settings["request_timeout"] = 0.25
+        agent = Agent(output_type=Answer, tools=[read_lines])
+        task = asyncio.create_task(
+            agent.run("review", model=conn.model, model_settings=conn.settings)
+        )
+        await reading.wait()
+        assert conn.usage and conn.usage.completion_tokens == 9
+        if fault == "cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        elif fault == "deadline":
+            with pytest.raises(ModelRequestTimeout):
+                await task
+        else:
+            with pytest.raises(
+                ProviderFailure,
+                match="timed out" if fault == "timeout" else "interrupted",
+            ):
+                await task
+    assert closed.is_set() and not executed and len(requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selection", [OPENAI_SOL, LOCAL])
 @pytest.mark.parametrize("malformed", [False, True])
 async def test_single_output_checks_every_call_before_rejecting_the_page(
+    selection: ModelSelection,
     malformed: bool,
 ) -> None:
-    approved = job(OPENAI_SOL)
-    window = Window(approved.plan.context, True)
-    body = reply(OPENAI_SOL, name="final_result", arguments='{"evidence":"E1"}').json()
+    approved = job(selection)
+    window = Window(approved.plan.context, selection == OPENAI_SOL)
+    body = reply(selection, name="final_result", arguments='{"evidence":"E1"}').json()
     second = reply(
-        OPENAI_SOL,
+        selection,
         2,
         name="final_result",
         arguments="{}" if malformed else '{"evidence":"E2"}',
     ).json()
-    body["output"].append(second["output"][-1])
-    transport = httpx2.MockTransport(lambda _: httpx2.Response(200, json=body))
+    if selection == OPENAI_SOL:
+        body["output"].append(second["output"][-1])
+    else:
+        body["choices"][0]["message"]["tool_calls"].extend(
+            second["choices"][0]["message"]["tool_calls"]
+        )
+    transport = httpx2.MockTransport(lambda request: tool_response(request, body))
     async with tool_provider.connection(
         approved, transport, preflight=window.preflight, single_output=Answer
     ) as conn:
@@ -760,7 +953,7 @@ async def test_context_preflight_includes_framing_and_reported_prefix(
         # The reported prefix alone fits; adding the call and tool result does not.
         body["usage"][key] = 3584
         body["usage"]["total_tokens"] = 3585
-        return httpx2.Response(200, json=body)
+        return tool_response(request, body)
 
     approved = job(selection, Context(source="discovered", window=window))
     async with connection(approved, httpx2.MockTransport(respond)) as conn:
@@ -777,7 +970,7 @@ async def test_new_prompt_ignores_previous_reported_count() -> None:
     def respond(request: httpx2.Request) -> httpx2.Response:
         body = reply(LOCAL, name="final_result", arguments='{"evidence":"E1"}').json()
         body["usage"].update(prompt_tokens=3584, total_tokens=3585)
-        return httpx2.Response(200, json=body)
+        return tool_response(request, body)
 
     approved = job(LOCAL, Context.resolve(LOCAL, 4096))
     async with connection(approved, httpx2.MockTransport(respond)) as conn:
