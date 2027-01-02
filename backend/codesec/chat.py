@@ -11,7 +11,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ObjectJsonSchema
 
 from codesec.domain import ScanValue
-from codesec.homelab import HomelabClient
+from codesec.homelab import HomelabClient, HomelabStream
 from codesec.pricing import chat_usage
 from codesec.projects import ProviderFailure
 from codesec.provider import ProviderCall, native_schema
@@ -105,8 +105,8 @@ class ChatCall(ProviderCall):
         self, http: httpx2.AsyncClient, key: str, ids: list[str], output: type[T]
     ) -> tuple[OpenAIChatModel, ModelSettings, NativeOutput[T]]:
         if self.selection.provider == "homelab":
-            client = HomelabClient(http, key, self)
-            self.stream = client.decoder
+            client = HomelabClient(http, key, self.target.endpoint)
+            self.stream = client.decoder = HomelabStream(self)
             provider = OpenAIProvider(openai_client=client)
         else:
             provider = OpenAIProvider(

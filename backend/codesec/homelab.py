@@ -2,33 +2,41 @@
 
 from collections.abc import AsyncIterator
 from time import monotonic
+from typing import Protocol
 
 import httpx2
 from openai import AsyncOpenAI
 from openai._streaming import ServerSentEvent, SSEDecoder
 
+from codesec.domain import ModelSelection
 from codesec.pricing import chat_usage
-from codesec.projects import ProviderFailure
-from codesec.provider import ProviderCall
+from codesec.projects import ProviderFailure, Usage
 
 # Include SSE envelopes and reasoning, even when the scan has no token budget.
 MAX_STREAM_BYTES = 32 * 1024 * 1024
 MAX_EVENT_BYTES = 4 * 1024 * 1024
 
 
+class _Call(Protocol):
+    selection: ModelSelection
+    usage: Usage | None
+
+
 class HomelabClient(AsyncOpenAI):
-    def __init__(self, http: httpx2.AsyncClient, key: str, call: ProviderCall) -> None:
+    # Each model request installs a fresh decoder before dispatch.
+    decoder: HomelabStream
+
+    def __init__(self, http: httpx2.AsyncClient, key: str, endpoint: str) -> None:
         super().__init__(
-            api_key=key, base_url=call.target.endpoint, http_client=http, max_retries=0
+            api_key=key, base_url=endpoint, http_client=http, max_retries=0
         )
-        self.decoder = HomelabStream(call)
 
     def _make_sse_decoder(self) -> SSEDecoder:
         return self.decoder
 
 
 class HomelabStream(SSEDecoder):
-    def __init__(self, call: ProviderCall) -> None:
+    def __init__(self, call: _Call) -> None:
         super().__init__()
         self.call = call
         self.problem: str | None = None
@@ -41,6 +49,15 @@ class HomelabStream(SSEDecoder):
         self._started = monotonic()
         self._first_event: float | None = None
         self._last_event = 0.0
+
+    @staticmethod
+    def check_headers(response: httpx2.Response) -> None:
+        media = response.headers.get("content-type", "").partition(";")[0]
+        if (
+            media.strip().lower() != "text/event-stream"
+            or response.headers.get("content-encoding", "identity") != "identity"
+        ):
+            raise ProviderFailure()
 
     def timeout_problem(self, *, deadline: bool) -> str:
         kind = "total deadline" if deadline else "transport"
@@ -80,21 +97,24 @@ class HomelabStream(SSEDecoder):
                 done = event
                 continue
             self._check(event)
-            # Drain unsuccessful completions for usage, without forwarding
-            # refusals or tool calls to the agent.
+            # Drain rejected completions for usage without passing them to the SDK.
             if not self.problem:
                 yield event
 
-        if not (done and self._model_seen and self._finished and self._content):
+        if self._event_bytes or not (
+            done and self._model_seen and self._finished and self._content
+        ):
             raise ProviderFailure()
-        self.problem = self.problem or self.call.usage_problem()
+        if self.call.usage is None:
+            self.problem = self.problem or "Provider did not complete the response"
         if self.problem:
             raise ProviderFailure()
         self.complete = True
         yield done
 
-    def _check(self, event: ServerSentEvent) -> None:
-        body = event.json()
+    def _choice(
+        self, body: dict[str, object]
+    ) -> tuple[dict[str, object], object] | None:
         if body.get("error") is not None:
             raise ProviderFailure()
         if "model" in body:
@@ -104,15 +124,16 @@ class HomelabStream(SSEDecoder):
 
         usage = body.get("usage")
         if usage is not None:
-            if self.call.usage is not None:
+            if not isinstance(usage, dict) or self.call.usage is not None:
                 raise ProviderFailure()
             counts = chat_usage(usage, self.call.selection)
             total = counts.prompt_tokens + counts.completion_tokens
-            if usage.get("total_tokens", total) != total:
+            reported = usage.get("total_tokens", total)
+            if type(reported) is not int or reported != total:
                 raise ProviderFailure()
             self.call.usage = counts
         if body["choices"] == [] and usage is not None and self._finished:
-            return
+            return None
         match body["choices"]:
             case [{"index": index, "delta": dict() as delta} as choice] if (
                 type(index) is int and index == 0 and not self._finished
@@ -125,6 +146,16 @@ class HomelabStream(SSEDecoder):
         if role != "assistant" and not (self._assistant and role is None):
             raise ProviderFailure()
         self._assistant = True
+        self._finished = reason is not None
+        if usage is not None and not self._finished:
+            raise ProviderFailure()
+        return delta, reason
+
+    def _check(self, event: ServerSentEvent) -> None:
+        choice = self._choice(event.json())
+        if choice is None:
+            return
+        delta, reason = choice
         if (text := delta.get("content")) is not None:
             if not isinstance(text, str):
                 raise ProviderFailure()
@@ -142,6 +173,3 @@ class HomelabStream(SSEDecoder):
             self.problem = (
                 "Expected one structured response in the final message content"
             )
-        self._finished = reason is not None
-        if usage is not None and not self._finished:
-            raise ProviderFailure()

@@ -236,11 +236,13 @@ Kimi returns the full answer at once. The worker allows 15 minutes per request f
 
 If a V5 model request times out, **Progress** shows `Provider request timed out`. The worker keeps earlier checkpoints, gives no credit for the unanswered request and does not resend it. The provider may still complete or charge for that request.
 
-Homelab must support non-streaming tool calls for all six stages. The worker uses streaming for separate structured text requests such as private interpretation. Each request can take up to 15 minutes in total, with at most five minutes waiting for the next HTTP read. Corrections share the same 30-minute Activity limit. A proxy can return HTTP 524 sooner if the connection goes quiet.
+**Homelab must stream Chat Completions tool calls with usage for all six V5 stages.** The worker requests `stream: true` and `stream_options.include_usage: true`. The server and any proxies must forward uncompressed `text/event-stream` responses. Periodic empty assistant events or SSE comments can keep the connection active during generation. A proxy can still time out before the first response or during a long pause. [Compare response timing offline](#time-homelab-responses-offline).
 
-For a timeout during a streamed request, **Progress** shows whether the total deadline expired or the transport timed out, the elapsed time and when the first and last stream events arrived. Keepalive comments do not count as events. The worker accepts up to 4 MiB per event and 32 MiB per stream, including reasoning and framing.
+The worker joins argument fragments by tool index. **No tool runs until the whole turn passes validation**, including the selected model, call IDs, arguments, `finish_reason: tool_calls`, one usage report and `[DONE]`. An interrupted stream fails the attempt without a retry or fallback to JSON. The worker keeps validated usage and leaves missing usage unknown.
 
-The worker requires one assistant answer from the selected model, a normal stop, token usage and `[DONE]`. It validates the final JSON before returning it. An interrupted stream fails the attempt without a retry or fallback. The worker keeps any usage it received and leaves missing usage unknown.
+Each Homelab request can take up to 15 minutes in total, with at most five minutes waiting for the next HTTP read. Corrections share the same 30-minute Activity limit. The worker accepts up to 4 MiB per event and 32 MiB per stream, including reasoning and framing.
+
+Separate structured text requests, such as private interpretation, require a normal stop and a complete JSON answer instead of tool calls. For those timeouts, **Progress** also shows the timeout type, elapsed time and when the first and last events arrived. Keepalive comments do not count as events.
 
 Discovery uses the saved HTTPS endpoint and token variable. Reviews keep the destination and variable selected at submission, even if you edit the provider later. The worker refuses redirects and never substitutes another key or endpoint. Anthropic records and unsupported models remain visible but unavailable.
 
@@ -599,6 +601,26 @@ The [Activities](../backend/codesec/activities.py) save each output before retur
 **Complete** means the review finished and published a validated report with evidence for at least one chapter. Zero observations is valid. If no chapter has evidence, the scan fails even if it saved a report. Check the summary and Progress for unread paths and unassessed chapters. Completion alone cannot establish a fix or qualify a scan as a full-coverage baseline.
 
 With both services running, `uv run --locked pytest integration/test_workflow.py` starts isolated workers. The recovery test kills a worker after the assessment commits, waits for Temporal to retry and compares the recovered report with a direct run.
+
+## Time Homelab responses offline
+
+After `uv sync --locked`, run the [timing probe](../examples/homelab_timing.py) to compare four one-second replies: silence until completion, immediate headers without a body, periodic JSON spaces and server-sent events (SSE). It starts a synthetic Chat Completions server on loopback and sends one POST per case without retries. It needs no model, worker, tunnel, provider settings or real keys.
+
+```sh
+uv run --locked --offline python -m examples.homelab_timing
+```
+
+Pass `--gateway` with the path to a **trusted local omlx-gateway executable** to compare direct, unprefixed and prefixed routing. The probe starts a fresh gateway for each gateway case with temporary history and generated credentials. It never downloads a binary. Select one route and only the cases you need for long tests:
+
+```sh
+uv run --locked --offline python -m examples.homelab_timing --gateway ./omlx-gateway --route prefixed --duration 180 --case json sse sse-gap
+```
+
+`--duration` sets the tool reply time (0.1–600 seconds). The keepalive interval defaults to one fifth of that time, capped at 10 seconds. Override it with `--interval` in seconds. JSON waits one fifth of the interval before the first space. SSE sends an empty assistant event immediately. With the settings above, `sse-gap` sends through 30 seconds, then pauses until 165 seconds. `json-gap` sends just one space. Repeat an SSE case with `--no-accel` to omit `X-Accel-Buffering: no` at the origin.
+
+Each JSON line compares `origin` writes with `client` reads in milliseconds from the same dispatch. `max_idle_ms` includes the wait from upload to headers, gaps between body reads and the wait for the end. **Compare times, not just counts.** A gateway can deliver every space with the final reply. `chunked` describes HTTP/1.1 framing. `first_event_ms` marks a complete SSE event, which can span several HTTP chunks. `first_tool_ms` marks the first tool fragment or a validated JSON reply. `null` means unobserved.
+
+`complete` requires the expected public model, tool data, finish reason and usage, plus `[DONE]` for SSE. `sse-parallel` interleaves two calls. Try `json-error`, `sse-error`, `sse-truncated`, `sse-no-usage` and `sse-cancel` to exercise failures. Cancellation closes the client after its first keepalive; check `origin.disconnected` before assuming it propagated. Any incomplete reply, including an intentional failure or cancellation, makes the command exit nonzero. These checks measure the local relay. They do not run the V5 adapter or establish what crosses a deployed tunnel.
 
 ## Check live OpenAI and DeepSeek contracts
 

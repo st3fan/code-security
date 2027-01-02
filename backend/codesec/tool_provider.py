@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 import httpx2
+from openai._streaming import ServerSentEvent
 from pydantic_ai.exceptions import ModelRequestTimeout, ModelTimeoutError
 from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models import Model, ModelRequestParameters
@@ -24,6 +25,7 @@ from pydantic_ai.settings import ModelSettings
 
 from codesec.chat import HOMELAB_REQUEST_TIMEOUT, _KimiSchema
 from codesec.domain import ScanValue
+from codesec.homelab import HomelabClient, HomelabStream
 from codesec.pricing import chat_usage, deepseek_usage, sol_usage
 from codesec.projects import ProjectJob, ProviderFailure, Usage
 from codesec.provider import credential, secrets, with_reasoning_effort
@@ -85,6 +87,23 @@ def _responses_calls(body: dict[str, object]) -> _Calls | str:
     return calls
 
 
+def _chat_finish(finish: object, *, has_calls: bool) -> str | None:
+    # Only counts and known protocol values may reach the saved failure message.
+    if finish not in (
+        "tool_calls",
+        "stop",
+        "length",
+        "content_filter",
+        "function_call",
+    ):
+        finish = "unknown"
+    if not has_calls:
+        return f"Provider returned 0 tool calls (finish_reason={finish})"
+    if finish != "tool_calls":
+        return f"Expected finish_reason=tool_calls, received finish_reason={finish}"
+    return None
+
+
 def _chat_calls(body: dict[str, object]) -> _Calls | str:
     match body.get("choices"):
         case [{"message": {"role": "assistant"} as message} as choice]:
@@ -100,19 +119,8 @@ def _chat_calls(body: dict[str, object]) -> _Calls | str:
         calls = []
     if not isinstance(calls, list):
         return "Provider returned a malformed tool_calls list"
-    # Only counts and known protocol values may reach the saved failure message.
-    if finish not in (
-        "tool_calls",
-        "stop",
-        "length",
-        "content_filter",
-        "function_call",
-    ):
-        finish = "unknown"
-    if not calls:
-        return f"Provider returned 0 tool calls (finish_reason={finish})"
-    if finish != "tool_calls":
-        return f"Expected finish_reason=tool_calls, received finish_reason={finish}"
+    if problem := _chat_finish(finish, has_calls=bool(calls)):
+        return problem
     if not isinstance(message.get("content"), str | None):
         return "Provider returned malformed assistant content"
     parsed: _Calls = []
@@ -139,8 +147,79 @@ def _context_error(body: object) -> bool:
             return False
 
 
+class _ToolStream(HomelabStream):
+    """Check the wire identity of each call before the SDK can invent missing IDs."""
+
+    def __init__(self, model: _ToolModel) -> None:
+        super().__init__(model)
+        self.ids: list[str] = []
+        self._response_id: str | None = None
+
+    def _check(self, event: ServerSentEvent) -> None:
+        body = _object(event.data)
+        if _context_error(body):
+            self.problem = "Provider context window exceeded"
+        choice = self._choice(body)
+        response_id = body.get("id")
+        if (
+            not isinstance(response_id, str)
+            or not response_id
+            or self._response_id not in (None, response_id)
+            or body.get("object") != "chat.completion.chunk"
+            or "model" not in body
+        ):
+            raise ProviderFailure()
+        self._response_id = response_id
+        if choice is None or self.problem:
+            return
+        delta, reason = choice
+        if delta.get("refusal"):
+            self.problem = "Provider refused the tool request"
+        elif delta.get("server_tool_calls") or delta.get("function_call") is not None:
+            self.problem = "Provider returned an unsupported tool call format"
+        elif not isinstance(delta.get("content"), str | None):
+            self.problem = "Provider returned malformed assistant content"
+        elif (calls := delta.get("tool_calls")) is not None:
+            if not isinstance(calls, list):
+                self.problem = "Provider returned a malformed tool_calls list"
+            elif not all(self._fragment(call) for call in calls):
+                self.problem = "Provider returned a malformed function call"
+        self._content = bool(self.ids)
+        if reason is not None and not self.problem:
+            self.problem = _chat_finish(reason, has_calls=self._content)
+
+    def _fragment(self, call: object) -> bool:
+        match call:
+            case {"index": index, "function": dict() as function} if type(
+                index
+            ) is int and 0 <= index <= len(self.ids):
+                pass
+            case _:
+                return False
+        if not isinstance(function.get("arguments"), str | None):
+            return False
+        if index == len(self.ids):
+            call_id = call.get("id")
+            if (
+                not isinstance(call_id, str)
+                or not call_id
+                or call.get("type") != "function"
+                or not isinstance(function.get("name"), str)
+            ):
+                return False
+            self.ids.append(call_id)
+            return True
+        # Continuations can interleave, but cannot replace or rename a call.
+        return (
+            call.get("id") in (None, self.ids[index])
+            and call.get("type") in (None, "function")
+            and function.get("name") is None
+            and isinstance(function.get("arguments"), str)
+        )
+
+
 class _ToolModel(WrapperModel):
-    """Only request() opens the gate. Streaming and hidden resends have no reservation."""
+    """One complete turn per reservation, even when the wire response streams."""
 
     def __init__(
         self,
@@ -150,9 +229,12 @@ class _ToolModel(WrapperModel):
         http: ProviderHTTP,
         preflight: Preflight,
         single_output: type[ScanValue] | None,
+        homelab: HomelabClient | None,
     ) -> None:
         super().__init__(wrapped)
         self.plan = job.plan
+        self.selection = self.plan.selection
+        self._homelab = homelab
         self.url = url
         self.http = http
         self._preflight = preflight
@@ -184,8 +266,32 @@ class _ToolModel(WrapperModel):
         self._handoff = params.output_tools[0].name
         self._pending = True
         self._failure = "Could not prepare the provider request"
+        decoder = None
         try:
-            result = await self.wrapped.request(messages, model_settings, params)
+            if self._homelab is None:
+                result = await self.wrapped.request(messages, model_settings, params)
+            else:
+                decoder = self._homelab.decoder = _ToolStream(self)
+                # Never publish partial arguments to the Agent, even for parallel reads.
+                async with self.wrapped.request_stream(
+                    messages, model_settings, params
+                ) as stream:
+                    async for _ in stream:
+                        pass
+                    result = stream.get()
+                if not decoder.complete or decoder.ids != [
+                    c.tool_call_id for c in result.tool_calls
+                ]:
+                    raise ProviderFailure()
+                for text in (result.text, result.thinking):
+                    if text and any(secret in text for secret in self.http.secrets):
+                        raise ProviderFailure()
+                calls: _Calls = []
+                for call in result.tool_calls:
+                    if not isinstance(call.args, str):
+                        raise ProviderFailure()
+                    calls.append((call.tool_call_id, call.tool_name, call.args))
+                self._check_calls(calls)
             if self.usage is not None and result.state == "complete":
                 # The next reservation clears usage before the SDK runs.
                 self._last_prompt = self.usage.prompt_tokens
@@ -193,6 +299,8 @@ class _ToolModel(WrapperModel):
         except Exception as exc:  # noqa: BLE001 - do not chain SDK headers or bodies
             if isinstance(exc, (ModelRequestTimeout, ModelTimeoutError)):
                 self._failure = "Provider request timed out"
+            elif decoder and decoder.problem:
+                self._failure = decoder.problem
         finally:
             self._pending = False
         # The SDK wraps exceptions from the HTTP response hook.
@@ -208,6 +316,9 @@ class _ToolModel(WrapperModel):
         request.headers.pop("OpenAI-Organization", None)
         request.headers.pop("OpenAI-Project", None)
         request.headers.pop("Cookie", None)
+        streaming = self._homelab is not None
+        if streaming:
+            request.headers["Accept-Encoding"] = "identity"
         if (
             not self._pending
             or request.method != "POST"
@@ -227,7 +338,8 @@ class _ToolModel(WrapperModel):
         parallel = self._single_output is None
         if (
             body.get("model") != selection.model
-            or body.get("stream")
+            or body.get("stream", False) is not streaming
+            or (streaming and body.get("stream_options") != {"include_usage": True})
             or body.get("previous_response_id")
             or body.get("conversation")
             or body.get("store", selection.provider == "openai") is not False
@@ -250,6 +362,10 @@ class _ToolModel(WrapperModel):
                 if _context_error(response.json()):
                     self._failure = f"Provider context window exceeded (HTTP {response.status_code})"
             raise ProviderFailure()
+        if self._homelab is not None:
+            self._failure = "Provider stream interrupted or invalid"
+            HomelabStream.check_headers(response)
+            return
         self._failure = "Could not read the provider response"
         raw = await response.aread()
         self._failure = "Provider returned invalid or unsafe JSON"
@@ -295,6 +411,9 @@ class _ToolModel(WrapperModel):
         if isinstance(calls, str):
             self._failure = calls
             raise ProviderFailure()
+        self._check_calls(calls)
+
+    def _check_calls(self, calls: _Calls) -> None:
         if not calls:
             self._failure = "Provider returned 0 tool calls"
             raise ProviderFailure()
@@ -366,11 +485,14 @@ async def connection(
         timeout = 900
     settings: ModelSettings = {
         "parallel_tool_calls": single_output is None,
-        "max_retries": 0,
         "request_timeout": HOMELAB_REQUEST_TIMEOUT
         if selection.provider == "homelab"
         else timeout,
     }
+    # A per-request override makes the SDK copy the client without its decoder.
+    # HomelabClient already disables SDK retries at construction.
+    if selection.provider != "homelab":
+        settings["max_retries"] = 0
     checked = ProviderHTTP(
         transport, provider=selection.provider, retry=True, secrets=secrets()
     )
@@ -380,6 +502,7 @@ async def connection(
         follow_redirects=False,
         timeout=httpx2.Timeout(60, read=timeout),
     ) as http:
+        homelab = None
         path = "/chat/completions"
         if selection.protocol == "beta-strict":
             path = "/beta/chat/completions"
@@ -396,16 +519,19 @@ async def connection(
                 ),
             )
         else:
-            provider = OpenAIProvider(
-                api_key=key, base_url=target.endpoint, http_client=http
-            )
-            provider.client.max_retries = 0
+            if selection.provider == "homelab":
+                homelab = HomelabClient(http, key, target.endpoint)
+                provider = OpenAIProvider(openai_client=homelab)
+            else:
+                provider = OpenAIProvider(
+                    api_key=key, base_url=target.endpoint, http_client=http
+                )
+                provider.client.max_retries = 0
             if selection.protocol == "responses-strict":
                 path = "/responses"
                 settings = OpenAIResponsesModelSettings(**settings, openai_store=False)
                 wrapped = OpenAIResponsesModel(selection.model, provider=provider)
             else:
-                # Consume complete function calls, not Homelab's stage text stream.
                 wrapped = OpenAIChatModel(
                     selection.model,
                     provider=provider,
@@ -422,6 +548,7 @@ async def connection(
             checked,
             preflight,
             single_output,
+            homelab,
         )
         http.event_hooks["request"].append(model.before)
         http.event_hooks["response"].append(model.after)

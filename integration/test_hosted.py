@@ -57,7 +57,8 @@ from codesec.usage import summarize
 from examples import provider_contracts
 from examples.hosted import dispatch, submit, worker
 from tests.test_clone import Remote, git
-from tests.test_provider_adapters import HOME, TARGETS
+from tests.test_provider_adapters import DONE, HOME, LOCAL, TARGETS, stream
+from tests.test_reviewer_v5_provider import tool_response
 
 pytestmark = pytest.mark.asyncio
 SECRET = "fake-credential-for-local-tests"
@@ -170,7 +171,7 @@ class Double:
                 }
                 for i, (name, args) in enumerate(calls)
             ]
-            return httpx2.Response(200, json=data)
+            return tool_response(request, data)
         data = self.responses_api("").json()
         data["output"] = [
             {
@@ -1118,12 +1119,15 @@ def finding_agent(complete_v5: Double) -> Double:
     )
 
 
-@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize(
+    "selection,resume", [(DEEPSEEK_FLASH, False), (DEEPSEEK_FLASH, True), (LOCAL, True)]
+)
 async def test_v5_source_requests_stop_at_seal(
     db: Database,
     complete_v5: Double,
     monkeypatch: pytest.MonkeyPatch,
     clone_transport: httpx2.MockTransport,
+    selection: ModelSelection,
     resume: bool,
 ) -> None:
     requests: list[httpx2.URL] = []
@@ -1137,7 +1141,7 @@ async def test_v5_source_requests_stop_at_seal(
         db,
         monkeypatch,
         names=("web", "api"),
-        selection=DEEPSEEK_FLASH,
+        selection=selection,
         github_transport=transport,
     )
     assert len(requests) == 12
@@ -1157,6 +1161,10 @@ async def test_v5_source_requests_stop_at_seal(
         assert len(requests) == 24
         assert sum(url.host == "api.github.com" for url in requests) == 12
     assert len(complete_v5.requests) == 9
+    if selection == LOCAL:
+        assert all(json.loads(r.content)["stream"] for r in complete_v5.requests)
+        state = await execution(db, ref)
+        assert state and summarize(state).totals.total_tokens == 9 * 444
     assert len(await load_report(db, ref)) == 15
 
 
@@ -1969,6 +1977,7 @@ async def test_v5_replays_cross_page_decisions_and_publishes_once(
     [
         "uncertain",
         "deadline",
+        "truncated",
         "cancel",
         "tamper",
         "stall",
@@ -1988,9 +1997,7 @@ async def test_v5_does_not_credit_unconfirmed_assessment_turns(
     ref, job = await queued_project(
         db,
         monkeypatch,
-        selection=ModelSelection("homelab", "MacStudio/Local", "chat-strict")
-        if fault == "deadline"
-        else OPENAI_SOL,
+        selection=LOCAL if fault in ("deadline", "truncated") else OPENAI_SOL,
         names=("web", "api"),
         github_transport=clone_transport,
     )
@@ -2020,6 +2027,25 @@ async def test_v5_does_not_credit_unconfirmed_assessment_turns(
             await steps.run_stage(ref, job, "assess")
         assert (await load_scan(db, ref)).cancel_requested_at
         assert await db.review_turns.count_documents({}) == 1
+    elif fault == "truncated":
+        reader_agent.calls.append([("assess", {"next": {}, "edits": V5_NOTES})])
+
+        async def truncated(request: httpx2.Request) -> httpx2.Response:
+            response = await reader_agent.respond(request)
+            return stream((await response.aread()).removesuffix(DONE))
+
+        steps = HostedSteps(
+            db, github=clone_transport, provider=httpx2.MockTransport(truncated)
+        )
+        with pytest.raises(ProviderFailure, match="stream interrupted"):
+            await steps.run_stage(ref, job, "assess")
+        state = await execution(db, ref)
+        assert state and summarize(state).totals.total_tokens == 4 * 444
+        assert not state.attempts[-1].turn_digest and not state.attempts[-1].rejection
+        assert await db.review_turns.count_documents({}) == 1
+        with pytest.raises(ProviderFailure, match="no matching checkpoint"):
+            await steps.run_stage(ref, job, "assess")
+        assert len(reader_agent.requests) == 4
     elif fault in ("uncertain", "deadline"):
         # Let the SDK's outer deadline expire while the transport is still waiting.
         if fault == "deadline":
@@ -2811,7 +2837,7 @@ async def test_agent_persists_5xx_dispatches_without_replaying_uncertain_calls(
                 ],
             },
         )
-        return httpx2.Response(200, json=data)
+        return tool_response(request, data)
 
     steps = HostedSteps(
         db, github=clone_transport, provider=httpx2.MockTransport(respond)
