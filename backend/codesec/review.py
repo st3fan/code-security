@@ -51,6 +51,9 @@ class OutputRule(StrEnum):
     PAGE = auto()
     NOTE_EDIT = auto()
     ASSESS_NEXT = auto()
+    ASSESS_NEXT_MISSING = auto()
+    ASSESS_NEXT_SHAPE = auto()
+    ASSESS_NEXT_CHOICE = auto()
     ASSESS_IDS = auto()
     ASSESS_QUESTION = auto()
     ASSESS_NOTES = auto()
@@ -85,7 +88,20 @@ class OutputRule(StrEnum):
 
     @property
     def feedback(self) -> str:
+        if self in _NEXT_DIAGNOSTICS:
+            return _FEEDBACK[OutputRule.ASSESS_NEXT]
         return _FEEDBACK[self]
+
+    @property
+    def diagnostic(self) -> str:
+        return _NEXT_DIAGNOSTICS.get(self, self.feedback)
+
+
+_NEXT_DIAGNOSTICS = {
+    OutputRule.ASSESS_NEXT_MISSING: 'The last reply omitted the required "next" field',
+    OutputRule.ASSESS_NEXT_SHAPE: 'The last reply did not use an object, "more" or null for "next"',
+    OutputRule.ASSESS_NEXT_CHOICE: 'The "next" object in the last reply did not match any supported page choice',
+}
 
 
 _FEEDBACK = {

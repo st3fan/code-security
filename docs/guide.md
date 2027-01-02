@@ -497,6 +497,17 @@ Each page keeps the target and a short working question. The assessor can update
 
 Every V5 request after reading asks for exactly one output call, including when the correction changes. For recognized assessment format errors, the worker saves a fixed code and tells the assessor which field to correct. For example, `assess_question` gives the 256-character limit for `question`. Unrecognized errors use `schema`. Corrections survive worker restarts without storing rejected replies or validation messages. The worker allows three corrections per turn and stops after six consecutive turns without progress.
 
+**If the assessor cannot choose a page**, open **DEBUG → Raw scan details → Model calls → Assess** or check `execution.attempts[].rejection` in `GET /v1/runs/{run_id}`. Each rejected call has its own code. If the last correction fails, **Progress** explains that reply.
+
+| Code | What the worker could establish |
+| --- | --- |
+| `assess_next_missing` | The reply omitted the required `next` field. |
+| `assess_next_shape` | `next` was neither an object, `"more"` nor `null`. |
+| `assess_next_choice` | The `next` object did not match a page choice. For example, it mixed `ids` with `view` or requested an unsupported view. |
+| `assess_next` | The worker could not distinguish the cause, or an older worker recorded the rejection. |
+
+These codes share the same correction instructions and limit. A malformed `next.ids` list still has its own code, `assess_ids`. Earlier attempts retain their original codes.
+
 **The worker finishes the current selection before the final checks.** The assessor must account for every ID, receive an original from each readable primary, address all seven chapters and resolve open notebook questions or record limitations.
 
 **Each flagged reader question needs a decision before confirmation.** The worker shows one question at a time with its delivered originals and the current concerns, in bounded pages. Skipped IDs stay marked as skipped. A reader reference alone earns no citation credit. A premature finish triggers a `lead_decision` correction on the unanswered question.
@@ -529,7 +540,7 @@ The worker checks decisions, exclusions, ratings, duplicates, dependencies and r
 
 **Only active runs resume.** A replacement worker checks approval, pins, receipts and saved edits, then continues with empty scratch or retries a pending document write. It never repeats an uncertain model call. The [bounded HTTP retry](#run-an-approved-hosted-review) applies to HTTP 5xx and to Kimi 429s that explicitly report throttling or overload. A failed or cancelled run keeps its attempts and last confirmed counts. Starting a new run requires a new submission.
 
-**When upgrading V5 on the same queue**, drain older workers and upgrade the API before starting the new workers. Older APIs cannot read registers with `leadDecisions`. Older workers reject `leads` in handoffs, `emptyRecovery` on assessment turns and `prefixLength` on reader listings. New workers replay pages accepted by earlier V5 workers and apply the redirect to the next page without an accepted reply.
+**When upgrading V5 on the same queue**, drain older workers and upgrade the API before starting the new workers. Older APIs and workers cannot read attempts with the three new `assess_next_*` codes. Older APIs also cannot read registers with `leadDecisions`. Older workers reject `leads` in handoffs, `emptyRecovery` on assessment turns and `prefixLength` on reader listings. New workers replay pages accepted by earlier V5 workers and apply the redirect to the next page without an accepted reply.
 
 **Progress → Reader context** shows the latest reported input, estimated room for more work, verified excerpt count and any reason for closing. The model window applies to one request. Cost includes earlier requests, corrections and retries. The worker pins the window at submission. If Homelab doesn't advertise a usable `max_model_len`, the window stays unknown and the provider enforces it. Even with a known window, local token estimates can be wrong.
 

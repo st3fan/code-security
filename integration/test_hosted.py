@@ -2295,6 +2295,72 @@ async def test_v5_corrects_assessment_fields_without_replaying_rejected_content(
     assert len(rejected) == 5 and all(a.usage and not a.turn_digest for a in rejected)
 
 
+async def test_v5_navigation_rejections_share_one_limit_across_workers(
+    db: Database,
+    reader_agent: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ref, job = await queued_project(
+        db,
+        monkeypatch,
+        selection=ModelSelection("homelab", "MacStudio/Local", "chat-strict"),
+        github_transport=clone_transport,
+    )
+    marker = "untrusted-navigation-marker"
+    originals = {"ids": ["E1", "E2"]}
+    reader_agent.calls.extend(
+        [
+            [("assess", {"next": originals})],
+            [("assess", {"next": originals})],
+            [("assess", {})],
+            [("assess", {"edits": V5_NOTES})],
+            [("assess", {"next": marker})],
+            [("assess", {"next": {marker: marker}})],
+        ]
+    )
+    steps = project_steps(db, reader_agent, clone_transport)
+    await steps.run_stage(ref, job, "read")
+    for _ in range(3):
+        assert await steps.run_stage(ref, job, "assess", pause_at=0)
+    # An earlier worker rejected the first reread under the original code.
+    await db.hosted_runs.update_one(
+        {"_id": ref.run_id}, {"$set": {"attempts.4.rejection": "assess_next"}}
+    )
+    for _ in range(3):
+        worker = project_steps(db, reader_agent, clone_transport)
+        assert await worker.run_stage(ref, job, "assess", pause_at=0)
+    replacement = project_steps(db, reader_agent, clone_transport)
+    with pytest.raises(ProviderFailure, match="Three corrections exhausted"):
+        await replacement.run_stage(ref, job, "assess")
+    await replacement.interrupt(ref, job)
+
+    saved = await review(ref.run_id, db)
+    assert saved.scan.state == "failed" and saved.execution
+    attempts = saved.execution.attempts
+    assert len(attempts) == len(reader_agent.requests) == 8
+    assert [a.rejection for a in attempts[-4:]] == [
+        "assess_next",
+        "assess_next_missing",
+        "assess_next_shape",
+        "assess_next_choice",
+    ]
+    assert all(a.usage and not a.turn_digest for a in attempts[-4:])
+    assert await db.review_turns.count_documents({}) == 2
+    problem = saved.execution.problem
+    assert problem and "assess_next_choice" in problem and "page choice" in problem
+    assert OutputRule.ASSESS_NEXT.feedback not in problem
+    assert marker not in saved.model_dump_json() + caplog.text
+    assert marker not in str(await db.hosted_runs.find_one({"_id": ref.run_id}))
+    page, *corrections = [
+        json.loads(json.loads(r.content)["messages"][-1]["content"])
+        for r in reader_agent.requests[-4:]
+    ]
+    for retry in corrections:
+        assert retry == {**page, "rejected": OutputRule.ASSESS_NEXT.feedback}
+
+
 async def test_v5_breaks_a_browsing_loop_without_forcing_a_finding(
     db: Database,
     reader_agent: Double,

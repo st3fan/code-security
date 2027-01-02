@@ -168,7 +168,7 @@ def _correction(stage: Stage, attempts: tuple[Attempt, ...]) -> OutputRule | Non
         a.stage == stage and a.rejection for a in attempts[-4:]
     ):
         raise ProviderFailure(
-            f"{stage} [{rule}]: {rule.feedback}. Three corrections exhausted."
+            f"[{rule}] {rule.diagnostic}. Three corrections exhausted."
         )
     return rule
 

@@ -996,6 +996,33 @@ async def test_only_explicit_reader_questions_block_confirmation(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("selection", [LOCAL, OPENAI_SOL], ids=["chat", "responses"])
+@pytest.mark.parametrize(
+    "arguments,expected",
+    [
+        ({}, "assess_next_missing"),
+        ({"next": "index"}, "assess_next_shape"),
+        ({"next": ["E1"]}, "assess_next_shape"),
+        ({"next": {"view": "unknown"}}, "assess_next_choice"),
+        ({"next": {"ids": ["E1"], "view": "gaps"}}, "assess_next_choice"),
+        ({"next": {"ids": [2]}}, "assess_ids"),
+        ({"next": "index", "edits": [{}]}, "assess_edit"),
+        ({"question": " "}, "assess_question"),
+        ({"next": "more"}, "page"),
+    ],
+)
+async def test_first_reread_distinguishes_navigation_rejections(
+    selection: ModelSelection, arguments: dict[str, object], expected: str
+) -> None:
+    approved = job(selection)
+    journal = mixed_reread(approved)
+    response = reply(selection, name="assess", arguments=json.dumps(arguments))
+    with pytest.raises(RejectedOutput) as rejected:
+        await assess_page(approved, journal, 3, response)
+    assert rejected.value.rule == expected
+
+
+@pytest.mark.asyncio
 async def test_first_comparison_still_allows_navigation_without_a_note() -> None:
     approved = job(LOCAL)
     journal = mixed_reread(approved)
