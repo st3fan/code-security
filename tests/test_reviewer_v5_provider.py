@@ -3,7 +3,9 @@
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
 
 import httpx2
 import pytest
@@ -11,6 +13,7 @@ from pydantic_ai import Agent
 from pydantic_ai.exceptions import ModelRequestTimeout
 
 from codesec import provider_http, tool_provider
+from codesec.capacity import CapacityWait
 from codesec.domain import (
     DEEPSEEK_FLASH,
     DEEPSEEK_PRO,
@@ -24,9 +27,13 @@ from codesec.domain import (
 )
 from codesec.projects import CombinedPlan, ProjectJob, ProviderFailure, Usage
 from codesec.review import OutputRule, RejectedOutput
+from codesec.reviewer_v5.agent import explore
 from codesec.reviewer_v5.context import Context
 from codesec.reviewer_v5.evidence import Window
 from codesec.reviewer_v5.provider import connection
+from codesec.reviewer_v5.session import Session
+from codesec.snapshot import Snapshot
+from examples.inventory import mixed_tree, regular
 from tests.test_provider_adapters import (
     DONE,
     HOME,
@@ -38,6 +45,7 @@ from tests.test_provider_adapters import (
     frame,
     stream,
 )
+from tests.test_reviewer_v5_reader import fixture
 
 KIMI = ModelSelection("kimi", "kimi-k3", "chat-strict")
 
@@ -201,6 +209,7 @@ async def test_5xx_retry_stops_on_uncertainty_or_an_unapproved_response(
 def keys(monkeypatch: pytest.MonkeyPatch) -> None:
     for provider, target in TARGETS.items():
         monkeypatch.setenv(target.token_env, f"secret-{provider}")
+    monkeypatch.setenv("LLM_API_KEY_TEST", "secret-reader")
     monkeypatch.setenv("CODESEC_GITHUB_TOKEN", "secret-github")
     monkeypatch.setenv("OPENAI_API_KEY", "ambient-key")
     monkeypatch.setenv("OPENAI_ORG_ID", "ambient-org")
@@ -320,8 +329,12 @@ def reply(
 
 def tool_response(request: httpx2.Request, body: dict[str, object]) -> httpx2.Response:
     """Stream only Homelab replies, with keepalives and interleaved arguments."""
-    if str(request.url) != HOME.endpoint + "/chat/completions":
+    if str(request.url) not in (
+        HOME.endpoint + "/chat/completions",
+        "https://reader.invalid/chat/completions",
+    ):
         return httpx2.Response(200, json=body)
+    assert json.loads(request.content)["stream"] is True
     identity = {"model": body["model"], "id": body["id"]}
     choices = body["choices"]
     assert isinstance(choices, list)
@@ -356,6 +369,110 @@ def tool_response(request: httpx2.Request, body: dict[str, object]) -> httpx2.Re
         frame(**identity, choices=[], usage=body["usage"]),
         DONE,
     )
+
+
+async def catalog_prompts(
+    root: Path, selection: ModelSelection, *, resume: bool
+) -> list[str]:
+    books = tuple(regular(f"books/{i:03}.txt", b"Book title\n") for i in range(1, 154))
+    tree = Snapshot(mixed_tree().pin, books)
+    # Repeat the first page twice, with the final three books in between.
+    calls: list[tuple[str, dict[str, object]]] = [
+        ("list_files", {"repository_id": 7, "offset": offset})
+        for offset in (0, 50, 100, 0, 150, 0)
+    ]
+    calls.extend(
+        [
+            (
+                "read_lines",
+                {"repository_id": 7, "path": "books/152.txt", "start": 1, "end": 1},
+            ),
+            ("recall", {"evidence_id": "E1"}),
+        ]
+    )
+    prompts: list[str] = []
+    checkpoints: list[Session] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        field = "input" if selection == OPENAI_SOL else "messages"
+        latest = json.loads(request.content)[field][-1]
+        assert latest["role"] == "user" and isinstance(latest["content"], str)
+        name, args = calls[len(prompts)]
+        prompts.append(latest["content"])
+        body = reply(selection, len(prompts), name=name, arguments=json.dumps(args))
+        return tool_response(request, body.json())
+
+    @asynccontextmanager
+    async def reserve() -> AsyncGenerator[None]:
+        if len(prompts) == 3:
+            raise CapacityWait
+        yield
+
+    async def acknowledge(session: Session) -> bool:
+        assert session.calls == len(prompts)
+        encoded = session.model_dump_json()
+        assert "Book title" not in encoded
+        if not session.receipts:
+            assert "books/" not in encoded
+        checkpoints.append(Session.model_validate_json(encoded))
+        return session.calls == len(calls) or (resume and session.calls > 3)
+
+    while len(prompts) < len(calls):
+        saved = checkpoints[-1] if checkpoints else None
+        scratch = root / (str(len(prompts)) if resume else "continuous")
+        review = fixture(scratch, saved=saved, trees=(tree,), selection=selection)
+        async with connection(
+            review.plan.combined_job(), httpx2.MockTransport(respond)
+        ) as conn:
+            if resume and saved is None:
+                with pytest.raises(CapacityWait):
+                    await explore(
+                        review,
+                        conn.model,
+                        settings=conn.settings,
+                        reserve=reserve,
+                        acknowledge=acknowledge,
+                    )
+                assert len(prompts) == len(checkpoints) == 3
+            else:
+                await explore(
+                    review, conn.model, settings=conn.settings, acknowledge=acknowledge
+                )
+
+    assert [s.repeats for s in checkpoints] == [0, 0, 0, 1, 1, 2, 0, 0]
+    assert [len(s.receipts) for s in checkpoints] == [0, 0, 0, 0, 0, 0, 1, 1]
+    return prompts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selection", [LOCAL, OPENAI_SOL], ids=["chat", "responses"])
+async def test_listing_position_before_the_first_repeat_and_at_the_end(
+    tmp_path: Path, selection: ModelSelection
+) -> None:
+    prompts = await catalog_prompts(tmp_path, selection, resume=True)
+    before = json.loads(prompts[3])
+    assert before["repeatedResults"] == 0 and "Results repeated" not in prompts[3]
+    (third,) = before["lastTurn"]["navigation"]
+    (final,) = json.loads(prompts[5])["lastTurn"]["navigation"]
+    assert third["paths"] == [f"books/{i:03}.txt" for i in range(101, 151)]
+    assert final["paths"] == ["books/151.txt", "books/152.txt", "books/153.txt"]
+    assert third["truncated"] and not final["truncated"]
+    assert (third["offset"], third["count"], third["nextOffset"]) == (100, 50, 150)
+    assert (final["offset"], final["count"]) == (150, 3) and "nextOffset" not in final
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selection", [LOCAL, OPENAI_SOL], ids=["chat", "responses"])
+async def test_repeat_feedback_survives_resume_until_new_coverage(
+    tmp_path: Path, selection: ModelSelection
+) -> None:
+    live = await catalog_prompts(tmp_path, selection, resume=False)
+    resumed = await catalog_prompts(tmp_path, selection, resume=True)
+    # Only inspect the latest feedback. Older warnings remain in the live transcript.
+    assert [json.loads(p)["repeatedResults"] for p in resumed[3:]] == [0, 1, 1, 2, 0]
+    warnings = ["Results repeated" in p for p in live[3:]]
+    assert warnings == [False, True, True, True, False]
+    assert ["Results repeated" in p for p in resumed[3:]] == warnings
 
 
 @pytest.mark.asyncio

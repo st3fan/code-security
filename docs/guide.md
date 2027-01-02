@@ -513,6 +513,8 @@ The worker checks decisions, exclusions, ratings, duplicates, dependencies and r
 
 **Only active runs resume.** A replacement worker checks approval, pins, receipts and saved edits, then continues with empty scratch or retries a pending document write. It never repeats an uncertain model call. The [bounded HTTP retry](#run-an-approved-hosted-review) applies to HTTP 5xx and to Kimi 429s that explicitly report throttling or overload. A failed or cancelled run keeps its attempts and last confirmed counts. Starting a new run requires a new submission.
 
+**When upgrading workers on the same queue**, drain older workers before new workers save checkpoints. Older workers reject `prefixLength` on reader listings.
+
 **Progress → Reader context** shows the latest reported input, estimated room for more work, verified excerpt count and any reason for closing. The model window applies to one request. Cost includes earlier requests, corrections and retries. The worker pins the window at submission. If Homelab doesn't advertise a usable `max_model_len`, the window stays unknown and the provider enforces it. Even with a known window, local token estimates can be wrong.
 
 The reader closes exploration under context pressure, after repeated results without new coverage, or when a tool still fails after three corrections. It keeps verified reads, reconsiders gaps if needed and requests a separate handoff. Closing survives worker replacement. Missing primary evidence, an invalid handoff or a required stage that cannot fit prevents publication. A completed review still lists unread lines.
@@ -520,6 +522,10 @@ The reader closes exploration under context pressure, after repeated results wit
 ### Resume an interrupted reader
 
 When another review needs the same provider, the worker releases its slot between requests. Waiting adds no model attempt. After a wait, scheduled pause or worker replacement, the reader can use the last turn’s file listings, search locations, verified excerpts and correction feedback without asking the model to repeat that turn.
+
+For each nonempty listing, the worker saves the prefix length alongside the inventory positions. It rebuilds the prefix and zero-based offset from the approved paths and shows the next offset only when more paths match. Empty listings and older checkpoints without a prefix length show an unknown offset. If only part of a page fits on resume, the reader sees the original result count and an omission notice.
+
+The same repeat warning survives a pause until a read supplies new lines or the reader starts closing. Listing paths and recalling excerpts add no coverage. The third repeat still ends exploration.
 
 **Reading and selecting evidence are separate requirements.** When the reader reconsiders gaps, the worker shows verified E IDs for each required primary. It distinguishes repositories with no reads (`missingPrimary`) from those left out of a proposed handoff (`omittedPrimary`). The choices include the first read per primary and any of its reads among the latest 50 receipts. The reader can select older verified IDs too. Context is optional and cannot replace a primary.
 

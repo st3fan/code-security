@@ -14,12 +14,24 @@ from codesec.reader import Matches
 if TYPE_CHECKING:
     from codesec.reviewer_v5.session import Receipt, Review
 
+REPEAT_WARNING = (
+    "Results repeated. Try a different approach, verify new lines or finish."
+)
+
 
 class Navigation(ScanValue):
     repository_id: PositiveInt
     indices: tuple[NonNegativeInt, ...] = Field(max_length=50)
     lines: tuple[PositiveInt, ...] | None = Field(default=None, max_length=30)
+    prefix_length: NonNegativeInt | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     truncated: bool
+
+
+def _listing_page(paths: list[str], start: int, prefix: str) -> tuple[list[str], bool]:
+    matches = [p for p in paths[start : start + 51] if p.startswith(prefix)]
+    return matches[:50], len(matches) > 50
 
 
 def listing(
@@ -27,13 +39,14 @@ def listing(
 ) -> ToolReturn[list[str]]:
     paths = sorted(files)
     start = bisect_left(paths, prefix) + offset
-    page = [p for p in paths[start : start + 51] if p.startswith(prefix)]
+    page, truncated = _listing_page(paths, start, prefix)
     return ToolReturn(
-        page[:50],
+        page,
         metadata=Navigation(
             repository_id=repository_id,
-            indices=tuple(range(start, start + min(50, len(page)))),
-            truncated=len(page) > 50,
+            indices=tuple(range(start, start + len(page))),
+            prefix_length=len(prefix) if page else None,
+            truncated=truncated,
         ),
     )
 
@@ -240,6 +253,8 @@ def prompt(review: Review, base: dict[str, object]) -> str:
         reconsideration=saved.reconsideration,
         recall=recall,
     )
+    if saved.repeats and not saved.closing:
+        base["repeatWarning"] = REPEAT_WARNING
     turn = saved.last_turn
     if not turn:
         if saved.reconsideration:
@@ -296,8 +311,16 @@ def prompt(review: Review, base: dict[str, object]) -> str:
             raise ValueError("Invalid resumed inventory reference")
         paths = sorted(files)
         selected = [paths[i] for i in page.indices]
+        key = "paths" if page.lines is None else "hits"
+        entry: dict[str, object] = {
+            "repositoryId": page.repository_id,
+            key: [],
+            "truncated": page.truncated,
+        }
         items: list[object] = []
         if page.lines is not None:
+            if page.prefix_length is not None:
+                raise ValueError("Unexpected listing prefix on resumed search")
             for path, line in zip(selected, page.lines, strict=True):
                 ref = (page.repository_id, path)
                 if ref not in line_counts:
@@ -310,22 +333,34 @@ def prompt(review: Review, base: dict[str, object]) -> str:
                 items.append((path, line))
         else:
             items.extend(selected)
+            # Empty and legacy pages have no reliable prefix-relative position.
+            entry.update(offset=None, count=len(selected))
+            length = page.prefix_length
+            if length is not None:
+                if not selected or length > len(selected[0]):
+                    raise ValueError("Invalid resumed listing prefix")
+                prefix = selected[0][:length]
+                start = page.indices[0]
+                if _listing_page(paths, start, prefix) != (selected, page.truncated):
+                    raise ValueError("Invalid resumed listing page")
+                offset = start - bisect_left(paths, prefix)
+                entry.update(prefix=prefix, offset=offset)
+                if page.truncated:
+                    entry["nextOffset"] = offset + len(selected)
         if saved.closing:
             continue
-        key = "paths" if page.lines is None else "hits"
-        entry: dict[str, object] = {
-            "repositoryId": page.repository_id,
-            key: [],
-            "truncated": page.truncated,
-        }
-        remaining -= wire_size(entry) + 2
-        if remaining < 0:
+        cost = wire_size(entry) + 2
+        if cost > remaining:
             partial = True
             continue
+        remaining -= cost
         for i, item in enumerate(items):
             cost = wire_size(item) + 2
             if cost > remaining:
-                entry["truncated"] = partial = True
+                partial = True
+                # Only listings use truncation to signal another page.
+                if page.lines is not None:
+                    entry["truncated"] = True
                 items = items[:i]
                 break
             remaining -= cost

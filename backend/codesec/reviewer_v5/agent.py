@@ -453,9 +453,7 @@ def progress(
         )
     message = f"Estimated reader tokens available: {session.room if session.room is not None else 'unknown'}."
     if repeats:
-        message += (
-            " Results repeated. Try a different approach, verify new lines or finish."
-        )
+        message += f" {reader_resume.REPEAT_WARNING}"
     return message
 
 
