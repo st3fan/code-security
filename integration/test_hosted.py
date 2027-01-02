@@ -2001,7 +2001,8 @@ async def test_v5_does_not_credit_unconfirmed_assessment_turns(
         names=("web", "api"),
         github_transport=clone_transport,
     )
-    reader_agent.calls.append([("assess", {"next": {"ids": ["E1"]}})])
+    ids = ["E1", "E2"] if fault == "stall" else ["E1"]
+    reader_agent.calls.append([("assess", {"next": {"ids": ids}})])
     steps = HostedSteps(
         db, github=clone_transport, provider=httpx2.MockTransport(reader_agent.respond)
     )
@@ -2100,14 +2101,15 @@ async def test_v5_does_not_credit_unconfirmed_assessment_turns(
         )
         assert await db.review_turns.count_documents({}) == 1
     else:
-        reader_agent.calls.extend([[("assess", {"next": {"ids": ["E1"]}})]] * 9)
+        # With nothing pending, repeating the overview still hits the six-turn stop.
+        reader_agent.calls.extend([[("assess", {"next": {"view": "overview"}})]] * 7)
         with pytest.raises(ProviderFailure, match="without progress"):
             await steps.run_stage(ref, job, "assess")
         assert len(reader_agent.requests) == 10
     await steps.interrupt(ref, job)
     state = await execution(db, ref)
     assert state and state.input_ref and state.assessment_progress
-    assert state.assessment_progress.delivered == int(fault == "stall")
+    assert state.assessment_progress.delivered == (2 if fault == "stall" else 0)
     assert len((await load_input(db, state.input_ref)).evidence) == 2
     assert not (await load_scan(db, ref)).documents
     with pytest.raises(ValueError if fault == "cancel" else ProviderFailure):
@@ -2261,15 +2263,16 @@ async def test_v5_breaks_a_browsing_loop_without_forcing_a_finding(
             [("assess", {"next": overview})],
             [("assess", {"next": {"ids": ["E2", "E1"]}})],
             [("assess", {"next": {}, "question": "Check the scope again?"})],
-            [("assess", {"next": {}, "edits": [{**V5_NOTES[0], "kind": "question"}]})],
-            [("assess", {"next": originals, "edits": V5_NOTES[1:]})],
+            [("assess", {"edits": [{**V5_NOTES[0], "kind": "question"}]})],
+            [("assess", {"edits": []})],  # Kimi omits minItems on the wire.
+            [("assess", {"edits": V5_NOTES[1:]})],
             [V5_CLOSE],
         ]
     )
     transport = httpx2.MockTransport(reader_agent.respond)
     steps = HostedSteps(db, github=clone_transport, provider=transport)
     await steps.run_stage(ref, job, "read")
-    for _ in range(7):
+    for _ in range(8):
         assert await steps.run_stage(ref, job, "assess", pause_at=0)
     state = await execution(db, ref)
     assert state and state.assessment_progress
@@ -2279,28 +2282,34 @@ async def test_v5_breaks_a_browsing_loop_without_forcing_a_finding(
     assert await db.review_turns.count_documents({}) == 5
     assert all(
         a.usage and not a.turn_digest and a.rejection == OutputRule.FIRST_NOTE
-        for a in state.attempts[-2:]
+        for a in state.attempts[-3:]
     )
 
     replacement = HostedSteps(db, github=clone_transport, provider=transport)
+    assert await replacement.run_stage(ref, job, "assess", pause_at=0)
+    state = await execution(db, ref)
+    assert state and state.completed == 1 and state.assessment_progress
+    assert state.assessment_progress.notes == 1 and not state.assessment_progress.cited
+
     await replacement.run_stage(ref, job, "assess")
     state = await execution(db, ref)
-    assert state and state.completed == 2 and state.assessment_progress
-    assert state.assessment_progress.notes == 1 and not state.assessment_progress.cited
+    assert state and state.completed == 2
     requests = reader_agent.requests[2:]
     assert b"without progress" in requests[3].content
     assert OutputRule.FIRST_NOTE.feedback.encode() not in requests[3].content
     assert OutputRule.FIRST_NOTE.feedback.encode() in requests[5].content
-    page, *retries = [
+    page, *retries, review = [
         json.loads(json.loads(r.content)["messages"][-1]["content"])
-        for r in requests[5:8]
+        for r in requests[5:]
     ]
     assert [row["id"] for row in page["rows"]] == ["E2", "E1"]
+    assert len(retries) == 3
     for retry in retries:
         assert retry.pop("rejected") == OutputRule.FIRST_NOTE.feedback
         assert retry == page
-    assert b"without progress" not in requests[8].content
-    assert OutputRule.FIRST_NOTE.feedback.encode() not in requests[8].content
+    assert review["view"] == "review" and review["rows"][0]["kind"] == "limitation"
+    assert b"without progress" not in requests[-1].content
+    assert OutputRule.FIRST_NOTE.feedback.encode() not in requests[-1].content
 
 
 @pytest.mark.parametrize(
@@ -2389,14 +2398,20 @@ async def test_v5_finishes_a_split_selection_across_worker_replacements(
 
 
 @pytest.mark.parametrize(
-    "selection", [OPENAI_SOL, ModelSelection("kimi", "kimi-k3.2-flash", "chat-strict")]
+    ("selection", "has_note"),
+    [
+        (OPENAI_SOL, True),
+        (ModelSelection("kimi", "kimi-k3.2-flash", "chat-strict"), True),
+        (ModelSelection("homelab", "MacStudio/Local", "chat-strict"), False),
+    ],
 )
-async def test_v5_redirects_a_stalled_partial_notebook_to_outstanding_work(
+async def test_v5_redirects_a_stalled_notebook_to_outstanding_work(
     db: Database,
     reader_agent: Double,
     monkeypatch: pytest.MonkeyPatch,
     clone_transport: httpx2.MockTransport,
     selection: ModelSelection,
+    has_note: bool,
 ) -> None:
     ref, job = await queued_project(
         db,
@@ -2414,17 +2429,18 @@ async def test_v5_redirects_a_stalled_partial_notebook_to_outstanding_work(
     }
     overview = {"view": "overview"}
     repeat: list[ToolCall] = [("assess", {"next": overview})]
+    save: list[ToolCall] = [("assess", {"next": overview, "edits": V5_NOTES[:1]})]
     question = "What can we establish about the project?"
     reader_agent.calls.extend(
         [
             [("assess", {"next": {"ids": ["E1", "E2"]}})],
-            [("assess", {"next": overview, "edits": V5_NOTES[:1]})],
+            save if has_note else repeat,
             repeat,
             repeat,
             [("assess", {"next": {"ids": ["E1"]}})],  # Already delivered.
             [("assess", {"next": "more", "skips": [skip]})],
             [("assess", {"next": {"ids": ["E4"]}})],
-            repeat,  # Acknowledge the requested E4.
+            repeat if has_note else save,  # Acknowledge the requested E4.
             repeat,
             [("assess", {"next": {"view": "notebook"}, "question": question})],
             [("assess", {"action": "more"})],
@@ -2453,6 +2469,7 @@ async def test_v5_redirects_a_stalled_partial_notebook_to_outstanding_work(
         json.loads(json.loads(r.content)[field][-1]["content"])
         for r in reader_agent.requests[6:]
     ]
+    assert pending["coverage"]["notes"] == int(has_note)
     assert pending["more"] and not rest["more"]
     for page, key in [(pending, "E3"), (rest, "E4")]:
         [row] = page["rows"]

@@ -27,7 +27,7 @@ from codesec.review import (
 )
 from codesec.review_contract import STAGES, Stage
 from codesec.reviewer_v5 import REVIEW_RULES
-from codesec.reviewer_v5.assessment import Choose, Notebook
+from codesec.reviewer_v5.assessment import Assess, Choose, FirstNote, Notebook
 from codesec.reviewer_v5.evidence import Archive, Open, Window, wire_size
 from codesec.reviewer_v5.reporting import Reporting
 from codesec.reviewer_v5.session import Handoff
@@ -50,6 +50,8 @@ class Turn(ScanValue):
     count: NonNegativeInt
     page_digest: str
     edit: Record
+    # Older V5 workers never redirected an empty notebook. Keep their digests.
+    empty_recovery: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
 
     def model_post_init(self, context: object) -> None:
         if len(BSON.encode(self.model_dump())) > MAX_BSON_SIZE:
@@ -130,6 +132,12 @@ class Journal:
         turns = db.review_turns.find({"_id.runId": source.scan.run_id}).sort(
             "_id.slot", 1
         )
+
+        async def next_turn() -> Turn | None:
+            row = await anext(turns, None)
+            return Turn.model_validate(row) if row is not None else None
+
+        following = await next_turn()
         progress = None
         for slot, attempt in enumerate(current.attempts):
             if attempt.stage == "read":
@@ -156,25 +164,40 @@ class Journal:
                 )
             if attempt.rejection:
                 continue
-            saved = Turn.model_validate(await anext(turns, None))
-            if saved.digest != attempt.turn_digest or saved.key != Key(
-                run_id=source.scan.run_id, slot=slot
+            saved = following
+            if (
+                saved is None
+                or saved.digest != attempt.turn_digest
+                or saved.key != Key(run_id=source.scan.run_id, slot=slot)
             ):
                 raise ValueError("V5 turn differs from ledger")
+            following = await next_turn()
             if attempt.stage == "assumptions":
                 restored = journal.interpret(
                     slot, Assumptions.model_validate(saved.edit)
                 )
             else:
-                edit = journal.work.output.model_validate(saved.edit)
-                restored = journal.accept(slot, journal.work.rows(), saved.count, edit)
+                work = journal.work
+                edit_type = (
+                    work.edit_type if isinstance(work, Notebook) else work.output
+                )
+                edit = edit_type.model_validate(saved.edit)
+                # Replay the page the next accepted turn actually saw. With no
+                # such turn, apply today's redirect even after a rejected reply.
+                restored = journal.accept(
+                    slot,
+                    work.rows(),
+                    saved.count,
+                    edit,
+                    redirect_empty=following is None or following.empty_recovery,
+                )
             if restored != saved:
                 raise ValueError("V5 page differs from checkpoint")
             progress = journal.book.progress
         if stage != journal.work.stage and journal.work.result is not None:
             journal._advance()
         if (
-            await anext(turns, None) is not None
+            following is not None
             or progress != current.assessment_progress
             or journal.assumptions != current.assumptions
             or stage != journal.work.stage
@@ -185,23 +208,32 @@ class Journal:
         return journal
 
     def accept(
-        self, slot: int, rows: list[Record], count: int, edit: ScanValue
+        self,
+        slot: int,
+        rows: list[Record],
+        count: int,
+        edit: ScanValue,
+        *,
+        redirect_empty: bool = True,
     ) -> Turn:
         if count > len(rows) or (not count and rows):
             raise ValueError("Invalid V5 page length")
         sent = rows[:count]
         more = count < len(rows)
+        before = self.work
         turn = Turn(
             key=Key(run_id=self.ref.run_id, slot=slot),
             storage_version="5",
-            stage=self.work.stage,
+            stage=before.stage,
             count=count,
             page_digest=sha256(
                 json.dumps(sent, ensure_ascii=False).encode()
             ).hexdigest(),
             edit=edit.model_dump(mode="json"),
+            empty_recovery=isinstance(before, Notebook)
+            and before.recovering_evidence
+            and not before.notes,
         )
-        before = self.work
         continuing = False
         if isinstance(before, Notebook):
             after = before.accept(sent, more, edit)
@@ -235,40 +267,54 @@ class Journal:
             for row in sent
         )
         self.stalls = 0 if changed or len(self.seen) > prior else self.stalls + 1
-        if isinstance(after, Notebook) and self.stalls >= 2:
+        if (
+            isinstance(after, Notebook)
+            and self.stalls >= 2
+            and (after.notes or redirect_empty)
+        ):
             after.redirect(continuing=continuing)
         self.work = after
         return turn
 
     async def propose(
-        self, slot: int, conn: Connection, window: Window, correction: str | None
+        self, slot: int, conn: Connection, window: Window, correction: OutputRule | None
     ) -> Turn:
         if self.stalls >= STALL_LIMIT:
             raise ProviderFailure("Review stopped after six turns without progress")
         work = self.work
+        output = work.output
         task = f"{work.task}\n\nReturn exactly one tool call for this page. Multiple calls are discarded together."
-        if isinstance(work, Notebook):
-            if self.stalls:
-                task += (
-                    f"\n\nConsecutive turns without progress: {self.stalls}. The run stops at {STALL_LIMIT}. "
-                    "New rows, saved edits and explained skips reset the count. "
-                    "Revisiting the same rows with a new question does not."
-                )
-            if work.needs_first_note:
-                task += f"\n\n{OutputRule.FIRST_NOTE.feedback}."
+        if output is FirstNote:
+            # An older worker may have rejected this very page for omitting next.
+            if correction and correction not in (
+                OutputRule.SCHEMA,
+                OutputRule.MULTIPLE_CALLS,
+                OutputRule.ASSESS_EDIT,
+                OutputRule.ASSESS_CHAPTERS,
+                OutputRule.DELIVERY,
+                OutputRule.UNASSESSED,
+                OutputRule.MISSING_LIMITATION,
+            ):
+                correction = OutputRule.FIRST_NOTE
+        elif isinstance(work, Notebook) and self.stalls:
+            task += (
+                f"\n\nConsecutive turns without progress: {self.stalls}. The run stops at {STALL_LIMIT}. "
+                "New rows, saved edits and explained skips reset the count. "
+                "Revisiting the same rows with a new question does not."
+            )
         rows = work.rows()
         count = len(window.page(rows))
         while True:
             body = {**work.header(), "rows": rows[:count], "more": count < len(rows)}
             if correction:
-                body["rejected"] = correction
+                body["rejected"] = correction.feedback
             try:
                 reply = await _agent.run(
                     json.dumps(body, ensure_ascii=False, separators=(",", ":")),
                     instructions=task,
                     model=conn.model,
                     model_settings=conn.settings,
-                    output_type=ToolOutput(work.output, name=work.stage),
+                    output_type=ToolOutput(output, name=work.stage),
                     usage_limits=UsageLimits(request_limit=1),
                 )
             except RejectedOutput:
@@ -298,4 +344,9 @@ class Journal:
                 raise ProviderFailure("Unexpected tool or framework failure") from None
             if conn.usage is None:
                 raise ProviderFailure("Model response has no token usage")
-            return self.accept(slot, rows, count, reply.output)
+            edit = reply.output
+            if isinstance(edit, FirstNote):
+                # Keep the V5 Assess checkpoint. Finish the selection before
+                # returning to the index or entering review, just as for next {}.
+                edit = Assess.model_validate({"next": {}, **edit.model_dump()})
+            return self.accept(slot, rows, count, edit)

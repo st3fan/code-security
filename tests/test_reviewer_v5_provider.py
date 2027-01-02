@@ -1,4 +1,4 @@
-"""Offline reader Agent runs through the real SDK and checked HTTP transport."""
+"""Offline V5 Agent runs through the real SDK and checked HTTP transport."""
 
 import asyncio
 import json
@@ -9,6 +9,7 @@ from pathlib import Path
 
 import httpx2
 import pytest
+from jsonschema import Draft202012Validator
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import ModelRequestTimeout
 
@@ -28,12 +29,15 @@ from codesec.domain import (
 from codesec.projects import CombinedPlan, ProjectJob, ProviderFailure, Usage
 from codesec.review import OutputRule, RejectedOutput
 from codesec.reviewer_v5.agent import explore
+from codesec.reviewer_v5.assessment import Assess, Edit, Support
 from codesec.reviewer_v5.context import Context
-from codesec.reviewer_v5.evidence import Window
+from codesec.reviewer_v5.evidence import Open, Window
+from codesec.reviewer_v5.journal import Journal
 from codesec.reviewer_v5.provider import connection
 from codesec.reviewer_v5.session import Session
 from codesec.snapshot import Snapshot
 from examples.inventory import mixed_tree, regular
+from examples.provider_contracts import pages
 from tests.test_provider_adapters import (
     DONE,
     HOME,
@@ -890,6 +894,121 @@ async def test_checks_all_six_calls_before_execution(
     else:
         ids = [p["tool_call_id"] for p in followup["messages"] if p["role"] == "tool"]
     assert ids == [f"call_{i}" for i in range(1, 7)]
+
+
+def mixed_reread(approved: ProjectJob) -> Journal:
+    journal = next(pages(approved.plan.request))
+    # Deliver both originals, then reread E2. Only E1 is on its first reread now.
+    for slot, ids in enumerate((("E2",), ("E1", "E2")), 1):
+        rows = journal.book.rows()
+        journal.accept(slot, rows, len(rows), Assess(next=Open(ids=ids)))
+    return journal
+
+
+async def assess_page(
+    approved: ProjectJob, journal: Journal, slot: int, response: httpx2.Response
+) -> None:
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        response.request = request
+        return tool_response(request, response.json())
+
+    window = Window(approved.plan.context, approved.plan.selection.provider == "openai")
+    async with tool_provider.connection(
+        approved,
+        httpx2.MockTransport(respond),
+        preflight=window.preflight,
+        single_output=journal.work.output,
+    ) as conn:
+        await journal.propose(slot, conn, window, None)
+
+
+@pytest.mark.asyncio
+async def test_first_comparison_still_allows_navigation_without_a_note() -> None:
+    approved = job(LOCAL)
+    journal = mixed_reread(approved)
+    response = reply(LOCAL, name="assess", arguments='{"next":{}}')
+    await assess_page(approved, journal, 3, response)
+    (tool,) = json.loads(response.request.content)["tools"]
+    assert Draft202012Validator(tool["function"]["parameters"]).is_valid({"next": {}})
+    assert not journal.book.notes
+    assert [row["state"] for row in journal.book.rows()] == ["delivered", "delivered"]
+
+
+@pytest.mark.asyncio
+async def test_first_note_schema_rules_out_browsing_on_the_remaining_page() -> None:
+    approved = job(LOCAL)
+    journal = mixed_reread(approved)
+    # Only E1 fits. The remaining E2 has already been delivered twice.
+    journal.accept(3, journal.book.rows(), 1, Assess(next="more"))
+    response = reply(LOCAL, name="assess", arguments='{"next":{}}')
+    with pytest.raises(RejectedOutput) as rejected:
+        await assess_page(approved, journal, 4, response)
+    assert rejected.value.rule == OutputRule.FIRST_NOTE
+    body = json.loads(response.request.content)
+    page = json.loads(body["messages"][-1]["content"])
+    assert [row["id"] for row in page["rows"]] == ["E2"]
+    assert journal.book.rows() == page["rows"] and not journal.book.notes
+    (tool,) = body["tools"]
+    schema = Draft202012Validator(tool["function"]["parameters"])
+    assert not schema.is_valid({"next": {}})
+    assert not schema.is_valid({})
+    assert not schema.is_valid({"edits": []})
+    question = {
+        "kind": "question",
+        "statement": "Which columns are checked?",
+        "chapters": [{"chapter": "07-test-coverage"}],
+    }
+    assert not schema.is_valid({"edits": [question]})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "selection,edit",
+    [
+        (
+            LOCAL,
+            Edit(
+                kind="limitation",
+                statement="No test results were supplied.",
+                chapters=(Support(chapter="07-test-coverage"),),
+            ),
+        ),
+        (
+            KIMI._replace(model="kimi-k3.2-flash"),
+            Edit(
+                kind="strength",
+                statement="The checklist covers column order.",
+                chapters=(Support(chapter="07-test-coverage", supporting=("E2",)),),
+            ),
+        ),
+        (
+            OPENAI_SOL,
+            Edit(
+                kind="concern",
+                statement="The checklist only mentions column order.",
+                chapters=(Support(chapter="07-test-coverage", supporting=("E2",)),),
+            ),
+        ),
+    ],
+    ids=["homelab-limitation", "kimi-strength", "responses-concern"],
+)
+async def test_first_note_accepts_a_conclusion_without_navigation(
+    selection: ModelSelection, edit: Edit
+) -> None:
+    approved = job(selection)
+    journal = mixed_reread(approved)
+    journal.accept(3, journal.book.rows(), 1, Assess(next="more"))
+    args = {"edits": [edit.model_dump(mode="json", exclude_defaults=True)]}
+    response = reply(selection, name="assess", arguments=json.dumps(args))
+    await assess_page(approved, journal, 4, response)
+    (tool,) = json.loads(response.request.content)["tools"]
+    schema = Draft202012Validator(tool.get("function", tool)["parameters"])
+    assert schema.is_valid(args) and not schema.is_valid({**args, "next": {}})
+    (saved,) = journal.book.notes.values()
+    assert saved.kind == edit.kind and saved.statement == edit.statement
+    assert saved.chapters == edit.chapters
+    assert journal.book.header()["view"] == "index"
+    assert not journal.stalls and not journal.book.result
 
 
 READ = {
