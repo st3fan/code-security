@@ -600,6 +600,26 @@ The [Activities](../backend/codesec/activities.py) save each output before retur
 
 With both services running, `uv run --locked pytest integration/test_workflow.py` starts isolated workers. The recovery test kills a worker after the assessment commits, waits for Temporal to retry and compares the recovered report with a direct run.
 
+## Time Homelab responses offline
+
+After `uv sync --locked`, run the [timing probe](../examples/homelab_timing.py) to compare four one-second replies: silence until completion, immediate headers without a body, periodic JSON spaces and server-sent events (SSE). It starts a synthetic Chat Completions server on loopback and sends one POST per case without retries. It needs no model, worker, tunnel, provider settings or real keys.
+
+```sh
+uv run --locked --offline python -m examples.homelab_timing
+```
+
+Pass `--gateway` with the path to a **trusted local omlx-gateway executable** to compare direct, unprefixed and prefixed routing. The probe starts a fresh gateway for each gateway case with temporary history and generated credentials. It never downloads a binary. Select one route and only the cases you need for long tests:
+
+```sh
+uv run --locked --offline python -m examples.homelab_timing --gateway ./omlx-gateway --route prefixed --duration 180 --case json sse sse-gap
+```
+
+`--duration` sets the tool reply time (0.1–600 seconds). The keepalive interval defaults to one fifth of that time, capped at 10 seconds. Override it with `--interval` in seconds. JSON waits one fifth of the interval before the first space. SSE sends an empty assistant event immediately. With the settings above, `sse-gap` sends through 30 seconds, then pauses until 165 seconds. `json-gap` sends just one space. Repeat an SSE case with `--no-accel` to omit `X-Accel-Buffering: no` at the origin.
+
+Each JSON line compares `origin` writes with `client` reads in milliseconds from the same dispatch. `max_idle_ms` includes the wait from upload to headers, gaps between body reads and the wait for the end. **Compare times, not just counts.** A gateway can deliver every space with the final reply. `chunked` describes HTTP/1.1 framing. `first_event_ms` marks a complete SSE event, which can span several HTTP chunks. `first_tool_ms` marks the first tool fragment or a validated JSON reply. `null` means unobserved.
+
+`complete` requires the expected public model, tool data, finish reason and usage, plus `[DONE]` for SSE. `sse-parallel` interleaves two calls. Try `json-error`, `sse-error`, `sse-truncated`, `sse-no-usage` and `sse-cancel` to exercise failures. Cancellation closes the client after its first keepalive; check `origin.disconnected` before assuming it propagated. Any incomplete reply, including an intentional failure or cancellation, makes the command exit nonzero. These checks measure the local relay. They do not run the V5 adapter or establish what crosses a deployed tunnel.
+
 ## Check live OpenAI and DeepSeek contracts
 
 **This command makes paid requests.** Set `LLM_API_KEY_OPENAI` for Sol, `LLM_API_KEY_DEEPSEEK` for Flash, or both in the local environment. Run both checks with:
