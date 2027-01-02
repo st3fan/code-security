@@ -216,17 +216,29 @@ class Notebook:
                 ("skips",),
             ):
                 return OutputRule.FIRST_NOTE
+            if output is Assess and loc and loc[0] == "next":
+                # The union reports every alternative. Only a top-level omission
+                # means next is missing. A mixed object may have only extra fields
+                # in each branch, plus the same failed "more" check as a scalar.
+                match loc[1:], error["type"]:
+                    case (), "missing":
+                        rule = OutputRule.ASSESS_NEXT_MISSING
+                    case ("Open", "ids", *_), kind if kind != "missing":
+                        return OutputRule.ASSESS_IDS
+                    case ("Index" | "Open" | "Browse",), "model_type":
+                        rule = OutputRule.ASSESS_NEXT_SHAPE
+                    case ("Index" | "Open" | "Browse", _), (
+                        "extra_forbidden" | "missing" | "literal_error"
+                    ):
+                        rule = OutputRule.ASSESS_NEXT_CHOICE
+                    case _ if rule is OutputRule.SCHEMA:
+                        rule = OutputRule.ASSESS_NEXT
+                continue
             if error["type"] == "extra_forbidden":
                 continue
             match loc:
                 case ("edits", _, "kind") if output is FirstNote:
                     return OutputRule.FIRST_NOTE
-                # The next union reports every alternative. Missing Open.ids on
-                # an invalid index or view doesn't mean the model tried to open IDs.
-                case ("next", "Open", "ids", *_) if error["type"] != "missing":
-                    return OutputRule.ASSESS_IDS
-                case ("next", *_):
-                    rule = OutputRule.ASSESS_NEXT
                 case ("question",):
                     return OutputRule.ASSESS_QUESTION
                 case ("includeNotes", *_) | ("edits", _, "noteId" | "supersedes", *_):
