@@ -3,15 +3,15 @@
 import json
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
-from pydantic import Field, NonNegativeInt, PositiveInt
+from pydantic import Field, NonNegativeInt, PositiveInt, model_validator
 
 from codesec.citations import ReadContext
 from codesec.domain import ProjectRequest, ScanRef, ScanValue
 from codesec.project_plan import ProjectPlan
 from codesec.reader import Span, lines, source_files, span_for, supplied_ranges
-from codesec.review import Evidence, Origin, project_scope
+from codesec.review import MAX_READER_LEADS, Evidence, Origin, ReaderLead, project_scope
 from codesec.review_contract import ReadingFocus, ReviewVersion
 from codesec.reviewer_v5.context import estimate
 from codesec.reviewer_v5.evidence import Window, original, wire_size
@@ -34,6 +34,24 @@ class Handoff(ScanValue):
     summary: Brief
     evidence_ids: list[str] = Field(min_length=1)
     limitations: Brief
+    leads: tuple[ReaderLead, ...] = Field(
+        default=(), max_length=MAX_READER_LEADS, exclude_if=lambda v: not v
+    )
+
+    @model_validator(mode="after")
+    def check_leads(self) -> Self:
+        selected = set(self.evidence_ids)
+        if any(not selected.issuperset(lead.evidence_ids) for lead in self.leads):
+            raise ValueError(
+                "Use only E IDs selected in final_result.evidenceIds for leads"
+            )
+        return self
+
+
+class FinalHandoff(Handoff):
+    """New reader replies must explicitly supply leads, even when empty."""
+
+    leads: tuple[ReaderLead, ...] = Field(max_length=MAX_READER_LEADS)
 
 
 class Session(ScanValue):

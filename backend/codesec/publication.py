@@ -207,6 +207,7 @@ def _assessment(scan: Scan, docs: tuple[ReportDocument, ...]) -> Assessment:
         sections=tuple(d.content for d in docs if isinstance(d.content, Section)),
         register_entries=registers[0].entries,
         omissions=registers[0].omissions,
+        lead_decisions=registers[0].lead_decisions,
     )
 
 

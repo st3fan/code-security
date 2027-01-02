@@ -113,7 +113,12 @@ def read(start: int, end: int | None = None) -> ToolCallPart:
 def finish(info: AgentInfo) -> ToolCallPart:
     return ToolCallPart(
         info.output_tools[0].name,
-        {"summary": "Checked data", "evidenceIds": ["E1"], "limitations": "Partial"},
+        {
+            "summary": "Checked data",
+            "evidenceIds": ["E1"],
+            "limitations": "Partial",
+            "leads": [],
+        },
     )
 
 
@@ -461,6 +466,7 @@ async def test_handoff_can_select_reads_outside_the_resume_index(
                         "summary": "Checked data",
                         "evidenceIds": ["E2"],
                         "limitations": "Partial",
+                        "leads": [],
                     },
                 )
             ]
@@ -469,6 +475,50 @@ async def test_handoff_can_select_reads_outside_the_resume_index(
     resumed = fixture(tmp_path / "replacement", saved=saved)
     result = await explore(resumed, FunctionModel(close))
     assert result.handoff and result.handoff.evidence_ids == ["E2"]
+
+
+@pytest.mark.asyncio
+async def test_reader_requires_explicit_questions_with_selected_references(
+    tmp_path: Path,
+) -> None:
+    review = fixture(tmp_path / "scratch")
+    handoff = {
+        "summary": "Two records.",
+        "evidenceIds": ["E2"],
+        "limitations": "Partial.",
+    }
+    lead = {"question": "Is the second record complete?", "evidenceIds": ["E2"]}
+    replies = iter(
+        (
+            handoff,  # Only persisted handoffs may omit the list.
+            {**handoff, "leads": [{**lead, "evidenceIds": ["E1"]}]},
+            {**handoff, "leads": [{**lead, "evidenceIds": ["E2", "E2"]}]},
+            {**handoff, "leads": [lead]},
+        )
+    )
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not review.session.calls:
+            return ModelResponse(
+                parts=[
+                    read(1),
+                    read(2),
+                    ToolCallPart("reconsider", {"gaps": "Partial."}),
+                ]
+            )
+        return ModelResponse(
+            parts=[ToolCallPart(info.output_tools[0].name, next(replies))]
+        )
+
+    result = await explore(review, FunctionModel(respond))
+    assert result.calls == 5 and result.handoff
+    assert result.handoff.model_dump(mode="json")["leads"] == [lead]
+    saved = result.model_dump(mode="json")
+    saved["handoff"]["leads"][0]["evidenceIds"] = ["E1"]
+    with pytest.raises(ValidationError):
+        Session.model_validate(saved)
+    del saved["handoff"]["leads"]
+    assert Session.model_validate(saved).model_dump(mode="json") == saved
 
 
 def test_each_original_must_fit_an_assessment_page(tmp_path: Path) -> None:

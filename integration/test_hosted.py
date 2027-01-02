@@ -49,7 +49,7 @@ from codesec.review_inputs import load_input, load_receipts
 from codesec.reviewer_v5.context import Context, estimate
 from codesec.reviewer_v5.evidence import Archive, Open, Window
 from codesec.reviewer_v5.evidence import Index as EvidenceIndex
-from codesec.reviewer_v5.session import Handoff, Session
+from codesec.reviewer_v5.session import FinalHandoff, Session
 from codesec.scripted import ACTION, CHECK, DRAFT, RATING
 from codesec.snapshot import Pin
 from codesec.storage import Database, load_scan
@@ -627,7 +627,12 @@ async def test_handoff_identifies_the_omitted_selection_across_a_capacity_wait(
         return [
             (
                 "final_result",
-                {"summary": summary, "limitations": "Partial", "evidenceIds": ids},
+                {
+                    "summary": summary,
+                    "limitations": "Partial",
+                    "evidenceIds": ids,
+                    "leads": [],
+                },
             )
         ]
 
@@ -698,6 +703,7 @@ def reader_agent(provider: Double) -> Double:
         "summary": "Compare exports with the checklist.",
         "limitations": "No test results.",
         "evidenceIds": ["E1", "E2"],
+        "leads": [],
     }
     return Double(
         [
@@ -885,8 +891,11 @@ async def test_v5_large_frozen_comparison(
         selection=selection,
         github_transport=clone_transport,
     )
-    handoff = Handoff(
-        summary="Check the policy.", limitations="Not deployed.", evidence_ids=["E1"]
+    handoff = FinalHandoff(
+        summary="Check the policy.",
+        limitations="Not deployed.",
+        evidence_ids=["E1"],
+        leads=(),
     )
     batches = [reads[i : i + 120] for i in range(0, len(reads), 120)]
     batches.extend(
@@ -1166,6 +1175,53 @@ async def test_v5_source_requests_stop_at_seal(
         state = await execution(db, ref)
         assert state and summarize(state).totals.total_tokens == 9 * 444
     assert len(await load_report(db, ref)) == 15
+
+
+async def test_v5_reader_decisions_survive_correction_and_worker_replacement(
+    db: Database,
+    complete_v5: Double,
+    monkeypatch: pytest.MonkeyPatch,
+    clone_transport: httpx2.MockTransport,
+) -> None:
+    first = {"question": "Is column order missing?", "evidenceIds": ["E2"]}
+    second = {"question": "Has the policy been tested?", "evidenceIds": ["E1", "E2"]}
+    dismissed = {"kind": "dismissed", "reason": "The checklist names column order."}
+    unresolved = {
+        "kind": "unresolved",
+        "reason": "The checklist shows no test results.",
+        "followUp": "Request the latest export test results.",
+    }
+    complete_v5.calls[1][0][1]["leads"] = [first, second]
+    # Leave the initial attempt to finish in place, then answer both questions.
+    complete_v5.calls[5:5] = [
+        [("assess", {"leadId": "L1", "outcome": dismissed})],
+        [("assess", {"leadId": "L2", "outcome": unresolved})],
+        [V5_CLOSE],
+    ]
+    ref, job = await queued_project(
+        db, monkeypatch, selection=DEEPSEEK_FLASH, github_transport=clone_transport
+    )
+    for stage in STAGES:
+        while await project_steps(db, complete_v5, clone_transport).run_stage(
+            ref, job, stage, pause_at=0
+        ):
+            pass  # Reconstruct the worker from MongoDB after each turn.
+
+    initial, retry = [
+        json.loads(json.loads(r.content)["messages"][-1]["content"])
+        for r in complete_v5.requests[4:6]
+    ]
+    assert retry.pop("rejected") == OutputRule.LEAD_DECISION.feedback
+    assert retry == initial and retry["target"] == {"id": "L1", **first}
+    saved = await review(ref.run_id, db)
+    assert saved.report and len(saved.report) == 15
+    records = {doc.ref.key: doc.content.model_dump(mode="json") for doc in saved.report}
+    assert records["observation-register"]["leadDecisions"] == [
+        {"id": "L1", **first, "outcome": dismissed},
+        {"id": "L2", **second, "outcome": unresolved},
+    ]
+    assert records["09-executive-summary"]["observations"] == 0
+    assert records["12-reconciliation"]["rows"] == []
 
 
 @pytest.mark.parametrize(
@@ -3101,6 +3157,7 @@ async def test_local_rechecks_preserve_fresh_discovery_and_replay(
                         "summary": "Check exports.",
                         "limitations": "No API.",
                         "evidenceIds": ["E1"],
+                        "leads": [],
                     },
                 )
             ]

@@ -27,7 +27,13 @@ from codesec.review import (
 )
 from codesec.review_contract import STAGES, Stage
 from codesec.reviewer_v5 import REVIEW_RULES
-from codesec.reviewer_v5.assessment import Assess, Choose, FirstNote, Notebook
+from codesec.reviewer_v5.assessment import (
+    Assess,
+    Choose,
+    FirstNote,
+    LeadReply,
+    Notebook,
+)
 from codesec.reviewer_v5.evidence import Archive, Open, Window, wire_size
 from codesec.reviewer_v5.reporting import Reporting
 from codesec.reviewer_v5.session import Handoff
@@ -221,13 +227,16 @@ class Journal:
         sent = rows[:count]
         more = count < len(rows)
         before = self.work
+        # Two questions may show identical originals. Bind each answer to the
+        # actual target, even when the overview was cut short.
+        page = [before.header(), *sent] if isinstance(edit, LeadReply) else sent
         turn = Turn(
             key=Key(run_id=self.ref.run_id, slot=slot),
             storage_version="5",
             stage=before.stage,
             count=count,
             page_digest=sha256(
-                json.dumps(sent, ensure_ascii=False).encode()
+                json.dumps(page, ensure_ascii=False).encode()
             ).hexdigest(),
             edit=edit.model_dump(mode="json"),
             empty_recovery=isinstance(before, Notebook)
@@ -246,7 +255,7 @@ class Journal:
                 or after.reviewed > before.reviewed
                 # The worker can advance through familiar rows to deliver a new
                 # original or finish a bounded task. Free browsing still stalls.
-                or isinstance(edit, Choose)
+                or isinstance(edit, (Choose, LeadReply))
                 or (continuing and (after.opening_new or after.resolving is not None))
             )
         else:

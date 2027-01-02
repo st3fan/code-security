@@ -21,6 +21,8 @@ from codesec.reader import ReadLog, Scope, Span, span_for
 from codesec.snapshot import Pin
 
 type Text = Annotated[str, Field(pattern=r"\S")]
+type EvidenceId = Annotated[str, Field(pattern=r"^E[1-9][0-9]*$")]
+type Question = Annotated[str, Field(pattern=r"\S", max_length=256)]
 type Chapter = Literal[
     "01-project-overview",
     "02-source-inventory",
@@ -61,6 +63,7 @@ class OutputRule(StrEnum):
     CHAPTER_PROGRESS = auto()
     QUESTION_PROGRESS = auto()
     FIRST_NOTE = auto()
+    LEAD_DECISION = auto()
     REPORT_BATCH = auto()
     LOOKUP_EARLY = auto()
     LOOKUP_CHAINED = auto()
@@ -109,6 +112,7 @@ _FEEDBACK = {
     OutputRule.CHAPTER_PROGRESS: 'While more is true, return {"edits":[]}. On the last page add one edit for target.chapter with null noteId and empty supersedes. Cite supporting E IDs for a strength or concern, or record a limitation stating what remains unknown',
     OutputRule.QUESTION_PROGRESS: 'Return only edits for target.noteId, with supersedes empty. While more is true, send {"edits":[]} or update the question. On the last page replace it with one strength or concern citing supporting E IDs, or a limitation stating what remains unknown',
     OutputRule.FIRST_NOTE: "You have seen these originals at least twice. Call assess with just one field: edits, a nonempty array. Save a strength or concern with a supporting E ID, or a limitation stating what remains unknown. No finding is required",
+    OutputRule.LEAD_DECISION: 'Set leadId to target.id. While more is true set outcome to "more". On the last page use one outcome object: accepted with a current registerId, concern with supporting evidence, dismissed with a reason, or unresolved with a reason and followUp',
     OutputRule.REPORT_BATCH: "Edit assigned IDs or revise prior decisions. Set finish false while more pages or later batches remain. The worker advances automatically",
     OutputRule.LOOKUP_EARLY: "More work pages remain. Set lookup to null and finish to false until more is false",
     OutputRule.LOOKUP_CHAINED: "This page already answers a lookup. Set lookup to null and decide from the supplied details on the last page",
@@ -343,6 +347,47 @@ class RegisterEntry(Concern):
     id: Identifier
 
 
+MAX_READER_LEADS = 8
+
+
+class ReaderLead(ScanValue):
+    question: Question
+    evidence_ids: tuple[EvidenceId, ...] = Field(min_length=1, max_length=8)
+
+    @field_validator("evidence_ids")
+    @classmethod
+    def distinct_references(cls, ids: tuple[str, ...]) -> tuple[str, ...]:
+        _unique(ids)
+        return ids
+
+
+class LeadTarget(ReaderLead):
+    id: Identifier
+
+
+class AcceptedLead(ScanValue):
+    kind: Literal["accepted"]
+    register_id: Identifier
+
+
+class DismissedLead(ScanValue):
+    kind: Literal["dismissed"]
+    reason: Text = Field(max_length=512)
+
+
+class UnresolvedLead(ScanValue):
+    kind: Literal["unresolved"]
+    reason: Text = Field(max_length=512)
+    follow_up: Text = Field(max_length=512)
+
+
+type LeadOutcome = AcceptedLead | DismissedLead | UnresolvedLead
+
+
+class LeadDecision(LeadTarget):
+    outcome: LeadOutcome = Field(discriminator="kind")
+
+
 class Omission(ScanValue):
     """Collected by the reader, explicitly left out of assessment."""
 
@@ -357,6 +402,9 @@ class Assessment(ScanValue):
     sections: Sections
     register_entries: tuple[RegisterEntry, ...] = Field(alias="register")
     omissions: tuple[Omission, ...] = Field(default=(), exclude_if=lambda v: not v)
+    lead_decisions: tuple[LeadDecision, ...] = Field(
+        default=(), max_length=MAX_READER_LEADS, exclude_if=lambda v: not v
+    )
 
     @property
     def primary_entries(self) -> set[str]:
@@ -370,6 +418,17 @@ class Assessment(ScanValue):
     @model_validator(mode="after")
     def check_evidence(self) -> Self:
         known = {e.id for e in self.source.evidence}
+        # A reader reference can identify a skipped excerpt. Only the chapter
+        # and register citations below count as assessment evidence.
+        register = {e.id for e in self.register_entries}
+        for index, lead in enumerate(self.lead_decisions, 1):
+            if lead.id != f"L{index}" or not known.issuperset(lead.evidence_ids):
+                raise ValueError("Invalid reader lead or reference")
+            if (
+                isinstance(lead.outcome, AcceptedLead)
+                and lead.outcome.register_id not in register
+            ):
+                raise RejectedOutput(OutputRule.LEAD_DECISION)
         if self.omissions:
             by_repo = {c.repository_id: set(c.supplied) for c in self.source.coverage}
             for skip in self.omissions:

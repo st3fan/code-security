@@ -21,6 +21,7 @@ from codesec.review import (
     ObservationRef,
     Observations,
     OutputRule,
+    Question,
     Rating,
     RejectedOutput,
     ReportDraft,
@@ -29,7 +30,7 @@ from codesec.review import (
     canonical_set,
 )
 from codesec.review_contract import Stage
-from codesec.reviewer_v5.assessment import Notebook, Question
+from codesec.reviewer_v5.assessment import Notebook
 from codesec.reviewer_v5.evidence import original
 from codesec.storage import Record
 
@@ -181,6 +182,9 @@ class Reporting:
                 )
             self.context.extend(
                 {"exclusion": e.model_dump()} for e in canonical.exclusions
+            )
+            self.context.extend(
+                {"leadDecision": d.model_dump()} for d in assessment.lead_decisions
             )
             self.context.extend({"group": g.model_dump()} for g in canonical.groups)
             self.context.extend(

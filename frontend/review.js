@@ -613,10 +613,25 @@ function renderReport({ report, scan, usage, projectScope, threatContext, execut
             'CWE MCP': execution?.job.plan.cweMcpEndpoint,
             'Prompt revision': progress.promptRevision, 'Knowledge base': progress.knowledgeBase, Stage: progress.stage }))];
       }
-      case 'register': return card(title('Observation register'), register.entries.length ? register.entries.map(e =>
-        el('article', 'action', el('h3', '', `${e.id} · `, inline(e.concern)), prose(e.limitation, 4),
-          fields({ Chapters: e.chapters.map(chapterLink) }), evidence(e.evidenceIds))) : text('No concerns recorded.'),
-        more('reconciliation', 'View reconciliation'));
+      case 'register': {
+        const concerns = card(title('Observation register'), register.entries.length ? register.entries.map(e =>
+          el('article', 'action', el('h3', '', `${e.id} · `, inline(e.concern)), prose(e.limitation, 4),
+            fields({ Chapters: e.chapters.map(chapterLink) }), evidence(e.evidenceIds))) : text('No concerns recorded.'),
+          more('reconciliation', 'View reconciliation'));
+        if (!register.leadDecisions?.length) return concerns;
+        const skipped = new Set(register.omissions?.flatMap(group => group.evidenceIds));
+        return [concerns, card(title('Reader questions'),
+          text('These excerpts prompted the reader’s questions. Only accepted questions link to a registered concern.'),
+          register.leadDecisions.map(({ id, question, evidenceIds, outcome }) => {
+            const omitted = evidenceIds.filter(key => skipped.has(key));
+            return el('article', 'action',
+              el('div', 'row', chip(outcome.kind), outcome.registerId && `Concern ${outcome.registerId}`),
+              el('h3', '', `${id} · `, inline(question)), prose(outcome.reason, 4),
+              outcome.followUp && el('p', '', el('strong', '', 'Follow-up: '), inline(outcome.followUp)),
+              omitted.length ? text(`Skipped by the assessor: ${omitted.join(', ')}.`) : null,
+              evidence(evidenceIds));
+          }))];
+      }
       case 'reconciliation': return card(title('Reconciliation'), reconciliation.rows.length ? reconciliation.rows.map(row =>
         fields({ [row.registerId]: label(row.disposition), Rationale: prose(row.rationale),
           Observations: row.observationIds.map(observationLink), 'Follow-up': prose(row.followUp) })) : text('No concerns to reconcile.'));
